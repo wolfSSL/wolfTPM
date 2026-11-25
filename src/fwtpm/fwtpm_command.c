@@ -17762,7 +17762,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_2;
         }
         else if (publicInfo.nvPublic.dataSize > FWTPM_MAX_NV_DATA) {
-            rc = TPM_RC_NV_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
         }
     }
 

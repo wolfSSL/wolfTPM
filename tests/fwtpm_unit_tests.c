@@ -29012,6 +29012,38 @@ static void test_fwtpm_nv_definespace2_truncated(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("NV_DefineSpace2 truncated before dataSize:", 0);
 }
+
+/* A dataSize above the implementation limit fails the unmarshaling of
+ * publicInfo with TPM_RC_SIZE (Part 2, TPMS_NV_PUBLIC). */
+static void test_fwtpm_nv_define_data_size(void)
+{
+    FWTPM_CTX ctx;
+    int i, rspSize, cmdSz;
+    UINT32 idx = 0x01800041;
+    UINT32 attrs = TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD;
+
+    (void)remove(FWTPM_NV_FILE);
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < 2; i++) {
+        cmdSz = fwtpm_build_nv_define((i == 0) ? TPM_CC_NV_DefineSpace :
+            TPM_CC_NV_DefineSpace2, idx, attrs, i, (byte)TPM_HT_NV_INDEX);
+        PutU16BE(gCmd + cmdSz - 2, (UINT16)(FWTPM_MAX_NV_DATA + 1));
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+
+        PutU16BE(gCmd + cmdSz - 2, FWTPM_MAX_NV_DATA);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        idx++;
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("NV_DefineSpace dataSize limit:", 0);
+}
 #endif /* !FWTPM_NO_NV */
 
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECC_ENCRYPT)
@@ -33768,6 +33800,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_readpublic2();
         test_fwtpm_nv_definespace2();
         test_fwtpm_nv_definespace2_truncated();
+        test_fwtpm_nv_define_data_size();
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECC_ENCRYPT)
         test_fwtpm_ecc_encrypt();
