@@ -25489,6 +25489,71 @@ static void test_fwtpm_nv_save_interrupted(void)
     fwtpm_pass("NV save interrupted:", 0);
 }
 
+/* Fails the one write that counts gMockNvFailNth down to zero */
+static int gMockNvFailNth;
+static int mock_nv_write_failnth(void* c, word32 off, const byte* buf,
+    word32 sz)
+{
+    if (gMockNvFailNth > 0 && --gMockNvFailNth == 0) {
+        return TPM_RC_FAILURE;
+    }
+    return mock_nv_write(c, off, buf, sz);
+}
+
+/* Keyed byte-addressable journal: an entry is written over the journal MAC.
+ * When any write of an append fails, the MAC of the last commit is put back,
+ * so a restart still loads that state instead of discarding the journal. */
+static void test_fwtpm_nv_append_failure_keeps_mac(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    UINT32 nvIdx = 0x0150000C;
+    UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
+    byte seed[FWTPM_SEED_SIZE];
+    int n, rspSize, cmdSz;
+
+    memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+    gMockNvFailHeader = 0;
+    gMockNvFailAfterCompact = 0;
+    gMockNvCompactSeen = 0;
+    gMockNvCtx = NULL;
+    gMockNvFailNth = 0;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&hal, 0, sizeof(hal));
+    hal.read = mock_nv_read;
+    hal.write = mock_nv_write;
+    hal.erase = mock_nv_erase;
+    hal.get_integrity_key = mock_nv_key;
+    hal.maxSize = MOCK_NV_SIZE;
+    AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    cmdSz = BuildNvDefineCmd(gCmd, nvIdx, 8, attrs);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    ctx.ownerAuth.size = 4;
+    memset(ctx.ownerAuth.buffer, 0x5C, 4);
+    memcpy(seed, ctx.ownerSeed, sizeof(seed));
+    ctx.nvHal.write = mock_nv_write_failnth;
+
+    /* entry header, entry value, journal header, journal MAC */
+    for (n = 1; n <= 4; n++) {
+        AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+        gMockNvFailNth = n;
+        AssertIntNE(FWTPM_NV_SaveFlags(&ctx), 0);
+        AssertIntEQ(gMockNvFailNth, 0);
+        AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 1);
+    }
+    AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+    AssertIntEQ(FWTPM_NV_SaveFlags(&ctx), 0);
+    AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 1);
+
+    ctx.nvHal.write = mock_nv_write;
+    FWTPM_Cleanup(&ctx);
+    TPM2_ForceZero(seed, sizeof(seed));
+    fwtpm_pass("NV append failure keeps MAC:", 0);
+}
+
 /* A deletion that has to compact first must still complete when the compacted
  * journal leaves no room for a separate deletion record. */
 static void test_fwtpm_nv_delete_at_capacity(void)
@@ -35184,6 +35249,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_append_atomic();
     test_fwtpm_nv_compaction_commit();
     test_fwtpm_nv_save_interrupted();
+    test_fwtpm_nv_append_failure_keeps_mac();
     test_fwtpm_nv_delete_at_capacity();
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */

@@ -1323,7 +1323,6 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
             rc = FwNvWriteHeader(ctx, key, keySz);
         }
     }
-    TPM2_ForceZero(key, sizeof(key));
     if (rc != TPM_RC_SUCCESS) {
         /* A failed append must leave no committable remnant. On a byte-
          * addressable backend roll the write cursor back so the partial entry
@@ -1333,8 +1332,15 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
          * compaction. */
         if (!FW_NV_APPEND_ONLY(hal)) {
             ctx->nvWritePos = savedWritePos;
+            /* The entry went over the journal MAC. Put the header and MAC of
+             * the last commit back, or a restart would discard the journal;
+             * a medium that still fails leaves this to the next append. */
+            if (keySz > 0 && !ctx->nvCompacting) {
+                (void)FwNvWriteHeader(ctx, key, keySz);
+            }
         }
     }
+    TPM2_ForceZero(key, sizeof(key));
     return rc;
 }
 
