@@ -30422,6 +30422,45 @@ static void test_fwtpm_policy_parameters(void)
     fwtpm_pass("PolicyParameters binding slot:", 0);
 }
 
+/* A second TPM2_PolicyParameters finds the binding slot occupied, also when
+ * it gives the same pHash (Part 3 Sec.23.24). */
+static void test_fwtpm_policy_parameters_repeat(void)
+{
+    FWTPM_CTX ctx;
+    int i, rspSize, cmdSz;
+    UINT32 sess;
+    byte pHash[WC_SHA256_DIGEST_SIZE];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte after[WC_SHA256_DIGEST_SIZE];
+
+    memset(pHash, 0x5C, sizeof(pHash));
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    sess = StartSessionHelper(&ctx, TPM_SE_POLICY);
+    AssertIntNE(sess, 0);
+    for (i = 0; i < 2; i++) {
+        cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+            TPM_CC_PolicyParameters);
+        PutU32BE(gCmd + cmdSz, sess); cmdSz += 4;
+        PutU16BE(gCmd + cmdSz, WC_SHA256_DIGEST_SIZE); cmdSz += 2;
+        memcpy(gCmd + cmdSz, pHash, WC_SHA256_DIGEST_SIZE);
+        cmdSz += WC_SHA256_DIGEST_SIZE;
+        PutU32BE(gCmd + 2, (UINT32)cmdSz);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), (i == 0) ? TPM_RC_SUCCESS :
+            TPM_RC_CPHASH);
+        AssertIntEQ(fwtpm_policy_get_digest(&ctx, sess, (i == 0) ? digest :
+            after), WC_SHA256_DIGEST_SIZE);
+    }
+    AssertIntEQ(memcmp(digest, after, sizeof(digest)), 0);
+
+    FlushHandle(&ctx, sess);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PolicyParameters repeated pHash:", 0);
+}
+
 #ifndef FWTPM_NO_NV
 /* Build NV_DefineSpace(nvIndex, dataSize) and return the pHash the dispatcher
  * must recompute for it: H(commandCode || parameters), with the handle Names
@@ -33869,6 +33908,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_policy_decrypt_more();
     #endif
         test_fwtpm_policy_parameters();
+        test_fwtpm_policy_parameters_repeat();
     #ifndef FWTPM_NO_NV
         test_fwtpm_policy_parameters_enforced();
         test_fwtpm_policy_parameters_empty_policy();

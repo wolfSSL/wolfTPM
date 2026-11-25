@@ -16336,9 +16336,6 @@ static TPM_RC FwCmd_PolicyParameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Session* sess;
     UINT16 pHashSz = 0;
     byte pHashBuf[TPM_MAX_DIGEST_SIZE];
-    int sizeMismatch;
-    int pDiff;
-    word32 cmpSz;
 
     sess = FwPolicyParseSession(ctx, cmd, cmdSize, cmdTag);
     if (sess == NULL) {
@@ -16360,22 +16357,11 @@ static TPM_RC FwCmd_PolicyParameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         /* Shares the single command-binding slot with cpHash, nameHash and
-         * templateHash (Part 3 Sec.23.24). */
+         * templateHash, and fails once any of them or pHash is set (Part 3
+         * Sec.23.24). */
         if (sess->cpHashA.size > 0 || sess->nameHash.size > 0 ||
-                sess->templateHash.size > 0) {
+                sess->templateHash.size > 0 || sess->paramHash.size > 0) {
             rc = TPM_RC_CPHASH;
-        }
-        /* If already set it must be identical. Constant-time compare always
-         * runs so timing does not leak whether the sizes matched. */
-        else if (sess->paramHash.size > 0) {
-            sizeMismatch = (sess->paramHash.size != pHashSz);
-            cmpSz = (sess->paramHash.size < pHashSz) ?
-                sess->paramHash.size : pHashSz;
-            pDiff = TPM2_ConstantCompare(sess->paramHash.buffer, pHashBuf,
-                cmpSz);
-            if (sizeMismatch | pDiff) {
-                rc = TPM_RC_CPHASH;
-            }
         }
     }
     if (rc == 0) {
