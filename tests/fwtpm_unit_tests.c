@@ -25042,6 +25042,52 @@ static void test_fwtpm_clock_set(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ClockSet/ClockRateAdjust:", 0);
 }
+
+/* rateAdjust is a TPM_CLOCK_ADJUST, -3 to 3 (Part 2 Sec.6.8). */
+static void test_fwtpm_clock_rate_adjust_value(void)
+{
+    static const struct {
+        byte rateAdjust;
+        TPM_RC expect;
+    } cases[] = {
+        { 0x00, TPM_RC_SUCCESS },
+        { 0x03, TPM_RC_SUCCESS },
+        { 0xFD, TPM_RC_SUCCESS },
+        { 0x04, TPM_RC_VALUE | TPM_RC_P | TPM_RC_1 },
+        { 0x7F, TPM_RC_VALUE | TPM_RC_P | TPM_RC_1 },
+        { 0x80, TPM_RC_VALUE | TPM_RC_P | TPM_RC_1 },
+        { 0xFC, TPM_RC_VALUE | TPM_RC_P | TPM_RC_1 }
+    };
+    FWTPM_CTX ctx;
+    int i, pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+            TPM_CC_ClockRateAdjust);
+        PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        gCmd[pos++] = cases[i].rateAdjust;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), cases[i].expect);
+    }
+
+    /* no rateAdjust */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ClockRateAdjust);
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ClockRateAdjust rateAdjust range:", 0);
+}
 #endif /* !FWTPM_NO_CLOCK */
 
 /* ================================================================== */
@@ -34097,6 +34143,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_readclock();
     test_fwtpm_readclock_counters();
     test_fwtpm_clock_set();
+    test_fwtpm_clock_rate_adjust_value();
 #endif /* !FWTPM_NO_CLOCK */
 
     /* HAL registration (clock + NV). The NV HAL test uses a mock

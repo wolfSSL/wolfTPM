@@ -4439,6 +4439,7 @@ static TPM_RC FwCmd_ClockRateAdjust(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 {
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT32 authHandle = 0;
+    UINT8 rateAdjust = 0;
 
     (void)cmdSize;
     (void)ctx;
@@ -4455,9 +4456,19 @@ static TPM_RC FwCmd_ClockRateAdjust(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* rateAdjust is TPM_CLOCK_ADJUST (INT8 on wire, -3 to +3).
-         * Skip past the byte - no-op for software TPM. */
-        cmd->pos += 1;
+         * Validated only - no-op for software TPM. */
+        if (cmd->pos + 1 > cmdSize) {
+            rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1;
+        }
+        else {
+            TPM2_Packet_ParseU8(cmd, &rateAdjust);
+            if (rateAdjust > 0x03 && rateAdjust < 0xFD) {
+                rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+            }
+        }
+    }
 
+    if (rc == 0) {
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: ClockRateAdjust(auth=0x%x)\n", authHandle);
     #endif
