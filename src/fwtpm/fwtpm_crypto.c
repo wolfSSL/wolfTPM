@@ -1968,14 +1968,36 @@ TPM_RC FwVerifyMldsaHash(TPMI_MLDSA_PARAMETER_SET parameterSet,
 
 #ifndef NO_RSA
 #ifdef WOLFSSL_KEY_GEN
+/* Helper: 1 when gcd(p - 1, e) is 1 for the big-endian p, so that e has an
+ * inverse modulo p - 1. */
+static int FwRsaPrimeFitsExponent(const byte* p, int pSz, UINT32 e)
+{
+    word64 r = 0;
+    word32 a = e, b, t;
+    int i;
+
+    for (i = 0; i < pSz; i++) {
+        r = ((r << 8) | p[i]) % e;
+    }
+    b = (word32)((r + e - 1) % e);
+    while (b != 0) {
+        t = a % b;
+        a = b;
+        b = t;
+    }
+    TPM2_ForceZero(&r, sizeof(r));
+    return (a == 1);
+}
+
 /* Derive a single RSA prime from hierarchy seed via iterative KDFa.
  * Per TPM 2.0 Part 1 Section 26.2:
  *   candidate = KDFa(nameAlg, seed, label, hashUnique, counter, fieldBits)
- *   Set top 2 bits and bottom bit, test for primality.
+ *   Set top 2 bits and bottom bit, test for primality and against the
+ *   public exponent.
  * Returns 0 on success, stores prime in outPrime. */
 static TPM_RC FwDerivePrime(TPMI_ALG_HASH nameAlg,
     const byte* seed, const byte* hashUnique, int hashUniqueSz,
-    const char* label, WC_RNG* rng,
+    const char* label, WC_RNG* rng, UINT32 exponent,
     mp_int* outPrime, int fieldBytes)
 {
     TPM_RC rc = TPM_RC_SUCCESS;
@@ -2016,6 +2038,10 @@ static TPM_RC FwDerivePrime(TPMI_ALG_HASH nameAlg,
             rc = TPM_RC_FAILURE;
             break;
         }
+        if (isPrime && !FwRsaPrimeFitsExponent(primeBuf, fieldBytes,
+                exponent)) {
+            isPrime = 0;
+        }
         counter++;
     }
 
@@ -2052,6 +2078,10 @@ TPM_RC FwDeriveRsaPrimaryKey(TPMI_ALG_HASH nameAlg,
     }
     fieldBytes = keyBits / 16; /* half key in bytes */
 
+    /* No prime p has an even exponent coprime to p - 1. */
+    if (rc == 0 && (exponent & 1) == 0) {
+        rc = TPM_RC_FAILURE;
+    }
     if (rc == 0) {
         rc = wc_InitRsaKey(rsaKey, NULL);
     }
@@ -2070,13 +2100,13 @@ TPM_RC FwDeriveRsaPrimaryKey(TPMI_ALG_HASH nameAlg,
     /* Derive p */
     if (rc == 0) {
         rc = FwDerivePrime(nameAlg, seed, hashUnique, hashUniqueSz,
-            "RSA p", rng, &rsaKey->p, fieldBytes);
+            "RSA p", rng, exponent, &rsaKey->p, fieldBytes);
     }
 
     /* Derive q */
     if (rc == 0) {
         rc = FwDerivePrime(nameAlg, seed, hashUnique, hashUniqueSz,
-            "RSA q", rng, &rsaKey->q, fieldBytes);
+            "RSA q", rng, exponent, &rsaKey->q, fieldBytes);
     }
 
     /* Verify p != q */

@@ -28275,6 +28275,65 @@ static void test_fwtpm_rsa_compute_crt(void)
     wc_FreeRng(&rng);
     fwtpm_pass("RSA CRT computation:", 0);
 }
+
+/* A derived prime p has gcd(p - 1, e) == 1. A seed whose first prime does
+ * not fit e takes the next one that does, and every other seed keeps the
+ * key it had. */
+static void test_fwtpm_rsa_primary_prime_exponent(void)
+{
+    static const byte kat[8] = {
+        0xb0, 0x0e, 0xa0, 0xa0, 0xd5, 0x5a, 0x4b, 0xba
+    };
+    static byte der[4096];
+    WC_RNG rng;
+    TPM2B_PUBLIC_KEY_RSA pub, pub3;
+    byte seed[FWTPM_SEED_SIZE];
+    byte hash[WC_SHA256_DIGEST_SIZE];
+    int derSz = 0;
+
+    AssertIntEQ(wc_InitRng(&rng), 0);
+    memset(hash, 0x11, sizeof(hash));
+
+    /* Both first primes of this seed fit 65537 and 3. */
+    memset(seed, 4, sizeof(seed));
+    memset(&pub, 0, sizeof(pub));
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, WC_RSA_EXPONENT, &rng, &pub, der, sizeof(der),
+        &derSz), TPM_RC_SUCCESS);
+    AssertIntEQ(pub.size, 256);
+    AssertIntEQ(memcmp(pub.buffer, kat, sizeof(kat)), 0);
+    memset(&pub3, 0, sizeof(pub3));
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, 3, &rng, &pub3, der, sizeof(der), &derSz),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(pub3.size, pub.size);
+    AssertIntEQ(memcmp(pub3.buffer, pub.buffer, pub.size), 0);
+
+    /* A first prime of this seed is 1 modulo 3. */
+    memset(seed, 0, sizeof(seed));
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, WC_RSA_EXPONENT, &rng, &pub, der, sizeof(der),
+        &derSz), TPM_RC_SUCCESS);
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, 3, &rng, &pub3, der, sizeof(der), &derSz),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(pub3.size, pub.size);
+    AssertIntNE(memcmp(pub3.buffer, pub.buffer, pub.size), 0);
+    /* The same key each time */
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, 3, &rng, &pub, der, sizeof(der), &derSz),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(pub3.buffer, pub.buffer, pub.size), 0);
+
+    /* No prime fits an even exponent. */
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, 4, &rng, &pub, der, sizeof(der), &derSz),
+        TPM_RC_FAILURE);
+
+    TPM2_ForceZero(der, sizeof(der));
+    wc_FreeRng(&rng);
+    fwtpm_pass("RSA primary prime fits the exponent:", 0);
+}
 #endif
 
 #ifndef FWTPM_NO_NV
@@ -33623,6 +33682,7 @@ static void test_fwtpm_getcap_input_validation(void)
     fwtpm_pass("GetCapability input validation:", 0);
 }
 
+
 #ifndef NO_MAIN_DRIVER
 int main(int argc, char *argv[])
 #else
@@ -34629,6 +34689,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_RSA) && \
     defined(WOLFSSL_KEY_GEN)
     test_fwtpm_rsa_compute_crt();
+    test_fwtpm_rsa_primary_prime_exponent();
 #endif
 
     printf("\nAll fwTPM unit tests passed!\n");
