@@ -100,6 +100,23 @@ A `get_integrity_key` callback is strongly recommended on flash, so the MAC chec
 !!! warning
     Compaction still erases the whole region before rewriting, so a power loss during compaction itself remains a vulnerable window. A future two-region ping-pong layout would close it.
 
+### Power loss
+
+The journal keeps a single copy of the TPM state. A power loss while it is being written has these effects on the next start:
+
+| Backend | Power loss during | Result |
+|---|---|---|
+| Append-only, `writeAlign` above 1 | an append | A commit whose last granule was not programmed is ignored and all previously committed state is kept. The loader then rewrites the journal to clear the torn tail, which is a full save. |
+| Append-only, `writeAlign` of 1 or less | an append | A torn commit cannot be told from a tampered one. The journal is rejected and the TPM starts with fresh seeds. |
+| Byte-addressable with an integrity key | an append | The trailing MAC is overwritten by the new entry before the new MAC is written, so the journal no longer verifies. The TPM starts with fresh seeds. |
+| Any | a full save or compaction | The region is erased and rewritten. A partial rewrite is never loaded. The TPM starts with fresh seeds. |
+
+A full save runs on `TPM2_Shutdown`, `FWTPM_Cleanup()`, `TPM2_Clear`, `TPM2_ChangeEPS`, `TPM2_ChangePPS`, `TPM2_PCR_Allocate`, when the journal is full, and when the append-only loader repairs a torn tail.
+
+A write that returns an error, as opposed to a power loss, does not lose state on a byte-addressable backend: the journal restores the MAC of the last commit and returns the error.
+
+Fresh seeds mean new primary keys, so every key and NV index created under the previous seeds is gone. A product that must keep its TPM state across an unexpected power loss has to hold the supply up for the duration of every journal write, including the save at shutdown.
+
 ## Clock HAL
 
 The clock HAL is optional. It supplies `get_ms()`, which returns milliseconds since boot. Register it with `FWTPM_Clock_SetHAL()` before `FWTPM_Init()`. With a clock HAL registered, dictionary attack protection self-heals over time (see [Overview](overview.md)).
