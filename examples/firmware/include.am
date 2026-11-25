@@ -6,6 +6,7 @@ EXTRA_DIST += examples/firmware/Makefile
 
 # Host side tool for extracting the firmware manifest and data
 EXTRA_DIST += examples/firmware/ifx_fw_extract.c
+EXTRA_DIST += examples/firmware/ifx_fw_extract_test.py
 
 # Shared caller-supplied policy authorization helpers for the firmware examples
 EXTRA_DIST += examples/firmware/firmware_policy.c

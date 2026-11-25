@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-/* This tool will perform a firmware update on Infineon SLB9672 or SLB9673
- * TPM 2.0 module */
+/* This tool will perform a firmware update on Infineon SLB9670, SLB9672 or
+ * SLB9673 TPM 2.0 module */
 
 #ifdef HAVE_CONFIG_H
     #include <config.h>
@@ -31,9 +31,9 @@
 /* wolfTPM2_FirmwareUpgrade_ex hashes the manifest with SHA-384, so it is only
  * built with wolfCrypt. This tool has no other way to drive an upgrade. */
 #if defined(WOLFTPM_FIRMWARE_UPGRADE) && \
-    (defined(WOLFTPM_SLB9672) || defined(WOLFTPM_SLB9673) || \
-     defined(WOLFTPM_SLB9678)) && \
-    !defined(WOLFTPM2_NO_WOLFCRYPT)
+    (defined(WOLFTPM_SLB9670) || defined(WOLFTPM_SLB9672) || \
+     defined(WOLFTPM_SLB9673) || defined(WOLFTPM_SLB9678)) && \
+    !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM2_NO_WRAPPER)
 
 #include <examples/firmware/ifx_fw_update.h>
 #include <examples/firmware/firmware_policy.h>
@@ -127,8 +127,12 @@ static void TPM2_IFX_PrintInfo(WOLFTPM2_CAPS* caps)
         caps->fwVerMinor, caps->fwVerVendor);
     printf("Operational mode: %s (0x%x)\n",
         TPM2_IFX_GetOpModeStr(caps->opMode), caps->opMode);
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    printf("FwCounter %d\n", caps->fwCounter);
+#else
     printf("KeyGroupId 0x%x, FwCounter %d (%d same)\n",
         caps->keyGroupId, caps->fwCounter, caps->fwCounterSame);
+#endif
 }
 
 int TPM2_IFX_Firmware_Update(void* userCtx, int argc, char *argv[])
@@ -139,7 +143,7 @@ int TPM2_IFX_Firmware_Update(void* userCtx, int argc, char *argv[])
     const char* manifest_file = NULL;
     const char* firmware_file = NULL;
     fw_info_t fwinfo;
-    int abandon = 0, recovery = 0;
+    int abandon = 0, recovery = 0, bootloader = 0;
     int i;
 #ifdef WOLFTPM_HAVE_FW_POLICY
     int policytest = 0;
@@ -152,6 +156,7 @@ int TPM2_IFX_Firmware_Update(void* userCtx, int argc, char *argv[])
 #endif
 
     XMEMSET(&fwinfo, 0, sizeof(fwinfo));
+    XMEMSET(&caps, 0, sizeof(caps));
 #ifdef WOLFTPM_HAVE_FW_POLICY
     XMEMSET(&policySession, 0, sizeof(policySession));
     XMEMSET(&policyCtx, 0, sizeof(policyCtx));
@@ -212,6 +217,17 @@ int TPM2_IFX_Firmware_Update(void* userCtx, int argc, char *argv[])
         printf("\tFirmware File: %s\n", firmware_file);
 
     rc = wolfTPM2_Init(&dev, TPM2_IoCb, userCtx);
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    if (rc == TPM_RC_UPGRADE) {
+        /* The boot loader is active. An interrupted update is resumed by
+         * sending the data of the same firmware image again. */
+        printf("TPM is in firmware update (boot loader) mode\n");
+        bootloader = 1;
+        recovery = 1;
+        caps.opMode = IFX_OPMODE_RECOVERY;
+        rc = TPM_RC_SUCCESS;
+    }
+#endif
     if (rc != TPM_RC_SUCCESS) {
         printf("wolfTPM2_Init failed 0x%x: %s\n", rc, TPM2_GetRCString(rc));
         goto exit;
@@ -227,13 +243,17 @@ int TPM2_IFX_Firmware_Update(void* userCtx, int argc, char *argv[])
     }
 #endif
 
-    rc = wolfTPM2_GetCapabilities(&dev, &caps);
-    if (rc != TPM_RC_SUCCESS) {
-        goto exit;
-    }
-    TPM2_IFX_PrintInfo(&caps);
-    if (caps.keyGroupId == 0) {
-        printf("Error getting key group id from TPM!\n");
+    if (!bootloader) {
+        rc = wolfTPM2_GetCapabilities(&dev, &caps);
+        if (rc != TPM_RC_SUCCESS) {
+            goto exit;
+        }
+        TPM2_IFX_PrintInfo(&caps);
+    #ifndef WOLFTPM_IFX_FW_UPGRADE_TPM12
+        if (caps.keyGroupId == 0) {
+            printf("Error getting key group id from TPM!\n");
+        }
+    #endif
     }
     if (caps.opMode == IFX_OPMODE_RECOVERY || (caps.opMode & 0x80)) {
         /* if opmode == 2 or 0x8x then we need to use recovery mode */
@@ -316,15 +336,26 @@ int TPM2_IFX_Firmware_Update(void* userCtx, int argc, char *argv[])
                 TPM2_IFX_FwData_Cb, &fwinfo, startSess);
         }
     }
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    if (rc == 0) {
+        printf("Success: Please reset or power cycle TPM\n");
+    }
+#else
     if (rc == 0) {
         TPM2_IFX_PrintInfo(&caps);
     }
+#endif
 
 exit:
 
     if (rc != 0) {
         printf("Infineon firmware update failed 0x%x: %s\n",
             rc, TPM2_GetRCString(rc));
+    #ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+        if (rc == BAD_FUNC_ARG) {
+            printf("The firmware file may be for a different part\n");
+        }
+    #endif
     }
 
 #ifdef WOLFTPM_HAVE_FW_POLICY
@@ -358,7 +389,8 @@ exit:
 #endif
     XFREE(fwinfo.firmware_buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     XFREE(fwinfo.manifest_buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    wolfTPM2_Cleanup(&dev);
+    /* the boot loader does not take TPM2_Shutdown */
+    wolfTPM2_Cleanup_ex(&dev, bootloader ? 0 : 1);
 
     return rc;
 }
@@ -366,9 +398,9 @@ exit:
 /******************************************************************************/
 /* --- END TPM2.0 Firmware Update tool  -- */
 /******************************************************************************/
-#endif /* WOLFTPM_FIRMWARE_UPGRADE && (WOLFTPM_SLB9672 || WOLFTPM_SLB9673 ||
-        * WOLFTPM_SLB9678) &&
-        * !WOLFTPM2_NO_WOLFCRYPT */
+#endif /* WOLFTPM_FIRMWARE_UPGRADE && (WOLFTPM_SLB9670 || WOLFTPM_SLB9672 ||
+        * WOLFTPM_SLB9673 || WOLFTPM_SLB9678) &&
+        * !WOLFTPM2_NO_WOLFCRYPT && !WOLFTPM2_NO_WRAPPER */
 
 #ifndef NO_MAIN_DRIVER
 int main(int argc, char *argv[])
@@ -376,14 +408,16 @@ int main(int argc, char *argv[])
     int rc = -1;
 
 #if defined(WOLFTPM_FIRMWARE_UPGRADE) && \
-    (defined(WOLFTPM_SLB9672) || defined(WOLFTPM_SLB9673) || \
-     defined(WOLFTPM_SLB9678)) && \
-    !defined(WOLFTPM2_NO_WOLFCRYPT)
+    (defined(WOLFTPM_SLB9670) || defined(WOLFTPM_SLB9672) || \
+     defined(WOLFTPM_SLB9673) || defined(WOLFTPM_SLB9678)) && \
+    !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM2_NO_WRAPPER)
     rc = TPM2_IFX_Firmware_Update(NULL, argc, argv);
 #else
     printf("Support for firmware upgrade not compiled in!\n"
         "See --enable-firmware or WOLFTPM_FIRMWARE_UPGRADE\n");
-    printf("This tool is for the Infineon SLB9672, SLB9673 or SLB9678 TPMs only\n"
+    printf("This tool is for the Infineon SLB9670, SLB9672, SLB9673 or SLB9678 "
+        "TPMs only\n"
+        "\t--enable-infineon=slb9670 (WOLFTPM_SLB9670)\n"
         "\t--enable-infineon=slb9672 (WOLFTPM_SLB9672)\n"
         "\t--enable-infineon=slb9673 --enable-i2c (WOLFTPM_SLB9673)\n"
         "\t--enable-infineon=slb9678 (WOLFTPM_SLB9678)\n");

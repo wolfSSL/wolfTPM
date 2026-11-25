@@ -22,7 +22,7 @@ This page is the reference for the Autotools (`./configure`) options and the pre
 | `--with-wolfcrypt=PATH` | `/usr/local` | Path to the wolfSSL install. The directory must contain `lib` and `include`. |
 | `--enable-smallstack` | disabled | Defines `WOLFTPM_SMALL_STACK` to reduce stack usage. Also sets `MAX_COMMAND_SIZE=1024`, `MAX_RESPONSE_SIZE=1350` and `MAX_DIGEST_BUFFER=896`. With `--disable-wolfcrypt` it also sets `MAX_SESSION_NUM=1`. |
 | `--enable-provisioning` | enabled | Support for provisioning Initial Device Identity (IDevID) and Attestation Identity Keys. Defines `WOLFTPM_PROVISIONING`. |
-| `--enable-firmware` | enabled | TPM firmware upgrade support for Infineon SLB9672/SLB9673 and ST ST33. Defines `WOLFTPM_FIRMWARE_UPGRADE`. Use `--disable-firmware` to remove it. |
+| `--enable-firmware` | enabled | TPM firmware upgrade support for Infineon SLB9670/SLI9670/SLM9670/SLB9672/SLB9673 and ST ST33. Defines `WOLFTPM_FIRMWARE_UPGRADE`. Use `--disable-firmware` to remove it. |
 | `--enable-fuzz` | disabled | Build the fuzz targets. |
 
 !!! warning
@@ -55,7 +55,7 @@ This page is the reference for the Autotools (`./configure`) options and the pre
 
 | Option | Default | Effect and macros |
 | --- | --- | --- |
-| `--enable-infineon[=slb9670\|slb9672\|slb9673\|slb9678]` | disabled | Plain `--enable-infineon` selects SLB9672 and defines `WOLFTPM_SLB9672`. `--enable-infineon=slb9670` defines `WOLFTPM_SLB9670`. `--enable-infineon=slb9673` defines `WOLFTPM_SLB9673` and is I2C only: use `--enable-i2c` and do not pass `--enable-spi`. `--enable-infineon=slb9678` defines `WOLFTPM_SLB9678`, which takes its bus from a boot-time configuration pin, so pair it with either `--enable-spi` or `--enable-i2c`. |
+| `--enable-infineon[=slb9670\|slb9672\|slb9673\|slb9678]` | disabled | Plain `--enable-infineon` selects SLB9672 and defines `WOLFTPM_SLB9672`. `--enable-infineon=slb9670` defines `WOLFTPM_SLB9670` and is also the option for the SLI9670 and SLM9670. `--enable-infineon=slb9673` defines `WOLFTPM_SLB9673` and is I2C only: use `--enable-i2c` and do not pass `--enable-spi`. `--enable-infineon=slb9678` defines `WOLFTPM_SLB9678`, which takes its bus from a boot-time configuration pin, so pair it with either `--enable-spi` or `--enable-i2c`. |
 | `--enable-st33`, `--enable-st` | disabled | ST ST33 support. Defines `WOLFTPM_ST33`. The two flags are equivalent. |
 | `--enable-microchip`, `--enable-mchp` | disabled | Microchip ATTPM20 support. Defines `WOLFTPM_MICROCHIP`. The two flags are equivalent. |
 | `--enable-nuvoton` | disabled | Nuvoton NPCT65x/NPCT75x support. Defines `WOLFTPM_NUVOTON`. |

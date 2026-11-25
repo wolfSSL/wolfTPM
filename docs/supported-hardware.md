@@ -48,7 +48,9 @@ Device identification is printed in two steps. A direct bus connection first pri
 
 | Vendor | Part(s) | Bus | configure flag | Notes |
 | ------ | ------- | --- | -------------- | ----- |
-| Infineon | SLB9670 | SPI | `--enable-infineon=slb9670` | Library SPI clock default 43 MHz. AES key size limited to 128 bits. |
+| Infineon | SLB9670 | SPI | `--enable-infineon=slb9670` | Library SPI clock default 43 MHz. AES key size limited to 128 bits. Supports firmware upgrade. |
+| Infineon | SLI9670 | SPI | `--enable-infineon=slb9670` | Automotive part (AEC-Q100 grade 2, -40 to +105 C) with firmware 13.x. Same SPI clock, AES limit and firmware upgrade as the SLB9670. Not tested on hardware. |
+| Infineon | SLM9670 | SPI | `--enable-infineon=slb9670` | Industrial part (JEDEC JESD-47, -40 to +105 C) with firmware 13.x. Same SPI clock, AES limit and firmware upgrade as the SLB9670. Not tested on hardware. |
 | Infineon | SLB9672 | SPI | `--enable-infineon` | Default for SPI. Library SPI clock default 33 MHz. Supports firmware upgrade. |
 | Infineon | SLB9673 | I2C | `--enable-infineon=slb9673 --enable-i2c --enable-advio` | I2C only, so no SPI clock applies. |
 | Infineon | SLB9678 | SPI or I2C | `--enable-infineon=slb9678` | Bus selected by a boot-time configuration pin, not a build option, so pair with either `--enable-spi` or `--enable-i2c`. Add `--enable-spdm` for the TCG asymmetric secure channel. |

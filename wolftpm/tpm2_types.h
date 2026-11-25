@@ -599,6 +599,20 @@ typedef int64_t  INT64;
     #define WOLFTPM_IFX_FW_UPGRADE
 #endif
 
+/* Infineon SLB9670 field-upgrade flow: TPM2_FieldUpgradeStartVendor carries
+ * the signed policy parameter block, then the boot loader only accepts
+ * TPM 1.2 framed TPM_FieldUpgrade commands. */
+#ifdef WOLFTPM_SLB9670
+    #undef  WOLFTPM_IFX_FW_UPGRADE_TPM12
+    #define WOLFTPM_IFX_FW_UPGRADE_TPM12
+#endif
+
+/* TPM 1.2 framed command support (tpm12.c) */
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+    #undef  WOLFTPM_V12
+    #define WOLFTPM_V12
+#endif
+
 
 /* ---------------------------------------------------------------------------*/
 /* ALGORITHMS */
@@ -1223,11 +1237,12 @@ typedef int64_t  INT64;
 #endif
 
 /* Firmware upgrade supported for the Infineon parts covered by
- * WOLFTPM_IFX_FW_UPGRADE and for STM ST33. */
+ * WOLFTPM_IFX_FW_UPGRADE or WOLFTPM_IFX_FW_UPGRADE_TPM12 and for STM ST33. */
 /* If firmware upgrade is requested but none of these vendors (or AUTODETECT)
  * are enabled, turn it off to avoid building unusable code. */
 #if defined(WOLFTPM_FIRMWARE_UPGRADE) && (!defined(WOLFTPM_AUTODETECT) && \
-    (!defined(WOLFTPM_IFX_FW_UPGRADE) && !defined(WOLFTPM_ST33)))
+    (!defined(WOLFTPM_IFX_FW_UPGRADE) && \
+     !defined(WOLFTPM_IFX_FW_UPGRADE_TPM12) && !defined(WOLFTPM_ST33)))
     #undef WOLFTPM_FIRMWARE_UPGRADE
 #endif
 

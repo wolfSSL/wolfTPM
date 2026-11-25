@@ -105,7 +105,7 @@ NVIDIA Jetson Orin (Tegra234) OP-TEE firmware TPM, via /dev/tpmrm0
 Mfg MSFT (7), Vendor SSE fTPM, Fw 8216.1808 (0x105300), FIPS 140-2, CC-EAL4 0
 ```
 
-ST33TPHF2X の初期の 1.x ファームウェアは、`TPM_PT_VENDOR_STRING_1..4` をテキストではなくバイナリとして報告するため、`Vendor` フィールドは空で表示されます。後期の 1.x ファームウェアは `ST33TPHF2XSPI` のような ASCII を報告します。代わりにファームウェアのメジャーバージョンでラインを識別できます。1.x と 2.x は ST33TPHF2X (それぞれ SPI ファームウェアと I2C ファームウェア)、9.x は ST33KTPM2X、10.x は ST33KTPM2A です。これがファームウェア更新フォーマットとコマンドコードの選択にどう使われるかは、wolfTPM ソースツリーの `examples/firmware/README.md` を参照してください。
+ST33TPHF2X の初期の 1.x ファームウェアは、`TPM_PT_VENDOR_STRING_1..4` をテキストではなくバイナリとして報告するため、`Vendor` フィールドは空で表示されます。後期の 1.x ファームウェアは `ST33TPHF2XSPI` のような ASCII を報告します。代わりにファームウェアのメジャーバージョンでラインを識別できます。1.x と 2.x は ST33TPHF2X (それぞれ SPI ファームウェアと I2C ファームウェア)、9.x は ST33KTPM2X、10.x は ST33KTPM2A です。これがファームウェア更新フォーマットとコマンドコードの選択にどう使われるかは、[ファームウェアアップデート](firmware-update.md) を参照してください。
 
 !!! note
     NVIDIA Jetson Orin のエントリに `Caps/Did/Vid/Rid` の行がないのは、これらの値が TIS バスレジスタから取得されるものであり、ファームウェアTPM にはそれがないためです。このエントリは `--enable-autodetect` で取得したもので、この場合 `wolfTPM2_Init_ex` はカーネルデバイスが開いた時点で戻るため、デバッグ行には到達しません。`--enable-devtpm` ビルドでは引き続きこの行が出力されますが、すべて 0 が読み取られます。`Fw 8216.1808` は `TPM_PT_FIRMWARE_VERSION_1` = `0x20180710` であり、この実装ではバージョン番号ではなくビルド日 (2018-07-10) を表すために使われています。仕様リビジョンは 1.62 で、4 つの PCR バンク (SHA-1、SHA-256、SHA-384、SHA-512) がすべて PCR 0 から 23 で割り当てられています。

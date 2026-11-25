@@ -98,71 +98,139 @@
 #define XFEOF      feof
 
 
+/* The last GUID byte selects the image layout */
+#define FW_GUID_SLB9670 0x93 /* single signed policy parameter block */
+#define FW_GUID_SLB967X 0x94 /* manifest per key group */
+
+/* Additional data after the firmware of a policy parameter block image:
+ * structure version (2), target state (4), capabilities (4), source version
+ * count (2) and versions (32), from structure version 5 the size (2) and
+ * name of the part, then the signature key id (2) and signature (256) */
+#define FW_ADDL_HEAD_SZ     44
+#define FW_ADDL_TAIL_SZ     258
+#define FW_ADDL_MODEL_VER   5
+
+static uint32_t fwCrc32(const uint8_t* buf, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFF;
+    size_t i;
+    int bit;
+
+    for (i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+        }
+    }
+    return ~crc;
+}
+
+/* Print a list of NUL terminated UTF-16LE version strings */
+static void printVersions(const char* desc, const uint8_t* buf, size_t len)
+{
+    size_t i;
+    int newStr = 1;
+
+    printf("%s:", desc);
+    for (i = 0; i + 1 < len; i += 2) {
+        if (buf[i] == 0 && buf[i+1] == 0) {
+            newStr = 1;
+        }
+        else {
+            if (newStr) {
+                printf(" ");
+                newStr = 0;
+            }
+            printf("%c", (buf[i+1] == 0 && buf[i] >= 0x20 && buf[i] < 0x7F) ?
+                buf[i] : '?');
+        }
+    }
+    printf("\n");
+}
+
 /* Helper function to split .bin into manifest and firmware file
  * based on key group id */
 /* Can also display the key group */
 static int extractFW(
     uint8_t *fw, size_t fw_size, uint32_t keygroup_id,
     uint8_t **manifest, size_t *manifest_size,
-    uint8_t **data, size_t *data_size)
+    uint8_t **data, size_t *data_size,
+    uint8_t **model, size_t *model_size)
 {
     size_t offset = 0, offset2;
     uint16_t size16, num;
-    uint32_t size32, group;
+    uint32_t size32, group, crc;
     int i;
+    uint8_t guidType;
 
     /* all Infineon firmware.bin files have this GUID header */
     const uint8_t guid[] = { 0x1a, 0x53, 0x66, 0x7a,
                              0xfb, 0x12, 0x47, 0x9e,
                              0xac, 0x58, 0xec, 0x99,
-                             0x58, 0x86, 0x10, 0x94 };
+                             0x58, 0x86, 0x10 };
 
-    if (offset + sizeof(guid) > fw_size) {
+    if (offset + sizeof(guid) + 1 > fw_size) {
         LOG("FW file too short");
         return -1;
     }
-    if (memcmp(&fw[offset], &guid[0], sizeof(guid)) != 0) {
+    guidType = fw[offset + sizeof(guid)];
+    if (memcmp(&fw[offset], &guid[0], sizeof(guid)) != 0 ||
+            (guidType != FW_GUID_SLB9670 && guidType != FW_GUID_SLB967X)) {
         LOG("Wrong GUID");
         return -1;
     }
-    offset += sizeof(guid) + 1;
+    offset += sizeof(guid) + 1 + 1;
 
     READ_BE16(size16, fw, fw_size, offset);
     offset += size16 + 1;
     if (offset > fw_size) { LOG("FW file too short"); return -1; }
+    if (guidType == FW_GUID_SLB9670) {
+        printVersions("Source versions", &fw[offset - size16 - 1], size16);
+    }
 
     READ_BE16(size16, fw, fw_size, offset);
     offset += size16;
     if (offset > fw_size) { LOG("FW file too short"); return -1; }
+    if (guidType == FW_GUID_SLB9670) {
+        printVersions("Target version", &fw[offset - size16], size16);
+    }
 
     READ_BE16(size16, fw, fw_size, offset);
     offset2 = offset;
     offset += size16;
     if (offset > fw_size) { LOG("FW file too short"); return -1; }
 
-    READ_BE16(size16, fw, offset, offset2);
-    offset2 += size16;
-    if (offset2 > offset) { LOG("Bad manifest header size"); return -1; }
-
-    READ_BE16(num, fw, offset, offset2);
-
     *manifest = NULL;
-    for (i = 0; i < num; i++) {
-        READ_BE32(group, fw, offset, offset2);
-        printf("Found group %08x\n", group);
-
+    if (guidType == FW_GUID_SLB9670) {
+        /* the section is the policy parameter block sent with the start */
+        *manifest = &fw[offset2];
+        *manifest_size = size16;
+        offset2 = offset;
+    }
+    else {
         READ_BE16(size16, fw, offset, offset2);
-
-        if ((size_t)offset2 + size16 > offset) {
-            LOG("Bad manifest entry size");
-            return -1;
-        }
-        if (group == keygroup_id) {
-            printf("Chosen group found: %08x\n", group);
-            *manifest = &fw[offset2];
-            *manifest_size = size16;
-        }
         offset2 += size16;
+        if (offset2 > offset) { LOG("Bad manifest header size"); return -1; }
+
+        READ_BE16(num, fw, offset, offset2);
+
+        for (i = 0; i < num; i++) {
+            READ_BE32(group, fw, offset, offset2);
+            printf("Found group %08x\n", group);
+
+            READ_BE16(size16, fw, offset, offset2);
+
+            if ((size_t)offset2 + size16 > offset) {
+                LOG("Bad manifest entry size");
+                return -1;
+            }
+            if (group == keygroup_id) {
+                printf("Chosen group found: %08x\n", group);
+                *manifest = &fw[offset2];
+                *manifest_size = size16;
+            }
+            offset2 += size16;
+        }
     }
     if (*manifest == NULL) {
         if (keygroup_id == 0) {
@@ -191,12 +259,52 @@ static int extractFW(
     printf("Data size is %zi\n", *data_size);
 
     READ_BE16(size16, fw, fw_size, offset);
+    *model = NULL;
+    *model_size = 0;
+    if (guidType == FW_GUID_SLB9670 &&
+            size16 > FW_ADDL_HEAD_SZ + FW_ADDL_TAIL_SZ + sizeof(num) &&
+            (size_t)size16 + 4 <= fw_size - offset) {
+        offset2 = offset;
+        READ_BE16(num, fw, fw_size, offset2);
+        if (num >= FW_ADDL_MODEL_VER) {
+            offset2 = offset + FW_ADDL_HEAD_SZ;
+            READ_BE16(num, fw, fw_size, offset2);
+            if (num > 0 && num <= size16 -
+                    (FW_ADDL_HEAD_SZ + FW_ADDL_TAIL_SZ + sizeof(num))) {
+                for (i = 0; i < num; i++) {
+                    if (fw[offset2 + i] != 0 && (fw[offset2 + i] < 0x20 ||
+                            fw[offset2 + i] >= 0x7F)) {
+                        break;
+                    }
+                }
+                if (i == num) {
+                    /* a part that shares its firmware line with another
+                     * model, checked against the TPM before the update */
+                    *model = &fw[offset2];
+                    *model_size = num;
+                    printf("Model: %.*s\n", (int)num, (char*)*model);
+                }
+            }
+        }
+    }
     offset += size16 + 4;
 
     if (offset != fw_size) {
         LOG("Wrong FW file size");
         printf("offset at %zi, fw_size at %zi\n", offset, fw_size);
         return -1;
+    }
+
+    if (guidType == FW_GUID_SLB9670) {
+        /* CRC-32 of everything before the trailing checksum */
+        offset = fw_size - sizeof(size32);
+        crc = fwCrc32(fw, offset);
+        READ_BE32(size32, fw, fw_size, offset);
+        if (size32 != crc) {
+            LOG("Bad FW file CRC");
+            return -1;
+        }
+        printf("CRC 0x%08x\n", crc);
     }
 
     return 0;
@@ -269,8 +377,9 @@ static int writefile(const char* filename, const uint8_t *buf, size_t bufSz)
 int main(int argc, char **argv)
 {
     int rc;
-    uint8_t *manifest = NULL, *data = NULL, *fw = NULL;
-    size_t manifest_size, data_size, fw_size;
+    uint8_t *manifest = NULL, *data = NULL, *fw = NULL, *model = NULL;
+    uint8_t *manifestOut = NULL;
+    size_t manifest_size, data_size, fw_size, model_size = 0;
     uint32_t keygroup_id = 0;
 
     if (argc <= 1 ||
@@ -302,13 +411,25 @@ int main(int argc, char **argv)
         }
         rc = extractFW(fw, fw_size, keygroup_id,
                        &manifest, &manifest_size,
-                       &data, &data_size);
+                       &data, &data_size, &model, &model_size);
         if (rc != 0) {
             printf(__FILE__":%i: Received error 0x%08x\n", __LINE__, rc);
             goto exit;
         }
 
         if (argc >= 5) {
+            if (model_size > 0) {
+                /* the model follows the policy parameter block */
+                manifestOut = (uint8_t*)malloc(manifest_size + model_size);
+                if (manifestOut == NULL) {
+                    rc = EXIT_FAILURE;
+                    goto exit;
+                }
+                memcpy(manifestOut, manifest, manifest_size);
+                memcpy(&manifestOut[manifest_size], model, model_size);
+                manifest = manifestOut;
+                manifest_size += model_size;
+            }
             if (writefile(argv[3], manifest, manifest_size) < 0) {
                 rc = EXIT_FAILURE;
                 goto exit;
@@ -326,6 +447,8 @@ int main(int argc, char **argv)
     }
 
 exit:
+    if (manifestOut != NULL)
+        free(manifestOut);
     if (fw != NULL)
         free(fw);
     return rc;

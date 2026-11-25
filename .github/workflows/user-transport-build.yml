@@ -47,6 +47,19 @@ jobs:
             CFLAGS="-Werror -DDEBUG_WOLFTPM -DWOLFTPM_DEBUG_VERBOSE"
           ./tests/user_transport_unit.test
 
+      # The transport test stands in for the part, so no TPM is needed
+      - name: Infineon firmware update against a stub transport
+        run: |
+          for part in slb9670 slb9672 slb9673; do
+            make distclean
+            ./configure --enable-usertransport --enable-infineon=$part \
+              --disable-wolfcrypt --disable-examples
+            make src/libwolftpm.la tests/user_transport_unit.test CFLAGS="-Werror"
+            ./tests/user_transport_unit.test
+          done
+          make distclean
+          ./configure --enable-usertransport --disable-wolfcrypt --disable-examples
+
       - name: Setup wolfSSL
         uses: ./.github/actions/setup-wolfssl
         with:

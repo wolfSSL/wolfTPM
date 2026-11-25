@@ -15,6 +15,7 @@ nobase_include_HEADERS+= \
                          wolftpm/fwtpm/fwtpm_optee.h \
                          wolftpm/tpm2_winapi.h \
                          wolftpm/tpm2_param_enc.h \
+                         wolftpm/tpm12.h \
                          wolftpm/tpm2_crypto.h \
                          wolftpm/tpm2_socket.h \
                          wolftpm/tpm2_asn.h \

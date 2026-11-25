@@ -34,6 +34,7 @@
 #include <wolftpm/tpm2_wrap.h>
 #include <wolftpm/tpm2_param_enc.h>
 #include <wolftpm/tpm2_packet.h>
+#include <wolftpm/tpm12.h>
 #include <wolftpm/tpm2_asn.h>
 #include <wolftpm/tpm2_swtpm.h>
 #include <wolftpm/tpm2_tis.h>
@@ -839,6 +840,86 @@ static void test_wolfTPM2_ReadPublicKey(void)
 }
 
 #ifdef WOLFTPM_FIRMWARE_UPGRADE
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+static void test_TPM2_IFX_FieldUpgrade12(void)
+{
+    int rc;
+    TPM2_CTX* savedCtx;
+    uint8_t buf[4];
+    UINT16 bufSz = (UINT16)sizeof(buf);
+
+    /* A missing active context must fail before raw packet marshalling. */
+    savedCtx = TPM2_GetActiveCtx();
+    TPM2_SetActiveCtx(NULL);
+    rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
+        buf, &bufSz);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM2_IFX_FieldUpgradeStart12(TPM_RS_PW, buf, sizeof(buf));
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM12_SendCommand(TPM_ORD_FieldUpgrade, NULL, 0, NULL, NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    TPM2_SetActiveCtx(savedCtx);
+
+    /* data size without data, and an output buffer without its size */
+    rc = TPM2_IFX_FieldUpgradeStart12(TPM_RS_PW, NULL, 0);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_UPDATE, NULL, 1,
+        NULL, NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
+        buf, NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM2_IFX_FieldUpgradeInfo12(NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM12_SendCommand(TPM_ORD_FieldUpgrade, NULL, 1, NULL, NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+
+    printf("Test TPM Wrapper:\tIFX FieldUpgrade TPM 1.2 args:\tPassed\n");
+}
+
+static void test_TPM2_IFX_ParseFieldUpgradeInfo(void)
+{
+    int rc;
+    TPM2_IFX_FU_INFO info;
+    /* header (4), logic (52), package count (2), one package (12),
+     * status (2), process package (12), serial size (2), serial (6),
+     * counter (2) */
+    byte buf[4 + 52 + 2 + 12 + 2 + 12 + 2 + 6 + 2];
+
+    XMEMSET(buf, 0, sizeof(buf));
+    buf[2] = 0x04; buf[3] = 0x9C; /* max data size 1180 */
+    buf[57] = 1;                  /* package count */
+    buf[70] = 0x5A; buf[71] = 0x3C;
+    buf[85] = 6;                  /* serial number size */
+    buf[93] = 63;                 /* field upgrade counter */
+
+    rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, (int)sizeof(buf), &info);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(info.maxDataSz, 1180);
+    AssertIntEQ(info.status, TPM_IFX_FU_STATUS_BOOTLOADER);
+    AssertIntEQ(info.fwCounter, 63);
+
+    /* truncated before the counter */
+    rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, (int)sizeof(buf) - 1, &info);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+    /* serial number runs past the end */
+    buf[85] = 7;
+    rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, (int)sizeof(buf), &info);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+    buf[85] = 6;
+    /* more packages than the structure allows */
+    buf[57] = 3;
+    rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, (int)sizeof(buf), &info);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+
+    rc = TPM2_IFX_ParseFieldUpgradeInfo(NULL, (int)sizeof(buf), &info);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, (int)sizeof(buf), NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+
+    printf("Test TPM Wrapper:\tIFX ParseFieldUpgradeInfo:\tPassed\n");
+}
+#endif /* WOLFTPM_IFX_FW_UPGRADE_TPM12 */
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
 /* Test ST33 firmware upgrade APIs (function availability and
  * parameter validation). LMS vs non-LMS format is auto-detected
@@ -14427,6 +14508,14 @@ int main(int argc, char *argv[])
 int unit_tests(int argc, char *argv[])
 #endif
 {
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && \
+    defined(WOLFTPM_IFX_FW_UPGRADE_TPM12) && !defined(WOLFTPM2_NO_WRAPPER)
+    /* needs no TPM */
+    if (argc == 2 && XSTRCMP(argv[1], "--tpm12-parse") == 0) {
+        test_TPM2_IFX_ParseFieldUpgradeInfo();
+        return 0;
+    }
+#endif
 #if defined(WOLFTPM_SWTPM) && !defined(NO_GETENV) && \
     !defined(WOLFTPM2_NO_WRAPPER)
     if (argc == 2 && XSTRCMP(argv[1], "--init-upgrade") == 0) {
@@ -14713,6 +14802,10 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_PolicyClear_underPolicy();
     #ifdef WOLFTPM_FIRMWARE_UPGRADE
     test_wolfTPM2_FirmwareUpgrade_ex_session();
+    #ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    test_TPM2_IFX_FieldUpgrade12();
+    test_TPM2_IFX_ParseFieldUpgradeInfo();
+    #endif
     #endif
     test_wolfTPM2_IsAlgSupported();
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLFTPM2_PRIVATE_IMPORT)

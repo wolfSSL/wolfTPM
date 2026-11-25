@@ -105,7 +105,7 @@ NVIDIA Jetson Orin (Tegra234) OP-TEE firmware TPM, via /dev/tpmrm0
 Mfg MSFT (7), Vendor SSE fTPM, Fw 8216.1808 (0x105300), FIPS 140-2, CC-EAL4 0
 ```
 
-Early ST33TPHF2X 1.x firmware reports `TPM_PT_VENDOR_STRING_1..4` as binary rather than text, so the `Vendor` field prints empty. Later 1.x firmware reports ASCII such as `ST33TPHF2XSPI`. The firmware major version identifies the line instead: 1.x and 2.x are ST33TPHF2X (SPI and I2C firmware respectively), 9.x is ST33KTPM2X and 10.x is ST33KTPM2A. See `examples/firmware/README.md` in the wolfTPM source tree for how this selects the firmware update format and command codes.
+Early ST33TPHF2X 1.x firmware reports `TPM_PT_VENDOR_STRING_1..4` as binary rather than text, so the `Vendor` field prints empty. Later 1.x firmware reports ASCII such as `ST33TPHF2XSPI`. The firmware major version identifies the line instead: 1.x and 2.x are ST33TPHF2X (SPI and I2C firmware respectively), 9.x is ST33KTPM2X and 10.x is ST33KTPM2A. See [Firmware Update](firmware-update.md#st33-firmware-update) for how this selects the firmware update format and command codes.
 
 !!! note
     The NVIDIA Jetson Orin entry has no `Caps/Did/Vid/Rid` line because those values come from TIS bus registers, which a firmware TPM does not have. The entry was captured with `--enable-autodetect`, where `wolfTPM2_Init_ex` returns as soon as the kernel device opens, so the debug line is never reached. An `--enable-devtpm` build still prints it, reading all zeros. `Fw 8216.1808` is `TPM_PT_FIRMWARE_VERSION_1` = `0x20180710`, which this implementation uses to carry a build date (2018-07-10) rather than a version number. Spec revision is 1.62, and all four PCR banks (SHA-1, SHA-256, SHA-384, SHA-512) are allocated with PCRs 0 to 23.

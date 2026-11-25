@@ -48,7 +48,9 @@ wolfTPM は次のハードウェアでテストされています。
 
 | Vendor | Part(s) | Bus | configure flag | Notes |
 | ------ | ------- | --- | -------------- | ----- |
-| Infineon | SLB9670 | SPI | `--enable-infineon=slb9670` | ライブラリのデフォルト SPI クロックは 43 MHz です。AES のキーサイズは 128 ビットに制限されます。 |
+| Infineon | SLB9670 | SPI | `--enable-infineon=slb9670` | ライブラリのデフォルト SPI クロックは 43 MHz です。AES のキーサイズは 128 ビットに制限されます。ファームウェアアップグレードをサポートします。 |
+| Infineon | SLI9670 | SPI | `--enable-infineon=slb9670` | ファームウェア 13.x の車載向け製品 (AEC-Q100 grade 2、-40 ～ +105 C) です。SPI クロック、AES の制限、ファームウェアアップグレードは SLB9670 と同じです。実機では未検証です。 |
+| Infineon | SLM9670 | SPI | `--enable-infineon=slb9670` | ファームウェア 13.x の産業向け製品 (JEDEC JESD-47、-40 ～ +105 C) です。SPI クロック、AES の制限、ファームウェアアップグレードは SLB9670 と同じです。実機では未検証です。 |
 | Infineon | SLB9672 | SPI | `--enable-infineon` | SPI のデフォルトです。ライブラリのデフォルト SPI クロックは 33 MHz です。ファームウェアアップグレードをサポートします。 |
 | Infineon | SLB9673 | I2C | `--enable-infineon=slb9673 --enable-i2c --enable-advio` | I2C 専用のため、SPI クロックは適用されません。 |
 | STMicroelectronics | ST33KTPM2XSPI, ST33TPHF2XSPI | SPI | `--enable-st33` | ライブラリのデフォルト SPI クロックは 33 MHz です。ウェイトステートが必要です。 |

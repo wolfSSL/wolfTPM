@@ -45,6 +45,7 @@
     #include <wolftpm/tpm2_pikeos.h>
 #endif
 #include <wolftpm/tpm2_param_enc.h>
+#include <wolftpm/tpm12.h>
 #ifdef WOLFTPM_SPDM
 #include <wolftpm/tpm2_spdm.h>
 #endif
@@ -144,7 +145,7 @@ static int TPM2_USER_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 /******************************************************************************/
 /* --- Local Functions -- */
 /******************************************************************************/
-static TPM_RC TPM2_AcquireLock(TPM2_CTX* ctx)
+TPM_RC TPM2_AcquireLock(TPM2_CTX* ctx)
 {
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM_NO_LOCK) && \
     !defined(SINGLE_THREADED)
@@ -157,7 +158,7 @@ static TPM_RC TPM2_AcquireLock(TPM2_CTX* ctx)
     return TPM_RC_SUCCESS;
 }
 
-static void TPM2_ReleaseLock(TPM2_CTX* ctx)
+void TPM2_ReleaseLock(TPM2_CTX* ctx)
 {
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM_NO_LOCK) && \
     !defined(SINGLE_THREADED)
@@ -943,7 +944,7 @@ static TPM_RC TPM2_SendCommandAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
     return rc;
 }
 
-static TPM_RC TPM2_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
+TPM_RC TPM2_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 {
     TPM_RC rc;
 
@@ -7216,6 +7217,171 @@ int TPM2_IFX_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t size)
     return rc;
 }
 #endif /* WOLFTPM_IFX_FW_UPGRADE */
+
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+/* Field upgrade information, big endian:
+ *   version (2), max data size (2),
+ *   logic: version (2), hardware id (4), reserved (34), boot loader package
+ *   package count (2), packages
+ *   status (2), process package,
+ *   serial number size (2), serial number, field upgrade counter (2) */
+#define IFX_FU_INFO_PKG_SZ      12
+#define IFX_FU_INFO_PKG_MAX     2
+#define IFX_FU_INFO_LOGIC_SZ    (2 + 4 + 34 + IFX_FU_INFO_PKG_SZ)
+#define IFX_FU_INFO_MAX_SZ      160
+
+int TPM2_IFX_FieldUpgradeStart12(TPM_HANDLE sessionHandle,
+    const uint8_t* block, uint16_t blockSz)
+{
+    int rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPMS_AUTH_COMMAND session;
+    TPM2_Packet packet;
+    int tmpSz = 0;
+
+    if (ctx == NULL || block == NULL || blockSz == 0) {
+        return BAD_FUNC_ARG;
+    }
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet_Init(ctx, &packet);
+        TPM2_Packet_AppendU32(&packet, TPM_RH_PLATFORM);
+
+        XMEMSET(&session, 0, sizeof(session));
+        session.sessionHandle = sessionHandle;
+
+        TPM2_Packet_MarkU32(&packet, &tmpSz);
+        TPM2_Packet_AppendAuthCmd(&packet, &session);
+        TPM2_Packet_PlaceU32(&packet, tmpSz);
+
+        TPM2_Packet_AppendU8(&packet, TPM_IFX_FU_START);
+        TPM2_Packet_AppendU16(&packet, blockSz);
+        TPM2_Packet_AppendBytes(&packet, (byte*)block, blockSz);
+
+        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+            TPM_CC_FieldUpgradeStartVendor);
+
+        rc = TPM2_SendCommand(ctx, &packet);
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+
+int TPM2_IFX_FieldUpgradeCommand12(uint8_t subCmd, const uint8_t* in,
+    uint16_t inSz, uint8_t* out, uint16_t* outSz)
+{
+    int rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_Packet packet;
+    UINT16 respSz = 0;
+    uint8_t lrc = subCmd;
+    uint16_t i;
+
+    if (ctx == NULL || (in == NULL && inSz > 0) ||
+            (out != NULL && outSz == NULL)) {
+        return BAD_FUNC_ARG;
+    }
+    /* sub-command (1), size (2) and checksum (1) around the data */
+    if ((int)inSz > (int)sizeof(ctx->cmdBuf) - TPM2_HEADER_SIZE - 4) {
+        return BUFFER_E;
+    }
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet_Init(ctx, &packet);
+        TPM2_Packet_AppendU8(&packet, subCmd);
+        TPM2_Packet_AppendU16(&packet, inSz);
+        TPM2_Packet_AppendBytes(&packet, (byte*)in, inSz);
+        if (subCmd != TPM_IFX_FU_INFO_REQUEST2) {
+            /* XOR of the sub-command, size and data bytes */
+            lrc ^= (uint8_t)(inSz >> 8);
+            lrc ^= (uint8_t)(inSz & 0xFF);
+            for (i = 0; i < inSz; i++) {
+                lrc ^= in[i];
+            }
+            TPM2_Packet_AppendU8(&packet, lrc);
+        }
+
+        rc = TPM12_Packet_Send(ctx, &packet, TPM_ORD_FieldUpgrade);
+        if (rc == TPM_RC_SUCCESS &&
+                packet.size - packet.pos < (int)sizeof(UINT16)) {
+            rc = TPM_RC_SIZE;
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            TPM2_Packet_ParseU16(&packet, &respSz);
+            if ((int)respSz > packet.size - packet.pos) {
+                rc = TPM_RC_SIZE;
+            }
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            if (out != NULL) {
+                if (respSz > *outSz) {
+                    rc = BUFFER_E;
+                }
+                else {
+                    TPM2_Packet_ParseBytes(&packet, out, respSz);
+                }
+            }
+            if (outSz != NULL) {
+                *outSz = respSz;
+            }
+        }
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+
+int TPM2_IFX_ParseFieldUpgradeInfo(const uint8_t* buf, int bufSz,
+    TPM2_IFX_FU_INFO* info)
+{
+    TPM2_Packet packet;
+    UINT16 count = 0, serialSz = 0;
+
+    if (buf == NULL || bufSz < 0 || info == NULL) {
+        return BAD_FUNC_ARG;
+    }
+
+    XMEMSET(info, 0, sizeof(*info));
+    TPM2_Packet_InitBuf(&packet, (byte*)buf, bufSz);
+    packet.pos = (int)sizeof(UINT16); /* no command header, skip version */
+
+    TPM2_Packet_ParseU16(&packet, &info->maxDataSz);
+    TPM2_Packet_ParseBytes(&packet, NULL, IFX_FU_INFO_LOGIC_SZ);
+    TPM2_Packet_ParseU16(&packet, &count);
+    if (count > IFX_FU_INFO_PKG_MAX) {
+        return TPM_RC_SIZE;
+    }
+    TPM2_Packet_ParseBytes(&packet, NULL, count * IFX_FU_INFO_PKG_SZ);
+    TPM2_Packet_ParseU16(&packet, &info->status);
+    TPM2_Packet_ParseBytes(&packet, NULL, IFX_FU_INFO_PKG_SZ);
+    TPM2_Packet_ParseU16(&packet, &serialSz);
+    TPM2_Packet_ParseBytes(&packet, NULL, serialSz);
+    TPM2_Packet_ParseU16(&packet, &info->fwCounter);
+
+    return packet.overflow ? TPM_RC_SIZE : TPM_RC_SUCCESS;
+}
+
+int TPM2_IFX_FieldUpgradeInfo12(TPM2_IFX_FU_INFO* info)
+{
+    int rc;
+    uint8_t buf[IFX_FU_INFO_MAX_SZ];
+    uint16_t sz = (uint16_t)sizeof(buf);
+
+    if (info == NULL) {
+        return BAD_FUNC_ARG;
+    }
+
+    rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
+        buf, &sz);
+    if (rc == TPM_RC_SUCCESS) {
+        rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, sz, info);
+    }
+    return rc;
+}
+#endif /* WOLFTPM_IFX_FW_UPGRADE_TPM12 */
 
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
 /* ST33 Firmware Update Vendor Command Functions */

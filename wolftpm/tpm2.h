@@ -330,7 +330,7 @@ typedef enum {
 #if defined(WOLFTPM_NATIONS) || defined(WOLFTPM_AUTODETECT)
     TPM_CC_Nations_IdentityKeySet   = 0x20000708,
 #endif
-#ifdef WOLFTPM_IFX_FW_UPGRADE
+#if defined(WOLFTPM_IFX_FW_UPGRADE) || defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
     TPM_CC_FieldUpgradeStartVendor    = CC_VEND + 0x12F,
     TPM_CC_FieldUpgradeAbandonVendor  = CC_VEND + 0x130,
     TPM_CC_FieldUpgradeManifestVendor = CC_VEND + 0x131,
@@ -3637,6 +3637,50 @@ WOLFTPM_API int TPM2_IFX_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t 
 
 #endif /* Infineon SLB Vendor Specific */
 
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+/* Infineon SLB9670: the boot loader takes the TPM 1.2 framed TPM_FieldUpgrade
+ * command (see tpm12.h) */
+#define TPM_ORD_FieldUpgrade            0x000000AA
+
+/* TPM_FieldUpgrade sub-commands */
+#define TPM_IFX_FU_INFO_REQUEST2        0x11
+#define TPM_IFX_FU_UPDATE               0x31
+#define TPM_IFX_FU_COMPLETE             0x32
+#define TPM_IFX_FU_START                0x34
+
+/* TPM2_IFX_FU_INFO status */
+#define TPM_IFX_FU_STATUS_NORMAL        0x36A5
+#define TPM_IFX_FU_STATUS_BOOTLOADER    0x5A3C
+
+typedef struct TPM2_IFX_FU_INFO {
+    UINT16 maxDataSz; /* data block size for TPM_IFX_FU_UPDATE */
+    UINT16 status;
+    UINT16 fwCounter; /* field upgrades remaining */
+} TPM2_IFX_FU_INFO;
+
+/* TPM2_FieldUpgradeStartVendor carrying the signed policy parameter block
+ * under a platform policy session */
+WOLFTPM_API int TPM2_IFX_FieldUpgradeStart12(TPM_HANDLE sessionHandle,
+    const uint8_t* block, uint16_t blockSz);
+
+/* Sends [subCmd][u16 inSz][in][LRC] and returns the [u16 size][data] response
+ * data in out. The info request carries no LRC. On input *outSz is the size
+ * of out and on return the number of bytes the TPM reported. Returns BUFFER_E
+ * when in does not fit the command buffer or the response data does not fit
+ * in out (*outSz is then the size needed) and TPM_RC_SIZE when the response
+ * has no size field. */
+WOLFTPM_API int TPM2_IFX_FieldUpgradeCommand12(uint8_t subCmd,
+    const uint8_t* in, uint16_t inSz, uint8_t* out, uint16_t* outSz);
+
+/* Requests the field upgrade information from the boot loader */
+WOLFTPM_API int TPM2_IFX_FieldUpgradeInfo12(TPM2_IFX_FU_INFO* info);
+
+/* Parses the field upgrade information structure returned by the boot loader
+ * info request and by the TPM 2.0 vendor property */
+WOLFTPM_TEST_API int TPM2_IFX_ParseFieldUpgradeInfo(const uint8_t* buf,
+    int bufSz, TPM2_IFX_FU_INFO* info);
+#endif /* WOLFTPM_FIRMWARE_UPGRADE && WOLFTPM_IFX_FW_UPGRADE_TPM12 */
+
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
 #ifdef WOLFTPM_FIRMWARE_UPGRADE
 WOLFTPM_API int TPM2_ST33_FieldUpgradeStart(TPM_HANDLE sessionHandle,
@@ -4230,6 +4274,13 @@ WOLFTPM_API int TPM2_GetNonce(byte* nonceBuf, int nonceSz);
 
 /* Internal API for getting nonce without taking lock */
 WOLFTPM_LOCAL int TPM2_GetNonceNoLock(byte* nonceBuf, int nonceSz);
+
+/* Internal API for a library source that builds its own command packet */
+struct TPM2_Packet;
+WOLFTPM_LOCAL TPM_RC TPM2_AcquireLock(TPM2_CTX* ctx);
+WOLFTPM_LOCAL void TPM2_ReleaseLock(TPM2_CTX* ctx);
+WOLFTPM_LOCAL TPM_RC TPM2_SendCommand(TPM2_CTX* ctx,
+    struct TPM2_Packet* packet);
 
 /*!
     \ingroup TPM2_Proprietary

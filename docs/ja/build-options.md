@@ -22,7 +22,7 @@
 | `--with-wolfcrypt=PATH` | `/usr/local` | wolfSSL のインストール先のパスです。このディレクトリには `lib` と `include` が含まれている必要があります。 |
 | `--enable-smallstack` | disabled | スタック使用量を削減するために `WOLFTPM_SMALL_STACK` を定義します。あわせて `MAX_COMMAND_SIZE=1024`、`MAX_RESPONSE_SIZE=1350`、`MAX_DIGEST_BUFFER=896` を設定します。`--disable-wolfcrypt` と併用すると、`MAX_SESSION_NUM=1` も設定します。 |
 | `--enable-provisioning` | enabled | Initial Device Identity (IDevID) と Attestation Identity Key のプロビジョニングをサポートします。`WOLFTPM_PROVISIONING` を定義します。 |
-| `--enable-firmware` | enabled | Infineon SLB9672/SLB9673 および ST ST33 の TPM ファームウェアアップグレードをサポートします。`WOLFTPM_FIRMWARE_UPGRADE` を定義します。無効にするには `--disable-firmware` を使用します。 |
+| `--enable-firmware` | enabled | Infineon SLB9670/SLI9670/SLM9670/SLB9672/SLB9673 および ST ST33 の TPM ファームウェアアップグレードをサポートします。`WOLFTPM_FIRMWARE_UPGRADE` を定義します。無効にするには `--disable-firmware` を使用します。 |
 | `--enable-fuzz` | disabled | ファズターゲットをビルドします。 |
 
 !!! warning

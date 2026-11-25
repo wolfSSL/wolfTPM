@@ -84,8 +84,16 @@ jobs:
             test_command: "make check && WOLFSSL_PATH=./wolfssl ./examples/run_examples.sh"
 
           # Infineon SLB9670
+          # No TPM in CI: run the firmware update tests that need none and
+          # build the host extract tool with its own Makefile
           - name: slb9670
             wolftpm_config: --enable-infineon=slb9670 --disable-fwtpm
+            needs_swtpm: false
+            test_command: "make tests/unit.test && ./tests/unit.test --tpm12-parse && make -C examples/firmware && make -C examples/firmware check"
+          # Infineon SLB9670 without the wrapper (compile-only)
+          - name: slb9670-nowrapper
+            wolftpm_config: --enable-infineon=slb9670 --disable-wrapper --disable-fwtpm
+            needs_swtpm: false
           # Infineon SLB9672
           - name: slb9672
             wolftpm_config: --enable-infineon=slb9672 --disable-fwtpm
