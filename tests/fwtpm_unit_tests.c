@@ -13133,7 +13133,7 @@ static void test_fwtpm_policy_ticket_zero_digest_rejected(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_TICKET);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
 
     FlushHandle(&ctx, sessH);
     FWTPM_Cleanup(&ctx);
@@ -31812,11 +31812,11 @@ static void test_fwtpm_policysigned(void)
     s[31] ^= 0x01;
     AssertIntEQ(SendPolicySigned(&ctx, keyH, sess->handle,
         sess->nonceTPM.buffer, sess->nonceTPM.size, 0, r, s),
-        TPM_RC_SIGNATURE);
+        TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_5);
     s[31] ^= 0x01;
     /* the signature covers nonceTPM */
     AssertIntEQ(SendPolicySigned(&ctx, keyH, sess->handle, NULL, 0, 0, r, s),
-        TPM_RC_SIGNATURE);
+        TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_5);
     /* a nonceTPM that is not the one of the session */
     memcpy(nonce, sess->nonceTPM.buffer, sess->nonceTPM.size);
     nonce[0] ^= 0x01;
@@ -31844,7 +31844,7 @@ static void test_fwtpm_policysigned(void)
     gMockClockMs = 2000;
     AssertIntEQ(SendPolicySigned(&ctx, keyH, sess->handle,
         sess->nonceTPM.buffer, sess->nonceTPM.size, 1, r, s),
-        TPM_RC_EXPIRED);
+        TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_4);
     AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
     gMockClockMs = 0;
     AssertIntEQ(SendPolicySigned(&ctx, keyH, sess->handle,
@@ -31902,7 +31902,7 @@ static void test_fwtpm_policysigned_sig_hash(void)
         WC_SHA256_DIGEST_SIZE, r, s), TPM_RC_SUCCESS);
     AssertIntEQ(SendPolicySignedHash(&ctx, keyH, sessH,
         sess->nonceTPM.buffer, sess->nonceTPM.size, 0, TPM_ALG_SHA384, r, s),
-        TPM_RC_SIGNATURE);
+        TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_5);
     AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
 
     AssertIntEQ(wc_HashInit(&h, WC_HASH_TYPE_SHA384), 0);
@@ -32000,19 +32000,22 @@ static void test_fwtpm_policysecret_nonce(void)
     fwtpm_pass("PolicySecret nonceTPM:", 0);
 }
 
-/* TPM2_PolicyTicket with an empty cpHashA and policyRef */
-static TPM_RC SendPolicyTicket(FWTPM_CTX* ctx, UINT32 sessH,
-    const byte* timeout, const byte* authName, UINT16 authNameSz,
-    UINT16 ticketTag, UINT32 ticketHier, const byte* digest, UINT16 digestSz)
+/* TPM2_PolicyTicket with a cpHashA of cpHashASz octets and an empty
+ * policyRef */
+static TPM_RC SendPolicyTicketSizes(FWTPM_CTX* ctx, UINT32 sessH,
+    const byte* timeout, UINT16 timeoutSz, UINT16 cpHashASz,
+    const byte* authName, UINT16 authNameSz, UINT16 ticketTag,
+    UINT32 ticketHier, const byte* digest, UINT16 digestSz)
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
         TPM_CC_PolicyTicket);
     int rspSize = 0;
 
     PutU32BE(gCmd + pos, sessH); pos += 4;
-    PutU16BE(gCmd + pos, 8); pos += 2;
-    memcpy(gCmd + pos, timeout, 8); pos += 8;
-    PutU16BE(gCmd + pos, 0); pos += 2; /* cpHashA */
+    PutU16BE(gCmd + pos, timeoutSz); pos += 2;
+    memcpy(gCmd + pos, timeout, timeoutSz); pos += timeoutSz;
+    PutU16BE(gCmd + pos, cpHashASz); pos += 2;
+    memset(gCmd + pos, 0x3C, cpHashASz); pos += cpHashASz;
     PutU16BE(gCmd + pos, 0); pos += 2; /* policyRef */
     PutU16BE(gCmd + pos, authNameSz); pos += 2;
     memcpy(gCmd + pos, authName, authNameSz); pos += authNameSz;
@@ -32023,6 +32026,14 @@ static TPM_RC SendPolicyTicket(FWTPM_CTX* ctx, UINT32 sessH,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return GetRspRC(gRsp);
+}
+
+static TPM_RC SendPolicyTicket(FWTPM_CTX* ctx, UINT32 sessH,
+    const byte* timeout, const byte* authName, UINT16 authNameSz,
+    UINT16 ticketTag, UINT32 ticketHier, const byte* digest, UINT16 digestSz)
+{
+    return SendPolicyTicketSizes(ctx, sessH, timeout, 8, 0, authName,
+        authNameSz, ticketTag, ticketHier, digest, digestSz);
 }
 
 /* A trial session cannot use PolicyTicket: the policy is computed there
@@ -32152,26 +32163,26 @@ static void test_fwtpm_policysecret_ticket(void)
     digest[0] ^= 0x01;
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
         sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest, digestSz),
-        TPM_RC_TICKET);
+        TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
     digest[0] ^= 0x01;
     /* the ticket covers its tag, the timeout and the Name */
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
         sizeof(authName), TPM_ST_AUTH_SIGNED, TPM_RH_OWNER, digest, digestSz),
-        TPM_RC_TICKET);
+        TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
     timeout[7] ^= 0x01;
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
         sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest, digestSz),
-        TPM_RC_TICKET);
+        TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
     timeout[7] ^= 0x01;
     authName[3] ^= 0x01;
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
         sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest, digestSz),
-        TPM_RC_TICKET);
+        TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
     authName[3] ^= 0x01;
     gMockClockMs = 10001;
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
         sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest, digestSz),
-        TPM_RC_EXPIRED);
+        TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_1);
     AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
     gMockClockMs = 10000;
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
@@ -32210,6 +32221,76 @@ static void test_fwtpm_policysecret_ticket(void)
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PolicySecret expiration and ticket:", 0);
+}
+
+/* PolicySigned and PolicyTicket report the parameter an error is in. */
+static void test_fwtpm_policy_parameter_numbers(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    UINT32 keyH;
+    byte zero[WC_SHA256_DIGEST_SIZE];
+    byte timeout[8];
+    byte authName[4];
+    byte digest[TPM_SHA384_DIGEST_SIZE];
+    int pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(zero, 0, sizeof(zero));
+    memset(timeout, 0, sizeof(timeout));
+    memset(digest, 0xAB, sizeof(digest));
+    PutU32BE(authName, TPM_RH_OWNER);
+    PutU32BE(timeout + 4, 10000);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    gMockClockMs = 0;
+    AssertIntEQ(FWTPM_Clock_SetHAL(&ctx, mock_clock_get_ms, NULL), 0);
+
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+    sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+
+    /* PolicySigned with a cpHashA that is not a digest of the session */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicySigned);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU32BE(gCmd + pos, sess->handle); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* nonceTPM */
+    PutU16BE(gCmd + pos, 20); pos += 2;
+    memset(gCmd + pos, 0x3C, 20); pos += 20;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* policyRef */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* expiration */
+    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memset(gCmd + pos, 0x01, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memset(gCmd + pos, 0x01, 32); pos += 32;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+
+    AssertIntEQ(SendPolicyTicketSizes(&ctx, sess->handle, timeout, 4, 0,
+        authName, sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest,
+        sizeof(digest)), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendPolicyTicketSizes(&ctx, sess->handle, timeout, 8, 20,
+        authName, sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest,
+        sizeof(digest)), TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
+        sizeof(authName), TPM_ST_HASHCHECK, TPM_RH_OWNER, digest,
+        sizeof(digest)), TPM_RC_TAG | TPM_RC_P | TPM_RC_5);
+    AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
+        sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER + 1, digest,
+        sizeof(digest)), TPM_RC_VALUE | TPM_RC_P | TPM_RC_5);
+    AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
+        sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest, 0),
+        TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
+    AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
+
+    FlushHandle(&ctx, sess->handle);
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Policy command parameter numbers:", 0);
 }
 #endif /* !FWTPM_NO_POLICY */
 
@@ -34748,6 +34829,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysecret_nonce();
     test_fwtpm_policyticket_trial();
     test_fwtpm_policysecret_ticket();
+    test_fwtpm_policy_parameter_numbers();
 #endif
 #endif
 #if !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_NV)

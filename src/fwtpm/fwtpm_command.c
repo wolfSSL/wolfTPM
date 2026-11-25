@@ -15650,13 +15650,13 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         now = FWTPM_Clock_GetMs(ctx);
         authTimeout = FwPolicyAuthTimeout(sess, expiration, nonceTpmSz, now);
         if (authTimeout < now) {
-            rc = TPM_RC_EXPIRED;
+            rc = TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_4;
         }
     }
 
     if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0 &&
             cpHashASz != sess->policyDigest.size) {
-        rc = TPM_RC_SIZE;
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
     }
 
     /* aHash uses the hash of the signature, which need not be the session
@@ -15724,6 +15724,9 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         if (rc == 0) {
             rc = FwVerifySignatureCore(authObj, aHash, dSz, &sig);
+            if ((rc & RC_FMT1) != 0 && (rc & (TPM_RC_P | 0xF00)) == 0) {
+                rc |= TPM_RC_P | TPM_RC_5;
+            }
         }
         TPM2_ForceZero(aHash, sizeof(aHash));
     }
@@ -17213,7 +17216,7 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU16(cmd, &timeoutSz);
         if (timeoutSz != sizeof(timeoutBuf) ||
                 cmd->pos + timeoutSz > cmdSize) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0) {
@@ -17280,23 +17283,23 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Validate ticket tag */
     if (rc == 0 && ticketTag != TPM_ST_AUTH_SIGNED &&
         ticketTag != TPM_ST_AUTH_SECRET) {
-        rc = TPM_RC_TICKET;
+        rc = TPM_RC_TAG | TPM_RC_P | TPM_RC_5;
     }
     if (rc == 0 && FwGetHierarchySeed(ctx, ticketHier) == NULL) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_5;
     }
 
     if (rc == 0 && ticketDigestSz == 0) {
-        rc = TPM_RC_TICKET;
+        rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_5;
     }
 
     if (rc == 0 && authTimeout < FWTPM_Clock_GetMs(ctx)) {
-        rc = TPM_RC_EXPIRED;
+        rc = TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_1;
     }
 
     if (rc == 0 && cpHashASz > 0 &&
             cpHashASz != sess->policyDigest.size) {
-        rc = TPM_RC_SIZE;
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
     }
 
     if (rc == 0 && cpHashASz > 0 &&
@@ -17342,7 +17345,7 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             ticketDiff = TPM2_ConstantCompare(ticketDigest, expectedHmac,
                 cmpSz);
             if (hmacRc != 0 || (sizeMismatch | ticketDiff)) {
-                rc = TPM_RC_TICKET;
+                rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_5;
             }
         }
         TPM2_ForceZero(expectedHmac, sizeof(expectedHmac));
