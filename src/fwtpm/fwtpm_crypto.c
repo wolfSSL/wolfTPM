@@ -2523,6 +2523,7 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     FWTPM_DECLARE_VAR(aes, Aes);
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int aesInit = 0;
+    int hmacInit = 0;
     int pos = 0;
     UINT16 integritySize = 0, encSensSize = 0;
 
@@ -2572,6 +2573,9 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     /* Verify HMAC over IV and encrypted data */
     if (rc == 0) {
         rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
+        if (rc == 0) {
+            hmacInit = 1;
+        }
     }
     if (rc == 0) {
         rc = wc_HmacSetKey(hmac, WC_SHA256, macKey, sizeof(macKey));
@@ -2584,6 +2588,9 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     }
     if (rc == 0) {
         rc = wc_HmacFinal(hmac, hmacCheck);
+    }
+    if (hmacInit) {
+        wc_HmacFree(hmac);
     }
     if (rc == 0) {
         if (TPM2_ConstantCompare(hmacDigest, hmacCheck, WC_SHA256_DIGEST_SIZE) != 0) {
