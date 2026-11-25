@@ -31929,14 +31929,15 @@ static void test_fwtpm_policysigned_sig_hash(void)
 }
 #endif /* WOLFSSL_SHA384 */
 
-/* TPM2_PolicySecret by ownerAuth with an empty cpHashA and policyRef */
-static TPM_RC SendPolicySecretExp(FWTPM_CTX* ctx, UINT32 sessH,
-    const byte* nonce, UINT16 nonceSz, INT32 expiration)
+/* TPM2_PolicySecret by an empty authValue of authHandle, with an empty
+ * cpHashA and policyRef */
+static TPM_RC SendPolicySecretAuth(FWTPM_CTX* ctx, UINT32 authHandle,
+    UINT32 sessH, const byte* nonce, UINT16 nonceSz, INT32 expiration)
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PolicySecret);
     int rspSize = 0;
 
-    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + pos, authHandle); pos += 4;
     PutU32BE(gCmd + pos, sessH); pos += 4;
     pos = AppendPwAuth(gCmd, pos, NULL, 0);
     PutU16BE(gCmd + pos, nonceSz); pos += 2;
@@ -31950,6 +31951,13 @@ static TPM_RC SendPolicySecretExp(FWTPM_CTX* ctx, UINT32 sessH,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return GetRspRC(gRsp);
+}
+
+static TPM_RC SendPolicySecretExp(FWTPM_CTX* ctx, UINT32 sessH,
+    const byte* nonce, UINT16 nonceSz, INT32 expiration)
+{
+    return SendPolicySecretAuth(ctx, TPM_RH_OWNER, sessH, nonce, nonceSz,
+        expiration);
 }
 
 static TPM_RC SendPolicySecret(FWTPM_CTX* ctx, UINT32 sessH,
@@ -31998,6 +32006,54 @@ static void test_fwtpm_policysecret_nonce(void)
     FlushHandle(&ctx, sessH);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PolicySecret nonceTPM:", 0);
+}
+
+/* A trial session does not check nonceTPM, and an authHandle that names no
+ * entity is refused in either kind of session (Part 3 Sec.23.4). */
+static void test_fwtpm_policysecret_trial_nonce_entity(void)
+{
+    static const UINT32 noEntity[2] = {
+        PERSISTENT_FIRST + 0x99, NV_INDEX_FIRST + 0x500099
+    };
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess = NULL;
+    UINT32 sessH;
+    byte zero[WC_SHA256_DIGEST_SIZE];
+    byte nonce[TPM_MAX_DIGEST_SIZE];
+    int i, j;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(zero, 0, sizeof(zero));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (j = 0; j < 2; j++) {
+        sessH = StartSessionHelper(&ctx, (j == 0) ? TPM_SE_TRIAL :
+            TPM_SE_POLICY);
+        for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+            if (ctx.sessions[i].used && ctx.sessions[i].handle == sessH) {
+                sess = &ctx.sessions[i];
+            }
+        }
+        AssertNotNull(sess);
+        AssertIntGT(sess->nonceTPM.size, 1);
+
+        for (i = 0; i < 2; i++) {
+            AssertIntEQ(SendPolicySecretAuth(&ctx, noEntity[i], sessH, NULL,
+                0, 0), TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
+        }
+        AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)),
+            0);
+
+        memcpy(nonce, sess->nonceTPM.buffer, sess->nonceTPM.size);
+        nonce[0] ^= 0x01;
+        AssertIntEQ(SendPolicySecret(&ctx, sessH, nonce,
+            sess->nonceTPM.size), (j == 0) ? TPM_RC_SUCCESS :
+            (TPM_RC)(TPM_RC_NONCE | TPM_RC_P | TPM_RC_1));
+        FlushHandle(&ctx, sessH);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PolicySecret trial nonceTPM and entity:", 0);
 }
 
 /* TPM2_PolicyTicket with a cpHashA of cpHashASz octets and an empty
@@ -34827,6 +34883,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysigned_sig_hash();
 #endif
     test_fwtpm_policysecret_nonce();
+    test_fwtpm_policysecret_trial_nonce_entity();
     test_fwtpm_policyticket_trial();
     test_fwtpm_policysecret_ticket();
     test_fwtpm_policy_parameter_numbers();

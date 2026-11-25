@@ -14907,7 +14907,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* A supplied nonceTPM must match the session nonce (Part 3 Sec.23.4),
      * preventing replay of a PolicySecret authorization to another session. */
-    if (rc == 0 && nonceTpmSz > 0) {
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && nonceTpmSz > 0) {
         if (nonceTpmSz != sess->nonceTPM.size ||
                 TPM2_ConstantCompare(nonceTpmBuf, sess->nonceTPM.buffer,
                     nonceTpmSz) != 0) {
@@ -14946,6 +14946,9 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* Build entity name */
         entityNameSz = FwGetEntityName(ctx, authHandle,
             entityName, (int)sizeof(entityName));
+        if (entityNameSz == 0) {
+            rc = TPM_RC_HANDLE | TPM_RC_1;
+        }
     }
 
     /* A negative expiration returns a reusable authorization ticket. */
