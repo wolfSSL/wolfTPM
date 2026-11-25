@@ -1310,8 +1310,9 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
         }
         else
 #endif
-        {
-            /* byte-addressable: header + MAC */
+        if (!ctx->nvCompacting) {
+            /* byte-addressable: header + MAC, which a compaction writes
+             * itself once it is complete */
             rc = FwNvWriteHeader(ctx, key, keySz);
         }
     }
@@ -2574,8 +2575,10 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     word32 bufSz = FWTPM_NV_MAX_ENTRY;
     word32 pos;
     byte key[FWTPM_NV_KEY_SIZE];
+    byte blank[sizeof(FWTPM_NV_HEADER)];
     word32 keySz = 0;
     int haveKey;
+    int erased = 0;
     UINT64 clockValue = 0;
     int clockSafe;
 
@@ -2626,11 +2629,19 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
         ctx->nvWritePos = (word32)sizeof(FWTPM_NV_HEADER);
     }
 
-    /* Write header (will be updated at end with final writePos) */
+    /* An append-only journal is committed by its checkpoint. A byte-
+     * addressable one has no valid header until every entry is written, so
+     * that an interrupted rewrite never loads as the complete state. */
     if (rc == 0) {
-        rc = FwNvWriteHeader(ctx, key, keySz);
+        erased = 1;
+        if (FW_NV_APPEND_ONLY(hal)) {
+            rc = FwNvWriteHeader(ctx, key, keySz);
+        }
+        else {
+            XMEMSET(blank, 0xFF, sizeof(blank));
+            rc = FwNvHalWrite(ctx, 0, blank, sizeof(blank));
+        }
     }
-    TPM2_ForceZero(key, sizeof(key));
 
     /* --- Seeds --- */
     if (rc == 0) {
@@ -2968,14 +2979,22 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
             stateSaved, stateSavedSz);
     }
 
-    /* Append-only compaction defers its checkpoint until every entry is
-     * written. Byte-addressable appends already update the header and MAC;
-     * rewriting them here could report failure after a completed commit. */
+    /* The commit comes after every entry is written: a checkpoint for an
+     * append-only journal, the header and MAC for a byte-addressable one. */
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     if (rc == 0 && FW_NV_APPEND_ONLY(hal)) {
         rc = FwNvAppendCheckpoint(ctx);
     }
 #endif
+    if (rc == 0 && !FW_NV_APPEND_ONLY(hal)) {
+        rc = FwNvWriteHeader(ctx, key, keySz);
+    }
+    TPM2_ForceZero(key, sizeof(key));
+    /* An append must not seal what an incomplete rewrite left behind: a full
+     * journal makes the next one compact first. */
+    if (rc != 0 && erased && !FW_NV_APPEND_ONLY(hal)) {
+        ctx->nvWritePos = hal->maxSize;
+    }
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     /* A compaction that did not reach its checkpoint leaves the rewritten
      * snapshot unsealed on the log, so it must be rebuilt before any append. */

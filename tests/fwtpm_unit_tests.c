@@ -25265,6 +25265,126 @@ static void test_fwtpm_nv_compaction_commit(void)
     fwtpm_pass("NV compaction is the commit:", 0);
 }
 
+/* Power cut injection: only the next gMockNvCutAfter writes reach the store */
+static int gMockNvCutAfter;
+static int mock_nv_write_cut(void* c, word32 off, const byte* buf, word32 sz)
+{
+    if (gMockNvCutAfter <= 0) {
+        return TPM_RC_FAILURE;
+    }
+    gMockNvCutAfter--;
+    return mock_nv_write(c, off, buf, sz);
+}
+
+static int mock_nv_has_index(FWTPM_CTX* ctx, UINT32 nvIdx)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+        if (ctx->nvIndices[i].inUse &&
+                ctx->nvIndices[i].nvPublic.nvIndex == nvIdx) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Restart on the store as it is. Returns 1 when the saved state came back
+ * whole and 0 when the journal was discarded for a fresh one; a part of the
+ * saved state is neither. */
+static int mock_nv_reload_is_saved(FWTPM_NV_HAL* hal, const byte* seed,
+    UINT32 nvIdx)
+{
+    static FWTPM_CTX reload;
+    byte zero[FWTPM_SEED_SIZE];
+    int saved;
+
+    memset(zero, 0, sizeof(zero));
+    memset(&reload, 0, sizeof(reload));
+    AssertIntEQ(FWTPM_NV_SetHAL(&reload, hal), 0);
+    AssertIntEQ(FWTPM_Init(&reload), 0);
+    AssertIntNE(memcmp(reload.ownerSeed, zero, sizeof(zero)), 0);
+    AssertIntNE(memcmp(reload.endorsementSeed, zero, sizeof(zero)), 0);
+    AssertIntNE(memcmp(reload.platformSeed, zero, sizeof(zero)), 0);
+    saved = (memcmp(reload.ownerSeed, seed, FWTPM_SEED_SIZE) == 0);
+    if (saved) {
+        AssertIntEQ(reload.ownerAuth.size, 4);
+        AssertIntEQ(mock_nv_has_index(&reload, nvIdx), 1);
+    }
+    else {
+        AssertIntEQ(reload.ownerAuth.size, 0);
+        AssertIntEQ(mock_nv_has_index(&reload, nvIdx), 0);
+    }
+    FWTPM_Cleanup(&reload);
+    return saved;
+}
+
+/* A full save that stops at any of its writes leaves a journal that a restart
+ * loads whole or not at all, with or without an integrity key or an erase
+ * callback. A later incremental save does not commit what the stopped one
+ * left behind. */
+static void test_fwtpm_nv_save_interrupted(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    UINT32 nvIdx = 0x0150000B;
+    UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
+    byte seed[FWTPM_SEED_SIZE];
+    int mode, n, total, rspSize, cmdSz;
+
+    gMockNvFailHeader = 0;
+    gMockNvFailAfterCompact = 0;
+    gMockNvCompactSeen = 0;
+    gMockNvCtx = NULL;
+    for (mode = 0; mode < 4; mode++) {
+        memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&hal, 0, sizeof(hal));
+        hal.read = mock_nv_read;
+        hal.write = mock_nv_write;
+        hal.erase = (mode & 2) ? NULL : mock_nv_erase;
+        hal.get_integrity_key = (mode & 1) ? mock_nv_key : NULL;
+        hal.maxSize = MOCK_NV_SIZE;
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+        cmdSz = BuildNvDefineCmd(gCmd, nvIdx, 8, attrs);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        ctx.ownerAuth.size = 4;
+        memset(ctx.ownerAuth.buffer, 0x5C, 4);
+        memcpy(seed, ctx.ownerSeed, sizeof(seed));
+
+        ctx.nvHal.write = mock_nv_write_cut;
+        gMockNvCutAfter = 1000;
+        AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+        total = 1000 - gMockNvCutAfter;
+        AssertIntGT(total, 8);
+        AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 1);
+
+        for (n = 0; n < total; n++) {
+            gMockNvCutAfter = total;
+            AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+            gMockNvCutAfter = n;
+            AssertIntNE(FWTPM_NV_Save(&ctx), 0);
+            (void)mock_nv_reload_is_saved(&hal, seed, nvIdx);
+
+            gMockNvCutAfter = total;
+            AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+            gMockNvCutAfter = n;
+            AssertIntNE(FWTPM_NV_Save(&ctx), 0);
+            gMockNvCutAfter = 1000;
+            AssertIntEQ(FWTPM_NV_SaveFlags(&ctx), 0);
+            AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 1);
+        }
+
+        ctx.nvHal.write = mock_nv_write;
+        FWTPM_Cleanup(&ctx);
+    }
+    TPM2_ForceZero(seed, sizeof(seed));
+    fwtpm_pass("NV save interrupted:", 0);
+}
+
 /* A deletion that has to compact first must still complete when the compacted
  * journal leaves no room for a separate deletion record. */
 static void test_fwtpm_nv_delete_at_capacity(void)
@@ -34956,6 +35076,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_state_change_nv_failure();
     test_fwtpm_nv_append_atomic();
     test_fwtpm_nv_compaction_commit();
+    test_fwtpm_nv_save_interrupted();
     test_fwtpm_nv_delete_at_capacity();
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */
