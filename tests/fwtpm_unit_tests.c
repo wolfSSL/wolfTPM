@@ -30909,6 +30909,34 @@ static void test_fwtpm_change_seed_evicts_persistent(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ChangeEPS/ChangePPS evict persistent:", 0);
 }
+
+/* Platform authorization evicts any persistent object. The handle range of
+ * the authorization applies to a new persistent handle only (Part 3
+ * Sec.28.5). */
+static void test_fwtpm_evictcontrol_platform_evicts_owner(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 h;
+    const UINT32 ownerP = PERSISTENT_FIRST + 0x20;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    h = CreatePrimaryInHierarchy(&ctx, TPM_RH_OWNER);
+    AssertIntNE(SendEvictControl(&ctx, TPM_RH_PLATFORM, h, ownerP),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, h, ownerP),
+        TPM_RC_SUCCESS);
+    FlushHandle(&ctx, h);
+    AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_SUCCESS);
+
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, ownerP, ownerP),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_HANDLE);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EvictControl platform evicts owner object:", 0);
+}
 #endif /* !FWTPM_NO_NV && HAVE_ECC */
 
 /* SetPrimaryPolicy (pcrHandle 0) or PCR_SetAuthPolicy with a SHA-256 policy
@@ -34574,6 +34602,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
     test_fwtpm_change_seed_evicts_persistent();
+    test_fwtpm_evictcontrol_platform_evicts_owner();
 #endif
     test_fwtpm_change_pps_resets_policies();
     test_fwtpm_clear_resets_lockout_auth();

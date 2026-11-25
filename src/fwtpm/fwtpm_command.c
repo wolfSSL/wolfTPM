@@ -8209,10 +8209,12 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Per TPM 2.0 Part 3 Sec.28, platformAuth owns the PLATFORM_PERSISTENT
-     * sub-range and owner auth owns the range below it. */
+     * sub-range and owner auth owns the range below it. platformAuth can
+     * evict a persistent object of either range. */
     if (rc == 0) {
         if (authHandle == TPM_RH_PLATFORM) {
-            if (persistentHandle < PLATFORM_PERSISTENT)
+            if (persistentHandle < PLATFORM_PERSISTENT &&
+                    objectHandle != persistentHandle)
                 rc = TPM_RC_RANGE;
         }
         else if (persistentHandle >= PLATFORM_PERSISTENT) {
