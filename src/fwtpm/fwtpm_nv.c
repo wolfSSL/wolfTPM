@@ -2163,8 +2163,8 @@ static int FwNvCheckpointTorn(FWTPM_CTX* ctx, word32 entryPos, word32 entryLen)
  * rewrite cleanly if a torn trailing commit remains. A fully written
  * checkpoint that fails authentication after a valid one is treated as
  * tamper/rollback and rejected (only a torn trailing granule is recovered).
- * Returns TPM_RC_SUCCESS (loaded), TPM_RC_NV_UNINITIALIZED (regenerate), or a
- * negative error. */
+ * Returns TPM_RC_SUCCESS (loaded), TPM_RC_NV_UNINITIALIZED (regenerate), or
+ * another TPM_RC_* code on error. */
 static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     word32* valueBufSzP)
 {
