@@ -63,6 +63,7 @@
     #include <errno.h>
     #include <fcntl.h>
     #include <sys/socket.h>
+    #include <sys/stat.h>
     #include <unistd.h>
 #endif
 
@@ -15490,6 +15491,109 @@ static void test_fwtpm_nv_integrity_key_failure(void)
     TPM2_ForceZero(seed, sizeof(seed));
     fwtpm_pass("NV integrity key failure:", 0);
 }
+
+#if !defined(NO_FILESYSTEM) && !defined(_WIN32)
+static int TnvFileLoad(const char* path, byte* buf, size_t maxSz)
+{
+    FILE* f = fopen(path, "rb");
+    int n;
+
+    if (f == NULL) {
+        return -1;
+    }
+    n = (int)fread(buf, 1, maxSz, f);
+    fclose(f);
+    return n;
+}
+
+/* The file backend keeps its journal key in a key file. One that is there
+ * but not trusted, short or not a regular file must fail the load and every
+ * save, not turn the journal into one without a key. */
+static void test_fwtpm_nv_key_file_unusable(void)
+{
+    FWTPM_CTX ctx;
+    int keyFd;
+    int fd;
+    const char* keyPath = FWTPM_NV_FILE ".key";
+    const char* keyAside = FWTPM_NV_FILE ".key.aside";
+    byte seed[FWTPM_SEED_SIZE];
+    int snapSz;
+    static byte snap[FWTPM_NV_MAX_SIZE];
+    static byte now[FWTPM_NV_MAX_SIZE];
+
+    (void)remove(FWTPM_NV_FILE);
+    (void)remove(keyPath);
+    (void)remove(keyAside);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(FWTPM_NV_Save(&ctx), TPM_RC_SUCCESS);
+    memcpy(seed, ctx.ownerSeed, sizeof(seed));
+    snapSz = TnvFileLoad(FWTPM_NV_FILE, snap, sizeof(snap));
+    AssertIntGT(snapSz, 0);
+    keyFd = open(keyPath, O_RDONLY);
+    AssertIntNE(keyFd, -1);
+
+    /* Save and incremental save: the journal stays as it was */
+    AssertIntEQ(fchmod(keyFd, 0644), 0);
+    AssertIntNE(FWTPM_NV_SaveFlags(&ctx), TPM_RC_SUCCESS);
+    AssertIntNE(FWTPM_NV_Save(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(fchmod(keyFd, 0600), 0);
+    AssertIntEQ(TnvFileLoad(FWTPM_NV_FILE, now, sizeof(now)), snapSz);
+    AssertIntEQ(memcmp(snap, now, (size_t)snapSz), 0);
+    FWTPM_Cleanup(&ctx);
+    snapSz = TnvFileLoad(FWTPM_NV_FILE, snap, sizeof(snap));
+    AssertIntGT(snapSz, 0);
+
+    /* Load with a group and other readable key file */
+    AssertIntEQ(fchmod(keyFd, 0644), 0);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(fchmod(keyFd, 0600), 0);
+    AssertIntEQ(TnvFileLoad(FWTPM_NV_FILE, now, sizeof(now)), snapSz);
+    AssertIntEQ(memcmp(snap, now, (size_t)snapSz), 0);
+
+    /* Load with a short key file */
+    AssertIntEQ(rename(keyPath, keyAside), 0);
+    fd = open(keyPath, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    AssertIntNE(fd, -1);
+    AssertIntEQ((int)write(fd, seed, 16), 16);
+    close(fd);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(remove(keyPath), 0);
+    AssertIntEQ(TnvFileLoad(FWTPM_NV_FILE, now, sizeof(now)), snapSz);
+    AssertIntEQ(memcmp(snap, now, (size_t)snapSz), 0);
+
+#ifdef O_NOFOLLOW
+    /* Load with a symbolic link in place of the key file */
+    AssertIntEQ(symlink(keyAside, keyPath), 0);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(remove(keyPath), 0);
+    AssertIntEQ(TnvFileLoad(FWTPM_NV_FILE, now, sizeof(now)), snapSz);
+    AssertIntEQ(memcmp(snap, now, (size_t)snapSz), 0);
+#endif
+
+    /* Once the key file is back, the same seeds load */
+    AssertIntEQ(rename(keyAside, keyPath), 0);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(memcmp(seed, ctx.ownerSeed, sizeof(seed)), 0);
+    FWTPM_Cleanup(&ctx);
+
+    /* First use: no journal is written without its key */
+    (void)remove(FWTPM_NV_FILE);
+    AssertIntEQ(fchmod(keyFd, 0644), 0);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(TnvFileLoad(FWTPM_NV_FILE, now, sizeof(now)), -1);
+
+    close(keyFd);
+    (void)remove(keyPath);
+    TPM2_ForceZero(seed, sizeof(seed));
+    fwtpm_pass("NV key file unusable:", 0);
+}
+#endif /* !NO_FILESYSTEM && !_WIN32 */
 
 static void test_fwtpm_nv_journal_tamper_rejected(void)
 {
@@ -34924,6 +35028,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_journal_tamper_rejected();
     test_fwtpm_nv_read_error_keeps_journal();
     test_fwtpm_nv_integrity_key_failure();
+#if !defined(NO_FILESYSTEM) && !defined(_WIN32)
+    test_fwtpm_nv_key_file_unusable();
+#endif
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
     test_fwtpm_nv_journal_mac_alloc_failure();
 #endif

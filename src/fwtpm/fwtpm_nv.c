@@ -852,7 +852,10 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
 
 #if !defined(NO_FILESYSTEM)
 /* Load, or create on first use, the sibling key file for the default file
- * backend so journal integrity is enabled without integrator action. */
+ * backend so journal integrity is enabled without integrator action. Returns
+ * 1 with the key, and a negative value when the key file is there but not
+ * trusted or not readable, or cannot be created: the journal is then not
+ * taken as one without a key. */
 static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
 {
     const char* nvPath = (const char*)ctx->nvHal.ctx;
@@ -898,7 +901,7 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
     }
     else {
         if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
-            return 0;
+            return -1;
         }
         /* O_EXCL prevents a pre-creation race */
         #ifdef O_NOFOLLOW
@@ -909,6 +912,10 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
             ok = (write(kfd, key, FWTPM_NV_KEY_SIZE) ==
                 (ssize_t)FWTPM_NV_KEY_SIZE);
             close(kfd);
+            /* A short key file would be rejected on every later start */
+            if (!ok) {
+                (void)unlink(keyPath);
+            }
         }
     }
 #else
@@ -919,7 +926,7 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
     }
     else {
         if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
-            return 0;
+            return -1;
         }
         f = fopen(keyPath, "wb");
         if (f != NULL) {
@@ -935,15 +942,15 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         return 1;
     }
     TPM2_ForceZero(key, FWTPM_NV_KEY_SIZE);
-    return 0;
+    return -1;
 }
 #endif /* !NO_FILESYSTEM */
 
 /* Resolve the journal integrity key: a platform-provided device secret if
  * the HAL supplies one, else the default file backend's key file. Returns 1
- * with a key and 0 when there is none. A HAL key callback that fails returns
- * a negative value: the journal it authenticates must then be neither loaded
- * nor written. */
+ * with a key and 0 when there is none. A HAL key callback that fails, or a
+ * key file that can be neither read nor created, returns a negative value:
+ * the journal it authenticates must then be neither loaded nor written. */
 static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
 {
     *keySz = 0;
