@@ -34848,6 +34848,162 @@ static TPM_RC SendEccSign(FWTPM_CTX* ctx, UINT32 keyH, UINT16 sigScheme,
     return GetRspRC(gRsp);
 }
 
+#ifdef WOLFTPM_V185
+/* LoadExternal of the TPM2B_PUBLIC pub with no sensitive area, or Import of
+ * it under parentH with nothing else. An object that loads is flushed. */
+static TPM_RC SendPublicOnly(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
+    const byte* pub, int pubSz)
+{
+    int pos, rspSize = 0;
+
+    if (cc == TPM_CC_LoadExternal) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, cc);
+        PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+        memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
+        PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    }
+    else {
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+        PutU32BE(gCmd + pos, parentH); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU16BE(gCmd + pos, 0); pos += 2; /* encryptionKey */
+        memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
+        PutU16BE(gCmd + pos, 0); pos += 2; /* duplicate */
+        PutU16BE(gCmd + pos, 0); pos += 2; /* inSymSeed */
+        PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* symmetricAlg */
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (cc == TPM_CC_LoadExternal && GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        FlushHandle(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+        return TPM_RC_SUCCESS;
+    }
+    return GetRspRC(gRsp);
+}
+
+/* A KEYEDHASH TPM2B_PUBLIC with an empty unique, an HMAC key when hmac is
+ * set and a data object otherwise. Returns its size. */
+static int BuildKeyedHashPublic(byte* pub, UINT32 attributes, int hmac)
+{
+    int pos = 2;
+
+    PutU16BE(pub + pos, TPM_ALG_KEYEDHASH); pos += 2;
+    PutU16BE(pub + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(pub + pos, attributes); pos += 4;
+    PutU16BE(pub + pos, 0); pos += 2; /* authPolicy */
+    if (hmac) {
+        PutU16BE(pub + pos, TPM_ALG_HMAC); pos += 2;
+        PutU16BE(pub + pos, TPM_ALG_SHA256); pos += 2;
+    }
+    else {
+        PutU16BE(pub + pos, TPM_ALG_NULL); pos += 2;
+    }
+    PutU16BE(pub + pos, 0); pos += 2; /* unique */
+    PutU16BE(pub, (UINT16)(pos - 2));
+    return pos;
+}
+
+/* x509sign goes with an asymmetric signing key, so LoadExternal and Import
+ * refuse a public area that has it on any other object, as the creation
+ * commands do. The attributes are in inPublic and objectPublic, which is
+ * parameter 2 of both commands. */
+static void test_fwtpm_x509sign_load_import(void)
+{
+    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import };
+    FWTPM_CTX ctx;
+    UINT32 keyH, parentH;
+    byte pub[sizeof(TPM2B_PUBLIC)];
+    int pubSz, i;
+    TPM_RC rc;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(parentH, 0);
+
+    for (i = 0; i < (int)(sizeof(cc) / sizeof(cc[0])); i++) {
+        /* a data object and an HMAC key */
+        pubSz = BuildKeyedHashPublic(pub, TPMA_OBJECT_userWithAuth, 0);
+        if (cc[i] == TPM_CC_LoadExternal) {
+            AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+                TPM_RC_SUCCESS);
+        }
+        pubSz = BuildKeyedHashPublic(pub, TPMA_OBJECT_userWithAuth |
+            TPMA_OBJECT_x509sign, 0);
+        AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+        pubSz = BuildKeyedHashPublic(pub, TPMA_OBJECT_userWithAuth |
+            TPMA_OBJECT_sign, 1);
+        if (cc[i] == TPM_CC_LoadExternal) {
+            AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+                TPM_RC_SUCCESS);
+        }
+        pubSz = BuildKeyedHashPublic(pub, TPMA_OBJECT_userWithAuth |
+            TPMA_OBJECT_sign | TPMA_OBJECT_x509sign, 1);
+        AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    }
+
+    /* the public area of an ECC key, as a decryption key and as a signing
+     * key */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_NULL,
+        TPM_ALG_NULL);
+    AssertIntEQ(SendReadPublic(&ctx, keyH), TPM_RC_SUCCESS);
+    pubSz = 2 + GetU16BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntLE(pubSz, (int)sizeof(pub));
+    memcpy(pub, gRsp + TPM2_HEADER_SIZE, pubSz);
+    FlushHandle(&ctx, keyH);
+    for (i = 0; i < (int)(sizeof(cc) / sizeof(cc[0])); i++) {
+        PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_decrypt);
+        if (cc[i] == TPM_CC_LoadExternal) {
+            AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+                TPM_RC_SUCCESS);
+        }
+        PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_decrypt |
+            TPMA_OBJECT_x509sign);
+        AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+
+        /* with sign it loads; the Import goes on to its empty duplicate */
+        PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign |
+            TPMA_OBJECT_x509sign);
+        rc = SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz);
+        if (cc[i] == TPM_CC_LoadExternal) {
+            AssertIntEQ(rc, TPM_RC_SUCCESS);
+        }
+        else {
+            AssertIntNE(rc, TPM_RC_SUCCESS);
+            AssertIntNE(rc & 0xBF, TPM_RC_ATTRIBUTES);
+        }
+    }
+
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    /* an RSA decryption key */
+    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+    AssertIntNE(keyH, 0);
+    AssertIntEQ(SendReadPublic(&ctx, keyH), TPM_RC_SUCCESS);
+    pubSz = 2 + GetU16BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntLE(pubSz, (int)sizeof(pub));
+    memcpy(pub, gRsp + TPM2_HEADER_SIZE, pubSz);
+    FlushHandle(&ctx, keyH);
+    PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_restricted |
+        TPMA_OBJECT_decrypt);
+    AssertIntEQ(SendPublicOnly(&ctx, TPM_CC_LoadExternal, parentH, pub,
+        pubSz), TPM_RC_SUCCESS);
+    PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_restricted |
+        TPMA_OBJECT_decrypt | TPMA_OBJECT_x509sign);
+    for (i = 0; i < (int)(sizeof(cc) / sizeof(cc[0])); i++) {
+        AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    }
+#endif
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("x509sign in LoadExternal and Import:", 0);
+}
+#endif /* WOLFTPM_V185 */
+
 /* TPM2_Sign takes an inScheme that agrees with the scheme of the key, and
  * an ECC key signs with ECDSA only (Part 3 Sec.20.2). */
 static void test_fwtpm_ecc_sign_scheme(void)
@@ -39059,6 +39215,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
     test_fwtpm_quote_scheme_hash();
     test_fwtpm_attest_inscheme();
+#ifdef WOLFTPM_V185
+    test_fwtpm_x509sign_load_import();
+#endif
     test_fwtpm_ecc_sign_scheme();
     test_fwtpm_ecc_verify_scheme();
 #ifndef FWTPM_NO_POLICY

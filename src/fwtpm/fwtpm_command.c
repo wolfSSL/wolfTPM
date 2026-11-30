@@ -3320,6 +3320,16 @@ static TPM_RC FwCheckCreateKeyedHashSize(const TPMT_PUBLIC* pub,
     return TPM_RC_SUCCESS;
 }
 
+#ifdef WOLFTPM_V185
+/* x509sign goes with an asymmetric signing key only (Part 2 Sec.8.3.3) */
+static int FwX509SignMisused(const TPMT_PUBLIC* pub)
+{
+    return (pub->objectAttributes & TPMA_OBJECT_x509sign) != 0 &&
+        (pub->type == TPM_ALG_KEYEDHASH || pub->type == TPM_ALG_SYMCIPHER ||
+         (pub->objectAttributes & TPMA_OBJECT_sign) == 0);
+}
+#endif
+
 static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
     const FWTPM_Object* parent, UINT16 sensitiveDataSz)
 {
@@ -3404,7 +3414,8 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #ifdef WOLFTPM_V185
-    if ((attrs & TPMA_OBJECT_x509sign) != 0 && (!asymmetric || !sign)) {
+    if (FwX509SignMisused(pub) ||
+            ((attrs & TPMA_OBJECT_x509sign) != 0 && !asymmetric)) {
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #else
@@ -9290,6 +9301,9 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwValidateLimitedAttributes(&inPublic.publicArea);
     }
+    if (rc == 0 && FwX509SignMisused(&inPublic.publicArea)) {
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
 #endif /* WOLFTPM_V185 */
 
     /* authValue (present only with inPrivate) must not exceed the
@@ -10005,6 +10019,9 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #ifdef WOLFTPM_V185
     if (rc == 0) {
         rc = FwValidateLimitedAttributes(&objectPublic->publicArea);
+    }
+    if (rc == 0 && FwX509SignMisused(&objectPublic->publicArea)) {
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #endif /* WOLFTPM_V185 */
     /* Parse duplicate */
