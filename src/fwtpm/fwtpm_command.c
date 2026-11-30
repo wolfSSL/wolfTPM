@@ -3358,10 +3358,13 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
             break;
     }
 
-    if ((sensitiveDataSz == 0) != sensitiveOrigin) {
+    /* A primary object that the TPM generates takes sensitive data as one
+     * more input of its derivation. */
+    if ((sensitiveDataSz == 0) != sensitiveOrigin &&
+            (parent != NULL || !sensitiveOrigin)) {
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
-    if (asymmetric && (!sensitiveOrigin || sensitiveDataSz != 0)) {
+    if (asymmetric && !sensitiveOrigin) {
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (pub->type == TPM_ALG_KEYEDHASH && !sign && !decrypt &&
@@ -5358,7 +5361,9 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                         keySz = TPM_SHA256_DIGEST_SIZE;
                 }
 
-                if (rc == 0 && sensDataSize > 0) {
+                if (rc == 0 && sensDataSize > 0 &&
+                        (inPublic->publicArea.objectAttributes &
+                         TPMA_OBJECT_sensitiveDataOrigin) == 0) {
                     /* Use caller-supplied key material */
                 #if MAX_SYM_DATA > FWTPM_MAX_PRIVKEY_DER
                     if (sensDataSize > (UINT16)FWTPM_MAX_PRIVKEY_DER) {
@@ -5398,7 +5403,9 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     rc = TPM_RC_KEY_SIZE;
                 }
 
-                if (rc == 0 && sensDataSize > 0) {
+                if (rc == 0 && sensDataSize > 0 &&
+                        (inPublic->publicArea.objectAttributes &
+                         TPMA_OBJECT_sensitiveDataOrigin) == 0) {
                     if ((int)sensDataSize != keySz) {
                         rc = TPM_RC_KEY_SIZE;
                     }

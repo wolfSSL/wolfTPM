@@ -12026,6 +12026,122 @@ static void test_fwtpm_create_attributes_parameter(void)
     fwtpm_pass("Create attributes parameter number:", 0);
 }
 
+/* CreatePrimary for an HMAC key that the TPM generates, with dataSz octets
+ * of sensitive data. The key of the new object is copied to key. */
+static TPM_RC CreatePrimaryHmacData(FWTPM_CTX* ctx, const byte* data,
+    UINT16 dataSz, byte* key)
+{
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    TPM_RC rc = SendSymObjectCreate(ctx, TPM_CC_CreatePrimary, TPM_RH_OWNER,
+        TPM_ALG_KEYEDHASH, 0x00040472, 0, data, dataSz);
+    UINT32 h;
+    int i;
+
+    if (rc == TPM_RC_SUCCESS) {
+        h = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+        for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
+            if (ctx->objects[i].used && ctx->objects[i].handle == h) {
+                AssertIntEQ(ctx->objects[i].privKeySize,
+                    WC_SHA256_DIGEST_SIZE);
+                memcpy(key, ctx->objects[i].privKey, WC_SHA256_DIGEST_SIZE);
+            }
+        }
+        FlushHandle(ctx, h);
+    }
+    return rc;
+}
+
+/* CreatePrimary from BuildCreatePrimaryCmd with dataSz octets of sensitive
+ * data. The public area returned is copied to pub. */
+static TPM_RC CreatePrimaryAsymData(FWTPM_CTX* ctx, const byte* data,
+    UINT16 dataSz, byte* pub, int* pubSz)
+{
+    int cmdSz = BuildCreatePrimaryCmd(gCmd, FW_TEST_CREATE_ALG);
+    /* header | primaryHandle | authorization area */
+    int sensPos = TPM2_HEADER_SIZE + 4 + 4 + 9;
+    int rspSize = 0;
+
+    memmove(gCmd + sensPos + 6 + dataSz, gCmd + sensPos + 6,
+        (size_t)(cmdSz - sensPos - 6));
+    if (dataSz > 0) {
+        memcpy(gCmd + sensPos + 6, data, dataSz);
+    }
+    PutU16BE(gCmd + sensPos, (UINT16)(4 + dataSz));
+    PutU16BE(gCmd + sensPos + 4, dataSz);
+    cmdSz += dataSz;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        /* objectHandle | parameterSize | outPublic */
+        *pubSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 8);
+        memcpy(pub, gRsp + TPM2_HEADER_SIZE + 10, (size_t)*pubSz);
+        FlushHandle(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+    }
+    return GetRspRC(gRsp);
+}
+
+/* Sensitive data given with sensitiveDataOrigin is one more input of the
+ * derivation of a Primary Object, as in the reference implementation. An
+ * Ordinary Object does not take it. */
+static void test_fwtpm_create_primary_data_derivation(void)
+{
+    static const byte dataA[] = { 'a', 'b', 'c' };
+    static const byte dataB[] = { 'a', 'b', 'd' };
+    FWTPM_CTX ctx;
+    UINT32 parentH;
+    byte key[3][WC_SHA256_DIGEST_SIZE];
+    byte pub[3][sizeof(TPM2B_PUBLIC)];
+    int pubSz[3];
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(key, 0, sizeof(key));
+    memset(pub, 0, sizeof(pub));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    AssertIntEQ(CreatePrimaryHmacData(&ctx, NULL, 0, key[0]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(CreatePrimaryHmacData(&ctx, dataA, sizeof(dataA), key[1]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(CreatePrimaryHmacData(&ctx, dataB, sizeof(dataB), key[2]),
+        TPM_RC_SUCCESS);
+    AssertIntNE(memcmp(key[0], key[1], sizeof(key[0])), 0);
+    AssertIntNE(memcmp(key[1], key[2], sizeof(key[1])), 0);
+    AssertIntNE(memcmp(key[1], dataA, sizeof(dataA)), 0);
+    AssertIntEQ(CreatePrimaryHmacData(&ctx, dataA, sizeof(dataA), key[2]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(key[1], key[2], sizeof(key[1])), 0);
+    AssertIntEQ(CreatePrimaryHmacData(&ctx, NULL, 0, key[2]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(key[0], key[2], sizeof(key[0])), 0);
+
+    AssertIntEQ(CreatePrimaryAsymData(&ctx, NULL, 0, pub[0], &pubSz[0]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(CreatePrimaryAsymData(&ctx, dataA, sizeof(dataA), pub[1],
+        &pubSz[1]), TPM_RC_SUCCESS);
+    AssertIntEQ(CreatePrimaryAsymData(&ctx, dataB, sizeof(dataB), pub[2],
+        &pubSz[2]), TPM_RC_SUCCESS);
+    AssertIntEQ(pubSz[0], pubSz[1]);
+    AssertIntEQ(pubSz[1], pubSz[2]);
+    AssertIntNE(memcmp(pub[0], pub[1], (size_t)pubSz[0]), 0);
+    AssertIntNE(memcmp(pub[1], pub[2], (size_t)pubSz[1]), 0);
+    AssertIntEQ(CreatePrimaryAsymData(&ctx, dataA, sizeof(dataA), pub[2],
+        &pubSz[2]), TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(pub[1], pub[2], (size_t)pubSz[1]), 0);
+
+    parentH = CreatePrimaryHelper(&ctx, FW_TEST_CREATE_ALG);
+    AssertIntNE(parentH, 0);
+    AssertIntEQ(SendSymObjectCreate(&ctx, TPM_CC_Create, parentH,
+        TPM_ALG_KEYEDHASH, 0x00040472, 0, dataA, sizeof(dataA)),
+        TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendSymObjectCreate(&ctx, TPM_CC_CreateLoaded, parentH,
+        TPM_ALG_KEYEDHASH, 0x00040472, 0, dataA, sizeof(dataA)),
+        TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("CreatePrimary sensitive data derivation:", 0);
+}
+
 #ifndef NO_AES
 /* A SYMCIPHER object takes the key the caller supplies in the sensitive
  * data, which has to be of the size in the public area (Part 3 Sec.12.1). */
@@ -35326,6 +35442,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_create_keyedhash_key_size();
     test_fwtpm_create_auth_size();
     test_fwtpm_create_attributes_parameter();
+    test_fwtpm_create_primary_data_derivation();
 #ifndef NO_AES
     test_fwtpm_create_symcipher_caller_key();
 #endif
