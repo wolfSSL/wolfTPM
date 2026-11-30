@@ -3359,48 +3359,48 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
     }
 
     if ((sensitiveDataSz == 0) != sensitiveOrigin) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (asymmetric && (!sensitiveOrigin || sensitiveDataSz != 0)) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (pub->type == TPM_ALG_KEYEDHASH && !sign && !decrypt &&
             sensitiveOrigin) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if ((pub->type == TPM_ALG_KEYEDHASH ||
          pub->type == TPM_ALG_SYMCIPHER) && restricted &&
             !sensitiveOrigin && (fixedParent || fixedTpm)) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 
     if ((parent == NULL ||
          (parentAttrs & TPMA_OBJECT_fixedTPM) != 0) &&
             fixedTpm != fixedParent) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (parent != NULL &&
             (parentAttrs & TPMA_OBJECT_fixedTPM) == 0 && fixedTpm) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (restricted && sign == decrypt) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (pub->type != TPM_ALG_KEYEDHASH && !sign && !decrypt) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (fixedTpm && (attrs & TPMA_OBJECT_encryptedDuplication) != 0) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
     if (parent != NULL &&
             (parentAttrs & TPMA_OBJECT_fixedTPM) == 0 &&
             ((attrs ^ parentAttrs) &
              TPMA_OBJECT_encryptedDuplication) != 0) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #ifdef WOLFTPM_V185
     if ((attrs & TPMA_OBJECT_x509sign) != 0 && (!asymmetric || !sign)) {
-        return TPM_RC_ATTRIBUTES;
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #endif
     return FwValidateKeyUsage(pub);

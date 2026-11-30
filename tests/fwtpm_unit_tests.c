@@ -11984,6 +11984,48 @@ static void test_fwtpm_create_auth_size(void)
     fwtpm_pass("Create authValue size:", 0);
 }
 
+/* The creation attribute checks name inPublic, the second parameter of
+ * Create, CreateLoaded and CreatePrimary. */
+static void test_fwtpm_create_attributes_parameter(void)
+{
+    static const UINT32 cc[] = {
+        TPM_CC_Create, TPM_CC_CreateLoaded, TPM_CC_CreatePrimary
+    };
+    static const UINT32 attrs[] = {
+        FW_TEST_SEALED_ATTRS, /* no sensitive data and no data origin */
+        0x00000472, /* sensitiveDataOrigin in a data object */
+        0x00040462, /* fixedTPM without fixedParent */
+        0x00040C72  /* fixedTPM with encryptedDuplication */
+    };
+    static const byte data[] = { 1, 2, 3, 4 };
+    FWTPM_CTX ctx;
+    UINT32 parentH, h;
+    int i, j;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    parentH = CreatePrimaryHelper(&ctx, FW_TEST_CREATE_ALG);
+    AssertIntNE(parentH, 0);
+
+    for (i = 0; i < (int)(sizeof(cc) / sizeof(cc[0])); i++) {
+        h = (cc[i] == TPM_CC_CreatePrimary) ? (TPM_HANDLE)TPM_RH_OWNER :
+            parentH;
+        for (j = 0; j < (int)(sizeof(attrs) / sizeof(attrs[0])); j++) {
+            AssertIntEQ(SendSymObjectCreate(&ctx, cc[i], h,
+                TPM_ALG_KEYEDHASH, attrs[j], 0, NULL, 0),
+                TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+        }
+        /* a data object with sensitive data and sensitiveDataOrigin */
+        AssertIntEQ(SendSymObjectCreate(&ctx, cc[i], h, TPM_ALG_KEYEDHASH,
+            0x00000472, 0, data, sizeof(data)),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    }
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Create attributes parameter number:", 0);
+}
+
 #ifndef NO_AES
 /* A SYMCIPHER object takes the key the caller supplies in the sensitive
  * data, which has to be of the size in the public area (Part 3 Sec.12.1). */
@@ -35283,6 +35325,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_create_sensitive_data_size();
     test_fwtpm_create_keyedhash_key_size();
     test_fwtpm_create_auth_size();
+    test_fwtpm_create_attributes_parameter();
 #ifndef NO_AES
     test_fwtpm_create_symcipher_caller_key();
 #endif
