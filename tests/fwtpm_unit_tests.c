@@ -24991,7 +24991,7 @@ static void test_fwtpm_evict_control_cross_hierarchy_rejected(void)
     PutU32BE(gCmd + pos, 0x81800001); pos += 4;    /* platform sub-range */
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_RANGE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_RANGE | TPM_RC_P | TPM_RC_1);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -25029,7 +25029,7 @@ static void test_fwtpm_evict_control_bad_persistent_handle_rejected(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -25087,7 +25087,7 @@ static void test_fwtpm_evict_control_persistent_object_rejected(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HANDLE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2);
 
     /* Clean up persH so the NV journal doesn't leak. */
     pos = 0;
@@ -31343,6 +31343,39 @@ static void test_fwtpm_evictcontrol_platform_evicts_owner(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("EvictControl platform evicts owner object:", 0);
 }
+
+/* EvictControl reports the handle or the parameter an error is in. */
+static void test_fwtpm_evictcontrol_error_location(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 ownerH, nullH;
+    const UINT32 ownerP = PERSISTENT_FIRST + 0x21;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    ownerH = CreatePrimaryInHierarchy(&ctx, TPM_RH_OWNER);
+    nullH = CreatePrimaryInHierarchy(&ctx, TPM_RH_NULL);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerH,
+        TRANSIENT_FIRST + 0x10), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerH,
+        PLATFORM_PERSISTENT), TPM_RC_RANGE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, nullH, ownerP),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, ownerH,
+        PLATFORM_PERSISTENT), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerP, ownerP),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerH, ownerP),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerP, ownerP + 1),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerP, ownerP),
+        TPM_RC_SUCCESS);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EvictControl error location:", 0);
+}
 #endif /* !FWTPM_NO_NV && HAVE_ECC */
 
 /* SetPrimaryPolicy (pcrHandle 0) or PCR_SetAuthPolicy with a SHA-256 policy
@@ -35152,6 +35185,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
     test_fwtpm_change_seed_evicts_persistent();
     test_fwtpm_evictcontrol_platform_evicts_owner();
+    test_fwtpm_evictcontrol_error_location();
 #endif
     test_fwtpm_change_pps_resets_policies();
     test_fwtpm_clear_resets_lockout_auth();

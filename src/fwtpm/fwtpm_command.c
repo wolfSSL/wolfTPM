@@ -8210,7 +8210,7 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 &&
             (persistentHandle < PERSISTENT_FIRST ||
              persistentHandle > PERSISTENT_LAST)) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
     }
 
     /* Only owner and platform are provisioning authorities. */
@@ -8226,10 +8226,10 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (authHandle == TPM_RH_PLATFORM) {
             if (persistentHandle < PLATFORM_PERSISTENT &&
                     objectHandle != persistentHandle)
-                rc = TPM_RC_RANGE;
+                rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
         }
         else if (persistentHandle >= PLATFORM_PERSISTENT) {
-            rc = TPM_RC_RANGE;
+            rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -8254,7 +8254,7 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
         if (!found) {
-            rc = TPM_RC_HANDLE;
+            rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2;
         }
     }
     /* objectHandle is transient -> make persistent */
@@ -8265,23 +8265,23 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * new slot, exhaust the persistent table, and serve attacker-
          * controlled key material at a fresh handle. */
         if ((objectHandle & 0xFF000000) != 0x80000000) {
-            rc = TPM_RC_HANDLE;
+            rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2;
         }
         if (rc == 0) {
             obj = FwFindObject(ctx, objectHandle);
             if (obj == NULL) {
-                rc = TPM_RC_HANDLE;
+                rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2;
             }
         }
         if (rc == 0 && (obj->hierarchy == TPM_RH_NULL ||
                 obj->publicOnly ||
                 (obj->pub.objectAttributes & TPMA_OBJECT_stClear) != 0)) {
-            rc = TPM_RC_ATTRIBUTES;
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2;
         }
         if (rc == 0 &&
                 ((authHandle == TPM_RH_PLATFORM) !=
                  (obj->hierarchy == TPM_RH_PLATFORM))) {
-            rc = TPM_RC_HIERARCHY;
+            rc = TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2;
         }
 
         /* Check if persistent handle already in use */
