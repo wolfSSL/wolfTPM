@@ -5310,7 +5310,7 @@ static TPM_RC SendMldsaAttest(FWTPM_CTX* ctx, UINT32 keyHandle, int certify,
 
 /* A build that verifies ML-DSA and does not sign with it has no signer for
  * an ML-DSA key, so the attestation commands refuse it as the signing key
- * with TPM_RC_KEY, whatever the inScheme. */
+ * with TPM_RC_KEY and the number of signHandle, whatever the inScheme. */
 static void test_fwtpm_mldsa_verify_only_attest_key(void)
 {
     FWTPM_CTX ctx;
@@ -5336,13 +5336,13 @@ static void test_fwtpm_mldsa_verify_only_attest_key(void)
         akHandle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
 
         AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 0, TPM_ALG_NULL),
-            TPM_RC_KEY);
+            TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
         AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 0, keyTypes[i]),
-            TPM_RC_KEY);
+            TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
         AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 1, TPM_ALG_NULL),
-            TPM_RC_KEY);
+            TPM_RC_KEY | TPM_RC_H | TPM_RC_2);
         AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 1, keyTypes[i]),
-            TPM_RC_KEY);
+            TPM_RC_KEY | TPM_RC_H | TPM_RC_2);
         FlushHandle(&ctx, akHandle);
     }
 
@@ -16479,7 +16479,7 @@ static void test_fwtpm_quote_decrypt_key_returns_key(void)
 
     cmdSz = BuildQuoteCmd(gCmd, keyH);
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -16695,7 +16695,7 @@ static void test_fwtpm_certify_decrypt_key_returns_key(void)
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* inScheme */
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY | TPM_RC_H | TPM_RC_2);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -35687,7 +35687,7 @@ static TPM_RC SendAttestScheme(FWTPM_CTX* ctx, UINT32 cc, UINT32 keyH,
 static void test_fwtpm_attest_inscheme(void)
 {
     FWTPM_CTX ctx;
-    UINT32 openH, fixedH;
+    UINT32 openH, fixedH, storageH;
     UINT32 nvIdx = 0;
     UINT32 cmds[5];
     TPM_RC blame, done;
@@ -35749,6 +35749,25 @@ static void test_fwtpm_attest_inscheme(void)
         sizeof(digest), NULL, NULL), TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
     AssertIntEQ(SendEccSign(&ctx, openH, TPM_ALG_ECDSA, TPM_ALG_SHA256,
         digest, sizeof(digest), NULL, NULL), TPM_RC_SUCCESS);
+
+    /* A key that cannot sign is refused by the number of its handle, before
+     * inScheme and the creation ticket are looked at */
+    storageH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(storageH, 0);
+    for (i = 0; i < n; i++) {
+        blame = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
+        if (cmds[i] == TPM_CC_Certify || cmds[i] == TPM_CC_GetTime) {
+            blame = TPM_RC_KEY | TPM_RC_H | TPM_RC_2;
+        }
+        AssertIntEQ(SendAttestScheme(&ctx, cmds[i], storageH, nvIdx,
+            TPM_ALG_NULL, TPM_ALG_NULL), blame);
+        AssertIntEQ(SendAttestScheme(&ctx, cmds[i], storageH, nvIdx,
+            TPM_ALG_ECDSA, TPM_ALG_SHA256), blame);
+    }
+    AssertIntEQ(SendEccSign(&ctx, storageH, TPM_ALG_ECDSA, TPM_ALG_SHA256,
+        digest, sizeof(digest), NULL, NULL),
+        TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
+    FlushHandle(&ctx, storageH);
 
     FlushHandle(&ctx, openH);
     FlushHandle(&ctx, fixedH);

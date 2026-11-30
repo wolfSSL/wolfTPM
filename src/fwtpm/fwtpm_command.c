@@ -11137,7 +11137,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Verify key has sign attribute */
     if (rc == 0) {
         if (!(obj->pub.objectAttributes & TPMA_OBJECT_sign))
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
     }
     /* Part 3 Sec.20.5.1: keyHandle MUST NOT have x509sign SET on
      * TPM2_Sign; that attribute restricts the key to X.509-cert signing
@@ -19475,6 +19475,25 @@ static TPM_RC FwAppendAttestCommonHeader(FWTPM_CTX* ctx, TPM2_Packet* pkt,
 #endif /* !FWTPM_NO_ATTESTATION */
 
 #ifndef FWTPM_NO_ATTESTATION
+/* Helper: TPM_RC_KEY when sigObj cannot sign an attestation, for the caller
+ * to add the number of signHandle to. sigObj is NULL for TPM_RH_NULL. */
+static TPM_RC FwCheckAttestKey(const FWTPM_Object* sigObj)
+{
+    if (sigObj == NULL) {
+        return TPM_RC_SUCCESS;
+    }
+    if (!(sigObj->pub.objectAttributes & TPMA_OBJECT_sign)) {
+        return TPM_RC_KEY;
+    }
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_MLDSA_SIGN)
+    if (sigObj->pub.type == TPM_ALG_MLDSA ||
+            sigObj->pub.type == TPM_ALG_HASH_MLDSA) {
+        return TPM_RC_KEY;
+    }
+#endif
+    return TPM_RC_SUCCESS;
+}
+
 /* Helper: parse common attestation command parameters.
  * Skips auth area, parses qualifyingData (TPM2B_DATA), and inScheme
  * (sigScheme + sigHashAlg), which has to suit the signing key sigObj. With
@@ -19605,9 +19624,8 @@ static TPM_RC FwCmd_Quote(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     /* Quote requires a signing key (Part 3 Sec.18.4) */
-    if (rc == 0 && sigObj != NULL) {
-        if (!(sigObj->pub.objectAttributes & TPMA_OBJECT_sign))
-            rc = TPM_RC_KEY;
+    if (rc == 0 && FwCheckAttestKey(sigObj) != 0) {
+        rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
     }
 
     if (rc == 0) {
@@ -19769,6 +19787,9 @@ static TPM_RC FwCmd_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_HANDLE;
         }
     }
+    if (rc == 0 && FwCheckAttestKey(sigObj) != 0) {
+        rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_2;
+    }
 
     if (rc == 0) {
         rc = FwParseAttestParams(cmd, cmdSize, cmdTag, sigObj,
@@ -19847,6 +19868,9 @@ static TPM_RC FwCmd_CertifyCreation(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (objToSign == NULL) {
             rc = TPM_RC_HANDLE;
         }
+    }
+    if (rc == 0 && FwCheckAttestKey(sigObj) != 0) {
+        rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
     }
 
     /* Skip auth area */
@@ -20053,6 +20077,9 @@ static TPM_RC FwCmd_GetTime(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_HANDLE;
         }
     }
+    if (rc == 0 && FwCheckAttestKey(sigObj) != 0) {
+        rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_2;
+    }
 
     if (rc == 0) {
         rc = FwParseAttestParams(cmd, cmdSize, cmdTag, sigObj,
@@ -20131,6 +20158,9 @@ static TPM_RC FwCmd_NV_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (nv == NULL) {
             rc = TPM_RC_HANDLE;
         }
+    }
+    if (rc == 0 && FwCheckAttestKey(sigObj) != 0) {
+        rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
     }
     if (rc == 0) {
         rc = FwNvCheckAccess(authHandle, nvHandle,
