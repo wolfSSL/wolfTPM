@@ -32309,7 +32309,7 @@ static void test_fwtpm_policysigned_sig_hash(void)
         sizeof(aHash), r, s), TPM_RC_SUCCESS);
     AssertIntEQ(SendPolicySignedHash(&ctx, keyH, sessH,
         sess->nonceTPM.buffer, sess->nonceTPM.size, 0, TPM_ALG_NULL, r, s),
-        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_5);
+        TPM_RC_HASH | TPM_RC_P | TPM_RC_5);
     AssertIntEQ(SendPolicySignedHash(&ctx, keyH, sessH,
         sess->nonceTPM.buffer, sess->nonceTPM.size, 0, TPM_ALG_SHA384, r, s),
         TPM_RC_SUCCESS);
@@ -32793,6 +32793,7 @@ static void test_fwtpm_policy_parameter_numbers(void)
 {
     FWTPM_CTX ctx;
     FWTPM_Session* sess;
+    FWTPM_Session* trial;
     UINT32 keyH;
     byte zero[WC_SHA256_DIGEST_SIZE];
     byte timeout[8];
@@ -32834,6 +32835,17 @@ static void test_fwtpm_policy_parameter_numbers(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+
+    /* a signature with no hash, in a policy and in a trial session */
+    AssertIntEQ(SendPolicySignedHash(&ctx, keyH, sess->handle, NULL, 0, 0,
+        TPM_ALG_NULL, digest, digest), TPM_RC_HASH | TPM_RC_P | TPM_RC_5);
+    trial = StartPolicySecretSession(&ctx, TPM_SE_TRIAL);
+    AssertIntEQ(SendPolicySignedHash(&ctx, keyH, trial->handle, NULL, 0, 0,
+        TPM_ALG_NULL, digest, digest), TPM_RC_HASH | TPM_RC_P | TPM_RC_5);
+    AssertIntEQ(memcmp(trial->policyDigest.buffer, zero, sizeof(zero)), 0);
+    AssertIntEQ(SendPolicySignedHash(&ctx, keyH, trial->handle, NULL, 0, 0,
+        TPM_ALG_SHA256, digest, digest), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, trial->handle);
 
     AssertIntEQ(SendPolicyTicketSizes(&ctx, sess->handle, timeout, 4, 0,
         authName, sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest,

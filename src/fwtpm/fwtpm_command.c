@@ -15689,7 +15689,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* aHash uses the hash of the signature, which need not be the session
      * hash (Part 3 Sec.23.3). A signature that carries no hash keeps the
      * session hash. */
-    if (rc == 0 && sess->sessionType == TPM_SE_POLICY) {
+    if (rc == 0) {
         aHashAlg = sess->authHash;
         if (sig.sigAlg == TPM_ALG_RSASSA || sig.sigAlg == TPM_ALG_RSAPSS ||
                 sig.sigAlg == TPM_ALG_ECDSA || sig.sigAlg == TPM_ALG_SM2 ||
@@ -15699,7 +15699,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         if (FwGetWcHashType(aHashAlg) == WC_HASH_TYPE_NONE ||
                 TPM2_GetHashDigestSize(aHashAlg) <= 0) {
-            rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_5;
+            rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_5;
         }
     }
 
