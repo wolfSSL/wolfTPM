@@ -121,7 +121,12 @@ static int FwNvFileTestStep(int step)
 #endif
 
 #ifdef FWTPM_NV_FILE_ATOMIC
+/* Longest journal path, with its NUL. The names beside it are built on the
+ * stack. */
+#ifndef FWTPM_NV_PATH_MAX
 #define FWTPM_NV_PATH_MAX  256
+#endif
+#define FWTPM_NV_SIDE_MAX  (FWTPM_NV_PATH_MAX + 8) /* room for ".key.new" */
 
 /* Name of a file beside the journal: its path with a suffix */
 static int FwNvFilePath(const char* path, const char* suffix, char* out,
@@ -134,7 +139,7 @@ static int FwNvFilePath(const char* path, const char* suffix, char* out,
         return TPM_RC_FAILURE;
     }
     len = XSTRLEN(path);
-    if (len + suffixLen > outSz) {
+    if (len >= FWTPM_NV_PATH_MAX || len + suffixLen > outSz) {
         return TPM_RC_FAILURE;
     }
     XMEMCPY(out, path, len);
@@ -304,7 +309,7 @@ static int FwNvFileSyncPending(const char* path)
 static int FwNvFileBegin(void* ctx)
 {
     const char* path = (const char*)ctx;
-    char newPath[FWTPM_NV_PATH_MAX];
+    char newPath[FWTPM_NV_SIDE_MAX];
 
     if (fwNvFileNewFd >= 0 ||
             FwNvFilePath(path, ".new", newPath, sizeof(newPath)) != 0) {
@@ -343,7 +348,7 @@ static int FwNvFileBegin(void* ctx)
 static int FwNvFileCommit(void* ctx, int aborted)
 {
     const char* path = (const char*)ctx;
-    char newPath[FWTPM_NV_PATH_MAX];
+    char newPath[FWTPM_NV_SIDE_MAX];
     int fd = fwNvFileNewFd;
     int dirFd;
     int rc = TPM_RC_SUCCESS;
@@ -388,10 +393,12 @@ static int FwNvFileCommit(void* ctx, int aborted)
     return rc;
 }
 
-/* Remove what a power loss during a commit left behind */
+/* Remove what a power loss during a commit, or during the creation of the
+ * key file, left behind */
 static void FwNvFileDiscardNew(const char* path)
 {
-    char newPath[FWTPM_NV_PATH_MAX];
+    char newPath[FWTPM_NV_SIDE_MAX];
+    int removed = 0;
 
     /* A commit that is not durable yet stays pending over a start, and holds
      * back the next commit, while the directory cannot be synced. Nothing in
@@ -401,14 +408,65 @@ static void FwNvFileDiscardNew(const char* path)
     }
     /* A start loads the journal that the directory names */
     fwNvFileDirPending = 0;
-    if (FwNvFilePath(path, ".new", newPath, sizeof(newPath)) != 0 ||
-            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_UNLINK)) {
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_UNLINK)) {
         return;
     }
-    if (unlink(newPath) == 0 &&
-            !FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC)) {
+    if (FwNvFilePath(path, ".new", newPath, sizeof(newPath)) == 0 &&
+            unlink(newPath) == 0) {
+        removed = 1;
+    }
+    if (FwNvFilePath(path, ".key.new", newPath, sizeof(newPath)) == 0 &&
+            unlink(newPath) == 0) {
+        removed = 1;
+    }
+    if (removed && !FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC)) {
         (void)FwNvFileSyncDir(path);
     }
+}
+
+/* Create the key file so that it is complete and durable before a journal
+ * is sealed with it: written to <path>.key.new, fsynced, linked to its name
+ * and the directory fsynced. link() fails when a key file is there, so one
+ * is never replaced. */
+static int FwNvFileCreateKey(const char* path, const char* keyPath,
+    const byte* key)
+{
+    char newPath[FWTPM_NV_SIDE_MAX];
+    int fd;
+    int rc = TPM_RC_SUCCESS;
+
+    if (FwNvFilePath(path, ".key.new", newPath, sizeof(newPath)) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE)) {
+        return TPM_RC_FAILURE;
+    }
+    (void)unlink(newPath);
+    fd = open(newPath, FwNvFileOpenFlags(O_WRONLY | O_CREAT | O_EXCL),
+        S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_WRITE) ||
+            FwNvFilePwrite(fd, 0, key, FWTPM_NV_KEY_SIZE) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_FSYNC) ||
+            fsync(fd) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    close(fd);
+    if (rc == TPM_RC_SUCCESS &&
+            (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME) ||
+             link(newPath, keyPath) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (!FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_UNLINK)) {
+        (void)unlink(newPath);
+    }
+    if (rc == TPM_RC_SUCCESS &&
+            (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC) ||
+             FwNvFileSyncDir(path) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    return rc;
 }
 #endif /* FWTPM_NV_FILE_ATOMIC */
 
@@ -1252,9 +1310,11 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
     size_t nvLen;
     int ok = 0;
 #if !defined(_WIN32)
+    #ifndef FWTPM_NV_FILE_ATOMIC
     int kfd;
-    int rfd;
     int kflags = O_CREAT | O_EXCL | O_WRONLY;
+    #endif
+    int rfd;
     int rflags = O_RDONLY;
     struct stat kst;
 #else
@@ -1295,6 +1355,9 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
             return -1;
         }
+    #ifdef FWTPM_NV_FILE_ATOMIC
+        ok = (FwNvFileCreateKey(nvPath, keyPath, key) == TPM_RC_SUCCESS);
+    #else
         /* O_EXCL prevents a pre-creation race */
         #ifdef O_NOFOLLOW
         kflags |= O_NOFOLLOW;
@@ -1317,6 +1380,7 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
                 (void)unlink(keyPath);
             }
         }
+    #endif /* FWTPM_NV_FILE_ATOMIC */
     }
 #else
     f = fopen(keyPath, "rb");

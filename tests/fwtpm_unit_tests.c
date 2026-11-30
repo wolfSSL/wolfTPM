@@ -26694,14 +26694,15 @@ static void test_fwtpm_da_no_selfheal_wipe_on_reload(void)
 
 /* Results a restart may have. A commit by atomic replace leaves the state
  * before it or the state after it. A journal written in place is discarded
- * whole when a cut tore it. A cut inside the creation of the key file leaves
- * one that is refused. */
+ * whole when a cut tore it, and a cut inside the creation of its key file
+ * leaves one that is refused. */
 #ifndef FWTPM_NV_FILE_NO_ATOMIC
-    #define PL_CUT_OK  (PL_BEFORE | PL_AFTER)
+    #define PL_CUT_OK    (PL_BEFORE | PL_AFTER)
+    #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER)
 #else
-    #define PL_CUT_OK  (PL_BEFORE | PL_AFTER | PL_FRESH)
+    #define PL_CUT_OK    (PL_BEFORE | PL_AFTER | PL_FRESH)
+    #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER | PL_FRESH | PL_NOSTART)
 #endif
-#define PL_FIRST_OK  (PL_BEFORE | PL_AFTER | PL_FRESH | PL_NOSTART)
 
 typedef struct PlDir {
     int nvSz; /* -1 when the file is not there */
@@ -27106,6 +27107,7 @@ static int PlCutResult(int flags)
     }
 #ifndef FWTPM_NV_FILE_NO_ATOMIC
     AssertIntEQ(gPlNow.nvNewSz, -1);
+    AssertIntEQ(gPlNow.keyNewSz, -1);
 #endif
     return res;
 }
@@ -27602,6 +27604,20 @@ static void test_fwtpm_nv_file_commit_order(void)
     PlRunDrop(isLive);
     PlCommitSteps(0, 1);
 
+    /* The key file is created and made durable before the first journal:
+     * written to a file of its own, fsynced, linked to its name without
+     * replacing one that is there, and the directory fsynced */
+    AssertIntEQ(PlRunOp(PlOpFirstStart, PL_F_FIRST, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_UNLINK);
+    AssertIntEQ(gPlTrace[1], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE);
+    AssertIntEQ(gPlTrace[2], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_WRITE);
+    AssertIntEQ(gPlTrace[3], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_FSYNC);
+    AssertIntEQ(gPlTrace[4], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME);
+    AssertIntEQ(gPlTrace[5], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_UNLINK);
+    AssertIntEQ(gPlTrace[6], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(7, 1);
+
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV file commit order:", 0);
 }
@@ -27761,6 +27777,9 @@ static int PlFileMode(const char* path)
  * umask of the process is */
 static void test_fwtpm_nv_file_mode(void)
 {
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    static PlDir none;
+#endif
     char dir[40];
     int cwd = PlEnterDir(dir, sizeof(dir));
     FWTPM_CTX* ctx = &gPlRun;
@@ -27782,9 +27801,109 @@ static void test_fwtpm_nv_file_mode(void)
     AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
     PlDrop(ctx);
 
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    /* first start: the key file is created as well */
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    old = umask(0700);
+    rc = PlStart(ctx, 0);
+    (void)umask(old);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
+    AssertIntEQ(PlFileMode(PL_KEY_FILE), 0600);
+    PlDrop(ctx);
+#endif
+
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV file mode:", 0);
 }
+
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+#define PL_LONG_DIR  200
+
+/* Start, commit and restart on a journal whose path is len bytes long.
+ * Returns the result of the first start. */
+static int PlLongPath(const FWTPM_NV_HAL* fileHal, int len, int keyed)
+{
+    static char path[300];
+    static char side[310];
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NV_HAL hal;
+    byte seed[FWTPM_SEED_SIZE];
+    int rc;
+
+    AssertTrue(len > PL_LONG_DIR + 1 && len < (int)sizeof(path));
+    memset(path, 'j', (size_t)len);
+    memset(path, 'd', PL_LONG_DIR);
+    path[PL_LONG_DIR] = '/';
+    path[len] = '\0';
+    memcpy(&hal, fileHal, sizeof(hal));
+    hal.ctx = path;
+
+    memset(ctx, 0, sizeof(*ctx));
+    AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+    AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+    rc = FWTPM_Init(ctx);
+    if (rc == 0) {
+        memcpy(seed, ctx->ownerSeed, sizeof(seed));
+        AssertIntEQ(PlOpFlags(ctx), 0);
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+        PlDrop(ctx);
+
+        memset(ctx, 0, sizeof(*ctx));
+        AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+        AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+        AssertIntEQ(FWTPM_Init(ctx), 0);
+        AssertIntEQ(memcmp(seed, ctx->ownerSeed, sizeof(seed)), 0);
+        AssertIntEQ((int)ctx->disableClear, 1);
+        PlDrop(ctx);
+    }
+
+    memcpy(side, path, (size_t)len);
+    memcpy(side + len, ".key", sizeof(".key"));
+    AssertIntEQ(PlFileMode(side) >= 0, keyed);
+    (void)unlink(side);
+    memcpy(side + len, ".new", sizeof(".new"));
+    AssertIntEQ(PlFileMode(side), -1);
+    memcpy(side + len, ".key.new", sizeof(".key.new"));
+    AssertIntEQ(PlFileMode(side), -1);
+    (void)unlink(path);
+    return rc;
+}
+
+/* The journal path can be 255 bytes long. The key file beside it is used up
+ * to 251, and the files that a commit and the key file creation write beside
+ * it have room up to those lengths. */
+static void test_fwtpm_nv_file_long_path(void)
+{
+    char dir[40];
+    char sub[PL_LONG_DIR + 1];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_NV_HAL fileHal;
+
+    /* the file backend, as a start without a HAL sets it */
+    PlMakeBase();
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    memcpy(&fileHal, &gPlRun.nvHal, sizeof(fileHal));
+    PlDrop(&gPlRun);
+
+    memset(sub, 'd', PL_LONG_DIR);
+    sub[PL_LONG_DIR] = '\0';
+    AssertIntEQ(mkdir(sub, 0700), 0);
+
+    AssertIntEQ(PlLongPath(&fileHal, 247, 1), 0);
+    AssertIntEQ(PlLongPath(&fileHal, 248, 1), 0);
+    AssertIntEQ(PlLongPath(&fileHal, 251, 1), 0);
+    /* no room for the name of the key file: a journal without one */
+    AssertIntEQ(PlLongPath(&fileHal, 252, 0), 0);
+    AssertIntEQ(PlLongPath(&fileHal, 255, 0), 0);
+    AssertIntNE(PlLongPath(&fileHal, 256, 0), 0);
+
+    AssertIntEQ(rmdir(sub), 0);
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file long path:", 0);
+}
+#endif /* !FWTPM_NV_FILE_NO_ATOMIC */
 
 /* Files that a cut left beside the journal are not taken for it */
 static void test_fwtpm_nv_file_stale(void)
@@ -27810,6 +27929,7 @@ static void test_fwtpm_nv_file_stale(void)
     AssertTrue(PlDirSame(&gPlBase, &gPlNow));
 #ifndef FWTPM_NV_FILE_NO_ATOMIC
     AssertIntEQ(gPlNow.nvNewSz, -1);
+    AssertIntEQ(gPlNow.keyNewSz, -1);
 #endif
 
     /* a complete journal that was not made current */
@@ -27839,6 +27959,13 @@ static void test_fwtpm_nv_file_stale(void)
         FWTPM_SEED_SIZE), 0);
     AssertIntEQ(PlRestart(&gPlWant), 0);
     AssertIntEQ(memcmp(&gPlGot, &gPlWant, sizeof(gPlGot)), 0);
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    /* a key file that was not made current is not the key */
+    PlDirLoad(&gPlNow);
+    AssertIntEQ(gPlNow.keyNewSz, -1);
+    AssertIntEQ(gPlNow.keySz, 32);
+    AssertIntNE(memcmp(gPlNow.key, gPlBase.key, 32), 0);
+#endif
 
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV file stale files:", 0);
@@ -37279,6 +37406,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_file_dirsync_error();
         test_fwtpm_nv_file_dirsync_restart();
     #endif
+    #ifndef FWTPM_NV_FILE_NO_ATOMIC
+        test_fwtpm_nv_file_long_path();
+    #endif
         test_fwtpm_nv_file_stale();
         test_fwtpm_nv_file_mode();
         test_fwtpm_nv_file_damaged();
@@ -38201,6 +38331,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_file_commit_order();
     test_fwtpm_nv_file_dirsync_error();
     test_fwtpm_nv_file_dirsync_restart();
+#endif
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    test_fwtpm_nv_file_long_path();
 #endif
     test_fwtpm_nv_file_stale();
     test_fwtpm_nv_file_mode();
