@@ -166,9 +166,15 @@ typedef struct FWTPM_NV_HEADER {
     \ingroup wolfTPM_fwTPM_NV
     \brief Initialize the NV subsystem. Loads an existing journal (via
     the file backend or the registered HAL) or creates a new empty one.
+    Unless it writes in place (Windows, FWTPM_NV_FILE_NO_ATOMIC), the file
+    backend replaces its journal file atomically on every commit, so a
+    journal file that is there but does not load is damaged: it is left as
+    it is and an error is returned. Blank media (no file, an empty file, or
+    one that reads as erased) start with new seeds.
 
     \return 0 on success
-    \return a nonzero error code on I/O or format error
+    \return a nonzero error code on I/O or format error, or on a damaged
+        journal file
 
     \param ctx pointer to an initialized FWTPM_CTX
 

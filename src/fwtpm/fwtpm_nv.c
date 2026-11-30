@@ -1302,8 +1302,10 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
  * backend so journal integrity is enabled without integrator action. Returns
  * 1 with the key, and a negative value when the key file is there but not
  * trusted or not readable, or cannot be created: the journal is then not
- * taken as one without a key. */
-static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
+ * taken as one without a key. Without create a missing key file is an error,
+ * for a journal that is already sealed with one. */
+static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz,
+    int create)
 {
     const char* nvPath = (const char*)ctx->nvHal.ctx;
     char keyPath[256];
@@ -1352,7 +1354,8 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         close(rfd);
     }
     else {
-        if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
+        if (!create ||
+                wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
             return -1;
         }
     #ifdef FWTPM_NV_FILE_ATOMIC
@@ -1389,7 +1392,8 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         fclose(f);
     }
     else {
-        if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
+        if (!create ||
+                wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
             return -1;
         }
         f = fopen(keyPath, "wb");
@@ -1415,7 +1419,8 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
  * with a key and 0 when there is none. A HAL key callback that fails, or a
  * key file that can be neither read nor created, returns a negative value:
  * the journal it authenticates must then be neither loaded nor written. */
-static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
+static int FwNvGetIntegrityKeyEx(FWTPM_CTX* ctx, byte* key, word32* keySz,
+    int createFile)
 {
     *keySz = 0;
     if (ctx->nvHal.get_integrity_key != NULL) {
@@ -1429,10 +1434,17 @@ static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
     }
 #if !defined(NO_FILESYSTEM)
     if (ctx->nvHal.read == FwNvFileRead) {
-        return FwNvLoadOrCreateKeyFile(ctx, key, keySz);
+        return FwNvLoadOrCreateKeyFile(ctx, key, keySz, createFile);
     }
+#else
+    (void)createFile;
 #endif
     return 0;
+}
+
+static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
+{
+    return FwNvGetIntegrityKeyEx(ctx, key, keySz, 1);
 }
 
 /* Write via the HAL. Byte-addressable backends pass through. In append-only
@@ -2646,6 +2658,37 @@ static int FwNvGenFreshState(FWTPM_CTX* ctx)
     return rc;
 }
 
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+/* Blank media read as erased over the whole region. Returns 1 when they do,
+ * 0 when not, and a negative value on a read error. */
+static int FwNvIsErased(FWTPM_NV_HAL* hal)
+{
+    byte chunk[256];
+    word32 pos = 0;
+    word32 n;
+    word32 i;
+
+    while (pos < hal->maxSize) {
+        n = hal->maxSize - pos;
+        if (n > sizeof(chunk)) {
+            n = sizeof(chunk);
+        }
+        if (hal->read(hal->ctx, pos, chunk, n) != TPM_RC_SUCCESS) {
+            wc_ForceZero(chunk, sizeof(chunk));
+            return -1;
+        }
+        for (i = 0; i < n; i++) {
+            if (chunk[i] != 0xFF) {
+                wc_ForceZero(chunk, sizeof(chunk));
+                return 0;
+            }
+        }
+        pos += n;
+    }
+    return 1;
+}
+#endif
+
 /* Every save writes the three hierarchy seeds, so a journal without one of
  * them is not a state to start from. Scans the entries below end. Returns 1
  * when all three are there, 0 when not, and a negative value on a read
@@ -2901,6 +2944,10 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     word32 vKeySz = 0;
     int haveKey;
     int haveSeeds;
+    int failClosed = 0;
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+    int erased;
+#endif
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
@@ -2948,6 +2995,11 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
 #if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
     if (hal->read == FwNvFileRead) {
         FwNvFileDiscardNew((const char*)hal->ctx);
+        /* Every commit replaces the journal file as a whole, so no power
+         * loss leaves one that is there but does not load. Such a journal is
+         * damaged, and it is kept: FWTPM_NV_Init fails instead of replacing
+         * the state with a new one. */
+        failClosed = (hal->begin == FwNvFileBegin);
     }
 #endif
 
@@ -2992,7 +3044,7 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         hdr.magic == FWTPM_NV_MAGIC &&
         hdr.version == FWTPM_NV_VERSION) {
         ctx->nvWritePos = hdr.writePos;
-        haveKey = FwNvGetIntegrityKey(ctx, vKey, &vKeySz);
+        haveKey = FwNvGetIntegrityKeyEx(ctx, vKey, &vKeySz, !failClosed);
         if (haveKey < 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -3024,6 +3076,25 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
             }
         }
     }
+
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+    if (failClosed) {
+        /* Only blank media, or a journal of another format version, start
+         * with a new state */
+        if (rc == TPM_RC_SUCCESS && hdr.magic != FWTPM_NV_MAGIC) {
+            erased = FwNvIsErased(hal);
+            if (erased <= 0) {
+                rc = (erased < 0) ? TPM_RC_FAILURE : TPM_RC_NV_UNINITIALIZED;
+            }
+        }
+        if (rc == TPM_RC_NV_UNINITIALIZED) {
+            fprintf(stderr, "fwTPM NV journal %s is damaged and is kept as "
+                "it is. Remove it to start with a new state.\n",
+                (const char*)hal->ctx);
+            rc = TPM_RC_FAILURE;
+        }
+    }
+#endif
 
     /* Append-only journals derive writePos by scanning (see FwNvInitAppendOnly). */
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY

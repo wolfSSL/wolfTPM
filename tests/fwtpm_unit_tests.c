@@ -28158,6 +28158,25 @@ static int PlStartOn(const PlDir* d)
     return rc;
 }
 
+/* No power cut leaves a damaged journal where commits are atomic, so one is
+ * refused and kept. A journal written in place can be torn by a cut and is
+ * replaced. */
+static void PlDamaged(const char* what, const PlDir* d)
+{
+    int rc = PlStartOn(d);
+
+#if defined(FWTPM_TEST_NV_CUT_REPORT)
+    printf("  damaged: %-28s -> %s\n", what,
+        (rc != 0) ? "refused, files kept" : "REPLACED, fresh state");
+#elif !defined(FWTPM_NV_FILE_NO_ATOMIC)
+    (void)what;
+    AssertIntNE(rc, 0);
+#else
+    (void)what;
+    (void)rc;
+#endif
+}
+
 /* A journal that is there but cannot be used, and media with no journal */
 static void test_fwtpm_nv_file_damaged(void)
 {
@@ -28175,49 +28194,54 @@ static void test_fwtpm_nv_file_damaged(void)
     /* a flipped bit in a record, and in the MAC */
     memcpy(d, &gPlBase, sizeof(*d));
     d->nv[sizeof(FWTPM_NV_HEADER) + 9] ^= 0x04;
-    (void)PlStartOn(d);
+    PlDamaged("flipped bit in a record", d);
     memcpy(d, &gPlBase, sizeof(*d));
     d->nv[d->nvSz - 1] ^= 0x80;
-    (void)PlStartOn(d);
+    PlDamaged("flipped bit in the MAC", d);
 
     /* truncated: half of it, the header alone, one byte short */
     memcpy(d, &gPlBase, sizeof(*d));
     d->nvSz /= 2;
-    (void)PlStartOn(d);
+    PlDamaged("truncated to half", d);
     d->nvSz = (int)sizeof(FWTPM_NV_HEADER);
-    (void)PlStartOn(d);
+    PlDamaged("truncated to the header", d);
     d->nvSz = gPlBase.nvSz - 1;
-    (void)PlStartOn(d);
+    PlDamaged("truncated by one byte", d);
 
     /* a write position outside the journal */
     memcpy(d, &gPlBase, sizeof(*d));
     PutU32LE(d->nv + 8, FWTPM_NV_MAX_SIZE + 1);
-    (void)PlStartOn(d);
+    PlDamaged("write position too large", d);
     PutU32LE(d->nv + 8, 8);
-    (void)PlStartOn(d);
+    PlDamaged("write position too small", d);
 
     /* sealed with the key, but without the hierarchy seeds: none of it is
      * loaded */
     memcpy(d, &gPlBase, sizeof(*d));
     PlStripSeeds(d);
     PlJournalCheck(d);
-    if (PlStartOn(d) == 0) {
-        AssertIntNE(memcmp(gPlGot.ownerSeed, zero, FWTPM_SEED_SIZE), 0);
-        AssertIntNE(memcmp(gPlGot.endorsementSeed, zero, FWTPM_SEED_SIZE), 0);
-        AssertIntNE(memcmp(gPlGot.platformSeed, zero, FWTPM_SEED_SIZE), 0);
-        AssertIntEQ(gPlGot.ownerAuth.size, 0);
-        AssertIntEQ(gPlGot.nvIndex.inUse, 0);
-    }
+    PlDamaged("no seed records", d);
+#ifdef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntNE(memcmp(gPlGot.ownerSeed, zero, FWTPM_SEED_SIZE), 0);
+    AssertIntNE(memcmp(gPlGot.endorsementSeed, zero, FWTPM_SEED_SIZE), 0);
+    AssertIntNE(memcmp(gPlGot.platformSeed, zero, FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, 0);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 0);
+#endif
 
     /* not a journal */
     memcpy(d, &gPlBase, sizeof(*d));
     memset(d->nv, 0, sizeof(FWTPM_NV_HEADER));
-    (void)PlStartOn(d);
+    PlDamaged("not a journal", d);
 
-    /* its key file is gone */
+    /* its key file is gone, and no other key is made for it */
     memcpy(d, &gPlBase, sizeof(*d));
     d->keySz = -1;
-    (void)PlStartOn(d);
+    PlDamaged("key file missing", d);
+
+    /* The refused journal loads once it is whole again */
+    AssertIntEQ(PlStartOn(&gPlBase), 0);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
 
     /* A journal of another format version is replaced */
     memcpy(d, &gPlBase, sizeof(*d));
