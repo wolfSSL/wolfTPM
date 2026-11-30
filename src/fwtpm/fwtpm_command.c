@@ -13774,6 +13774,8 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Session* sess = NULL;
     TPM_HANDLE sessHandle = 0;
     int nonceSize = 0;
+    int paramSzPos = 0;
+    int paramStart = 0;
 
     FWTPM_ALLOC_BUF(encSalt, FWTPM_MAX_PUB_BUF);
 
@@ -14053,10 +14055,11 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         /* sessionHandle(U32) + nonceTPM(TPM2B) */
         TPM2_Packet_AppendU32(rsp, sessHandle);
+        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
         TPM2_Packet_AppendU16(rsp, sess->nonceTPM.size);
         TPM2_Packet_AppendBytes(rsp, sess->nonceTPM.buffer,
             sess->nonceTPM.size);
-        FwRspFinalize(rsp, TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS);
+        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
     }
 
     /* Cleanup on error: free session if it was allocated */
@@ -24087,6 +24090,36 @@ static TPM_RC FwCheckSessionAttributes(const FWTPM_CMD_ENTRY* entry,
     return TPM_RC_SUCCESS;
 }
 
+/* Release the session, object or sequence a command created, when its
+ * response cannot be delivered and the caller never learns the handle. */
+static void FwFreeCreatedHandle(FWTPM_CTX* ctx, TPM_HANDLE handle)
+{
+    if ((handle & 0xFF000000) == HMAC_SESSION_FIRST ||
+            (handle & 0xFF000000) == POLICY_SESSION_FIRST) {
+        FwFreeSession(FwFindSession(ctx, handle));
+    }
+    else {
+    #ifndef FWTPM_NO_HASH_CMDS
+        FWTPM_HashSeq* hashSeq = FwFindHashSeq(ctx, handle);
+    #endif
+    #ifdef WOLFTPM_MLDSA
+        FWTPM_SignSeq* signSeq = FwFindSignSeq(ctx, handle);
+    #endif
+
+        FwFreeObject(FwFindObject(ctx, handle));
+    #ifndef FWTPM_NO_HASH_CMDS
+        if (hashSeq != NULL) {
+            FwFreeHashSeq(hashSeq);
+        }
+    #endif
+    #ifdef WOLFTPM_MLDSA
+        if (signSeq != NULL) {
+            FwFreeSignSeq(signSeq);
+        }
+    #endif
+    }
+}
+
 int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
     const byte* cmdBuf, int cmdSize,
     byte* rspBuf, int* rspSize, int locality)
@@ -25293,12 +25326,6 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
         /* Non-session: handler already finalized the response */
         *rspSize = rspPkt.pos;
     }
-    else if (rspPkt.pos >= 2 &&
-             FwLoadU16BE(rspBuf) == TPM_ST_NO_SESSIONS) {
-        /* Handler already finalized with TPM_ST_NO_SESSIONS (command does not
-         * support sessions). Return the handler's response as-is. */
-        *rspSize = rspPkt.pos;
-    }
     else {
         /* Session response: handler wrote handles + parameterSize + params.
          * We now add response parameter encryption, auth area, and finalize. */
@@ -25495,6 +25522,10 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
                     FwFreeSession(cmdAuths[j].sess);
                     cmdAuths[j].sess = NULL;
                 }
+            }
+            if (entry->outHandleCnt > 0 && rspHandleEnd <= rspPkt.pos) {
+                FwFreeCreatedHandle(ctx,
+                    FwLoadU32BE(rspBuf + TPM2_HEADER_SIZE));
             }
             if (rspPkt.pos > 0 && rspPkt.pos <= rspCap) {
                 wc_ForceZero(rspBuf, (word32)rspPkt.pos);

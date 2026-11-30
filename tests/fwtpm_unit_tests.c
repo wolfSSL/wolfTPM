@@ -12505,6 +12505,168 @@ static void test_fwtpm_session_parameter_area(TPM_CC code)
         "Hash session parameters:", 0);
 }
 
+/* TPM2_StartAuthSession with a session in its authorization area, built by
+ * BuildNoHandleAuditCmd for a command with no handles and patched for the
+ * two handles of this command. Returns the command size. */
+static int BuildAuditedStartAuthSession(FWTPM_CTX* ctx, UINT32 auditH,
+    const byte* nonce)
+{
+    FWTPM_Session* audit = NULL;
+    byte handles[8], cc[4], cpHash[WC_SHA256_DIGEST_SIZE];
+    byte mac[WC_SHA256_DIGEST_SIZE];
+    byte params[32];
+    wc_Sha256 sha;
+    UINT8 attrs = TPMA_SESSION_audit | TPMA_SESSION_continueSession;
+    int i, pos, authStart, paramsSz = 0;
+
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx->sessions[i].used && ctx->sessions[i].handle == auditH) {
+            audit = &ctx->sessions[i];
+        }
+    }
+    AssertNotNull(audit);
+    AssertIntEQ(audit->sessionKey.size, 0);
+
+    PutU16BE(params + paramsSz, 16); paramsSz += 2; /* nonceCaller */
+    memset(params + paramsSz, 0xAA, 16); paramsSz += 16;
+    PutU16BE(params + paramsSz, 0); paramsSz += 2; /* encryptedSalt */
+    params[paramsSz++] = TPM_SE_HMAC;
+    PutU16BE(params + paramsSz, TPM_ALG_NULL); paramsSz += 2;
+    PutU16BE(params + paramsSz, TPM_ALG_SHA256); paramsSz += 2;
+
+    /* the Name of TPM_RH_NULL is its handle value */
+    PutU32BE(handles, TPM_RH_NULL);
+    PutU32BE(handles + 4, TPM_RH_NULL);
+    PutU32BE(cc, TPM_CC_StartAuthSession);
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cc, sizeof(cc)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, handles, sizeof(handles)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, params, paramsSz), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, cpHash), 0);
+    wc_Sha256Free(&sha);
+    ComputeAuthHmac(NULL, 0, cpHash, nonce, WC_SHA256_DIGEST_SIZE,
+        audit->nonceTPM.buffer, audit->nonceTPM.size, NULL, 0, attrs, mac);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_StartAuthSession);
+    memcpy(gCmd + pos, handles, sizeof(handles)); pos += sizeof(handles);
+    authStart = pos; pos += 4;
+    PutU32BE(gCmd + pos, auditH); pos += 4;
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, nonce, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    gCmd[pos++] = attrs;
+    PutU16BE(gCmd + pos, sizeof(mac)); pos += 2;
+    memcpy(gCmd + pos, mac, sizeof(mac)); pos += sizeof(mac);
+    PutU32BE(gCmd + authStart, (UINT32)(pos - authStart - 4));
+    memcpy(gCmd + pos, params, paramsSz); pos += paramsSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+/* A StartAuthSession that carries a session answers as every command with
+ * sessions does: TPM_ST_SESSIONS, the handle, parameterSize, nonceTPM and a
+ * response authorization for the session (Part 3 Sec.11.1). Without one the
+ * response has no parameterSize. */
+static void test_fwtpm_startauthsession_session_tagged(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* newSess;
+    byte nonce[WC_SHA256_DIGEST_SIZE];
+    byte firstNonceTpm[TPM_MAX_DIGEST_SIZE];
+    byte prefix[8], rpHash[WC_SHA256_DIGEST_SIZE];
+    byte expectedMac[WC_SHA256_DIGEST_SIZE];
+    wc_Sha256 sha;
+    UINT32 auditH, newH;
+    UINT16 nonceTpmSz, authNonceSz, macSz;
+    UINT8 attrs;
+    int i, k, pos, authPos, cmdSz, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(nonce, 0x42, sizeof(nonce));
+    memset(firstNonceTpm, 0, sizeof(firstNonceTpm));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    auditH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    AssertIntNE(auditH, 0);
+
+    for (k = 0; k < 2; k++) {
+        cmdSz = BuildAuditedStartAuthSession(&ctx, auditH, nonce);
+        rspSize = 0;
+        AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize,
+            0), 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(GetU16BE(gRsp), TPM_ST_SESSIONS);
+        AssertIntEQ(GetU32BE(gRsp + 2), rspSize);
+        pos = TPM2_HEADER_SIZE;
+        newH = GetU32BE(gRsp + pos); pos += 4;
+        AssertIntEQ(newH & HR_RANGE_MASK, HMAC_SESSION_FIRST);
+        AssertIntNE(newH, auditH);
+        nonceTpmSz = GetU16BE(gRsp + pos + 4);
+        AssertIntEQ(GetU32BE(gRsp + pos), 2 + nonceTpmSz);
+
+        /* nonceTPM is that of the new session and differs each time */
+        newSess = NULL;
+        for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+            if (ctx.sessions[i].used && ctx.sessions[i].handle == newH) {
+                newSess = &ctx.sessions[i];
+            }
+        }
+        AssertNotNull(newSess);
+        AssertIntEQ(nonceTpmSz, newSess->nonceTPM.size);
+        AssertIntGT(nonceTpmSz, 0);
+        AssertIntLE(nonceTpmSz, (int)sizeof(firstNonceTpm));
+        AssertIntEQ(memcmp(gRsp + pos + 6, newSess->nonceTPM.buffer,
+            nonceTpmSz), 0);
+        AssertIntNE(memcmp(gRsp + pos + 6, firstNonceTpm, nonceTpmSz), 0);
+        memcpy(firstNonceTpm, gRsp + pos + 6, nonceTpmSz);
+
+        /* response authorization of the audit session */
+        authPos = pos + 4 + 2 + nonceTpmSz;
+        authNonceSz = GetU16BE(gRsp + authPos);
+        AssertIntEQ(authNonceSz, WC_SHA256_DIGEST_SIZE);
+        attrs = gRsp[authPos + 2 + authNonceSz];
+        macSz = GetU16BE(gRsp + authPos + 3 + authNonceSz);
+        AssertIntEQ(macSz, sizeof(expectedMac));
+        AssertIntEQ(rspSize, authPos + 5 + authNonceSz + macSz);
+        PutU32BE(prefix, TPM_RC_SUCCESS);
+        PutU32BE(prefix + 4, TPM_CC_StartAuthSession);
+        AssertIntEQ(wc_InitSha256(&sha), 0);
+        AssertIntEQ(wc_Sha256Update(&sha, prefix, sizeof(prefix)), 0);
+        AssertIntEQ(wc_Sha256Update(&sha, gRsp + pos + 4, 2 + nonceTpmSz),
+            0);
+        AssertIntEQ(wc_Sha256Final(&sha, rpHash), 0);
+        wc_Sha256Free(&sha);
+        ComputeAuthHmac(NULL, 0, rpHash, gRsp + authPos + 2, authNonceSz,
+            nonce, WC_SHA256_DIGEST_SIZE, NULL, 0, attrs, expectedMac);
+        AssertIntEQ(memcmp(gRsp + authPos + 5 + authNonceSz, expectedMac,
+            sizeof(expectedMac)), 0);
+        FlushHandle(&ctx, newH);
+    }
+
+    /* A wrong HMAC starts no session */
+    cmdSz = BuildAuditedStartAuthSession(&ctx, auditH, nonce);
+    gCmd[cmdSz - 25 - 1] ^= 0x01;
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_BAD_AUTH | TPM_RC_S | TPM_RC_1);
+    FlushHandle(&ctx, auditH);
+
+    /* Without a session: the handle and nonceTPM with no parameterSize */
+    cmdSz = BuildStartAuthSessionCmd(gCmd, TPM_SE_HMAC, TPM_ALG_SHA256);
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(gRsp), TPM_ST_NO_SESSIONS);
+    AssertIntEQ(GetU32BE(gRsp + 2), rspSize);
+    nonceTpmSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 4);
+    AssertIntGT(nonceTpmSz, 0);
+    AssertIntEQ(rspSize, TPM2_HEADER_SIZE + 4 + 2 + nonceTpmSz);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("StartAuthSession with a session:", 0);
+}
+
 /* A command without an authorization handle may still carry an audit
  * session, and its parameters then follow the authorization area. */
 static void test_fwtpm_no_handle_session_commands(void)
@@ -24827,6 +24989,96 @@ static void test_fwtpm_import_ecc_binding_alloc_failure(void)
     fwtpm_pass("ECC import binding allocation failure:", 0);
 }
 #endif /* HAVE_ECC */
+
+/* A command that creates a session or a sequence and then cannot build its
+ * response authorization returns nothing, so the caller never learns the
+ * handle: the dispatcher releases what the command created. */
+static void test_fwtpm_response_failure_frees_created(void)
+{
+    static const TPM_CC cc[] = {
+        TPM_CC_StartAuthSession
+    #ifndef FWTPM_NO_HASH_CMDS
+        , TPM_CC_HashSequenceStart
+    #endif
+    };
+    wolfSSL_Malloc_cb oldMalloc;
+    wolfSSL_Free_cb oldFree;
+    wolfSSL_Realloc_cb oldRealloc;
+    FWTPM_CTX ctx;
+    byte nonce[WC_SHA256_DIGEST_SIZE];
+    byte params[4];
+    UINT32 auditH;
+    int c, i, k, pass, allocs, cmdSz, rspSize, rc, used, dropped;
+
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    XMEMSET(nonce, 0x42, sizeof(nonce));
+    PutU16BE(params, 0); /* auth */
+    PutU16BE(params + 2, TPM_ALG_SHA256);
+    AssertIntEQ(fwtpm_test_startup(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(wolfSSL_GetAllocators(&oldMalloc, &oldFree, &oldRealloc), 0);
+    gFwtpmTestMalloc = oldMalloc;
+
+    for (c = 0; c < (int)(sizeof(cc) / sizeof(cc[0])); c++) {
+        /* The first pass counts the allocations of the command. The later
+         * ones fail the last of them, then the one before, until the
+         * failure falls after the handler and the response is dropped. */
+        allocs = 0;
+        dropped = 0;
+        for (pass = 0; pass == 0 || (!dropped && pass <= allocs); pass++) {
+            auditH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+            AssertIntNE(auditH, 0);
+            if (cc[c] == TPM_CC_StartAuthSession) {
+                cmdSz = BuildAuditedStartAuthSession(&ctx, auditH, nonce);
+            }
+            else {
+                cmdSz = BuildNoHandleAuditCmd(&ctx, cc[c], auditH, params,
+                    (int)sizeof(params), nonce);
+            }
+            XMEMSET(gRsp, 0, TPM2_HEADER_SIZE + 4);
+            gFwtpmTestAllocCount = 0;
+            gFwtpmTestFailAllocAt = (pass == 0) ? 0 : allocs + 1 - pass;
+            AssertIntEQ(wolfSSL_SetAllocators(test_fwtpm_fail_malloc,
+                oldFree, oldRealloc), 0);
+            rspSize = FWTPM_MAX_COMMAND_SIZE;
+            rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+            AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree,
+                oldRealloc), 0);
+            if (pass == 0) {
+                AssertIntEQ(rc, TPM_RC_SUCCESS);
+                AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+                allocs = gFwtpmTestAllocCount;
+                AssertIntGT(allocs, 0);
+            }
+            if (rspSize == 0) {
+                /* the audit session went with the response */
+                AssertIntEQ(rc, TPM_RC_FAILURE);
+                dropped = 1;
+            }
+            else {
+                if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+                    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+                }
+                FlushHandle(&ctx, auditH);
+            }
+            used = 0;
+            for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+                used += ctx.sessions[i].used ? 1 : 0;
+            }
+        #ifndef FWTPM_NO_HASH_CMDS
+            for (k = 0; k < FWTPM_MAX_HASH_SEQ; k++) {
+                used += ctx.hashSeq[k].used ? 1 : 0;
+            }
+        #else
+            (void)k;
+        #endif
+            AssertIntEQ(used, 0);
+        }
+        AssertIntEQ(dropped, 1);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Response failure frees the created handle:", 0);
+}
 #endif /* WOLFTPM_FWTPM_UNIT_TEST && WOLFTPM_SMALL_STACK */
 
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
@@ -38062,6 +38314,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_session_parameter_area(TPM_CC_Hash);
 #endif
     test_fwtpm_no_handle_session_commands();
+    test_fwtpm_startauthsession_session_tagged();
 
     /* GetCapability */
     test_fwtpm_getcap_algorithms();
@@ -38485,6 +38738,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif /* !FWTPM_NO_HASH_CMDS */
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
     test_fwtpm_command_crypto_allocation_failure();
+    test_fwtpm_response_failure_frees_created();
 #ifdef HAVE_ECC
     test_fwtpm_import_ecc_binding_alloc_failure();
 #endif
