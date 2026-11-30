@@ -2646,6 +2646,44 @@ static int FwNvGenFreshState(FWTPM_CTX* ctx)
     return rc;
 }
 
+/* Every save writes the three hierarchy seeds, so a journal without one of
+ * them is not a state to start from. Scans the entries below end. Returns 1
+ * when all three are there, 0 when not, and a negative value on a read
+ * error. */
+static int FwNvJournalHasSeeds(FWTPM_CTX* ctx, word32 end)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte tlvHdr[TLV_HDR_SIZE];
+    word32 pos = (word32)sizeof(FWTPM_NV_HEADER);
+    UINT16 tag, len;
+    int seen = 0;
+
+    while (pos + TLV_HDR_SIZE <= end) {
+        if (hal->read(hal->ctx, pos, tlvHdr, TLV_HDR_SIZE)
+                != TPM_RC_SUCCESS) {
+            return -1;
+        }
+        tag = FwLoadU16LE(tlvHdr);
+        len = FwLoadU16LE(tlvHdr + 2);
+        if (tag == FWTPM_NV_TAG_FREE || pos + TLV_HDR_SIZE + len > end) {
+            break;
+        }
+        if (len == FWTPM_SEED_SIZE) {
+            if (tag == FWTPM_NV_TAG_OWNER_SEED) {
+                seen |= 1;
+            }
+            else if (tag == FWTPM_NV_TAG_ENDORSEMENT_SEED) {
+                seen |= 2;
+            }
+            else if (tag == FWTPM_NV_TAG_PLATFORM_SEED) {
+                seen |= 4;
+            }
+        }
+        pos += TLV_HDR_SIZE + len;
+    }
+    return seen == 7;
+}
+
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
 /* Decide whether a checkpoint entry that failed authentication is a torn
  * (power-loss) write rather than tamper. Append-only programs whole writeAlign
@@ -2700,6 +2738,7 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     word32 pos;
     UINT16 tag, len;
     int haveKey;
+    int haveSeeds;
     int tamper = 0;
     int dirtyTail = 0;
     int rc = TPM_RC_SUCCESS;
@@ -2780,6 +2819,14 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     committedEnd = lastMacStart;   /* replay data before this checkpoint */
     ctx->nvWritePos = lastMacEnd;  /* next append position (aligned) */
 
+    haveSeeds = FwNvJournalHasSeeds(ctx, committedEnd);
+    if (haveSeeds < 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (!haveSeeds) {
+        return TPM_RC_NV_UNINITIALIZED;
+    }
+
     /* Pass 2: replay committed data entries (skip MAC checkpoints). */
     pos = (word32)sizeof(FWTPM_NV_HEADER);
     while (pos + TLV_HDR_SIZE <= committedEnd) {
@@ -2853,6 +2900,7 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     byte vKey[FWTPM_NV_KEY_SIZE];
     word32 vKeySz = 0;
     int haveKey;
+    int haveSeeds;
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
@@ -2965,6 +3013,15 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
                 rc = TPM_RC_NV_UNINITIALIZED;
             }
             TPM2_ForceZero(vKey, sizeof(vKey));
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            haveSeeds = FwNvJournalHasSeeds(ctx, hdr.writePos);
+            if (haveSeeds < 0) {
+                rc = TPM_RC_FAILURE;
+            }
+            else if (!haveSeeds) {
+                rc = TPM_RC_NV_UNINITIALIZED;
+            }
         }
     }
 

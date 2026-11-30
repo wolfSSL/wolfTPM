@@ -26296,23 +26296,42 @@ static void PutU16LE(byte* p, UINT16 v)
     p[1] = (byte)((v >> 8) & 0xFF);
 }
 
+/* Offset of the first entry of a hand-made journal, behind the three
+ * hierarchy seed records that a journal has to have */
+#define MOCK_NV_ENTRY0  (16 + 3 * (4 + FWTPM_SEED_SIZE))
+
+static void MockNvPutSeeds(void)
+{
+    word32 pos = 16;
+    UINT16 tag;
+
+    for (tag = FWTPM_NV_TAG_OWNER_SEED; tag <= FWTPM_NV_TAG_PLATFORM_SEED;
+            tag++) {
+        PutU16LE(gMockNvStore + pos, tag);
+        PutU16LE(gMockNvStore + pos + 2, FWTPM_SEED_SIZE);
+        memset(gMockNvStore + pos + 4, 0xC0 + (int)tag, FWTPM_SEED_SIZE);
+        pos += 4 + FWTPM_SEED_SIZE;
+    }
+}
+
 static int NvLoadCraftedEntry(FWTPM_CTX* ctx, UINT16 tag,
     const byte* value, UINT16 valueLen)
 {
     FWTPM_NV_HAL hal;
-    word32 writePos = (word32)sizeof(FWTPM_NV_HEADER) + 4 + valueLen;
+    word32 writePos = MOCK_NV_ENTRY0 + 4 + valueLen;
 
     memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
     PutU32LE(gMockNvStore + 0, 0x66775450);   /* magic "fwTP" */
     PutU32LE(gMockNvStore + 4, 4);            /* version (TLV journal) */
     PutU32LE(gMockNvStore + 8, writePos);
     PutU32LE(gMockNvStore + 12, MOCK_NV_SIZE);
-    gMockNvStore[16] = (byte)(tag & 0xFF);
-    gMockNvStore[17] = (byte)((tag >> 8) & 0xFF);
-    gMockNvStore[18] = (byte)(valueLen & 0xFF);
-    gMockNvStore[19] = (byte)((valueLen >> 8) & 0xFF);
+    MockNvPutSeeds();
+    gMockNvStore[MOCK_NV_ENTRY0] = (byte)(tag & 0xFF);
+    gMockNvStore[MOCK_NV_ENTRY0 + 1] = (byte)((tag >> 8) & 0xFF);
+    gMockNvStore[MOCK_NV_ENTRY0 + 2] = (byte)(valueLen & 0xFF);
+    gMockNvStore[MOCK_NV_ENTRY0 + 3] = (byte)((valueLen >> 8) & 0xFF);
     if (valueLen > 0) {
-        memcpy(gMockNvStore + 20, value, valueLen);
+        memcpy(gMockNvStore + MOCK_NV_ENTRY0 + 4, value, valueLen);
     }
 
     memset(ctx, 0, sizeof(*ctx));
@@ -26440,6 +26459,7 @@ static void test_fwtpm_nv_semantic_entry_skipped(void)
     byte valid[19];
     byte value[19];
     FWTPM_NV_HAL hal;
+    byte* entry;
     word32 writePos;
     word32 pos = 0;
     int i;
@@ -26470,18 +26490,19 @@ static void test_fwtpm_nv_semantic_entry_skipped(void)
      * snapshot of the same index rather than restoring stale authorization or
      * data. */
     XMEMSET(gMockNvStore, 0xFF, sizeof(gMockNvStore));
-    writePos = (word32)sizeof(FWTPM_NV_HEADER) + 8 + sizeof(valid) +
-        sizeof(value);
+    writePos = MOCK_NV_ENTRY0 + 8 + sizeof(valid) + sizeof(value);
     PutU32LE(gMockNvStore + 0, 0x66775450);
     PutU32LE(gMockNvStore + 4, 4);
     PutU32LE(gMockNvStore + 8, writePos);
     PutU32LE(gMockNvStore + 12, MOCK_NV_SIZE);
-    PutU16LE(gMockNvStore + 16, FWTPM_NV_TAG_NV_INDEX);
-    PutU16LE(gMockNvStore + 18, (UINT16)sizeof(valid));
-    XMEMCPY(gMockNvStore + 20, valid, sizeof(valid));
-    PutU16LE(gMockNvStore + 20 + sizeof(valid), FWTPM_NV_TAG_NV_INDEX);
-    PutU16LE(gMockNvStore + 22 + sizeof(valid), (UINT16)sizeof(value));
-    XMEMCPY(gMockNvStore + 24 + sizeof(valid), value, sizeof(value));
+    MockNvPutSeeds();
+    entry = gMockNvStore + MOCK_NV_ENTRY0;
+    PutU16LE(entry, FWTPM_NV_TAG_NV_INDEX);
+    PutU16LE(entry + 2, (UINT16)sizeof(valid));
+    XMEMCPY(entry + 4, valid, sizeof(valid));
+    PutU16LE(entry + 4 + sizeof(valid), FWTPM_NV_TAG_NV_INDEX);
+    PutU16LE(entry + 6 + sizeof(valid), (UINT16)sizeof(value));
+    XMEMCPY(entry + 8 + sizeof(valid), value, sizeof(value));
     XMEMSET(&ctx, 0, sizeof(ctx));
     XMEMSET(&hal, 0, sizeof(hal));
     hal.read = mock_nv_read;
@@ -26503,24 +26524,27 @@ static void test_fwtpm_nv_semantic_entry_skipped(void)
 
 #ifndef FWTPM_NO_DA
 
-/* Build a minimal NV journal (header + one FLAGS entry) in gMockNvStore and
- * load it through the mock HAL (no integrity key, so the MAC check is skipped).
+/* Build a minimal NV journal (header, seeds, one FLAGS entry) in gMockNvStore
+ * and load it through the mock HAL (no integrity key, so no MAC check).
  * This lets the FLAGS reload paths be exercised with hand-crafted bytes. */
 static void DaLoadCraftedFlags(FWTPM_CTX* ctx, const byte* flagsVal,
     int flagsLen)
 {
     FWTPM_NV_HAL hal;
-    word32 writePos = 16 + 4 + (word32)flagsLen; /* header + TLV hdr + value */
+    byte* entry = gMockNvStore + MOCK_NV_ENTRY0;
+    /* header + seeds + TLV hdr + value */
+    word32 writePos = MOCK_NV_ENTRY0 + 4 + (word32)flagsLen;
 
     memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
     PutU32LE(gMockNvStore + 0, 0x66775450);   /* magic "fwTP" */
     PutU32LE(gMockNvStore + 4, 4);            /* version (TLV journal) */
     PutU32LE(gMockNvStore + 8, writePos);
     PutU32LE(gMockNvStore + 12, MOCK_NV_SIZE);
-    gMockNvStore[16] = 0x30; gMockNvStore[17] = 0x00;  /* FLAGS tag (LE) */
-    gMockNvStore[18] = (byte)(flagsLen & 0xFF);
-    gMockNvStore[19] = (byte)((flagsLen >> 8) & 0xFF);
-    memcpy(gMockNvStore + 20, flagsVal, (size_t)flagsLen);
+    MockNvPutSeeds();
+    entry[0] = 0x30; entry[1] = 0x00;  /* FLAGS tag (LE) */
+    entry[2] = (byte)(flagsLen & 0xFF);
+    entry[3] = (byte)((flagsLen >> 8) & 0xFF);
+    memcpy(entry + 4, flagsVal, (size_t)flagsLen);
 
     memset(ctx, 0, sizeof(*ctx));
     memset(&hal, 0, sizeof(hal));   /* get_integrity_key == NULL -> no MAC */
@@ -26661,6 +26685,93 @@ static void test_fwtpm_da_no_selfheal_wipe_on_reload(void)
     fwtpm_pass("DA no self-heal wipe on reload:", 0);
 }
 #endif /* !FWTPM_NO_DA */
+
+/* Take the records with one tag out of the journal in the mock store.
+ * Without an integrity key the journal stays one that loads. */
+static void MockNvStripTag(UINT16 strip)
+{
+    word32 pos = 16;
+    word32 out = 16;
+    word32 sz;
+    UINT16 tag;
+
+    while (pos + 4 <= MOCK_NV_SIZE) {
+        tag = FwLoadU16LE(gMockNvStore + pos);
+        if (tag == FWTPM_NV_TAG_FREE) {
+            break;
+        }
+        sz = 4 + (word32)FwLoadU16LE(gMockNvStore + pos + 2);
+        if (tag != strip) {
+            memmove(gMockNvStore + out, gMockNvStore + pos, sz);
+            out += sz;
+        }
+        pos += sz;
+    }
+    AssertTrue(out < pos);
+    memset(gMockNvStore + out, 0xFF, pos - out);
+    PutU32LE(gMockNvStore + 8, out);
+}
+
+/* A journal without one of the three hierarchy seed records is not loaded:
+ * the context starts with new seeds and with none of that journal's state,
+ * not with a seed of zeros. */
+static void test_fwtpm_nv_seed_records_required(void)
+{
+    static FWTPM_CTX ctx;
+    static byte store[MOCK_NV_SIZE];
+    FWTPM_NV_HAL hal;
+    UINT32 nvIdx = 0x0150000D;
+    UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
+    byte seed[FWTPM_SEED_SIZE];
+    byte zero[FWTPM_SEED_SIZE];
+    int mode, rspSize, cmdSz;
+    UINT16 tag;
+
+    memset(zero, 0, sizeof(zero));
+    gMockNvFailHeader = 0;
+    gMockNvFailAfterCompact = 0;
+    gMockNvCompactSeen = 0;
+    gMockNvCtx = NULL;
+    for (mode = 0; mode < 2; mode++) {
+        memset(&hal, 0, sizeof(hal));
+        hal.read = mock_nv_read;
+        hal.write = mock_nv_write;
+        hal.erase = mock_nv_erase;
+        hal.maxSize = MOCK_NV_SIZE;
+        if (mode == 1) {
+    #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+            hal.appendOnly = 1;
+            hal.writeAlign = 1;
+    #else
+            break;
+    #endif
+        }
+        memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+        memset(&ctx, 0, sizeof(ctx));
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+        cmdSz = BuildNvDefineCmd(gCmd, nvIdx, 8, attrs);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        ctx.ownerAuth.size = 4;
+        memset(ctx.ownerAuth.buffer, 0x5C, 4);
+        memcpy(seed, ctx.ownerSeed, sizeof(seed));
+        FWTPM_Cleanup(&ctx);
+        memcpy(store, gMockNvStore, sizeof(store));
+        AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 1);
+
+        for (tag = FWTPM_NV_TAG_OWNER_SEED;
+                tag <= FWTPM_NV_TAG_PLATFORM_SEED; tag++) {
+            memcpy(gMockNvStore, store, sizeof(store));
+            MockNvStripTag(tag);
+            AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 0);
+        }
+    }
+    TPM2_ForceZero(seed, sizeof(seed));
+    TPM2_ForceZero(store, sizeof(store));
+    fwtpm_pass("NV seed records required:", 0);
+}
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
     !defined(_WIN32)
@@ -28085,11 +28196,18 @@ static void test_fwtpm_nv_file_damaged(void)
     PutU32LE(d->nv + 8, 8);
     (void)PlStartOn(d);
 
-    /* sealed with the key, but without the hierarchy seeds */
+    /* sealed with the key, but without the hierarchy seeds: none of it is
+     * loaded */
     memcpy(d, &gPlBase, sizeof(*d));
     PlStripSeeds(d);
     PlJournalCheck(d);
-    (void)PlStartOn(d);
+    if (PlStartOn(d) == 0) {
+        AssertIntNE(memcmp(gPlGot.ownerSeed, zero, FWTPM_SEED_SIZE), 0);
+        AssertIntNE(memcmp(gPlGot.endorsementSeed, zero, FWTPM_SEED_SIZE), 0);
+        AssertIntNE(memcmp(gPlGot.platformSeed, zero, FWTPM_SEED_SIZE), 0);
+        AssertIntEQ(gPlGot.ownerAuth.size, 0);
+        AssertIntEQ(gPlGot.nvIndex.inUse, 0);
+    }
 
     /* not a journal */
     memcpy(d, &gPlBase, sizeof(*d));
@@ -37400,6 +37518,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
     !defined(_WIN32) && !defined(FWTPM_NO_NV)
     if (argc == 2 && XSTRCMP(argv[1], "nv-file") == 0) {
+        test_fwtpm_nv_seed_records_required();
         test_fwtpm_nv_file_power_cut();
     #ifndef FWTPM_NV_FILE_NO_ATOMIC
         test_fwtpm_nv_file_commit_order();
@@ -38324,6 +38443,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_save_interrupted();
     test_fwtpm_nv_append_failure_keeps_mac();
     test_fwtpm_nv_delete_at_capacity();
+    test_fwtpm_nv_seed_records_required();
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
     !defined(_WIN32)
     test_fwtpm_nv_file_power_cut();
