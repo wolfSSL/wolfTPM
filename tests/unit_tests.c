@@ -10643,6 +10643,619 @@ static void test_wolfTPM2_CryptoDevCb_HashCacheFinal(void)
 #endif
 }
 
+/* A hash or HMAC freed without a Final must give back its TPM sequence, the
+ * loaded HMAC key and the cache. A copy shares the context of its source, and
+ * the context has to last until both are freed, in either order. */
+static void test_wolfTPM2_CryptoDevCb_FreeNoFinal(void)
+{
+#if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLFTPM_USE_SYMMETRIC) && \
+    defined(WOLFSSL_HASH_FLAGS) && !defined(NO_SHA256) && \
+    defined(WOLF_CRYPTO_CB_FREE) && defined(WOLF_CRYPTO_CB_COPY)
+    int rc;
+    int i;
+    WOLFTPM2_DEV dev;
+    TpmCryptoDevCtx tpmCtx;
+    int tpmDevId = INVALID_DEVID;
+    wc_Sha256 sha;
+    wc_Sha256 copy;
+    wc_Sha256* first;
+    wc_Sha256* last;
+#ifndef NO_SHA
+    wc_Sha sha1;
+#endif
+/* wolfSSL reports the copy and the free of an Hmac from v5.9.4 */
+#if !defined(NO_HMAC) && (!defined(NO_RSA) || defined(HAVE_ECC)) && \
+    defined(LIBWOLFSSL_VERSION_HEX) && LIBWOLFSSL_VERSION_HEX >= 0x05009004
+    #define TEST_CRYPTOCB_FREE_HMAC
+#endif
+#ifdef TEST_CRYPTOCB_FREE_HMAC
+    WOLFTPM2_KEY srk;
+    Hmac hmac;
+    Hmac hmacCopy;
+    Hmac* hmacFirst;
+    Hmac* hmacLast;
+    byte mac[TPM_SHA256_DIGEST_SIZE];
+    byte macSw[TPM_SHA256_DIGEST_SIZE];
+#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
+    defined(HAVE_ECC)
+    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
+#elif !defined(NO_RSA)
+    TPM_ALG_ID srkAlg = TPM_ALG_RSA;
+#else
+    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
+#endif
+#endif
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte digestSw[TPM_SHA256_DIGEST_SIZE];
+    byte digestHalf[TPM_SHA256_DIGEST_SIZE];
+    byte digestTwice[TPM_SHA256_DIGEST_SIZE];
+    byte data[128];
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    for (i = 0; i < (int)sizeof(data); i++) {
+        data[i] = (byte)(i * 3 + 1);
+    }
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "CryptoDevCb free:");
+        return;
+    }
+
+    tpmCtx.dev = &dev;
+    tpmCtx.useSymmetricOnTPM = 1;
+    rc = wolfTPM2_SetCryptoDevCb(&dev, wolfTPM2_CryptoDevCb, &tpmCtx,
+        &tpmDevId);
+    AssertIntEQ(rc, 0);
+
+    rc = wc_InitSha256_ex(&sha, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&sha, digestSw);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&sha, digestHalf);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&sha, digestTwice);
+    AssertIntEQ(rc, 0);
+    wc_Sha256Free(&sha);
+
+    /* more sequences than any TPM holds at once */
+    for (i = 0; i < 16; i++) {
+        rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Update(&sha, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        wc_Sha256Free(&sha);
+    }
+#ifndef NO_SHA
+    for (i = 0; i < 16; i++) {
+        rc = wc_InitSha_ex(&sha1, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_ShaUpdate(&sha1, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        wc_ShaFree(&sha1);
+    }
+#endif
+
+    /* the copy shares the sequence, which has to outlive it */
+    rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Copy(&sha, &copy);
+    AssertIntEQ(rc, 0);
+    wc_Sha256Free(&copy);
+    rc = wc_Sha256Update(&sha, &data[sizeof(data) / 2],
+        (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&sha, digest);
+    AssertIntEQ(rc, 0);
+    wc_Sha256Free(&sha);
+    AssertIntEQ(XMEMCMP(digest, digestSw, sizeof(digest)), 0);
+
+    /* the same for a cached hash, then free the original without a Final */
+    rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256SetFlags(&sha, WC_HASH_FLAG_WILLCOPY);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Copy(&sha, &copy);
+    AssertIntEQ(rc, 0);
+    wc_Sha256Free(&copy);
+    rc = wc_Sha256Update(&sha, &data[sizeof(data) / 2],
+        (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Copy(&sha, &copy);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&copy, digest);
+    AssertIntEQ(rc, 0);
+    wc_Sha256Free(&copy);
+    AssertIntEQ(XMEMCMP(digest, digestSw, sizeof(digest)), 0);
+    wc_Sha256Free(&sha);
+
+    /* a copy taken before the first Update owns what it allocates */
+    for (i = 0; i < 16; i++) {
+        rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Copy(&sha, &copy);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Update(&copy, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        wc_Sha256Free(&copy);
+        wc_Sha256Free(&sha);
+    }
+    for (i = 0; i < 2; i++) {
+        rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        if (i == 1) {
+            rc = wc_Sha256SetFlags(&sha, WC_HASH_FLAG_WILLCOPY);
+            AssertIntEQ(rc, 0);
+        }
+        rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Copy(&sha, &copy);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Update(&copy, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Final(&copy, digest);
+        AssertIntEQ(rc, 0);
+        wc_Sha256Free(&copy);
+        wc_Sha256Free(&sha);
+        AssertIntEQ(XMEMCMP(digest, digestSw, sizeof(digest)), 0);
+    }
+
+    /* the source or the copy is freed first and the other one carries on,
+     * with a TPM sequence and with cached data */
+    for (i = 0; i < 16; i++) {
+        first = (i & 1) ? &sha : &copy;
+        last = (i & 1) ? &copy : &sha;
+        rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        if (i & 2) {
+            rc = wc_Sha256SetFlags(&sha, WC_HASH_FLAG_WILLCOPY);
+            AssertIntEQ(rc, 0);
+        }
+        rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+        AssertIntEQ(rc, 0);
+        rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Copy(&sha, &copy);
+        AssertIntEQ(rc, 0);
+        wc_Sha256Free(first);
+        rc = wc_Sha256Update(last, &data[sizeof(data) / 2],
+            (word32)sizeof(data) / 2);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Final(last, digest);
+        AssertIntEQ(rc, 0);
+        wc_Sha256Free(last);
+        AssertIntEQ(XMEMCMP(digest, digestSw, sizeof(digest)), 0);
+    }
+    for (i = 0; i < 16; i++) {
+        rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Update(&sha, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+        AssertIntEQ(rc, 0);
+        rc = wc_Sha256Copy(&sha, &copy);
+        AssertIntEQ(rc, 0);
+        wc_Sha256Free((i & 1) ? &sha : &copy);
+        wc_Sha256Free((i & 1) ? &copy : &sha);
+    }
+
+    /* cached data stops being shared when either object adds to it */
+    rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256SetFlags(&sha, WC_HASH_FLAG_WILLCOPY);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Copy(&sha, &copy);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, &data[sizeof(data) / 2],
+        (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&copy, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&sha, digest);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(XMEMCMP(digest, digestSw, sizeof(digest)), 0);
+    rc = wc_Sha256Final(&copy, digest);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(XMEMCMP(digest, digestTwice, sizeof(digest)), 0);
+    wc_Sha256Free(&copy);
+    wc_Sha256Free(&sha);
+
+    /* a TPM sequence has one transcript, which the first Final ends */
+    rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Copy(&sha, &copy);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&copy, digest);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(XMEMCMP(digest, digestHalf, sizeof(digest)), 0);
+    rc = wc_Sha256Update(&sha, &data[sizeof(data) / 2],
+        (word32)sizeof(data) / 2);
+    AssertIntNE(rc, 0);
+    wc_Sha256Free(&copy);
+    wc_Sha256Free(&sha);
+
+#ifdef TEST_CRYPTOCB_FREE_HMAC
+    rc = wc_HmacInit(&hmac, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacFinal(&hmac, macSw);
+    AssertIntEQ(rc, 0);
+    wc_HmacFree(&hmac);
+
+    XMEMSET(&srk, 0, sizeof(srk));
+    rc = wolfTPM2_CreateSRK(&dev, &srk, srkAlg, NULL, 0);
+    AssertIntEQ(rc, 0);
+    tpmCtx.storageKey = &srk;
+    for (i = 0; i < 8; i++) {
+        rc = wc_HmacInit(&hmac, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        wc_HmacFree(&hmac);
+    }
+
+    /* the source or the copy is freed first and the other one carries on */
+    for (i = 0; i < 8; i++) {
+        hmacFirst = (i & 1) ? &hmac : &hmacCopy;
+        hmacLast = (i & 1) ? &hmacCopy : &hmac;
+        rc = wc_HmacInit(&hmac, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data) / 2);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacCopy(&hmac, &hmacCopy);
+        AssertIntEQ(rc, 0);
+        wc_HmacFree(hmacFirst);
+        rc = wc_HmacUpdate(hmacLast, &data[sizeof(data) / 2],
+            (word32)sizeof(data) / 2);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacFinal(hmacLast, mac);
+        AssertIntEQ(rc, 0);
+        wc_HmacFree(hmacLast);
+        AssertIntEQ(XMEMCMP(mac, macSw, sizeof(mac)), 0);
+    }
+    for (i = 0; i < 8; i++) {
+        rc = wc_HmacInit(&hmac, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacCopy(&hmac, &hmacCopy);
+        AssertIntEQ(rc, 0);
+        wc_HmacFree((i & 1) ? &hmac : &hmacCopy);
+        wc_HmacFree((i & 1) ? &hmacCopy : &hmac);
+    }
+
+    /* the first Final ends the sequence for both */
+    rc = wc_HmacInit(&hmac, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacCopy(&hmac, &hmacCopy);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacFinal(&hmacCopy, mac);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(XMEMCMP(mac, macSw, sizeof(mac)), 0);
+    rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+    AssertIntNE(rc, 0);
+    wc_HmacFree(&hmacCopy);
+    wc_HmacFree(&hmac);
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+#endif
+
+    wolfTPM2_ClearCryptoDevCb(&dev, tpmDevId);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "CryptoDevCb free:");
+#else
+    printf("Test TPM Wrapper: %-40s Skipped\n", "CryptoDevCb free:");
+#endif
+}
+
+/* wc_HmacFree runs a Final through the callback for an HMAC that had none, so
+ * the TPM sequence and the loaded key are released with or without the
+ * wolfCrypt free callback. */
+static void test_wolfTPM2_CryptoDevCb_HmacFreeNoFinal(void)
+{
+#if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLFTPM_USE_SYMMETRIC) && \
+    !defined(NO_HMAC) && !defined(NO_SHA256) && \
+    (!defined(NO_RSA) || defined(HAVE_ECC))
+    int rc;
+    int i;
+    WOLFTPM2_DEV dev;
+    TpmCryptoDevCtx tpmCtx;
+    int tpmDevId = INVALID_DEVID;
+    WOLFTPM2_KEY srk;
+    Hmac hmac;
+    byte mac[TPM_SHA256_DIGEST_SIZE];
+    byte macSw[TPM_SHA256_DIGEST_SIZE];
+    byte data[64];
+#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
+    defined(HAVE_ECC)
+    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
+#elif !defined(NO_RSA)
+    TPM_ALG_ID srkAlg = TPM_ALG_RSA;
+#else
+    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
+#endif
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    XMEMSET(&srk, 0, sizeof(srk));
+    for (i = 0; i < (int)sizeof(data); i++) {
+        data[i] = (byte)(i * 13 + 9);
+    }
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "CryptoDevCb HMAC free:");
+        return;
+    }
+    tpmCtx.dev = &dev;
+    tpmCtx.useSymmetricOnTPM = 1;
+    rc = wolfTPM2_SetCryptoDevCb(&dev, wolfTPM2_CryptoDevCb, &tpmCtx,
+        &tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wolfTPM2_CreateSRK(&dev, &srk, srkAlg, NULL, 0);
+    AssertIntEQ(rc, 0);
+    tpmCtx.storageKey = &srk;
+
+    rc = wc_HmacInit(&hmac, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacFinal(&hmac, macSw);
+    AssertIntEQ(rc, 0);
+    wc_HmacFree(&hmac);
+
+    /* more sequences and loaded keys than any TPM holds at once */
+    for (i = 0; i < 16; i++) {
+        rc = wc_HmacInit(&hmac, NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+        AssertIntEQ(rc, 0);
+        rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+        AssertIntEQ(rc, 0);
+        wc_HmacFree(&hmac);
+    }
+    rc = wc_HmacInit(&hmac, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacSetKey(&hmac, WC_SHA256, data, 32);
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacUpdate(&hmac, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_HmacFinal(&hmac, mac);
+    AssertIntEQ(rc, 0);
+    wc_HmacFree(&hmac);
+    AssertIntEQ(XMEMCMP(mac, macSw, sizeof(mac)), 0);
+
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+    wolfTPM2_ClearCryptoDevCb(&dev, tpmDevId);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "CryptoDevCb HMAC free:");
+#else
+    printf("Test TPM Wrapper: %-40s Skipped\n", "CryptoDevCb HMAC free:");
+#endif
+}
+
+#if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLFTPM_USE_SYMMETRIC) && \
+    defined(WOLFSSL_HASH_FLAGS) && !defined(NO_SHA256) && \
+    defined(WOLF_CRYPTO_CB_FREE) && defined(WOLF_CRYPTO_CB_COPY) && \
+    defined(USE_WOLFSSL_MEMORY) && !defined(WOLFSSL_STATIC_MEMORY) && \
+    !defined(WOLFSSL_DEBUG_MEMORY)
+#define TEST_CRYPTOCB_COPY_FAIL
+static wolfSSL_Malloc_cb gCopyFailMalloc;
+static wolfSSL_Free_cb gCopyFailFree;
+static int gCopyFailLive;
+static int gCopyFailCount;
+static int gCopyFailAt;
+
+static void* test_copy_fail_malloc(size_t size)
+{
+    void* ptr;
+
+    if (gCopyFailAt > 0 && ++gCopyFailCount == gCopyFailAt) {
+        return NULL;
+    }
+    ptr = (gCopyFailMalloc != NULL) ? gCopyFailMalloc(size) : malloc(size);
+    if (ptr != NULL) {
+        gCopyFailLive++;
+    }
+    return ptr;
+}
+
+static void test_copy_fail_free(void* ptr)
+{
+    if (ptr != NULL) {
+        gCopyFailLive--;
+    }
+    if (gCopyFailFree != NULL) {
+        gCopyFailFree(ptr);
+    }
+    else {
+        free(ptr);
+    }
+}
+#endif
+
+/* A copy that wolfCrypt fails part way must not keep a reference to the shared
+ * context: the source's free still has to release it. With
+ * WOLFSSL_SMALL_STACK_CACHE the copy allocates, so every allocation is failed
+ * in turn. A copy of an object onto itself changes nothing. */
+static void test_wolfTPM2_CryptoDevCb_CopyFail(void)
+{
+#ifdef TEST_CRYPTOCB_COPY_FAIL
+    int rc;
+    int i;
+    int failAt;
+    int live;
+    WOLFTPM2_DEV dev;
+    TpmCryptoDevCtx tpmCtx;
+    int tpmDevId = INVALID_DEVID;
+    wolfSSL_Realloc_cb oldRealloc;
+    wc_Sha256 sha;
+    wc_Sha256 copy;
+#ifndef NO_SHA
+    wc_Sha sha1;
+    byte digest1[TPM_SHA_DIGEST_SIZE];
+    byte digest1Sw[TPM_SHA_DIGEST_SIZE];
+#endif
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte digestSw[TPM_SHA256_DIGEST_SIZE];
+    byte data[128];
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    for (i = 0; i < (int)sizeof(data); i++) {
+        data[i] = (byte)(i * 11 + 7);
+    }
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "CryptoDevCb copy fail:");
+        return;
+    }
+    tpmCtx.dev = &dev;
+    tpmCtx.useSymmetricOnTPM = 1;
+    rc = wolfTPM2_SetCryptoDevCb(&dev, wolfTPM2_CryptoDevCb, &tpmCtx,
+        &tpmDevId);
+    AssertIntEQ(rc, 0);
+
+    rc = wc_InitSha256_ex(&sha, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Update(&sha, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_Sha256Final(&sha, digestSw);
+    AssertIntEQ(rc, 0);
+    wc_Sha256Free(&sha);
+
+    AssertIntEQ(wolfSSL_GetAllocators(&gCopyFailMalloc, &gCopyFailFree,
+        &oldRealloc), 0);
+    gCopyFailLive = 0;
+    gCopyFailAt = 0;
+    AssertIntEQ(wolfSSL_SetAllocators(test_copy_fail_malloc,
+        test_copy_fail_free, oldRealloc), 0);
+
+    /* with a TPM sequence and with cached data; more sequences than any TPM
+     * holds at once */
+    for (i = 0; i < 32; i++) {
+        for (failAt = 1; ; failAt++) {
+            live = gCopyFailLive;
+            rc = wc_InitSha256_ex(&sha, NULL, tpmDevId);
+            AssertIntEQ(rc, 0);
+            if (i & 1) {
+                rc = wc_Sha256SetFlags(&sha, WC_HASH_FLAG_WILLCOPY);
+                AssertIntEQ(rc, 0);
+            }
+            rc = wc_Sha256Update(&sha, data, (word32)sizeof(data) / 2);
+            AssertIntEQ(rc, 0);
+            rc = wc_InitSha256_ex(&copy, NULL, INVALID_DEVID);
+            AssertIntEQ(rc, 0);
+
+            gCopyFailCount = 0;
+            gCopyFailAt = failAt;
+            rc = wc_Sha256Copy(&sha, &copy);
+            gCopyFailAt = 0;
+            if (rc == 0) {
+                rc = wc_Sha256Update(&copy, &data[sizeof(data) / 2],
+                    (word32)sizeof(data) / 2);
+                AssertIntEQ(rc, 0);
+                rc = wc_Sha256Final(&copy, digest);
+                AssertIntEQ(rc, 0);
+                AssertIntEQ(XMEMCMP(digest, digestSw, sizeof(digest)), 0);
+            }
+            else {
+                AssertIntEQ(rc, MEMORY_E);
+            }
+            wc_Sha256Free(&copy);
+            wc_Sha256Free(&sha);
+            AssertIntEQ(gCopyFailLive, live);
+            if (rc == 0) {
+                break;
+            }
+        }
+    #ifdef WOLFSSL_SMALL_STACK_CACHE
+        AssertIntGT(failAt, 1);
+    #endif
+    }
+
+    AssertIntEQ(wolfSSL_SetAllocators(gCopyFailMalloc, gCopyFailFree,
+        oldRealloc), 0);
+
+#ifndef NO_SHA
+    rc = wc_InitSha_ex(&sha1, NULL, INVALID_DEVID);
+    AssertIntEQ(rc, 0);
+    rc = wc_ShaUpdate(&sha1, data, (word32)sizeof(data));
+    AssertIntEQ(rc, 0);
+    rc = wc_ShaFinal(&sha1, digest1Sw);
+    AssertIntEQ(rc, 0);
+    wc_ShaFree(&sha1);
+
+    rc = wc_InitSha_ex(&sha1, NULL, tpmDevId);
+    AssertIntEQ(rc, 0);
+    rc = wc_ShaUpdate(&sha1, data, (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_ShaCopy(&sha1, &sha1);
+    AssertIntEQ(rc, 0);
+    rc = wc_ShaUpdate(&sha1, &data[sizeof(data) / 2],
+        (word32)sizeof(data) / 2);
+    AssertIntEQ(rc, 0);
+    rc = wc_ShaFinal(&sha1, digest1);
+    AssertIntEQ(rc, 0);
+    wc_ShaFree(&sha1);
+    AssertIntEQ(XMEMCMP(digest1, digest1Sw, sizeof(digest1)), 0);
+#endif
+
+    wolfTPM2_ClearCryptoDevCb(&dev, tpmDevId);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "CryptoDevCb copy fail:");
+#else
+    printf("Test TPM Wrapper: %-40s Skipped\n", "CryptoDevCb copy fail:");
+#endif
+}
+
 static void test_wolfTPM2_CryptoDevCb_EccVerifyOversizedRS(void)
 {
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
@@ -15465,6 +16078,9 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_CryptoDevCb_HashCacheStream();
     test_wolfTPM2_CryptoDevCb_HashCacheWrap();
     test_wolfTPM2_CryptoDevCb_HashCacheFinal();
+    test_wolfTPM2_CryptoDevCb_FreeNoFinal();
+    test_wolfTPM2_CryptoDevCb_HmacFreeNoFinal();
+    test_wolfTPM2_CryptoDevCb_CopyFail();
     test_wolfTPM2_CryptoDevCb_EccVerifyOversizedRS();
     test_wolfTPM2_CryptoDevCb_MlDsaSign();
     test_wolfTPM2_CryptoDevCb_KeyId();
