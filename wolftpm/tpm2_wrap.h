@@ -3708,9 +3708,12 @@ WOLFTPM_API int wolfTPM2_DictionaryAttackLockReset(WOLFTPM2_DEV* dev);
     \return BAD_FUNC_ARG: check the provided arguments
 
     \param dev pointer to a TPM2_DEV struct
-    \param newMaxTries failed auths before lockout (must be non-zero)
-    \param newRecoveryTime seconds to forgive one failed try (0 = reboot only)
-    \param lockoutRecovery seconds before a failed lockoutAuth recovers
+    \param newMaxTries failed auths before lockout (must be non-zero: the TPM
+        treats zero as lockout, which this wrapper refuses)
+    \param newRecoveryTime seconds to forgive one failed try (0 = DA
+        protection disabled)
+    \param lockoutRecovery seconds before a failed lockoutAuth recovers (0 =
+        until the next TPM reset)
 
     \sa wolfTPM2_DictionaryAttackLockReset
 */
