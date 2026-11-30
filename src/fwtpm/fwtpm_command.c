@@ -14864,6 +14864,18 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &sessHandle);
     if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
 
+    /* authHandle is a TPMI_DH_ENTITY: of the permanent handles only the
+     * hierarchies and lockout, and no session (Part 2 Sec.9.6). */
+    if (rc == 0 && authHandle != TPM_RH_OWNER &&
+            authHandle != TPM_RH_ENDORSEMENT &&
+            authHandle != TPM_RH_PLATFORM && authHandle != TPM_RH_LOCKOUT &&
+            (authHandle & HR_RANGE_MASK) != HR_PCR &&
+            (authHandle & HR_RANGE_MASK) != HR_NV_INDEX &&
+            (authHandle & HR_RANGE_MASK) != HR_TRANSIENT &&
+            (authHandle & HR_RANGE_MASK) != HR_PERSISTENT) {
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
+    }
+
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &nonceTpmSz);
         if (nonceTpmSz > (UINT16)sizeof(nonceTpmBuf) ||

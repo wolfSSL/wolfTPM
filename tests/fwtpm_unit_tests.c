@@ -32673,6 +32673,48 @@ static void test_fwtpm_policysecret_ticket(void)
     fwtpm_pass("PolicySecret expiration and ticket:", 0);
 }
 
+/* authHandle is an entity with an authValue: TPM_RH_NULL, a session and a
+ * permanent handle that is no hierarchy are not (Part 3 Sec.23.4). */
+static void test_fwtpm_policysecret_auth_handle_type(void)
+{
+    static const UINT32 notEntity[] = {
+        TPM_RH_NULL, TPM_RS_PW, TPM_RH_OPERATOR, HMAC_SESSION_FIRST,
+        POLICY_SESSION_FIRST
+    };
+    static const UINT32 entity[] = {
+        TPM_RH_OWNER, TPM_RH_ENDORSEMENT, TPM_RH_PLATFORM, TPM_RH_LOCKOUT
+    };
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    byte zero[WC_SHA256_DIGEST_SIZE];
+    int i, j;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(zero, 0, sizeof(zero));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (j = 0; j < 2; j++) {
+        sess = StartPolicySecretSession(&ctx, (j == 0) ? TPM_SE_TRIAL :
+            TPM_SE_POLICY);
+        for (i = 0; i < (int)(sizeof(notEntity) / sizeof(notEntity[0]));
+                i++) {
+            AssertIntEQ(SendPolicySecretAuth(&ctx, notEntity[i],
+                sess->handle, NULL, 0, 0),
+                TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+        }
+        AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)),
+            0);
+        for (i = 0; i < (int)(sizeof(entity) / sizeof(entity[0])); i++) {
+            AssertIntEQ(SendPolicySecretAuth(&ctx, entity[i], sess->handle,
+                NULL, 0, 0), TPM_RC_SUCCESS);
+        }
+        FlushHandle(&ctx, sess->handle);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PolicySecret authHandle type:", 0);
+}
+
 /* TPM2_PolicySecret by ownerAuth, or TPM2_PolicySigned by keyH when it is
  * not zero, with a cpHashA of 32 octets of fill */
 static TPM_RC SendPolicyCpHashA(FWTPM_CTX* ctx, UINT32 keyH, UINT32 sessH,
@@ -35456,6 +35498,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policyticket_trial();
     test_fwtpm_policysecret_ticket();
     test_fwtpm_policy_trial_cphash();
+    test_fwtpm_policysecret_auth_handle_type();
     test_fwtpm_policy_parameter_numbers();
 #endif
 #endif
