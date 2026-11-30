@@ -51,11 +51,13 @@ The NV HAL abstracts persistent storage. The default implementation uses a local
 | `maxSize` | `word32` | Size of the NV region in bytes |
 | `appendOnly`, `writeAlign` | fields | Append-only mode and program granule size (see below) |
 | `get_integrity_key` | callback | Supplies a device secret used to authenticate the journal |
+| `begin`, `commit` | `int (*)(void* ctx)`, `int (*)(void* ctx, int aborted)` | Optional commit boundaries (see [Power loss](#power-loss)) |
 
 **Registration:**
 
 ```c
 FWTPM_NV_HAL myNvHal;
+XMEMSET(&myNvHal, 0, sizeof(myNvHal));
 myNvHal.read = my_flash_read;
 myNvHal.write = my_flash_write;
 myNvHal.ctx = &myFlashCtx;
@@ -69,7 +71,7 @@ Register the HAL before `FWTPM_Init()`.
 
 NV access goes through `FWTPM_NV_HAL` (`read`, `write`, `erase`, `ctx`, `maxSize`, `get_integrity_key`). The default backend is a file. An embedded port supplies its own HAL and registers it before `FWTPM_Init()`.
 
-The journal is log-structured. On a byte-addressable backend (the file default) it writes TLV entries at byte-granular offsets, rewrites the header in place, and rewrites a trailing integrity MAC after every append. Internal flash and NOR are write-once and aligned to the program granularity, so they cannot service in-place rewrites.
+The journal is log-structured. On a byte-addressable backend (the file default) it writes TLV entries at byte-granular offsets, rewrites the header in place, and rewrites a trailing integrity MAC after every append. Unless it writes in place (Windows, `FWTPM_NV_FILE_NO_ATOMIC`), the file backend applies these writes to a new copy of the journal file and makes it current by `rename()` (see [Power loss](#power-loss)). Internal flash and NOR are write-once and aligned to the program granularity, so they cannot service in-place rewrites.
 
 For those parts, build with `--enable-fwtpm-nv-appendonly` (`-DWOLFTPM_FWTPM_NV_APPEND_ONLY`, CMake `WOLFTPM_FWTPM_NV_APPEND_ONLY=yes`) and set `appendOnly` and `writeAlign` on the HAL. The journal then runs in append-only mode:
 
@@ -102,20 +104,82 @@ A `get_integrity_key` callback is strongly recommended on flash, so the MAC chec
 
 ### Power loss
 
-The journal keeps a single copy of the TPM state. A power loss while it is being written has these effects on the next start:
+A power loss while the journal is being written has these effects on the next start:
 
 | Backend | Power loss during | Result |
 |---|---|---|
+| File (default), except on Windows and with `FWTPM_NV_FILE_NO_ATOMIC` | an append, a full save, the first start | State kept. The start loads the state before the commit or the state after it. |
 | Append-only, `writeAlign` above 1 | an append | A commit whose last granule was not programmed is ignored and all previously committed state is kept. The loader then rewrites the journal to clear the torn tail, which is a full save. |
 | Append-only, `writeAlign` of 1 or less | an append | A torn commit cannot be told from a tampered one. The journal is rejected and the TPM starts with fresh seeds. |
-| Byte-addressable with an integrity key | an append | The trailing MAC is overwritten by the new entry before the new MAC is written, so the journal no longer verifies. The TPM starts with fresh seeds. |
-| Any | a full save or compaction | The region is erased and rewritten. A partial rewrite is never loaded. The TPM starts with fresh seeds. |
+| Byte-addressable without commit boundaries, with an integrity key | an append | The trailing MAC is overwritten by the new entry before the new MAC is written, so the journal no longer verifies. The TPM starts with fresh seeds. |
+| Any HAL without commit boundaries | a full save or compaction | The region is erased and rewritten. A partial rewrite is never loaded. The TPM starts with fresh seeds. |
+
+The rows other than the first also describe the file backend on Windows and in a build with `FWTPM_NV_FILE_NO_ATOMIC`.
 
 A full save runs on `TPM2_Shutdown`, `FWTPM_Cleanup()`, `TPM2_Clear`, `TPM2_ChangeEPS`, `TPM2_ChangePPS`, `TPM2_PCR_Allocate`, when the journal is full, and when the append-only loader repairs a torn tail.
 
-A write that returns an error, as opposed to a power loss, does not lose state on a byte-addressable backend: the journal restores the MAC of the last commit and returns the error.
+A write that returns an error, as opposed to a power loss, does not lose state on a byte-addressable backend: the journal restores the MAC of the last commit, or aborts the commit on a HAL with commit boundaries, and returns the error.
 
-Fresh seeds mean new primary keys, so every key and NV index created under the previous seeds is gone. A product that must keep its TPM state across an unexpected power loss has to hold the supply up for the duration of every journal write, including the save at shutdown.
+Fresh seeds mean new primary keys, so every key and NV index created under the previous seeds is gone. A product that uses a backend where a power loss ends in fresh seeds, and must keep its TPM state, has to hold the supply up for the duration of every journal write, including the save at shutdown.
+
+A journal on any backend holds the three hierarchy seed records. One that lacks any of them is not loaded: the file backend treats it as damaged (see below), and the other backends start with fresh seeds.
+
+#### File backend: atomic replace
+
+One commit is one appended entry or one full save. The file backend builds every commit in a new file beside the journal and replaces the journal with it:
+
+1. `<journal>.new` is created with mode 0600. An append copies the current journal into it; a full save starts it empty.
+2. The entries, the header and the MAC of the commit are written to `<journal>.new`.
+3. `<journal>.new` is fsynced, renamed over the journal with `rename()`, and the directory is fsynced.
+
+`rename()` is atomic, so after a power loss the directory names either the complete old journal or the complete new one. When the directory fsync fails after the rename, the commit is in effect and the command succeeds, but a power loss can still bring the old journal back. The next commit syncs the directory before it starts and fails, with nothing written, as long as that sync fails. A `<journal>.new` that a power loss left behind is removed at the next start and is never loaded. A command that writes several entries is several commits: a power loss between them keeps the ones that were committed. `TPM2_Clear` is one of these (lockoutAuth, flags, then the full save).
+
+The key file `<journal>.key` is created once, before the first journal is written: the key goes to `<journal>.key.new`, which is fsynced and linked to its name with `link()`, and the directory is fsynced. `link()` does not replace a key file that is there, and an existing key file is used unchanged. A leftover `<journal>.key.new` is removed at the next start.
+
+The file system has to provide:
+
+- `rename()` that replaces the target atomically within a directory, and `fsync()` on a file and on a directory.
+- Hard links (`link()`), for the creation of the key file.
+- Permission to create, rename and remove files in the directory of the journal, and room for a second copy of the journal (at most `FWTPM_NV_MAX_SIZE`).
+
+Local POSIX file systems provide these. Some network and FUSE mounts do not, and a sandbox may allow writes to the journal path only. The journal file is a new inode after every commit, so a hard link or bind mount of the file itself does not follow it.
+
+The journal path can be up to 255 bytes long; build with a larger `FWTPM_NV_PATH_MAX` (default 256, the path with its terminator) for a longer one. The key file is used for a path of up to 251 bytes; a journal with a longer path has no key file and no integrity MAC.
+
+#### File backend: damaged journal
+
+Because every commit replaces the journal as a whole, a power loss cannot leave the file backend with a journal that is there but does not load. Such a journal is damaged or was modified. `FWTPM_Init()` then returns an error, writes a message that names the file to stderr, and leaves the journal and the key file as they are. This applies when:
+
+- the journal MAC does not verify,
+- the write position in the header is outside the journal,
+- one of the three hierarchy seed records is missing,
+- the file is neither blank nor a journal.
+
+A journal whose key file is missing is refused in the same way, without the message, and no new key file is created for it.
+
+Blank media start with fresh seeds: no journal file, an empty file, or a file that reads as erased (all `0xFF`). A journal of another format version is replaced with fresh seeds, with a warning on stderr.
+
+To reset a damaged journal deliberately, remove the journal file, or start `fwtpm_server` with `--clear`. The TPM then starts with fresh seeds. The key file can stay and is used again. Removing only the key file does not reset the TPM: the journal can no longer be verified and `FWTPM_Init()` fails. Restoring the journal and its key file from a backup also works.
+
+#### `FWTPM_NV_FILE_NO_ATOMIC`
+
+Build with `-DFWTPM_NV_FILE_NO_ATOMIC` for a deployment that cannot create a second file beside the journal or whose file system lacks the properties above. The file backend then writes the journal in place, with an fsync after every write, creates the key file in place, and replaces an unusable journal with fresh seeds. A power loss has the effects of the byte-addressable rows in the table. Windows builds always write in place.
+
+#### Commit boundaries for a custom HAL
+
+`begin` and `commit` are optional and are used when both are set and the journal is not append-only. `begin(ctx)` is called before the reads, writes and erase of one commit, and `commit(ctx, aborted)` after them. With `aborted` non-zero the commit did not complete and the media must be what they were at `begin`. `commit` returns non-zero only when the commit is not in effect and the media are what they were at `begin`; the fwTPM then rolls the change back in memory and reports the command as failed. A HAL that has made the new journal current but could not confirm it durable returns zero, because a restart would load the new journal, and fails `begin` until the journal is durable. A HAL that leaves both NULL gets every write as it comes.
+
+#### Cost of a commit
+
+Measured on ext4 on an NVMe SSD (Linux 7.0, Core i9-14900K) with a loop of `FWTPM_NV_SaveFlags()` for the append and of `FWTPM_NV_Save()` for the full save: mean of 200 appends (100 for the 100 KB journal) and of 50 full saves, best of three runs. One fsync took about 5 ms during the runs.
+
+| Commit | In place (`FWTPM_NV_FILE_NO_ATOMIC`) | Atomic replace |
+|---|---|---|
+| Append, 5 KB journal | 20.1 ms (4 fsync) | 10.0 ms (2 fsync) |
+| Append, 100 KB journal | 20.4 ms (4 fsync) | 10.2 ms (2 fsync) |
+| Full save, 5 KB journal | 113.7 ms (one fsync per write) | 9.9 ms (2 fsync) |
+
+The two fsyncs of an atomic commit are the new file and the directory. Copying the journal costs little next to them: on tmpfs, where fsync costs nothing, an append took 0.05 ms with a 5 KB journal and 0.32 ms with a 100 KB journal.
 
 ## Clock HAL
 
