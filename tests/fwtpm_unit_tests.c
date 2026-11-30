@@ -25034,7 +25034,7 @@ static void test_fwtpm_evict_control(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HIERARCHY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
 
     /* Flush transient */
     FlushHandle(&ctx, keyH);
@@ -31529,6 +31529,46 @@ static void test_fwtpm_evictcontrol_error_location(void)
     fwtpm_pass("EvictControl error location:", 0);
 }
 
+/* authHandle is TPM_RH_OWNER or TPM_RH_PLATFORM and objectHandle is an
+ * object. Both are looked at before persistentHandle. */
+static void test_fwtpm_evictcontrol_handle_types(void)
+{
+    static const UINT32 notProvision[] = {
+        TPM_RH_ENDORSEMENT, TPM_RH_LOCKOUT, TPM_RH_NULL, TPM_RH_PLATFORM_NV,
+        NV_INDEX_FIRST
+    };
+    static const UINT32 notObject[] = {
+        PCR_FIRST, NV_INDEX_FIRST + 1, TPM_RH_OWNER, HMAC_SESSION_FIRST
+    };
+    FWTPM_CTX ctx;
+    UINT32 ownerH;
+    const UINT32 ownerP = PERSISTENT_FIRST + 0x23;
+    int i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    ownerH = CreatePrimaryInHierarchy(&ctx, TPM_RH_OWNER);
+    for (i = 0; i < (int)(sizeof(notProvision) / sizeof(notProvision[0]));
+            i++) {
+        AssertIntEQ(SendEvictControl(&ctx, notProvision[i], ownerH, ownerP),
+            TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+    }
+    for (i = 0; i < (int)(sizeof(notObject) / sizeof(notObject[0])); i++) {
+        AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, notObject[i],
+            ownerP), TPM_RC_VALUE | TPM_RC_H | TPM_RC_2);
+    }
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_ENDORSEMENT, PCR_FIRST,
+        TRANSIENT_FIRST), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, PCR_FIRST,
+        TRANSIENT_FIRST), TPM_RC_VALUE | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_HANDLE);
+
+    FlushHandle(&ctx, ownerH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EvictControl handle types:", 0);
+}
+
 /* The hierarchy of the object is checked before the range of the persistent
  * handle, and ownerAuth does not evict a platform object. */
 static void test_fwtpm_evictcontrol_hierarchy_before_range(void)
@@ -35619,6 +35659,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_change_seed_evicts_persistent();
     test_fwtpm_evictcontrol_platform_evicts_owner();
     test_fwtpm_evictcontrol_error_location();
+    test_fwtpm_evictcontrol_handle_types();
     test_fwtpm_evictcontrol_hierarchy_before_range();
 #endif
     test_fwtpm_change_pps_resets_policies();

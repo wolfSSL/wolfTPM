@@ -8221,6 +8221,16 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwSkipAuthArea(cmd, cmdSize);
     }
 
+    /* Only owner and platform are provisioning authorities. */
+    if (rc == 0 && authHandle != TPM_RH_OWNER &&
+        authHandle != TPM_RH_PLATFORM) {
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
+    }
+    if (rc == 0 && (objectHandle & HR_RANGE_MASK) != HR_TRANSIENT &&
+            (objectHandle & HR_RANGE_MASK) != HR_PERSISTENT) {
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_2;
+    }
+
     /* Parse persistent handle */
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &persistentHandle);
@@ -8234,12 +8244,6 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             (persistentHandle < PERSISTENT_FIRST ||
              persistentHandle > PERSISTENT_LAST)) {
         rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
-    }
-
-    /* Only owner and platform are provisioning authorities. */
-    if (rc == 0 && authHandle != TPM_RH_OWNER &&
-        authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_HIERARCHY;
     }
 
 #ifdef DEBUG_WOLFTPM
