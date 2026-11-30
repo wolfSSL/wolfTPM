@@ -108,7 +108,7 @@ This section lists representative commands and is not exhaustive. It omits suppo
 | `TPM2_ContextLoad` | Restore saved context |
 | `TPM2_ReadPublic` | Read public area of a loaded key |
 | `TPM2_ObjectChangeAuth` | Change authorization of a key |
-| `TPM2_EvictControl` | Make transient key persistent (or remove) |
+| `TPM2_EvictControl` | Make transient key persistent (or remove). An object loaded with only its public area is made persistent in a `--enable-v185` build and refused with `TPM_RC_ATTRIBUTES` in any other build. |
 | `TPM2_HierarchyControl` | Enable or disable a hierarchy |
 | `TPM2_HierarchyChangeAuth` | Change hierarchy authorization value |
 | `TPM2_Clear` | Regenerate the storage primary seed, reset owner and endorsement authorization and policy state, and schedule eligible objects for removal. Does not regenerate the platform seed or the endorsement seed. |
