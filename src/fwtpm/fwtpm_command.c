@@ -15679,6 +15679,18 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         XMEMSET(&sig, 0, sizeof(sig));
         TPM2_Packet_ParseSignature(cmd, &sig);
     }
+    /* auth has a signature scheme in a trial session too */
+    if (rc == 0 && sig.sigAlg != TPM_ALG_RSASSA &&
+            sig.sigAlg != TPM_ALG_RSAPSS && sig.sigAlg != TPM_ALG_ECDSA &&
+            sig.sigAlg != TPM_ALG_ECDAA && sig.sigAlg != TPM_ALG_SM2 &&
+            sig.sigAlg != TPM_ALG_ECSCHNORR &&
+        #ifdef WOLFTPM_MLDSA
+            sig.sigAlg != TPM_ALG_MLDSA &&
+            sig.sigAlg != TPM_ALG_HASH_MLDSA &&
+        #endif
+            sig.sigAlg != TPM_ALG_HMAC) {
+        rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_5;
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -15706,6 +15718,17 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0 &&
             cpHashASz != sess->policyDigest.size) {
         rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
+    }
+
+    /* Validate the lock-once cpHash constraint before changing the policy. */
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0) {
+        if (sess->cpHashA.size > 0) {
+            if (sess->cpHashA.size != cpHashASz ||
+                    TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashBuf,
+                        cpHashASz) != 0) {
+                rc = TPM_RC_CPHASH;
+            }
+        }
     }
 
     /* aHash uses the hash of the signature, which need not be the session
@@ -15786,17 +15809,6 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             entityName, (int)sizeof(entityName));
         if (entityNameSz == 0) {
             rc = TPM_RC_HANDLE | TPM_RC_1;
-        }
-    }
-
-    /* Validate the lock-once cpHash constraint before changing the policy. */
-    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0) {
-        if (sess->cpHashA.size > 0) {
-            if (sess->cpHashA.size != cpHashASz ||
-                    TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashBuf,
-                        cpHashASz) != 0) {
-                rc = TPM_RC_CPHASH;
-            }
         }
     }
 

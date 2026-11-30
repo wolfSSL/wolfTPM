@@ -33276,6 +33276,69 @@ static void test_fwtpm_policy_trial_cphash(void)
     fwtpm_pass("Policy trial session cpHashA:", 0);
 }
 
+/* PolicySigned looks at cpHashA before the signature, and auth has to name
+ * a signature scheme in a trial session as well (Part 3 Sec.23.3). */
+static void test_fwtpm_policysigned_check_order(void)
+{
+    static const UINT16 notSig[] = { TPM_ALG_NULL, TPM_ALG_SHA256, 0x9999 };
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    UINT32 keyH;
+    byte zero[WC_SHA256_DIGEST_SIZE];
+    int i, j, pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(zero, 0, sizeof(zero));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+
+    /* the signature of SendPolicyCpHashA does not verify */
+    sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3C),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, keyH, sess->handle, 0x3D),
+        TPM_RC_CPHASH);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, keyH, sess->handle, 0x3C),
+        TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_5);
+    FlushHandle(&ctx, sess->handle);
+
+    for (j = 0; j < 2; j++) {
+        sess = StartPolicySecretSession(&ctx, (j == 0) ? TPM_SE_TRIAL :
+            TPM_SE_POLICY);
+        for (i = 0; i < (int)(sizeof(notSig) / sizeof(notSig[0])); i++) {
+            pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+                TPM_CC_PolicySigned);
+            PutU32BE(gCmd + pos, keyH); pos += 4;
+            PutU32BE(gCmd + pos, sess->handle); pos += 4;
+            PutU16BE(gCmd + pos, 0); pos += 2; /* nonceTPM */
+            PutU16BE(gCmd + pos, 0); pos += 2; /* cpHashA */
+            PutU16BE(gCmd + pos, 0); pos += 2; /* policyRef */
+            PutU32BE(gCmd + pos, 0); pos += 4; /* expiration */
+            PutU16BE(gCmd + pos, notSig[i]); pos += 2;
+            if (notSig[i] != TPM_ALG_NULL) {
+                PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+                PutU16BE(gCmd + pos, 32); pos += 2;
+                memset(gCmd + pos, 0x01, 32); pos += 32;
+            }
+            PutU32BE(gCmd + 2, (UINT32)pos);
+            rspSize = 0;
+            FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+            AssertIntEQ(GetRspRC(gRsp),
+                TPM_RC_SCHEME | TPM_RC_P | TPM_RC_5);
+        }
+        AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)),
+            0);
+        FlushHandle(&ctx, sess->handle);
+    }
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PolicySigned check order:", 0);
+}
+
 /* PolicySigned and PolicyTicket report the parameter an error is in. */
 static void test_fwtpm_policy_parameter_numbers(void)
 {
@@ -36017,6 +36080,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysecret_ticket();
     test_fwtpm_policy_trial_cphash();
     test_fwtpm_policysecret_auth_handle_type();
+    test_fwtpm_policysigned_check_order();
     test_fwtpm_policy_parameter_numbers();
 #endif
 #endif
