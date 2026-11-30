@@ -25192,6 +25192,34 @@ static void test_fwtpm_clock_rate_adjust_value(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ClockRateAdjust rateAdjust range:", 0);
 }
+
+/* ClockRateAdjust is authorized by ownerAuth or platformAuth only. */
+static void test_fwtpm_clock_rate_adjust_auth_handle(void)
+{
+    static const UINT32 handles[] = {
+        TPM_RH_ENDORSEMENT, TPM_RH_LOCKOUT, TPM_RH_NULL
+    };
+    FWTPM_CTX ctx;
+    int i, pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(handles) / sizeof(handles[0])); i++) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+            TPM_CC_ClockRateAdjust);
+        PutU32BE(gCmd + pos, handles[i]); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        gCmd[pos++] = 0;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ClockRateAdjust auth handle:", 0);
+}
 #endif /* !FWTPM_NO_CLOCK */
 
 /* ================================================================== */
@@ -34783,6 +34811,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_readclock_counters();
     test_fwtpm_clock_set();
     test_fwtpm_clock_rate_adjust_value();
+    test_fwtpm_clock_rate_adjust_auth_handle();
 #endif /* !FWTPM_NO_CLOCK */
 
     /* HAL registration (clock + NV). The NV HAL test uses a mock
