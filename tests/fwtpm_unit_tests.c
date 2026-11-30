@@ -15971,6 +15971,7 @@ static int TnvWrite(void* c, word32 off, const byte* buf, word32 sz)
     return TPM_RC_SUCCESS;
 }
 static int gTnvKeyFail;
+static int gTnvKeyLong;
 static int TnvKey(void* c, byte* key, word32* keySz)
 {
     (void)c;
@@ -15978,7 +15979,7 @@ static int TnvKey(void* c, byte* key, word32* keySz)
     if (gTnvKeyFail) {
         return TPM_RC_FAILURE;
     }
-    *keySz = 32;
+    *keySz = (word32)(gTnvKeyLong ? 33 : 32);
     return 0;
 }
 static void TnvSetHal(FWTPM_CTX* ctx)
@@ -16095,6 +16096,49 @@ static void test_fwtpm_nv_integrity_key_failure(void)
     FWTPM_Cleanup(&ctx);
     TPM2_ForceZero(seed, sizeof(seed));
     fwtpm_pass("NV integrity key failure:", 0);
+}
+
+/* A key length past the 32 bytes the HAL was given to fill is an unusable
+ * key: the journal is neither written nor loaded with it. */
+static void test_fwtpm_nv_integrity_key_too_long(void)
+{
+    FWTPM_CTX ctx;
+    byte seed[FWTPM_SEED_SIZE];
+    static byte snap[TNV_SIZE];
+
+    memset(gTnvBuf, 0, sizeof(gTnvBuf));
+    TnvSetHal(&ctx);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(FWTPM_NV_Save(&ctx), TPM_RC_SUCCESS);
+    memcpy(seed, ctx.ownerSeed, sizeof(seed));
+    memcpy(snap, gTnvBuf, sizeof(snap));
+
+    gTnvKeyLong = 1;
+    AssertIntNE(FWTPM_NV_Save(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(snap, gTnvBuf, sizeof(snap)), 0);
+    AssertIntNE(FWTPM_NV_SaveFlags(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(snap, gTnvBuf, sizeof(snap)), 0);
+    gTnvKeyLong = 0;
+    FWTPM_Cleanup(&ctx);
+    memcpy(snap, gTnvBuf, sizeof(snap));
+
+    TnvSetHal(&ctx);
+    gTnvKeyLong = 1;
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(snap, gTnvBuf, sizeof(snap)), 0);
+
+    memset(gTnvBuf, 0, sizeof(gTnvBuf));
+    TnvSetHal(&ctx);
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    gTnvKeyLong = 0;
+
+    memcpy(gTnvBuf, snap, sizeof(snap));
+    TnvSetHal(&ctx);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(memcmp(seed, ctx.ownerSeed, sizeof(seed)), 0);
+    FWTPM_Cleanup(&ctx);
+    TPM2_ForceZero(seed, sizeof(seed));
+    fwtpm_pass("NV integrity key too long:", 0);
 }
 
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
@@ -39138,6 +39182,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_journal_tamper_rejected();
     test_fwtpm_nv_read_error_keeps_journal();
     test_fwtpm_nv_integrity_key_failure();
+    test_fwtpm_nv_integrity_key_too_long();
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
     test_fwtpm_nv_key_file_unusable();
 #endif

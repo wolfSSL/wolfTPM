@@ -1425,7 +1425,7 @@ static int FwNvGetIntegrityKeyEx(FWTPM_CTX* ctx, byte* key, word32* keySz,
     *keySz = 0;
     if (ctx->nvHal.get_integrity_key != NULL) {
         if (ctx->nvHal.get_integrity_key(ctx->nvHal.ctx, key, keySz) == 0 &&
-                *keySz > 0) {
+                *keySz > 0 && *keySz <= FWTPM_NV_KEY_SIZE) {
             return 1;
         }
         TPM2_ForceZero(key, FWTPM_NV_KEY_SIZE);
