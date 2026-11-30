@@ -84,7 +84,7 @@ int TPM2_ParamEnc_XOR(
         goto out;
     }
 
-    XMEMSET(mask, 0, TPM2_XOR_MASK_MAX);
+    XMEMSET(mask, 0, paramSz);
     rc = TPM2_KDFa_ex(authHash, keyIn, keyInSz, "XOR",
         nonceA, nonceASz, nonceB, nonceBSz, mask, paramSz);
     if ((UINT32)rc == paramSz) {
@@ -100,7 +100,7 @@ int TPM2_ParamEnc_XOR(
         rc = TPM_RC_FAILURE;
     }
 
-    TPM2_ForceZero(mask, TPM2_XOR_MASK_MAX);
+    TPM2_ForceZero(mask, paramSz);
 out:
 #ifdef WOLFTPM_SMALL_STACK
     XFREE(mask, NULL, DYNAMIC_TYPE_TMP_BUFFER);
