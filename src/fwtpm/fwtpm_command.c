@@ -4361,6 +4361,14 @@ static UINT64 FwTimeMs(FWTPM_CTX* ctx)
     }
     return 0;
 }
+
+/* clockInfo.safe is NO with no clock HAL registered: Clock does not advance
+ * then, so a value that was reported can be reported again. */
+static UINT8 FwClockSafe(const FWTPM_CTX* ctx)
+{
+    return (UINT8)((ctx->clockSafe && ctx->clockHal.get_ms != NULL) ?
+        YES : NO);
+}
 #endif
 
 #ifndef FWTPM_NO_CLOCK
@@ -4388,7 +4396,7 @@ static TPM_RC FwCmd_ReadClock(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM2_Packet_AppendU64(rsp, clockMs); /* clock */
     TPM2_Packet_AppendU32(rsp, ctx->resetCount);
     TPM2_Packet_AppendU32(rsp, ctx->restartCount);
-    TPM2_Packet_AppendU8(rsp, (UINT8)ctx->clockSafe);
+    TPM2_Packet_AppendU8(rsp, FwClockSafe(ctx));
 
     FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
     return TPM_RC_SUCCESS; /* always succeeds */
@@ -16771,7 +16779,7 @@ static TPM_RC FwCmd_PolicyCounterTimer(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* resetCount(4) + restartCount(4) + safe(1) */
         FwStoreU32BE(timeInfo + p, ctx->resetCount); p += 4;
         FwStoreU32BE(timeInfo + p, ctx->restartCount); p += 4;
-        timeInfo[p++] = (byte)ctx->clockSafe;
+        timeInfo[p++] = FwClockSafe(ctx);
 
         if ((UINT32)offset > (UINT32)p) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
@@ -19453,7 +19461,7 @@ static void FwAppendClockInfo(FWTPM_CTX* ctx, TPM2_Packet* pkt,
     TPM2_Packet_AppendU64(pkt, FWTPM_Clock_GetMs(ctx));
     TPM2_Packet_AppendU32(pkt, ctx->resetCount + resetObfuscation);
     TPM2_Packet_AppendU32(pkt, ctx->restartCount + restartObfuscation);
-    TPM2_Packet_AppendU8(pkt, (UINT8)ctx->clockSafe); /* safe */
+    TPM2_Packet_AppendU8(pkt, FwClockSafe(ctx)); /* safe */
 }
 
 /* signer is NULL when signHandle is TPM_RH_NULL: the handle is then the
