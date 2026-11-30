@@ -737,8 +737,8 @@ static int FwGetEntityName(FWTPM_CTX* ctx, TPM_HANDLE handle,
         FWTPM_NvIndex* nv = FwFindNvIndex(ctx, handle);
         if (nv != NULL) {
             UINT16 nvNameSz = 0;
-            FwComputeNvName(nv, nameBuf, &nvNameSz);
-            if (nvNameSz <= nameBufSz) {
+            if (FwComputeNvName(nv, nameBuf, &nvNameSz) == 0 &&
+                    nvNameSz <= nameBufSz) {
                 return (int)nvNameSz;
             }
         }
@@ -758,6 +758,19 @@ static int FwGetEntityName(FWTPM_CTX* ctx, TPM_HANDLE handle,
     }
     return 0;
 }
+
+#ifndef FWTPM_NO_NV
+/* Name of an NV index, with a failure as a response code */
+static TPM_RC FwNvIndexName(FWTPM_NvIndex* nv, byte* buf, UINT16* sz)
+{
+    int ret = FwComputeNvName(nv, buf, sz);
+
+    if (ret == (int)TPM_RC_MEMORY) {
+        return TPM_RC_MEMORY;
+    }
+    return (ret == 0) ? TPM_RC_SUCCESS : TPM_RC_FAILURE;
+}
+#endif /* !FWTPM_NO_NV */
 
 WOLFTPM_TEST_VIS int FwSessionIsBoundToEntity(FWTPM_CTX* ctx,
     const FWTPM_Session* sess, TPM_HANDLE handle)
@@ -16079,8 +16092,9 @@ static TPM_RC FwCmd_PolicyNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* policyDigest = H(policyDigest || CC || argsHash || nvIndexName) */
     if (rc == 0) {
-        FwComputeNvName(nv, nvName, &nvNameSz);
-
+        rc = FwNvIndexName(nv, nvName, &nvNameSz);
+    }
+    if (rc == 0) {
         if (wc_HashInit_ex(hashCtx, wcHash, NULL, INVALID_DEVID) != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -17515,8 +17529,9 @@ static TPM_RC FwCmd_PolicyAuthorizeNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             authHandle, nvHandle, sessHandle);
     #endif
         /* Compute nvIndexName */
-        FwComputeNvName(nv, nvName, &nvNameSz);
-
+        rc = FwNvIndexName(nv, nvName, &nvNameSz);
+    }
+    if (rc == 0) {
         /* Step 2: policyDigest = H(policyDigest || CC || nvIndexName) */
         wcHash = FwGetWcHashType(sess->authHash);
         if (wc_HashInit_ex(hashCtx, wcHash, NULL, INVALID_DEVID) != 0) {
@@ -18080,6 +18095,9 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
+        rc = FwNvIndexName(nv, nameBuf, &nameSz);
+    }
+    if (rc == 0) {
         paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
 
         /* TPM2B_NV_PUBLIC: size + marshaled fields */
@@ -18094,7 +18112,6 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_PlaceU16(rsp, markPos);
 
         /* TPM2B_NAME: nameAlg || Hash(nvPublic) */
-        FwComputeNvName(nv, nameBuf, &nameSz);
         TPM2_Packet_AppendU16(rsp, nameSz);
         TPM2_Packet_AppendBytes(rsp, nameBuf, nameSz);
 
@@ -18131,6 +18148,9 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
+        rc = FwNvIndexName(nv, nameBuf, &nameSz);
+    }
+    if (rc == 0) {
         paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
 
         /* TPM2B_NV_PUBLIC_2: size + TPMT_NV_PUBLIC_2 */
@@ -18146,7 +18166,6 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_PlaceU16(rsp, markPos);
 
         /* TPM2B_NAME: nameAlg || Hash(nvPublic) */
-        FwComputeNvName(nv, nameBuf, &nameSz);
         TPM2_Packet_AppendU16(rsp, nameSz);
         TPM2_Packet_AppendBytes(rsp, nameBuf, nameSz);
 

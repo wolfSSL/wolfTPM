@@ -13724,6 +13724,67 @@ static void test_fwtpm_policy_nv_alloc_failure(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Policy NV allocation failure:", 0);
 }
+
+/* An allocation that fails while the Name of an NV index is computed is
+ * reported as TPM_RC_MEMORY, whichever allocation of the command it is. */
+static void test_fwtpm_nv_name_alloc_failure(void)
+{
+    static const UINT32 cc[] = {
+        TPM_CC_NV_ReadPublic, TPM_CC_NV_ReadPublic2, TPM_CC_PolicyNV,
+        TPM_CC_PolicyAuthorizeNV
+    };
+    FWTPM_CTX ctx;
+    UINT32 nvIdx = 0x01500A0B;
+    UINT32 sessH;
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int c, n, cmdSz, pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    cmdSz = BuildNvDefineCmd(gCmd, nvIdx, WC_SHA256_DIGEST_SIZE,
+        TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA |
+        ((UINT32)TPM_NT_EXTEND << 4));
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Extend, nvIdx, NULL, 8, 0),
+        TPM_RC_SUCCESS);
+    sessH = StartSessionHelper(&ctx, TPM_SE_TRIAL);
+    AssertIntNE(sessH, 0);
+
+    for (c = 0; c < (int)(sizeof(cc) / sizeof(cc[0])); c++) {
+        for (n = 1; n < 16; n++) {
+            fwtpm_test_fail_alloc_at(n);
+            if (cc[c] == TPM_CC_PolicyNV ||
+                    cc[c] == TPM_CC_PolicyAuthorizeNV) {
+                rc = SendPolicyNvCmd(&ctx, cc[c], nvIdx, sessH, 2, 0);
+            }
+            else {
+                pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, cc[c]);
+                PutU32BE(gCmd + pos, nvIdx); pos += 4;
+                PutU32BE(gCmd + 2, (UINT32)pos);
+                rspSize = 0;
+                FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+                rc = GetRspRC(gRsp);
+            }
+            if (gFwTpmAllocFailCount != 0) {
+                break;
+            }
+            AssertIntEQ(rc, TPM_RC_MEMORY);
+        }
+        /* the command made n - 1 allocations and none of them failed */
+        gFwTpmAllocFailCount = 0;
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntGT(n, 1);
+    }
+    FlushHandle(&ctx, sessH);
+
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+        TPM_RC_SUCCESS);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("NV index Name allocation failure:", 0);
+}
 #endif /* WOLFTPM_FWTPM_UNIT_TEST && WOLFTPM_SMALL_STACK */
 
 /* PolicyAuthorizeNV reads a TPMT_HA from the index: a hash algorithm that
@@ -35406,6 +35467,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policy_nv_trial_no_validation();
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
     test_fwtpm_policy_nv_alloc_failure();
+    test_fwtpm_nv_name_alloc_failure();
 #endif
     test_fwtpm_policy_authorize_nv_tpmt_ha();
     test_fwtpm_policy_locality_enforced();
