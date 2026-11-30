@@ -369,6 +369,26 @@ WOLFTPM_API int FWTPM_NV_DeletePersistent(FWTPM_CTX* ctx, UINT32 handle);
 */
 WOLFTPM_API int FWTPM_NV_SavePrimaryCache(FWTPM_CTX* ctx, int slot);
 
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM)
+/* Steps of the file backend reported to the unit-test fault hook. A step on
+ * the key file has FWTPM_NV_TEST_KEY set. */
+#define FWTPM_NV_TEST_CREATE    1
+#define FWTPM_NV_TEST_WRITE     2
+#define FWTPM_NV_TEST_TRUNCATE  3
+#define FWTPM_NV_TEST_FSYNC     4
+#define FWTPM_NV_TEST_RENAME    5
+#define FWTPM_NV_TEST_UNLINK    6
+#define FWTPM_NV_TEST_DIRSYNC   7
+#define FWTPM_NV_TEST_KEY       0x10
+
+typedef int (*FWTPM_NV_TestFileCb)(int step);
+
+/* The hook is called before each step. A non-zero return stops the backend
+ * there, as a power cut would: that step and every later file operation fail
+ * without reaching the files. A non-zero dead starts it stopped. */
+void FWTPM_NV_TestFileHook(FWTPM_NV_TestFileCb cb, int dead);
+#endif
+
 #ifdef __cplusplus
     }  /* extern "C" */
 #endif

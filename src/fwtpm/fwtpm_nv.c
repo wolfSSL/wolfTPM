@@ -82,11 +82,39 @@
 
 #ifndef NO_FILESYSTEM
 
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+static FWTPM_NV_TestFileCb fwNvFileTestCb;
+static int fwNvFileTestDead;
+
+void FWTPM_NV_TestFileHook(FWTPM_NV_TestFileCb cb, int dead)
+{
+    fwNvFileTestCb = cb;
+    fwNvFileTestDead = dead;
+}
+
+/* Step 0 only asks whether the backend is stopped */
+static int FwNvFileTestStep(int step)
+{
+    if (!fwNvFileTestDead && step != 0 && fwNvFileTestCb != NULL &&
+            fwNvFileTestCb(step) != 0) {
+        fwNvFileTestDead = 1;
+    }
+    return fwNvFileTestDead;
+}
+    #define FW_NV_FILE_TEST_STEP(step)  FwNvFileTestStep(step)
+#else
+    #define FW_NV_FILE_TEST_STEP(step)  (0)
+#endif
+
 static int FwNvFileRead(void* ctx, word32 offset, byte* buf, word32 size)
 {
     const char* path = (const char*)ctx;
     FILE* f;
     int ret;
+
+    if (FW_NV_FILE_TEST_STEP(0)) {
+        return TPM_RC_FAILURE;
+    }
 
     /* A missing file and the region past its end read as erased NV, which is
      * how the journal recognizes first use. Anything else is a read error,
@@ -132,6 +160,12 @@ static int FwNvFileWrite(void* ctx, word32 offset, const byte* buf,
 #if !defined(_WIN32)
     int fd;
     int oflags = O_RDWR | O_CREAT;
+#endif
+
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_WRITE)) {
+        return TPM_RC_FAILURE;
+    }
+#if !defined(_WIN32)
     #ifdef O_CLOEXEC
     oflags |= O_CLOEXEC;
     #endif
@@ -189,7 +223,7 @@ static int FwNvFileWrite(void* ctx, word32 offset, const byte* buf,
         return TPM_RC_FAILURE;
     }
 #if !defined(_WIN32)
-    if (fsync(fileno(f)) != 0) {
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_FSYNC) || fsync(fileno(f)) != 0) {
         fclose(f);
         return TPM_RC_FAILURE;
     }
@@ -214,6 +248,10 @@ static int FwNvFileErase(void* ctx, word32 offset, word32 size)
 #endif
     (void)offset;
     (void)size;
+
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_TRUNCATE)) {
+        return TPM_RC_FAILURE;
+    }
 
     /* For file-based backend, truncate the file (owner-only, see write).
      * Truncate only after the permission check so a failed hardening does
@@ -875,6 +913,9 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
     if (nvPath == NULL) {
         return 0;
     }
+    if (FW_NV_FILE_TEST_STEP(0)) {
+        return -1;
+    }
     nvLen = XSTRLEN(nvPath);
     if (nvLen + 5 > sizeof(keyPath)) { /* ".key" + NUL */
         return 0;
@@ -907,8 +948,16 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         #ifdef O_NOFOLLOW
         kflags |= O_NOFOLLOW;
         #endif
+        if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE)) {
+            return -1;
+        }
         kfd = open(keyPath, kflags, S_IRUSR | S_IWUSR);
         if (kfd >= 0) {
+            if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY |
+                    FWTPM_NV_TEST_WRITE)) {
+                close(kfd);
+                return -1;
+            }
             ok = (write(kfd, key, FWTPM_NV_KEY_SIZE) ==
                 (ssize_t)FWTPM_NV_KEY_SIZE);
             close(kfd);

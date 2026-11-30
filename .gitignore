@@ -247,6 +247,7 @@ fwtpm_nv.bin
 fwtpm_nv.bin.key
 fwtpm_test_nv.bin
 fwtpm_test_nv.bin.key
+fwtpm_nv_cut_*/
 # Catch any NV integrity-key sidecar the fwTPM auto-generates
 *.bin.key
 
