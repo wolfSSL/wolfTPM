@@ -852,7 +852,10 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
 
 #if !defined(NO_FILESYSTEM)
 /* Load, or create on first use, the sibling key file for the default file
- * backend so journal integrity is enabled without integrator action. */
+ * backend so journal integrity is enabled without integrator action. Returns
+ * 1 with the key, and a negative value when the key file is there but not
+ * trusted or not readable, or cannot be created: the journal is then not
+ * taken as one without a key. */
 static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
 {
     const char* nvPath = (const char*)ctx->nvHal.ctx;
@@ -898,7 +901,7 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
     }
     else {
         if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
-            return 0;
+            return -1;
         }
         /* O_EXCL prevents a pre-creation race */
         #ifdef O_NOFOLLOW
@@ -909,6 +912,10 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
             ok = (write(kfd, key, FWTPM_NV_KEY_SIZE) ==
                 (ssize_t)FWTPM_NV_KEY_SIZE);
             close(kfd);
+            /* A short key file would be rejected on every later start */
+            if (!ok) {
+                (void)unlink(keyPath);
+            }
         }
     }
 #else
@@ -919,7 +926,7 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
     }
     else {
         if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
-            return 0;
+            return -1;
         }
         f = fopen(keyPath, "wb");
         if (f != NULL) {
@@ -935,15 +942,15 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         return 1;
     }
     TPM2_ForceZero(key, FWTPM_NV_KEY_SIZE);
-    return 0;
+    return -1;
 }
 #endif /* !NO_FILESYSTEM */
 
 /* Resolve the journal integrity key: a platform-provided device secret if
  * the HAL supplies one, else the default file backend's key file. Returns 1
- * with a key and 0 when there is none. A HAL key callback that fails returns
- * a negative value: the journal it authenticates must then be neither loaded
- * nor written. */
+ * with a key and 0 when there is none. A HAL key callback that fails, or a
+ * key file that can be neither read nor created, returns a negative value:
+ * the journal it authenticates must then be neither loaded nor written. */
 static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
 {
     *keySz = 0;
@@ -1310,12 +1317,12 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
         }
         else
 #endif
-        {
-            /* byte-addressable: header + MAC */
+        if (!ctx->nvCompacting) {
+            /* byte-addressable: header + MAC, which a compaction writes
+             * itself once it is complete */
             rc = FwNvWriteHeader(ctx, key, keySz);
         }
     }
-    TPM2_ForceZero(key, sizeof(key));
     if (rc != TPM_RC_SUCCESS) {
         /* A failed append must leave no committable remnant. On a byte-
          * addressable backend roll the write cursor back so the partial entry
@@ -1325,8 +1332,15 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
          * compaction. */
         if (!FW_NV_APPEND_ONLY(hal)) {
             ctx->nvWritePos = savedWritePos;
+            /* The entry went over the journal MAC. Put the header and MAC of
+             * the last commit back, or a restart would discard the journal;
+             * a medium that still fails leaves this to the next append. */
+            if (keySz > 0 && !ctx->nvCompacting) {
+                (void)FwNvWriteHeader(ctx, key, keySz);
+            }
         }
     }
+    TPM2_ForceZero(key, sizeof(key));
     return rc;
 }
 
@@ -1611,6 +1625,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             UINT32 lockoutRecovery = 0;
             UINT32 failedTries = 0;
             int haveFailedTries = 0;
+            UINT8 noTries = 0;
         #endif
 
             rc = FwNvUnmarshalU8(value, &vPos, vMax, &flags8);
@@ -1658,6 +1673,17 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 counterMax = (UINT64)counterLo | ((UINT64)counterHi << 32);
             }
         #endif
+        #ifndef FWTPM_NO_DA
+            /* Only a journal saved with daMaxTries of zero ends with this
+             * marker. A zero without it was saved before zero was a setting
+             * and loads as the default. */
+            if (rc == TPM_RC_SUCCESS && vPos < vMax) {
+                rc = FwNvUnmarshalU8(value, &vPos, vMax, &noTries);
+                if (rc == TPM_RC_SUCCESS && (noTries != 1 || maxTries != 0)) {
+                    rc = TPM_RC_FAILURE;
+                }
+            }
+        #endif
             if (rc == TPM_RC_SUCCESS && vPos != vMax) {
                 rc = TPM_RC_FAILURE;
             }
@@ -1672,7 +1698,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 ctx->phNvDisabled = (flags8 & 0x80) ? 1 : 0;
                 ctx->resetCount = resetCount;
             #ifndef FWTPM_NO_DA
-                if (maxTries == 0 ||
+                if ((maxTries == 0 && !noTries) ||
                         maxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
                     maxTries = FWTPM_DA_DEFAULT_MAX_TRIES;
                 }
@@ -2163,8 +2189,8 @@ static int FwNvCheckpointTorn(FWTPM_CTX* ctx, word32 entryPos, word32 entryLen)
  * rewrite cleanly if a torn trailing commit remains. A fully written
  * checkpoint that fails authentication after a valid one is treated as
  * tamper/rollback and rejected (only a torn trailing granule is recovered).
- * Returns TPM_RC_SUCCESS (loaded), TPM_RC_NV_UNINITIALIZED (regenerate), or a
- * negative error. */
+ * Returns TPM_RC_SUCCESS (loaded), TPM_RC_NV_UNINITIALIZED (regenerate), or
+ * another TPM_RC_* code on error. */
 static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     word32* valueBufSzP)
 {
@@ -2348,6 +2374,11 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     ctx->pcrAllocatedBanks = FWTPM_PCR_ALLOC_DEFAULT;
     ctx->pcrAllocatedBanksPending = 0;
     ctx->pcrAllocPending = 0;
+#ifndef FWTPM_NO_DA
+    /* Zero is lockout, so a journal with no FLAGS record must not leave
+     * daMaxTries there. */
+    ctx->daMaxTries = FWTPM_DA_DEFAULT_MAX_TRIES;
+#endif
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     ctx->nvRebuild = 0;
@@ -2574,8 +2605,10 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     word32 bufSz = FWTPM_NV_MAX_ENTRY;
     word32 pos;
     byte key[FWTPM_NV_KEY_SIZE];
+    byte blank[sizeof(FWTPM_NV_HEADER)];
     word32 keySz = 0;
     int haveKey;
+    int erased = 0;
     UINT64 clockValue = 0;
     int clockSafe;
 
@@ -2626,11 +2659,19 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
         ctx->nvWritePos = (word32)sizeof(FWTPM_NV_HEADER);
     }
 
-    /* Write header (will be updated at end with final writePos) */
+    /* An append-only journal is committed by its checkpoint. A byte-
+     * addressable one has no valid header until every entry is written, so
+     * that an interrupted rewrite never loads as the complete state. */
     if (rc == 0) {
-        rc = FwNvWriteHeader(ctx, key, keySz);
+        erased = 1;
+        if (FW_NV_APPEND_ONLY(hal)) {
+            rc = FwNvWriteHeader(ctx, key, keySz);
+        }
+        else {
+            XMEMSET(blank, 0xFF, sizeof(blank));
+            rc = FwNvHalWrite(ctx, 0, blank, sizeof(blank));
+        }
     }
-    TPM2_ForceZero(key, sizeof(key));
 
     /* --- Seeds --- */
     if (rc == 0) {
@@ -2776,6 +2817,11 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
             (UINT32)(ctx->nvCounterMax & 0xFFFFFFFF));
         FwNvMarshalU32(buf, &pos, bufSz,
             (UINT32)(ctx->nvCounterMax >> 32));
+    #endif
+    #ifndef FWTPM_NO_DA
+        if (ctx->daMaxTries == 0) {
+            FwNvMarshalU8(buf, &pos, bufSz, 1);
+        }
     #endif
         rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_FLAGS, buf, (UINT16)pos);
     }
@@ -2968,14 +3014,22 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
             stateSaved, stateSavedSz);
     }
 
-    /* Append-only compaction defers its checkpoint until every entry is
-     * written. Byte-addressable appends already update the header and MAC;
-     * rewriting them here could report failure after a completed commit. */
+    /* The commit comes after every entry is written: a checkpoint for an
+     * append-only journal, the header and MAC for a byte-addressable one. */
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     if (rc == 0 && FW_NV_APPEND_ONLY(hal)) {
         rc = FwNvAppendCheckpoint(ctx);
     }
 #endif
+    if (rc == 0 && !FW_NV_APPEND_ONLY(hal)) {
+        rc = FwNvWriteHeader(ctx, key, keySz);
+    }
+    TPM2_ForceZero(key, sizeof(key));
+    /* An append must not seal what an incomplete rewrite left behind: a full
+     * journal makes the next one compact first. */
+    if (rc != 0 && erased && !FW_NV_APPEND_ONLY(hal)) {
+        ctx->nvWritePos = hal->maxSize;
+    }
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     /* A compaction that did not reach its checkpoint leaves the rewritten
      * snapshot unsealed on the log, so it must be rebuilt before any append. */
@@ -3152,7 +3206,7 @@ int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
 #else
     int rc;
     int oldOrderly;
-    byte buf[1 + 12 + 4 + 4 + 1 + 4 + 1 + 8];
+    byte buf[1 + 12 + 4 + 4 + 1 + 4 + 1 + 8 + 1];
     word32 pos = 0;
 
     if (ctx == NULL) {
@@ -3189,6 +3243,11 @@ int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
         (UINT32)(ctx->nvCounterMax & 0xFFFFFFFF));
     FwNvMarshalU32(buf, &pos, sizeof(buf),
         (UINT32)(ctx->nvCounterMax >> 32));
+#ifndef FWTPM_NO_DA
+    if (ctx->daMaxTries == 0) {
+        FwNvMarshalU8(buf, &pos, sizeof(buf), 1);
+    }
+#endif
 
     /* Compaction consumes current RAM state instead of appending this
      * entry. It must see the dirty state before it writes a snapshot. */

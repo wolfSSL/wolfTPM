@@ -8818,7 +8818,8 @@ int wolfTPM2_DictionaryAttackParameters(WOLFTPM2_DEV* dev,
     int rc;
     DictionaryAttackParameters_In in;
 
-    /* newMaxTries of 0 would permanently disable lockout enforcement */
+    /* newMaxTries of 0 puts the TPM in lockout: no DA protected entity can
+     * be used. Refused here; TPM2_DictionaryAttackParameters allows it. */
     if (dev == NULL || newMaxTries == 0)
         return BAD_FUNC_ARG;
 

@@ -617,6 +617,7 @@ typedef struct FWTPM_Object {
     TPM2B_NAME qualifiedName;       /* nameAlg || H(parent QN || name) */
     TPM2B_DIGEST seedValue;         /* TPMT_SENSITIVE seedValue, may be empty */
     int publicOnly;                 /* Loaded without a sensitive area */
+    int ancestorStClear;            /* stClear is SET in an ancestor */
 } FWTPM_Object;
 
 /* Hash sequence slot (for HashSequenceStart/SequenceUpdate/SequenceComplete) */
