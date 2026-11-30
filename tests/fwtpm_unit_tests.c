@@ -19165,9 +19165,9 @@ static void test_fwtpm_da_noda_object_exempt(void)
     AssertIntEQ((int)ctx.daFailedTries, 1);
     AssertIntEQ(ctx.daUsed, 1);
 
-    /* Setting DA parameters also resets a non-zero counter (TCG Part 3). */
+    /* Setting DA parameters keeps a non-zero counter. */
     AssertIntEQ(DaSetParams(&ctx, 5, 0, 0), TPM_RC_SUCCESS);
-    AssertIntEQ((int)ctx.daFailedTries, 0);
+    AssertIntEQ((int)ctx.daFailedTries, 1);
 
     FWTPM_Cleanup(&ctx);
     (void)remove(FWTPM_NV_FILE);
@@ -19213,6 +19213,44 @@ static void test_fwtpm_da_lockout_and_reset(void)
     FWTPM_Cleanup(&ctx);
     (void)remove(FWTPM_NV_FILE);
     fwtpm_pass("DA lockout + LockReset:", 0);
+}
+
+/* DictionaryAttackParameters changes the limits and keeps failedTries, so
+ * a newMaxTries at or under the count puts the TPM in lockout. */
+static void test_fwtpm_da_parameters_keep_failed_tries(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 key;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(DaSetParams(&ctx, 10, 1000, 1000), TPM_RC_SUCCESS);
+
+    key = DaMakeEccSignKey(&ctx, 0x00040072);
+    AssertIntNE(key, 0);
+    AssertIntEQ(DaSignWrongAuth(&ctx, key), FW_RC_S(TPM_RC_AUTH_FAIL, 1));
+    AssertIntEQ(DaSignWrongAuth(&ctx, key), FW_RC_S(TPM_RC_AUTH_FAIL, 1));
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_COUNTER), 2);
+
+    AssertIntEQ(DaSetParams(&ctx, 8, 2000, 2000), TPM_RC_SUCCESS);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_COUNTER), 2);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_MAX_AUTH_FAIL), 8);
+    AssertTrue((DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
+        TPMA_PERMANENT_inLockout) == 0);
+
+    AssertIntEQ(DaSetParams(&ctx, 2, 2000, 2000), TPM_RC_SUCCESS);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_COUNTER), 2);
+    AssertTrue(DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
+        TPMA_PERMANENT_inLockout);
+    AssertIntEQ(DaSignWrongAuth(&ctx, key), TPM_RC_LOCKOUT);
+
+    AssertIntEQ(SendSimpleSessionCmd(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT), TPM_RC_SUCCESS);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_COUNTER), 0);
+
+    FWTPM_Cleanup(&ctx);
+    (void)remove(FWTPM_NV_FILE);
+    fwtpm_pass("DA parameters keep failedTries:", 0);
 }
 
 /* A newMaxTries of zero puts the TPM in lockout: no DA protected entity is
@@ -35803,6 +35841,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef HAVE_ECC
     test_fwtpm_da_noda_object_exempt();
     test_fwtpm_da_lockout_and_reset();
+    test_fwtpm_da_parameters_keep_failed_tries();
     test_fwtpm_da_zero_maxtries_lockout();
     test_fwtpm_da_noda_usable_during_lockout();
     test_fwtpm_da_selfheal();

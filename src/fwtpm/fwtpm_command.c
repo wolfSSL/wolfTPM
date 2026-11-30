@@ -18956,7 +18956,6 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
         UINT32 oldMaxTries = ctx->daMaxTries;
         UINT32 oldRecoveryTime = ctx->daRecoveryTime;
         UINT32 oldLockoutRecovery = ctx->daLockoutRecovery;
-        UINT32 oldFailedTries = ctx->daFailedTries;
         int oldLockoutFailed = ctx->lockoutAuthFailed;
         UINT64 oldLockoutHealMs = ctx->daLockoutHealMs;
         UINT64 oldSelfHealMs = ctx->daSelfHealMs;
@@ -18967,8 +18966,6 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
         ctx->daMaxTries = newMaxTries;
         ctx->daRecoveryTime = newRecoveryTime;
         ctx->daLockoutRecovery = lockoutRecovery;
-        /* Per TCG Part 3, setting DA parameters also resets the counter. */
-        ctx->daFailedTries = 0;
         ctx->lockoutAuthFailed = 0;
         ctx->daLockoutHealMs = 0;
         ctx->daSelfHealMs = FwDaNowMs(ctx);
@@ -18980,7 +18977,6 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
             ctx->daMaxTries = oldMaxTries;
             ctx->daRecoveryTime = oldRecoveryTime;
             ctx->daLockoutRecovery = oldLockoutRecovery;
-            ctx->daFailedTries = oldFailedTries;
             ctx->lockoutAuthFailed = oldLockoutFailed;
             ctx->daLockoutHealMs = oldLockoutHealMs;
             ctx->daSelfHealMs = oldSelfHealMs;
