@@ -30690,7 +30690,7 @@ static void test_fwtpm_policy_parameters(void)
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
 
     /* A correctly sized pHash is accepted */
     cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,

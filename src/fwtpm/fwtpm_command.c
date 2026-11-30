@@ -16369,7 +16369,7 @@ static TPM_RC FwCmd_PolicyParameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             (UINT16)sizeof(pHashBuf), &pHashSz);
         if (rc == 0 && (expectedSz <= 0 ||
                 pHashSz != (UINT16)expectedSz)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0) {
