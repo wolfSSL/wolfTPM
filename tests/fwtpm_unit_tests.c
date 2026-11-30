@@ -31376,6 +31376,50 @@ static void test_fwtpm_evictcontrol_error_location(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("EvictControl error location:", 0);
 }
+
+/* The hierarchy of the object is checked before the range of the persistent
+ * handle, and ownerAuth does not evict a platform object. */
+static void test_fwtpm_evictcontrol_hierarchy_before_range(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 ownerH, platformH;
+    const UINT32 ownerP = PERSISTENT_FIRST + 0x22;
+    const UINT32 platformP = PLATFORM_PERSISTENT + 0x22;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    ownerH = CreatePrimaryInHierarchy(&ctx, TPM_RH_OWNER);
+    platformH = CreatePrimaryInHierarchy(&ctx, TPM_RH_PLATFORM);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, platformH, platformP),
+        TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, platformH, ownerP),
+        TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, ownerH, ownerP),
+        TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, platformH, ownerP),
+        TPM_RC_RANGE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerH, platformP),
+        TPM_RC_RANGE | TPM_RC_P | TPM_RC_1);
+
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, platformH, platformP),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerH, ownerP),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, platformP, platformP),
+        TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendReadPublic(&ctx, platformP), TPM_RC_SUCCESS);
+    /* a persistent object is not persisted again under another handle */
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, ownerP, ownerP + 1),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, platformP, platformP),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, ownerP, ownerP),
+        TPM_RC_SUCCESS);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EvictControl hierarchy before range:", 0);
+}
 #endif /* !FWTPM_NO_NV && HAVE_ECC */
 
 /* SetPrimaryPolicy (pcrHandle 0) or PCR_SetAuthPolicy with a SHA-256 policy
@@ -35186,6 +35230,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_change_seed_evicts_persistent();
     test_fwtpm_evictcontrol_platform_evicts_owner();
     test_fwtpm_evictcontrol_error_location();
+    test_fwtpm_evictcontrol_hierarchy_before_range();
 #endif
     test_fwtpm_change_pps_resets_policies();
     test_fwtpm_clear_resets_lockout_auth();

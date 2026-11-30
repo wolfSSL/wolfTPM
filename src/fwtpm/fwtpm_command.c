@@ -8219,20 +8219,6 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_HIERARCHY;
     }
 
-    /* Per TPM 2.0 Part 3 Sec.28, platformAuth owns the PLATFORM_PERSISTENT
-     * sub-range and owner auth owns the range below it. platformAuth can
-     * evict a persistent object of either range. */
-    if (rc == 0) {
-        if (authHandle == TPM_RH_PLATFORM) {
-            if (persistentHandle < PLATFORM_PERSISTENT &&
-                    objectHandle != persistentHandle)
-                rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
-        }
-        else if (persistentHandle >= PLATFORM_PERSISTENT) {
-            rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
-        }
-    }
-
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
         printf("fwTPM: EvictControl(auth=0x%x, obj=0x%x, persist=0x%x)\n",
@@ -8255,6 +8241,12 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         if (!found) {
             rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2;
+        }
+        /* platformAuth can evict a persistent object of either range,
+         * ownerAuth none of the platform hierarchy. */
+        else if (authHandle == TPM_RH_OWNER &&
+                ctx->persistent[i].hierarchy == TPM_RH_PLATFORM) {
+            rc = TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2;
         }
     }
     /* objectHandle is transient -> make persistent */
@@ -8282,6 +8274,13 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 ((authHandle == TPM_RH_PLATFORM) !=
                  (obj->hierarchy == TPM_RH_PLATFORM))) {
             rc = TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_2;
+        }
+        /* Per TPM 2.0 Part 3 Sec.28, platformAuth owns the
+         * PLATFORM_PERSISTENT sub-range and owner auth owns the range below
+         * it. */
+        if (rc == 0 && ((authHandle == TPM_RH_PLATFORM) !=
+                (persistentHandle >= PLATFORM_PERSISTENT))) {
+            rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
         }
 
         /* Check if persistent handle already in use */
