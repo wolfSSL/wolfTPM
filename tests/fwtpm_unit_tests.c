@@ -32850,6 +32850,17 @@ static void test_fwtpm_policy_parameter_numbers(void)
     AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
         sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest, 0),
         TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
+    /* a timeout of zero has not expired: it is the ticket that is wrong */
+    gMockClockMs = 5000;
+    memset(timeout, 0, sizeof(timeout));
+    AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
+        sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest,
+        sizeof(digest)), TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
+    timeout[7] = 1;
+    AssertIntEQ(SendPolicyTicket(&ctx, sess->handle, timeout, authName,
+        sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER, digest,
+        sizeof(digest)), TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_1);
+    gMockClockMs = 0;
     AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
 
     FlushHandle(&ctx, sess->handle);

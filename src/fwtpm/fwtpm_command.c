@@ -17320,7 +17320,9 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_5;
     }
 
-    if (rc == 0 && authTimeout < FWTPM_Clock_GetMs(ctx)) {
+    /* A timeout of zero is an authorization that does not expire. */
+    if (rc == 0 && authTimeout != 0 &&
+            authTimeout < FWTPM_Clock_GetMs(ctx)) {
         rc = TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_1;
     }
 
