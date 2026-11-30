@@ -8298,8 +8298,13 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_2;
             }
         }
+        /* Part 3 v185 Sec.28.5 persists an object loaded without its
+         * sensitive area; the versions before it do not. */
         if (rc == 0 && (obj->hierarchy == TPM_RH_NULL ||
-                obj->publicOnly || FwObjectStClear(obj))) {
+            #ifndef WOLFTPM_V185
+                obj->publicOnly ||
+            #endif
+                FwObjectStClear(obj))) {
             rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2;
         }
         if (rc == 0 &&
@@ -24447,7 +24452,8 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
 
             /* An object loaded without its sensitive area has no authPolicy
              * to authorize with (Part 3 Sec.18.2). */
-            if ((entityH & 0xFF000000) == (TRANSIENT_FIRST & 0xFF000000)) {
+            if ((entityH & 0xFF000000) == (TRANSIENT_FIRST & 0xFF000000) ||
+                (entityH & 0xFF000000) == (PERSISTENT_FIRST & 0xFF000000)) {
                 FWTPM_Object* pubObj = FwFindObject(ctx, entityH);
                 if (pubObj != NULL && pubObj->publicOnly) {
                     *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
