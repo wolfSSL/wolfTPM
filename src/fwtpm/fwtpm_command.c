@@ -14940,7 +14940,8 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Validate the lock-once cpHash constraint before changing the policy. */
-    if (rc == 0 && cpHashASz > 0 && sess->cpHashA.size > 0) {
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0 &&
+            sess->cpHashA.size > 0) {
         if (sess->cpHashA.size != cpHashASz ||
                 TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashBuf,
                     cpHashASz) != 0) {
@@ -15755,7 +15756,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Validate the lock-once cpHash constraint before changing the policy. */
-    if (rc == 0 && cpHashASz > 0) {
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0) {
         if (sess->cpHashA.size > 0) {
             if (sess->cpHashA.size != cpHashASz ||
                     TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashBuf,

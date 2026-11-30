@@ -32673,6 +32673,79 @@ static void test_fwtpm_policysecret_ticket(void)
     fwtpm_pass("PolicySecret expiration and ticket:", 0);
 }
 
+/* TPM2_PolicySecret by ownerAuth, or TPM2_PolicySigned by keyH when it is
+ * not zero, with a cpHashA of 32 octets of fill */
+static TPM_RC SendPolicyCpHashA(FWTPM_CTX* ctx, UINT32 keyH, UINT32 sessH,
+    byte fill)
+{
+    int pos = BuildCmdHeader(gCmd, (keyH != 0) ? TPM_ST_NO_SESSIONS :
+        TPM_ST_SESSIONS, 0, (keyH != 0) ? TPM_CC_PolicySigned :
+        TPM_CC_PolicySecret);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, (keyH != 0) ? keyH : (UINT32)TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    if (keyH == 0) {
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2; /* nonceTPM */
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memset(gCmd + pos, fill, 32); pos += 32;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* policyRef */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* expiration */
+    if (keyH != 0) {
+        PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU16BE(gCmd + pos, 32); pos += 2;
+        memset(gCmd + pos, 0x01, 32); pos += 32;
+        PutU16BE(gCmd + pos, 32); pos += 2;
+        memset(gCmd + pos, 0x01, 32); pos += 32;
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* A trial session does not hold PolicySecret and PolicySigned to the cpHashA
+ * it already has; a policy session does (Part 3 Sec.23.3 and 23.4). */
+static void test_fwtpm_policy_trial_cphash(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    UINT32 keyH;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+
+    sess = StartPolicySecretSession(&ctx, TPM_SE_TRIAL);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3C),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3D),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(sess->cpHashA.size, 32);
+    AssertIntEQ(sess->cpHashA.buffer[0], 0x3D);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, keyH, sess->handle, 0x3E),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(sess->cpHashA.buffer[0], 0x3E);
+    FlushHandle(&ctx, sess->handle);
+
+    sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3C),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3D),
+        TPM_RC_CPHASH);
+    AssertIntEQ(sess->cpHashA.buffer[0], 0x3C);
+    FlushHandle(&ctx, sess->handle);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Policy trial session cpHashA:", 0);
+}
+
 /* PolicySigned and PolicyTicket report the parameter an error is in. */
 static void test_fwtpm_policy_parameter_numbers(void)
 {
@@ -35382,6 +35455,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysecret_trial_nonce_entity();
     test_fwtpm_policyticket_trial();
     test_fwtpm_policysecret_ticket();
+    test_fwtpm_policy_trial_cphash();
     test_fwtpm_policy_parameter_numbers();
 #endif
 #endif
