@@ -5908,6 +5908,7 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     TPML_TAGGED_TPM_PROPERTY* props;
     UINT32 inputBuffer;
     UINT32 cmdSz;
+    UINT32 i;
 
     if (sigSz < 0 || extraSz < 0) {
         return BUFFER_E;
@@ -5923,7 +5924,8 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     XMEMSET(&out, 0, sizeof(out));
     in.capability = TPM_CAP_TPM_PROPERTIES;
     in.property = TPM_PT_INPUT_BUFFER;
-    in.propertyCount = 1;
+    /* one read spans both limits */
+    in.propertyCount = TPM_PT_MAX_COMMAND_SIZE - TPM_PT_INPUT_BUFFER + 1;
     rc = TPM2_GetCapability(&in, &out);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
@@ -5959,35 +5961,44 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     /* The whole command has to fit too, and that is the limit this guard
      * exists to respect, so an unreadable or malformed answer fails closed
      * rather than letting the oversized command through. */
-    XMEMSET(&in, 0, sizeof(in));
-    XMEMSET(&out, 0, sizeof(out));
-    in.capability = TPM_CAP_TPM_PROPERTIES;
-    in.property = TPM_PT_MAX_COMMAND_SIZE;
-    in.propertyCount = 1;
-    rc = TPM2_GetCapability(&in, &out);
-    if (rc != TPM_RC_SUCCESS) {
-    #ifdef DEBUG_WOLFTPM
-        printf("Signature size check: cannot read TPM_PT_MAX_COMMAND_SIZE "
-            "(0x%x), refusing a %d byte signature\n", rc, sigSz);
-    #endif
-        return rc;
+    for (i = 1; i < props->count; i++) {
+        if (props->tpmProperty[i].property == TPM_PT_MAX_COMMAND_SIZE) {
+            break;
+        }
     }
-    props = &out.capabilityData.data.tpmProperties;
+    if (i >= props->count) {
+        /* the answer stopped short of it */
+        i = 0;
+        XMEMSET(&in, 0, sizeof(in));
+        XMEMSET(&out, 0, sizeof(out));
+        in.capability = TPM_CAP_TPM_PROPERTIES;
+        in.property = TPM_PT_MAX_COMMAND_SIZE;
+        in.propertyCount = 1;
+        rc = TPM2_GetCapability(&in, &out);
+        if (rc != TPM_RC_SUCCESS) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Signature size check: cannot read "
+                "TPM_PT_MAX_COMMAND_SIZE (0x%x), refusing a %d byte "
+                "signature\n", rc, sigSz);
+        #endif
+            return rc;
+        }
+    }
     if (out.capabilityData.capability != TPM_CAP_TPM_PROPERTIES ||
             props->count == 0 ||
-            props->tpmProperty[0].property != TPM_PT_MAX_COMMAND_SIZE ||
-            props->tpmProperty[0].value == 0) {
+            props->tpmProperty[i].property != TPM_PT_MAX_COMMAND_SIZE ||
+            props->tpmProperty[i].value == 0) {
     #ifdef DEBUG_WOLFTPM
         printf("Signature size check: unexpected command-size response, "
             "refusing a %d byte signature\n", sigSz);
     #endif
         return TPM_RC_VALUE;
     }
-    if (cmdSz > props->tpmProperty[0].value) {
+    if (cmdSz > props->tpmProperty[i].value) {
     #ifdef DEBUG_WOLFTPM
         printf("Signature size check: command %u bytes exceeds the TPM's "
             "%u byte command limit\n", (unsigned int)cmdSz,
-            (unsigned int)props->tpmProperty[0].value);
+            (unsigned int)props->tpmProperty[i].value);
     #endif
         return BUFFER_E;
     }

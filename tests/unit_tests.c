@@ -710,6 +710,40 @@ static void test_wolfTPM2_OpenExisting_Fail(void)
 
     printf("Test TPM Wrapper: %-40s Passed\n", "Open existing failure:");
 }
+
+/* The test server reports an input buffer of 2048 bytes and a command size of
+ * 1500, with another property between the two, and counts the queries: one for
+ * each size check when its reply holds both limits, two when the reply stops
+ * before TPM_PT_MAX_COMMAND_SIZE. It fails the run on any other count. */
+static void test_wolfTPM2_SigInputBuffer_Queries(void)
+{
+    int rc;
+    int fitSz;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    byte digest[32];
+    byte sig[64];
+
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(digest, 0, sizeof(digest));
+    XMEMSET(sig, 0, sizeof(sig));
+
+    rc = wolfTPM2_Init(&dev, NULL, NULL);
+    AssertIntEQ(rc, 0);
+
+    /* the overhead is TPM_SIG_CMD_OVERHEAD, and the empty key is refused
+     * once past the size check */
+    fitSz = 1500 - 176 - (int)sizeof(digest);
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz, digest,
+        (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz + 1, digest,
+        (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL), BUFFER_E);
+
+    AssertIntEQ(wolfTPM2_Cleanup(&dev), TPM_RC_SUCCESS);
+
+    printf("Test TPM Wrapper: %-40s Passed\n", "SigInputBuffer queries:");
+}
 #endif
 
 /* When the SPDM integration harness supplies a trusted pin, route the
@@ -14785,6 +14819,11 @@ static void test_wolfTPM2_SigInputBufferGate(void)
     byte sig[64];
 #if defined(WOLFTPM_SWTPM)
     int rc;
+    int fitSz;
+    GetCapability_In capIn;
+    GetCapability_Out capOut;
+    UINT32 inputBuffer;
+    UINT32 maxCmd;
 #endif
 
     XMEMSET(&dev, 0, sizeof(dev));
@@ -14805,6 +14844,44 @@ static void test_wolfTPM2_SigInputBufferGate(void)
     AssertIntNE(wolfTPM2_VerifyHashTicket(&dev, &key, sig, (int)sizeof(sig),
         digest, (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
         BUFFER_E);
+
+    /* Above the floor the TPM's own limits decide. The overhead is
+     * TPM_SIG_CMD_OVERHEAD, and the empty key is refused once past the gate */
+    XMEMSET(&capIn, 0, sizeof(capIn));
+    XMEMSET(&capOut, 0, sizeof(capOut));
+    capIn.capability = TPM_CAP_TPM_PROPERTIES;
+    capIn.property = TPM_PT_INPUT_BUFFER;
+    capIn.propertyCount = 1;
+    AssertIntEQ(TPM2_GetCapability(&capIn, &capOut), 0);
+    AssertIntEQ(capOut.capabilityData.data.tpmProperties.tpmProperty[0]
+        .property, TPM_PT_INPUT_BUFFER);
+    inputBuffer =
+        capOut.capabilityData.data.tpmProperties.tpmProperty[0].value;
+    XMEMSET(&capIn, 0, sizeof(capIn));
+    XMEMSET(&capOut, 0, sizeof(capOut));
+    capIn.capability = TPM_CAP_TPM_PROPERTIES;
+    capIn.property = TPM_PT_MAX_COMMAND_SIZE;
+    capIn.propertyCount = 1;
+    AssertIntEQ(TPM2_GetCapability(&capIn, &capOut), 0);
+    AssertIntEQ(capOut.capabilityData.data.tpmProperties.tpmProperty[0]
+        .property, TPM_PT_MAX_COMMAND_SIZE);
+    maxCmd = capOut.capabilityData.data.tpmProperties.tpmProperty[0].value;
+    AssertTrue(inputBuffer >= TPM_MIN_INPUT_BUFFER);
+    AssertTrue(maxCmd >= TPM_MIN_INPUT_BUFFER);
+
+    fitSz = TPM_MIN_INPUT_BUFFER - 176 - (int)sizeof(digest) + 1;
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz, digest,
+        (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
+        BAD_FUNC_ARG);
+    fitSz = (int)maxCmd - 176 - (int)sizeof(digest);
+    if (fitSz > (int)inputBuffer) {
+        fitSz = (int)inputBuffer;
+    }
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz, digest,
+        (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz + 1, digest,
+        (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL), BUFFER_E);
 
     /* Larger than any TPM input buffer must be refused up front */
     AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, 0x7FFFFFFF, digest,
@@ -15881,6 +15958,11 @@ int unit_tests(int argc, char *argv[])
     }
     if (argc == 2 && XSTRCMP(argv[1], "--open-existing-fail") == 0) {
         test_wolfTPM2_OpenExisting_Fail();
+        return 0;
+    }
+    if (argc == 2 && (XSTRCMP(argv[1], "--sig-cap-full") == 0 ||
+            XSTRCMP(argv[1], "--sig-cap-short") == 0)) {
+        test_wolfTPM2_SigInputBuffer_Queries();
         return 0;
     }
 #endif

@@ -117,6 +117,10 @@ pick_available_port() {
 #   cap-selector    GetCapability returns a selector that was not requested
 #   nonce-fail      GetRandom fails, StartAuthSession returns an HMAC session
 #   open-existing-fail  Startup returns TPM_RC_FAILURE
+#   sig-cap-full    GetCapability returns every property asked for, and the
+#                   server fails unless each size check made one query
+#   sig-cap-short   GetCapability returns one property a query, and the server
+#                   fails unless each size check made two
 run_mock_tpm_test() {
     local mode="$1"
     local port server_pid rc
@@ -130,6 +134,11 @@ import struct
 import sys
 
 mode = sys.argv[2]
+
+# TPM_PT_INPUT_BUFFER, TPM_PT_HR_TRANSIENT_MIN, TPM_PT_MAX_COMMAND_SIZE
+SIG_PROPS = [(0x10D, 2048), (0x10E, 3), (0x11E, 1500)]
+SIG_QUERIES = {"sig-cap-full": 2, "sig-cap-short": 4}
+sig_queries = 0
 
 def recv_exact(conn, size):
     data = b""
@@ -156,7 +165,19 @@ def send_response(conn, response_code, body=b""):
     conn.sendall(struct.pack(">I", len(response)) + response + b"\0" * 4)
 
 def respond(command):
+    global sig_queries
     cc = struct.unpack(">I", command[6:10])[0]
+    if mode in SIG_QUERIES and cc == 0x17A:  # GetCapability
+        cap, prop, count = struct.unpack(">III", command[10:22])
+        if cap == 6 and prop in (0x10D, 0x11E):  # TPM_CAP_TPM_PROPERTIES
+            sig_queries += 1
+            if mode == "sig-cap-short":
+                count = 1
+            props = [p for p in SIG_PROPS if p[0] >= prop][:count]
+            body = struct.pack(">BII", 0, cap, len(props))
+            for p in props:
+                body += struct.pack(">II", *p)
+            return 0, body
     if mode == "nonce-fail" and cc == 0x17B:  # GetRandom
         return 0x101, b""  # TPM_RC_FAILURE
     if mode == "nonce-fail" and cc == 0x176:  # StartAuthSession
@@ -185,6 +206,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             if command is None:
                 break
             send_response(conn, *respond(command))
+if mode in SIG_QUERIES and sig_queries != SIG_QUERIES[mode]:
+    sys.exit("GetCapability queries: %d, expected %d" %
+        (sig_queries, SIG_QUERIES[mode]))
 PY
     server_pid=$!
 
@@ -534,7 +558,7 @@ if [ $IS_SWTPM_MODE -eq 1 ] && [ $HAS_GETENV -eq 1 ] && \
     echo ""
     echo "=== Running mock TPM regressions ==="
     for mode in init-upgrade session-handle cap-selector nonce-fail \
-            open-existing-fail; do
+            open-existing-fail sig-cap-full sig-cap-short; do
         run_mock_tpm_test "$mode"
         rc=$?
         if [ $rc -eq 0 ]; then
