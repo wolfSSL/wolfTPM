@@ -5268,6 +5268,87 @@ static void test_fwtpm_hash_mldsa_quote_namealg_digest(void)
 #endif /* WOLFTPM_HASH_MLDSA */
 #endif /* WOLFTPM_MLDSA_SIGN && !FWTPM_NO_ATTESTATION */
 
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_MLDSA_SIGN) && \
+    !defined(FWTPM_NO_ATTESTATION)
+/* Send a TPM2_Quote (certify == 0) or a TPM2_Certify of the key by itself
+ * with the given inScheme, which has no details. Returns the response code. */
+static TPM_RC SendMldsaAttest(FWTPM_CTX* ctx, UINT32 keyHandle, int certify,
+    UINT16 inScheme)
+{
+    int rspSize = 0, pos = 0, i;
+    int authCount = certify ? 2 : 1;
+
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, certify ? TPM_CC_Certify : TPM_CC_Quote); pos += 4;
+    PutU32BE(gCmd + pos, keyHandle); pos += 4;
+    if (certify) {
+        PutU32BE(gCmd + pos, keyHandle); pos += 4;
+    }
+    PutU32BE(gCmd + pos, (UINT32)(9 * authCount)); pos += 4;
+    for (i = 0; i < authCount; i++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;            /* qualifyingData */
+    PutU16BE(gCmd + pos, inScheme); pos += 2;
+    if (!certify) {
+        PutU32BE(gCmd + pos, 1); pos += 4;        /* PCRselect count */
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        gCmd[pos++] = (byte)PCR_SELECT_MAX;
+        XMEMSET(gCmd + pos, 0, PCR_SELECT_MAX); pos += PCR_SELECT_MAX;
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AssertIntEQ(FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    return GetRspRC(gRsp);
+}
+
+/* A build that verifies ML-DSA and does not sign with it has no signer for
+ * an ML-DSA key, so the attestation commands refuse it as the signing key
+ * with TPM_RC_KEY, whatever the inScheme. */
+static void test_fwtpm_mldsa_verify_only_attest_key(void)
+{
+    FWTPM_CTX ctx;
+    int cmdSz, rspSize, i;
+    UINT32 akHandle;
+    static const TPM_ALG_ID keyTypes[] = {
+        TPM_ALG_MLDSA,
+    #ifdef WOLFTPM_HASH_MLDSA
+        TPM_ALG_HASH_MLDSA,
+    #endif
+    };
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(keyTypes) / sizeof(keyTypes[0])); i++) {
+        rspSize = 0;
+        cmdSz = BuildCreatePrimaryCmdEx(gCmd, keyTypes[i], 0x00050072);
+        AssertIntGT(cmdSz, 0);
+        AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize,
+            0), TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        akHandle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+        AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 0, TPM_ALG_NULL),
+            TPM_RC_KEY);
+        AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 0, keyTypes[i]),
+            TPM_RC_KEY);
+        AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 1, TPM_ALG_NULL),
+            TPM_RC_KEY);
+        AssertIntEQ(SendMldsaAttest(&ctx, akHandle, 1, keyTypes[i]),
+            TPM_RC_KEY);
+        FlushHandle(&ctx, akHandle);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("MLDSA verify-only attestation key refused:", 1);
+}
+#endif /* WOLFTPM_MLDSA && !WOLFTPM_MLDSA_SIGN && !FWTPM_NO_ATTESTATION */
+
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
 /* TPM2_SignDigest + TPM2_VerifyDigestSignature roundtrip with ECC P-256
  * (ECDSA + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
@@ -35695,6 +35776,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_mlkem_credential_sha384_aes256_roundtrip();
 #endif
 #endif
+#endif
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_MLDSA_SIGN) && \
+    !defined(FWTPM_NO_ATTESTATION)
+    test_fwtpm_mldsa_verify_only_attest_key();
 #endif
 #if defined(WOLFTPM_MLDSA_SIGN) && !defined(FWTPM_NO_ATTESTATION)
     test_fwtpm_mldsa_quote_sign_and_verify();
