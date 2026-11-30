@@ -35342,6 +35342,47 @@ static void test_fwtpm_policy_hash_slot(void)
     fwtpm_pass("Policy session hash slot:", 0);
 }
 
+/* PolicyCpHash, PolicyNameHash and PolicyTemplate take a digest of the
+ * session hash and name it as parameter 1 when it has another size. */
+static void test_fwtpm_policy_hash_size_parameter(void)
+{
+    static const UINT32 cc[] = {
+        TPM_CC_PolicyCpHash, TPM_CC_PolicyNameHash, TPM_CC_PolicyTemplate
+    };
+    static const UINT16 sizes[] = {
+        0, 5, WC_SHA256_DIGEST_SIZE - 1, WC_SHA256_DIGEST_SIZE + 1,
+        TPM_MAX_DIGEST_SIZE, TPM_MAX_DIGEST_SIZE + 1
+    };
+    static const UINT8 sessTypes[] = { TPM_SE_POLICY, TPM_SE_TRIAL };
+    FWTPM_CTX ctx;
+    UINT32 sessH;
+    int i, j, k;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (k = 0; k < (int)sizeof(sessTypes); k++) {
+        sessH = StartSessionHelper(&ctx, sessTypes[k]);
+        AssertIntNE(sessH, 0);
+        for (i = 0; i < (int)(sizeof(cc) / sizeof(cc[0])); i++) {
+            for (j = 0; j < (int)(sizeof(sizes) / sizeof(sizes[0])); j++) {
+                if (sizes[j] == WC_SHA256_DIGEST_SIZE) {
+                    continue;
+                }
+                AssertIntEQ(SendPolicyDigest(&ctx, cc[i], sessH, 0x22,
+                    sizes[j]), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+            }
+        }
+        /* nothing was recorded, so each kind is still taken */
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyCpHash, sessH, 0x22,
+            WC_SHA256_DIGEST_SIZE), TPM_RC_SUCCESS);
+        FlushHandle(&ctx, sessH);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Policy digest size parameter number:", 0);
+}
+
 /* PolicySigned looks at cpHashA before the signature, and auth has to name
  * a signature scheme in a trial session as well (Part 3 Sec.23.3). */
 static void test_fwtpm_policysigned_check_order(void)
@@ -38451,6 +38492,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policy_trial_cphash();
     test_fwtpm_policysecret_auth_handle_type();
     test_fwtpm_policy_hash_slot();
+    test_fwtpm_policy_hash_size_parameter();
     test_fwtpm_policysigned_check_order();
     test_fwtpm_policy_parameter_numbers();
 #endif

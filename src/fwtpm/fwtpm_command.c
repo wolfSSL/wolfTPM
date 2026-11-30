@@ -16314,6 +16314,9 @@ static TPM_RC FwCmd_PolicyTemplate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwPolicyParseTpm2b(cmd, cmdSize, templateHash,
             (UINT16)sizeof(templateHash), &templateHashSz);
+        if (rc == TPM_RC_SIZE) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+        }
     }
     if (rc == 0) {
         /* cpHash, nameHash and templateHash share one session slot
@@ -16338,7 +16341,7 @@ static TPM_RC FwCmd_PolicyTemplate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         int expectedSz = TPM2_GetHashDigestSize(sess->authHash);
         if (expectedSz <= 0 || templateHashSz != (UINT16)expectedSz) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0) {
@@ -16387,9 +16390,9 @@ static TPM_RC FwCmd_PolicyCpHash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         int expectedSz = TPM2_GetHashDigestSize(sess->authHash);
         rc = FwPolicyParseTpm2b(cmd, cmdSize, cpHashBuf,
             (UINT16)sizeof(cpHashBuf), &cpHashSz);
-        if (rc == 0 && (expectedSz <= 0 ||
-                cpHashSz != (UINT16)expectedSz)) {
-            rc = TPM_RC_SIZE;
+        if (rc == TPM_RC_SIZE || (rc == 0 && (expectedSz <= 0 ||
+                cpHashSz != (UINT16)expectedSz))) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0) {
@@ -16515,9 +16518,9 @@ static TPM_RC FwCmd_PolicyNameHash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         int expectedSz = TPM2_GetHashDigestSize(sess->authHash);
         rc = FwPolicyParseTpm2b(cmd, cmdSize, nameHashBuf,
             (UINT16)sizeof(nameHashBuf), &nameHashSz);
-        if (rc == 0 && (expectedSz <= 0 ||
-                nameHashSz != (UINT16)expectedSz)) {
-            rc = TPM_RC_SIZE;
+        if (rc == TPM_RC_SIZE || (rc == 0 && (expectedSz <= 0 ||
+                nameHashSz != (UINT16)expectedSz))) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0) {
