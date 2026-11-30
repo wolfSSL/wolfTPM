@@ -33765,6 +33765,102 @@ static void test_fwtpm_qualified_name_persistent(void)
 
     fwtpm_pass("Qualified Name of a persistent object:", 0);
 }
+
+/* An object is not made persistent with stClear SET in itself or in an
+ * ancestor, or when it was loaded without its sensitive area, whatever its
+ * hierarchy (Part 3 Sec.28.5). */
+static void test_fwtpm_evictcontrol_stclear_public_only(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 primaryH, childH, grandH, pubOnlyH;
+    const UINT32 persistH = PERSISTENT_FIRST + 0x23;
+    byte pub[sizeof(TPM2B_PUBLIC)];
+#ifndef FWTPM_NO_CONTEXT
+    byte saved[sizeof(TPMS_CONTEXT)];
+    int ctxSz;
+#endif
+    int cmdSz, pubSz, pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* fixedTPM|stClear|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|
+     * restricted|decrypt */
+    cmdSz = BuildCreatePrimaryCmdEx(gCmd, TPM_ALG_ECC, 0x00030476);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    primaryH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, primaryH, persistH),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2);
+
+    childH = CreateLoadStorageChild(&ctx, primaryH);
+    AssertIntEQ(ctx.objects[childH - TRANSIENT_FIRST].pub.objectAttributes &
+        TPMA_OBJECT_stClear, 0);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, childH, persistH),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2);
+    FlushHandle(&ctx, primaryH);
+    grandH = CreateLoadStorageChild(&ctx, childH);
+    FlushHandle(&ctx, childH);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, grandH, persistH),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2);
+
+#ifndef FWTPM_NO_CONTEXT
+    /* a saved context keeps what its ancestors were */
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, grandH);
+    FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    ctxSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(ctxSz, (int)sizeof(saved));
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, ctxSz);
+    AssertIntEQ(GetU32BE(saved + 8), TRANSIENT_FIRST + 2);
+    FlushHandle(&ctx, grandH);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+    memcpy(gCmd + pos, saved, ctxSz); pos += ctxSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    grandH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, grandH, persistH),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2);
+#endif
+    FlushHandle(&ctx, grandH);
+
+    /* without stClear a child is made persistent */
+    primaryH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(primaryH, 0);
+    childH = CreateLoadStorageChild(&ctx, primaryH);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, childH, persistH),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, persistH, persistH),
+        TPM_RC_SUCCESS);
+    FlushHandle(&ctx, childH);
+
+    /* the public area of the primary, loaded into the owner hierarchy */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ReadPublic);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pubSz = 2 + GetU16BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntLE(pubSz, (int)sizeof(pub));
+    memcpy(pub, gRsp + TPM2_HEADER_SIZE, pubSz);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pubOnlyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntEQ(ctx.objects[pubOnlyH - TRANSIENT_FIRST].hierarchy,
+        TPM_RH_OWNER);
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, pubOnlyH, persistH),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EvictControl stClear and public-only:", 0);
+}
 #endif /* !FWTPM_NO_NV */
 #endif /* HAVE_ECC */
 
@@ -35279,6 +35375,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #ifndef FWTPM_NO_NV
     test_fwtpm_qualified_name_persistent();
+    test_fwtpm_evictcontrol_stclear_public_only();
 #endif
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)

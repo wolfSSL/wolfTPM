@@ -4501,6 +4501,13 @@ static FWTPM_Object* FwAllocObject(FWTPM_CTX* ctx, TPM_HANDLE* outHandle)
     return NULL;
 }
 
+/* stClear is SET in the object or in one of its ancestors */
+static int FwObjectStClear(const FWTPM_Object* obj)
+{
+    return (obj->pub.objectAttributes & TPMA_OBJECT_stClear) != 0 ||
+        obj->ancestorStClear;
+}
+
 /** \brief Find a loaded object by handle (transient or persistent). */
 static FWTPM_Object* FwFindObject(FWTPM_CTX* ctx, TPM_HANDLE handle)
 {
@@ -6596,7 +6603,8 @@ static TPM_RC FwSerializeObjectContext(FWTPM_CTX* ctx, FWTPM_Object* obj,
     TPM2_Packet_AppendU16(&packet, obj->seedValue.size);
     TPM2_Packet_AppendBytes(&packet, obj->seedValue.buffer,
         obj->seedValue.size);
-    TPM2_Packet_AppendU8(&packet, (UINT8)(obj->publicOnly != 0));
+    TPM2_Packet_AppendU8(&packet, (UINT8)((obj->publicOnly ? 0x01 : 0x00) |
+        (obj->ancestorStClear ? 0x02 : 0x00)));
     if (packet.overflow) {
         rc = TPM_RC_SIZE;
     }
@@ -6655,14 +6663,6 @@ static TPM_RC FwRestoreObjectContext(FWTPM_CTX* ctx, byte* plain,
         }
     }
     if (rc == 0) {
-        expectedMarker = (pub->publicArea.objectAttributes &
-            TPMA_OBJECT_stClear) != 0 ? FWTPM_CTX_SAVED_STCLEAR :
-            (UINT32)TRANSIENT_FIRST;
-        if (savedMarker != expectedMarker) {
-            rc = TPM_RC_INTEGRITY;
-        }
-    }
-    if (rc == 0) {
         packet.size = plainSz;
         TPM2_Packet_ParseU16(&packet, &authSz);
         authPos = packet.pos;
@@ -6714,6 +6714,15 @@ static TPM_RC FwRestoreObjectContext(FWTPM_CTX* ctx, byte* plain,
         }
     }
     if (rc == 0) {
+        expectedMarker = ((pub->publicArea.objectAttributes &
+            TPMA_OBJECT_stClear) != 0 ||
+            (flagPos != 0 && (plain[flagPos] & 0x02) != 0)) ?
+            FWTPM_CTX_SAVED_STCLEAR : (UINT32)TRANSIENT_FIRST;
+        if (savedMarker != expectedMarker) {
+            rc = TPM_RC_INTEGRITY;
+        }
+    }
+    if (rc == 0) {
         obj = FwAllocObject(ctx, loadedHandle);
         if (obj == NULL) {
             rc = TPM_RC_OBJECT_MEMORY;
@@ -6732,8 +6741,10 @@ static TPM_RC FwRestoreObjectContext(FWTPM_CTX* ctx, byte* plain,
         XMEMCPY(obj->seedValue.buffer, plain + seedPos, seedSz);
         /* Without the flag only an object that has no private data is taken
          * to be public-only */
-        obj->publicOnly = (flagPos != 0) ? (plain[flagPos] != 0) :
+        obj->publicOnly = (flagPos != 0) ? ((plain[flagPos] & 0x01) != 0) :
             (privateSz == 0);
+        obj->ancestorStClear = (flagPos != 0) &&
+            ((plain[flagPos] & 0x02) != 0);
         rc = FwComputePublicName(&obj->pub, &obj->name);
         if (rc != 0) {
             wc_ForceZero(obj, sizeof(*obj));
@@ -6829,7 +6840,7 @@ static TPM_RC FwCmd_ContextSave(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * trusted handle lives only inside the integrity-protected blob. */
         savedMarker = isSession ? saveHandle :
             (isSequence ? FWTPM_CTX_SAVED_SEQUENCE :
-                ((saveObj->pub.objectAttributes & TPMA_OBJECT_stClear) != 0 ?
+                (FwObjectStClear(saveObj) ?
                     FWTPM_CTX_SAVED_STCLEAR : (UINT32)TRANSIENT_FIRST));
         TPM2_Packet_AppendU32(rsp, seqHi);
         TPM2_Packet_AppendU32(rsp, seqLo);
@@ -8266,8 +8277,7 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
         if (rc == 0 && (obj->hierarchy == TPM_RH_NULL ||
-                obj->publicOnly ||
-                (obj->pub.objectAttributes & TPMA_OBJECT_stClear) != 0)) {
+                obj->publicOnly || FwObjectStClear(obj))) {
             rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_2;
         }
         if (rc == 0 &&
@@ -9003,6 +9013,7 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         XMEMCPY(&obj->pub, &inPublic.publicArea, sizeof(TPMT_PUBLIC));
         obj->hierarchy = parent->hierarchy;
+        obj->ancestorStClear = FwObjectStClear(parent);
         rc = FwComputeObjectName(obj);
     }
     if (rc == 0) {
@@ -11013,6 +11024,7 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         XMEMCPY(&obj->authValue, &userAuth, sizeof(TPM2B_AUTH));
         XMEMCPY(&obj->seedValue, &seedValue, sizeof(TPM2B_DIGEST));
         obj->hierarchy = parent->hierarchy;
+        obj->ancestorStClear = FwObjectStClear(parent);
 
         rc = FwComputeObjectName(obj);
     }
