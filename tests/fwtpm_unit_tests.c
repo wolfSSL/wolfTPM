@@ -12102,6 +12102,21 @@ static void test_fwtpm_create_attributes_parameter(void)
         AssertIntEQ(SendSymObjectCreate(&ctx, cc[i], h, TPM_ALG_KEYEDHASH,
             0x00000472, 0, data, sizeof(data)),
             TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    #ifndef WOLFTPM_V185
+        /* firmwareLimited and svnLimited on an HMAC key that is created
+         * without them */
+        AssertIntEQ(SendSymObjectCreate(&ctx, cc[i], h, TPM_ALG_KEYEDHASH,
+            0x00040572, 0, NULL, 0),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+        AssertIntEQ(SendSymObjectCreate(&ctx, cc[i], h, TPM_ALG_KEYEDHASH,
+            0x00040672, 0, NULL, 0),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+        AssertIntEQ(SendSymObjectCreate(&ctx, cc[i], h, TPM_ALG_KEYEDHASH,
+            0x00040472, 0, NULL, 0), TPM_RC_SUCCESS);
+        if (cc[i] != TPM_CC_Create) {
+            FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+        }
+    #endif
     }
 
     FlushHandle(&ctx, parentH);

@@ -3407,6 +3407,12 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
     if ((attrs & TPMA_OBJECT_x509sign) != 0 && (!asymmetric || !sign)) {
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
+#else
+    /* Bits 8 and 9, firmwareLimited and svnLimited, take a firmware or SVN
+     * limited hierarchy, which this TPM does not have */
+    if ((attrs & 0x00000300) != 0) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
 #endif
     return FwValidateKeyUsage(pub);
 }
