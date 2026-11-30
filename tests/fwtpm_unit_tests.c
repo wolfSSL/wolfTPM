@@ -18670,31 +18670,6 @@ static void test_fwtpm_da_parameters_and_reset(void)
     fwtpm_pass("DA Parameters/LockReset:", 0);
 }
 
-/* newMaxTries=0 must be rejected: it would disable lockout permanently. */
-static void test_fwtpm_da_parameters_zero_maxtries_rejected(void)
-{
-    FWTPM_CTX ctx;
-    int pos, rspSize = 0;
-    memset(&ctx, 0, sizeof(ctx));
-    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
-
-    pos = 0;
-    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
-    PutU32BE(gCmd + pos, 0); pos += 4;
-    PutU32BE(gCmd + pos, TPM_CC_DictionaryAttackParameters); pos += 4;
-    PutU32BE(gCmd + pos, TPM_RH_LOCKOUT); pos += 4;
-    pos = AppendPwAuth(gCmd, pos, NULL, 0);
-    PutU32BE(gCmd + pos, 0); pos += 4;   /* newMaxTries = 0 */
-    PutU32BE(gCmd + pos, 60); pos += 4;
-    PutU32BE(gCmd + pos, 300); pos += 4;
-    PutU32BE(gCmd + 2, (UINT32)pos);
-    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
-
-    FWTPM_Cleanup(&ctx);
-    printf("Test fwTPM:\tDA Parameters maxTries=0 rejected:\tPassed\n");
-}
-
 /* Query a single TPM property via GetCapability and return its value. */
 static UINT32 DaGetCapProp(FWTPM_CTX* ctx, UINT32 prop)
 {
@@ -18952,6 +18927,63 @@ static void test_fwtpm_da_lockout_and_reset(void)
     FWTPM_Cleanup(&ctx);
     (void)remove(FWTPM_NV_FILE);
     fwtpm_pass("DA lockout + LockReset:", 0);
+}
+
+/* A newMaxTries of zero puts the TPM in lockout: no DA protected entity is
+ * usable until lockoutAuth sets another value (Part 3 Sec.25.3). */
+static void test_fwtpm_da_zero_maxtries_lockout(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 daKey, noDaKey;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    noDaKey = DaMakeEccSignKey(&ctx, 0x00040472); /* noDA set */
+    daKey = DaMakeEccSignKey(&ctx, 0x00040072);   /* noDA clear */
+    AssertIntNE(noDaKey, 0);
+    AssertIntNE(daKey, 0);
+
+    AssertIntEQ(DaSetParams(&ctx, 0, 1000, 1000), TPM_RC_SUCCESS);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_MAX_AUTH_FAIL), 0);
+    AssertTrue(DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
+        TPMA_PERMANENT_inLockout);
+    AssertIntEQ(DaSignWrongAuth(&ctx, daKey), TPM_RC_LOCKOUT);
+    AssertIntEQ(DaSignWrongAuth(&ctx, noDaKey), FW_RC_S(TPM_RC_BAD_AUTH, 1));
+    AssertIntEQ((int)ctx.daFailedTries, 0);
+
+    /* there is no failure to forget: a lock reset stays in lockout */
+    AssertIntEQ(SendSimpleSessionCmd(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT), TPM_RC_SUCCESS);
+    AssertIntEQ(DaSignWrongAuth(&ctx, daKey), TPM_RC_LOCKOUT);
+
+#ifndef FWTPM_NO_NV
+    /* zero is what a restart loads */
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ((int)ctx.daMaxTries, 0);
+    AssertTrue(DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
+        TPMA_PERMANENT_inLockout);
+    daKey = DaMakeEccSignKey(&ctx, 0x00040072);
+    AssertIntNE(daKey, 0);
+    AssertIntEQ(DaSignWrongAuth(&ctx, daKey), TPM_RC_LOCKOUT);
+#endif
+
+    AssertIntEQ(DaSetParams(&ctx, 3, 1000, 1000), TPM_RC_SUCCESS);
+    AssertFalse(DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
+        TPMA_PERMANENT_inLockout);
+    AssertIntEQ(DaSignWrongAuth(&ctx, daKey), FW_RC_S(TPM_RC_AUTH_FAIL, 1));
+#ifndef FWTPM_NO_NV
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ((int)ctx.daMaxTries, 3);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    (void)remove(FWTPM_NV_FILE);
+    fwtpm_pass("DA maxTries 0 is lockout:", 0);
 }
 
 /* A noDA key stays usable during active lockout (gate exempts it): a wrong-auth
@@ -26076,6 +26108,37 @@ static void test_fwtpm_da_oldformat_journal(void)
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("DA old-format journal load:", 0);
+}
+
+/* A journal that holds a daMaxTries of zero without the marker that ends
+ * the record was saved before zero was a setting and keeps loading as the
+ * default. With the marker it is zero. */
+static void test_fwtpm_da_zero_maxtries_journal(void)
+{
+    FWTPM_CTX ctx;
+    /* flags8 | maxTries | recoveryTime | lockoutRecovery | resetCount |
+     * failedTries | proofVersion | restartCount | shutdownState | counter |
+     * marker */
+    byte val[36];
+
+    memset(val, 0, sizeof(val));
+    val[0] = 0x04;                 /* orderly bit set */
+    PutU32LE(val + 5, 600);        /* daRecoveryTime */
+    PutU32LE(val + 9, 86400);      /* daLockoutRecovery */
+    val[21] = 1;                   /* proofVersion */
+
+    DaLoadCraftedFlags(&ctx, val, (int)sizeof(val) - 1);
+    AssertIntEQ((int)ctx.daMaxTries, FWTPM_DA_DEFAULT_MAX_TRIES);
+    AssertIntEQ((int)ctx.daRecoveryTime, 600);
+    FWTPM_Cleanup(&ctx);
+
+    val[35] = 1;
+    DaLoadCraftedFlags(&ctx, val, (int)sizeof(val));
+    AssertIntEQ((int)ctx.daMaxTries, 0);
+    AssertIntEQ((int)ctx.daRecoveryTime, 600);
+    FWTPM_Cleanup(&ctx);
+
+    fwtpm_pass("DA maxTries 0 journal load:", 0);
 }
 
 /* A replayed/out-of-range daFailedTries is clamped on load. */
@@ -35400,18 +35463,19 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_set_primary_policy_bad_size_rejected();
 #ifndef FWTPM_NO_DA
     test_fwtpm_da_parameters_and_reset();
-    test_fwtpm_da_parameters_zero_maxtries_rejected();
     test_fwtpm_da_getcap_properties();
     test_fwtpm_da_platform_exempt();
 #ifndef FWTPM_NO_NV
     test_fwtpm_da_startup_state();
     test_fwtpm_da_oldformat_journal();
+    test_fwtpm_da_zero_maxtries_journal();
     test_fwtpm_da_failedtries_clamp();
     test_fwtpm_da_no_selfheal_wipe_on_reload();
 #endif
 #ifdef HAVE_ECC
     test_fwtpm_da_noda_object_exempt();
     test_fwtpm_da_lockout_and_reset();
+    test_fwtpm_da_zero_maxtries_lockout();
     test_fwtpm_da_noda_usable_during_lockout();
     test_fwtpm_da_selfheal();
     test_fwtpm_da_selfheal_partial();

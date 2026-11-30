@@ -2548,8 +2548,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     if (ctx->disableClear)
                         val |= TPMA_PERMANENT_disableClear;
                 #ifndef FWTPM_NO_DA
-                    if (ctx->daMaxTries > 0 &&
-                            ctx->daFailedTries >= ctx->daMaxTries)
+                    if (ctx->daFailedTries >= ctx->daMaxTries)
                         val |= TPMA_PERMANENT_inLockout;
                 #endif
                 }
@@ -18932,9 +18931,10 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
         TPM2_Packet_ParseU32(cmd, &lockoutRecovery);
     }
 
-    /* Reject values the NV loader cannot preserve across restart. */
-    if (rc == 0 && (newMaxTries == 0 ||
-            newMaxTries > FWTPM_DA_MAX_TRIES_LIMIT)) {
+    /* Reject values the NV loader cannot preserve across restart. A
+     * newMaxTries of zero is kept: it puts the TPM in lockout (Part 3
+     * Sec.25.3). */
+    if (rc == 0 && newMaxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
         rc = TPM_RC_VALUE;
     }
 
@@ -24632,7 +24632,7 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
         }
     }
 
-    if (ctx->daFailedTries >= ctx->daMaxTries && ctx->daMaxTries > 0) {
+    if (ctx->daFailedTries >= ctx->daMaxTries) {
         int hasDaAuth = 0;
         int hasDaSess = 0;
 

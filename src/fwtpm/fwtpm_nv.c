@@ -1625,6 +1625,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             UINT32 lockoutRecovery = 0;
             UINT32 failedTries = 0;
             int haveFailedTries = 0;
+            UINT8 noTries = 0;
         #endif
 
             rc = FwNvUnmarshalU8(value, &vPos, vMax, &flags8);
@@ -1672,6 +1673,17 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 counterMax = (UINT64)counterLo | ((UINT64)counterHi << 32);
             }
         #endif
+        #ifndef FWTPM_NO_DA
+            /* Only a journal saved with daMaxTries of zero ends with this
+             * marker. A zero without it was saved before zero was a setting
+             * and loads as the default. */
+            if (rc == TPM_RC_SUCCESS && vPos < vMax) {
+                rc = FwNvUnmarshalU8(value, &vPos, vMax, &noTries);
+                if (rc == TPM_RC_SUCCESS && (noTries != 1 || maxTries != 0)) {
+                    rc = TPM_RC_FAILURE;
+                }
+            }
+        #endif
             if (rc == TPM_RC_SUCCESS && vPos != vMax) {
                 rc = TPM_RC_FAILURE;
             }
@@ -1686,7 +1698,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 ctx->phNvDisabled = (flags8 & 0x80) ? 1 : 0;
                 ctx->resetCount = resetCount;
             #ifndef FWTPM_NO_DA
-                if (maxTries == 0 ||
+                if ((maxTries == 0 && !noTries) ||
                         maxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
                     maxTries = FWTPM_DA_DEFAULT_MAX_TRIES;
                 }
@@ -2362,6 +2374,11 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     ctx->pcrAllocatedBanks = FWTPM_PCR_ALLOC_DEFAULT;
     ctx->pcrAllocatedBanksPending = 0;
     ctx->pcrAllocPending = 0;
+#ifndef FWTPM_NO_DA
+    /* Zero is lockout, so a journal with no FLAGS record must not leave
+     * daMaxTries there. */
+    ctx->daMaxTries = FWTPM_DA_DEFAULT_MAX_TRIES;
+#endif
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     ctx->nvRebuild = 0;
@@ -2801,6 +2818,11 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
         FwNvMarshalU32(buf, &pos, bufSz,
             (UINT32)(ctx->nvCounterMax >> 32));
     #endif
+    #ifndef FWTPM_NO_DA
+        if (ctx->daMaxTries == 0) {
+            FwNvMarshalU8(buf, &pos, bufSz, 1);
+        }
+    #endif
         rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_FLAGS, buf, (UINT16)pos);
     }
 
@@ -3184,7 +3206,7 @@ int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
 #else
     int rc;
     int oldOrderly;
-    byte buf[1 + 12 + 4 + 4 + 1 + 4 + 1 + 8];
+    byte buf[1 + 12 + 4 + 4 + 1 + 4 + 1 + 8 + 1];
     word32 pos = 0;
 
     if (ctx == NULL) {
@@ -3221,6 +3243,11 @@ int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
         (UINT32)(ctx->nvCounterMax & 0xFFFFFFFF));
     FwNvMarshalU32(buf, &pos, sizeof(buf),
         (UINT32)(ctx->nvCounterMax >> 32));
+#ifndef FWTPM_NO_DA
+    if (ctx->daMaxTries == 0) {
+        FwNvMarshalU8(buf, &pos, sizeof(buf), 1);
+    }
+#endif
 
     /* Compaction consumes current RAM state instead of appending this
      * entry. It must see the dirty state before it writes a snapshot. */
