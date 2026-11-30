@@ -89,6 +89,8 @@ static FWTPM_NvIndex* FwFindNvIndex(FWTPM_CTX* ctx, TPMI_RH_NV_INDEX nvIndex);
 static TPM_RC FwNvCheckAccess(TPM_HANDLE authHandle,
     TPMI_RH_NV_INDEX nvHandle, UINT32 attributes, int isWrite,
     int authIsPolicy);
+static TPM_RC FwNvCheckHandleTypes(FWTPM_CTX* ctx, TPM_HANDLE authHandle,
+    TPM_HANDLE nvHandle, TPM_RC authPos);
 #endif
 static FWTPM_Object* FwFindObject(FWTPM_CTX* ctx, TPM_HANDLE handle);
 #ifndef FWTPM_NO_DA
@@ -15988,6 +15990,9 @@ static TPM_RC FwCmd_PolicyNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Find NV index */
     if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvIndex, TPM_RC_1);
+    }
+    if (rc == 0) {
         nv = FwFindNvIndex(ctx, nvIndex);
         if (nv == NULL) {
             rc = TPM_RC_HANDLE | TPM_RC_2;
@@ -17521,13 +17526,16 @@ static TPM_RC FwCmd_PolicyAuthorizeNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cmdTag == TPM_ST_SESSIONS)
         rc = FwSkipAuthArea(cmd, cmdSize);
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
 
     sess = FwFindSession(ctx, sessHandle);
-    if (sess == NULL) {
+    if (rc == 0 && sess == NULL) {
         rc = TPM_RC_VALUE;
     }
     if (rc == 0 && sess->sessionType != TPM_SE_POLICY &&
@@ -17685,6 +17693,27 @@ static TPM_RC FwNvReadOnlyCheck(FWTPM_CTX* ctx, const FWTPM_NvIndex* nv)
 /* ================================================================== */
 /* NV RAM Commands                                                     */
 /* ================================================================== */
+
+/* Check the handle types of an NV access command: authHandle is a
+ * TPMI_RH_NV_AUTH at the handle position authPos (TPM_RC_1, ...) and nvHandle
+ * the TPMI_RH_NV_INDEX that follows it. An authHandle of the right type that
+ * the index does not permit is left to FwNvCheckAccess. */
+static TPM_RC FwNvCheckHandleTypes(FWTPM_CTX* ctx, TPM_HANDLE authHandle,
+    TPM_HANDLE nvHandle, TPM_RC authPos)
+{
+    if (authHandle != TPM_RH_OWNER && authHandle != TPM_RH_PLATFORM &&
+            (authHandle & HR_RANGE_MASK) != HR_NV_INDEX) {
+        return TPM_RC_VALUE | TPM_RC_H | authPos;
+    }
+    if ((nvHandle & HR_RANGE_MASK) != HR_NV_INDEX) {
+        return TPM_RC_VALUE | TPM_RC_H | (authPos + TPM_RC_1);
+    }
+    if ((authHandle & HR_RANGE_MASK) == HR_NV_INDEX &&
+            FwFindNvIndex(ctx, authHandle) == NULL) {
+        return TPM_RC_HANDLE | TPM_RC_H | authPos;
+    }
+    return TPM_RC_SUCCESS;
+}
 
 /* Check NV access authorization per TPM 2.0 Part 3 Section 31.
  * Returns TPM_RC_SUCCESS if authorized, TPM_RC_NV_AUTHORIZATION otherwise.
@@ -18259,6 +18288,9 @@ static TPM_RC FwCmd_NV_Write(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
+    if (rc == 0) {
         nv = FwFindNvIndex(ctx, nvHandle);
         if (nv == NULL) {
             rc = FW_NV_HANDLE_ERR_2;
@@ -18371,8 +18403,11 @@ static TPM_RC FwCmd_NV_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &nvHandle);
     if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
     if (rc == 0) {
@@ -18437,8 +18472,11 @@ static TPM_RC FwCmd_NV_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &nvHandle);
     if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
     if (rc == 0) {
@@ -18549,8 +18587,11 @@ static TPM_RC FwCmd_NV_Increment(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &nvHandle);
     if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
     if (rc == 0) {
@@ -18623,8 +18664,11 @@ static TPM_RC FwCmd_NV_WriteLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &nvHandle);
     if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
     if (rc == 0) {
@@ -18679,8 +18723,11 @@ static TPM_RC FwCmd_NV_ReadLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &nvHandle);
     if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
     if (rc == 0) {
@@ -18745,8 +18792,11 @@ static TPM_RC FwCmd_NV_SetBits(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
+    }
     nv = FwFindNvIndex(ctx, nvHandle);
-    if (nv == NULL) {
+    if (rc == 0 && nv == NULL) {
         rc = FW_NV_HANDLE_ERR_2;
     }
     if (rc == 0) {
@@ -20152,6 +20202,9 @@ static TPM_RC FwCmd_NV_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (sigObj == NULL && signHandle != TPM_RH_NULL) {
             rc = TPM_RC_HANDLE;
         }
+    }
+    if (rc == 0) {
+        rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_2);
     }
     if (rc == 0) {
         nv = FwFindNvIndex(ctx, nvHandle);

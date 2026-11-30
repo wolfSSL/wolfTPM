@@ -18197,6 +18197,184 @@ static void test_fwtpm_nv_owner_access_platform_index(void)
     fwtpm_pass("NV owner access to platform index:", 0);
 }
 
+/* An NV command that takes authHandle and nvIndex, with the parameters each
+ * command needs. extraH is signHandle of NV_Certify, which goes first, or
+ * the policy session of PolicyNV and PolicyAuthorizeNV, which goes last. */
+static TPM_RC SendNvHandles(FWTPM_CTX* ctx, UINT32 cc, UINT32 authHandle,
+    UINT32 nvIndex, UINT32 extraH)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+    int rspSize = 0;
+    int i, authStart;
+    int authCount = (cc == TPM_CC_NV_Certify) ? 2 : 1;
+
+    if (cc == TPM_CC_NV_Certify) {
+        PutU32BE(gCmd + pos, extraH); pos += 4;
+    }
+    PutU32BE(gCmd + pos, authHandle); pos += 4;
+    PutU32BE(gCmd + pos, nvIndex); pos += 4;
+    if (cc == TPM_CC_PolicyNV || cc == TPM_CC_PolicyAuthorizeNV) {
+        PutU32BE(gCmd + pos, extraH); pos += 4;
+    }
+    authStart = pos; pos += 4;
+    for (i = 0; i < authCount; i++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2; /* nonce */
+        gCmd[pos++] = 0;                   /* attributes */
+        PutU16BE(gCmd + pos, 0); pos += 2; /* hmac */
+    }
+    PutU32BE(gCmd + authStart, (UINT32)(pos - authStart - 4));
+    switch (cc) {
+        case TPM_CC_NV_Write:
+            PutU16BE(gCmd + pos, 1); pos += 2;
+            gCmd[pos++] = 0x5A;
+            PutU16BE(gCmd + pos, 0); pos += 2; /* offset */
+            break;
+        case TPM_CC_NV_Read:
+            PutU16BE(gCmd + pos, 1); pos += 2; /* size */
+            PutU16BE(gCmd + pos, 0); pos += 2; /* offset */
+            break;
+        case TPM_CC_NV_Extend:
+            PutU16BE(gCmd + pos, 1); pos += 2;
+            gCmd[pos++] = 0x5A;
+            break;
+        case TPM_CC_NV_SetBits:
+            PutU32BE(gCmd + pos, 0); pos += 4;
+            PutU32BE(gCmd + pos, 1); pos += 4;
+            break;
+        case TPM_CC_NV_Certify:
+            PutU16BE(gCmd + pos, 0); pos += 2; /* qualifyingData */
+            PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* inScheme */
+            PutU16BE(gCmd + pos, 1); pos += 2; /* size */
+            PutU16BE(gCmd + pos, 0); pos += 2; /* offset */
+            break;
+        case TPM_CC_PolicyNV:
+            PutU16BE(gCmd + pos, 1); pos += 2; /* operandB */
+            gCmd[pos++] = 0x5A;
+            PutU16BE(gCmd + pos, 0); pos += 2; /* offset */
+            PutU16BE(gCmd + pos, TPM_EO_EQ); pos += 2;
+            break;
+        default:
+            break;
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* authHandle of an NV command is the owner, the platform or an NV index and
+ * nvIndex is an NV index: another handle type is TPM_RC_VALUE with the
+ * number of the handle, and an index that is not defined TPM_RC_HANDLE.
+ * TPM_RC_NV_AUTHORIZATION stays the answer to an authHandle of the right
+ * type that the index does not accept (Part 3 Sec.31). */
+static void test_fwtpm_nv_access_handle_types(void)
+{
+    static const UINT32 badAuth[] = {
+        TPM_RH_ENDORSEMENT, TPM_RH_LOCKOUT, TPM_RH_NULL, PCR_FIRST
+    };
+    static const UINT32 badIndex[] = {
+        TPM_RH_OWNER, PCR_FIRST, PERSISTENT_FIRST
+    };
+    FWTPM_CTX ctx;
+    UINT32 cmds[10];
+    UINT32 ownerIdx = 0x01400095;
+    UINT32 authIdx = 0x01400096;
+    UINT32 missingIdx = 0x01400097;
+    UINT32 extraH = 0;
+    TPM_RC authPos;
+    int cmdSz, rspSize, i, j, n = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    cmdSz = BuildNvDefineCmd(gCmd, ownerIdx, 8, TPMA_NV_OWNERWRITE |
+        TPMA_NV_OWNERREAD | TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD |
+        TPMA_NV_NO_DA);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    cmdSz = BuildNvDefineCmd(gCmd, authIdx, 8,
+        TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD | TPMA_NV_NO_DA);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvOwnerAccessCmd(&ctx, ownerIdx, 1), TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvHandleAccessCmd(&ctx, authIdx, authIdx, 1),
+        TPM_RC_SUCCESS);
+
+    cmds[n++] = TPM_CC_NV_Write;
+    cmds[n++] = TPM_CC_NV_Read;
+    cmds[n++] = TPM_CC_NV_Increment;
+    cmds[n++] = TPM_CC_NV_Extend;
+    cmds[n++] = TPM_CC_NV_SetBits;
+    cmds[n++] = TPM_CC_NV_WriteLock;
+    cmds[n++] = TPM_CC_NV_ReadLock;
+#ifndef FWTPM_NO_ATTESTATION
+    cmds[n++] = TPM_CC_NV_Certify;
+#endif
+#ifndef FWTPM_NO_POLICY
+    cmds[n++] = TPM_CC_PolicyNV;
+    cmds[n++] = TPM_CC_PolicyAuthorizeNV;
+#endif
+
+    for (i = 0; i < n; i++) {
+        authPos = TPM_RC_1;
+        extraH = 0;
+        if (cmds[i] == TPM_CC_NV_Certify) {
+            authPos = TPM_RC_2;
+            extraH = TPM_RH_NULL;
+        }
+    #ifndef FWTPM_NO_POLICY
+        if (cmds[i] == TPM_CC_PolicyNV ||
+                cmds[i] == TPM_CC_PolicyAuthorizeNV) {
+            extraH = StartSessionHelper(&ctx, TPM_SE_POLICY);
+            AssertIntNE(extraH, 0);
+        }
+    #endif
+
+        for (j = 0; j < (int)(sizeof(badAuth) / sizeof(badAuth[0])); j++) {
+            AssertIntEQ(SendNvHandles(&ctx, cmds[i], badAuth[j], ownerIdx,
+                extraH), TPM_RC_VALUE | TPM_RC_H | authPos);
+        }
+        for (j = 0; j < (int)(sizeof(badIndex) / sizeof(badIndex[0])); j++) {
+            AssertIntEQ(SendNvHandles(&ctx, cmds[i], TPM_RH_OWNER,
+                badIndex[j], extraH),
+                TPM_RC_VALUE | TPM_RC_H | (authPos + TPM_RC_1));
+        }
+        /* the handle type is looked at before the index is looked up */
+        AssertIntEQ(SendNvHandles(&ctx, cmds[i], TPM_RH_NULL, missingIdx,
+            extraH), TPM_RC_VALUE | TPM_RC_H | authPos);
+        AssertIntEQ(SendNvHandles(&ctx, cmds[i], missingIdx, ownerIdx,
+            extraH), TPM_RC_HANDLE | TPM_RC_H | authPos);
+
+        /* handles of the right type that the index does not accept */
+        AssertIntEQ(SendNvHandles(&ctx, cmds[i], authIdx, ownerIdx, extraH),
+            TPM_RC_NV_AUTHORIZATION);
+        AssertIntEQ(SendNvHandles(&ctx, cmds[i], TPM_RH_OWNER, authIdx,
+            extraH), TPM_RC_NV_AUTHORIZATION);
+        AssertIntEQ(SendNvHandles(&ctx, cmds[i], TPM_RH_PLATFORM, ownerIdx,
+            extraH), TPM_RC_NV_AUTHORIZATION);
+
+    #ifndef FWTPM_NO_POLICY
+        if (cmds[i] == TPM_CC_PolicyNV ||
+                cmds[i] == TPM_CC_PolicyAuthorizeNV) {
+            FlushHandle(&ctx, extraH);
+        }
+    #endif
+    }
+
+    /* none of that changed the indexes */
+    AssertIntEQ(SendNvOwnerAccessCmd(&ctx, ownerIdx, 1), TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvOwnerAccessCmd(&ctx, ownerIdx, 0), TPM_RC_SUCCESS);
+
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, ownerIdx),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, authIdx),
+        TPM_RC_SUCCESS);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("NV command handle types:", 0);
+}
+
 static TPM_RC SendPcrSetAuthPolicy(FWTPM_CTX* ctx, int policySz,
     UINT16 hashAlg, UINT32 pcrNum)
 {
@@ -38575,6 +38753,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_yes_no_range();
     test_fwtpm_clear_disabled();
     test_fwtpm_nv_owner_access_platform_index();
+    test_fwtpm_nv_access_handle_types();
     test_fwtpm_pcr_setauthpolicy_parameters();
     test_fwtpm_hierarchy_control();
     test_fwtpm_nv_read_zero_size();
