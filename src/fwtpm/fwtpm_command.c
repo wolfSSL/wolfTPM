@@ -14805,6 +14805,56 @@ static int FwBuildPolicyTicketData(FWTPM_CTX* ctx, UINT64 timeout,
     return 0;
 }
 
+/* cpHash, nameHash, pHash and templateHash share one slot of the session.
+ * Returns the digest that is in it, or NULL when it is empty. */
+static const TPM2B_DIGEST* FwPolicyHashSlot(const FWTPM_Session* sess)
+{
+    if (sess->cpHashA.size > 0) {
+        return &sess->cpHashA;
+    }
+    if (sess->nameHash.size > 0) {
+        return &sess->nameHash;
+    }
+    if (sess->paramHash.size > 0) {
+        return &sess->paramHash;
+    }
+    if (sess->templateHash.size > 0) {
+        return &sess->templateHash;
+    }
+    return NULL;
+}
+
+/* cpHashA of PolicySigned, PolicySecret and PolicyTicket is held to the
+ * digest in the slot, of whatever kind it is. */
+static TPM_RC FwPolicyCheckCpHashA(const FWTPM_Session* sess,
+    const byte* cpHashA, UINT16 cpHashASz)
+{
+    const TPM2B_DIGEST* slot = FwPolicyHashSlot(sess);
+
+    if (slot != NULL && (slot->size != cpHashASz ||
+            TPM2_ConstantCompare(slot->buffer, cpHashA, cpHashASz) != 0)) {
+        return TPM_RC_CPHASH;
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* cpHashA becomes the cpHash of the session and the value of the slot */
+static void FwPolicySetCpHashA(FWTPM_Session* sess, const byte* cpHashA,
+    UINT16 cpHashASz)
+{
+    sess->cpHashA.size = cpHashASz;
+    XMEMCPY(sess->cpHashA.buffer, cpHashA, cpHashASz);
+    if (sess->nameHash.size > 0) {
+        sess->nameHash = sess->cpHashA;
+    }
+    if (sess->paramHash.size > 0) {
+        sess->paramHash = sess->cpHashA;
+    }
+    if (sess->templateHash.size > 0) {
+        sess->templateHash = sess->cpHashA;
+    }
+}
+
 /* Authorization timeout in ms for a non-zero expiration, which is signed
  * seconds. With nonceTPM it is relative to the session start; without
  * nonceTPM it is an absolute TPM time in seconds. */
@@ -14974,13 +15024,8 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Validate the lock-once cpHash constraint before changing the policy. */
-    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0 &&
-            sess->cpHashA.size > 0) {
-        if (sess->cpHashA.size != cpHashASz ||
-                TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashBuf,
-                    cpHashASz) != 0) {
-            rc = TPM_RC_CPHASH;
-        }
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0) {
+        rc = FwPolicyCheckCpHashA(sess, cpHashBuf, cpHashASz);
     }
 
     if (rc == 0) {
@@ -15027,8 +15072,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Bind the command to cpHashA so policy enforcement can verify it. */
     if (rc == 0 && cpHashASz > 0) {
-        sess->cpHashA.size = cpHashASz;
-        XMEMCPY(sess->cpHashA.buffer, cpHashBuf, cpHashASz);
+        FwPolicySetCpHashA(sess, cpHashBuf, cpHashASz);
     }
     if (rc == 0 && authTimeout != 0 &&
             (sess->timeout == 0 || authTimeout < sess->timeout)) {
@@ -15722,13 +15766,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Validate the lock-once cpHash constraint before changing the policy. */
     if (rc == 0 && sess->sessionType == TPM_SE_POLICY && cpHashASz > 0) {
-        if (sess->cpHashA.size > 0) {
-            if (sess->cpHashA.size != cpHashASz ||
-                    TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashBuf,
-                        cpHashASz) != 0) {
-                rc = TPM_RC_CPHASH;
-            }
-        }
+        rc = FwPolicyCheckCpHashA(sess, cpHashBuf, cpHashASz);
     }
 
     /* aHash uses the hash of the signature, which need not be the session
@@ -15847,8 +15885,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0 && cpHashASz > 0) {
-        sess->cpHashA.size = cpHashASz;
-        XMEMCPY(sess->cpHashA.buffer, cpHashBuf, cpHashASz);
+        FwPolicySetCpHashA(sess, cpHashBuf, cpHashASz);
     }
     if (rc == 0 && authTimeout != 0 &&
             (sess->timeout == 0 || authTimeout < sess->timeout)) {
@@ -16270,23 +16307,14 @@ static TPM_RC FwCmd_PolicyTemplate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        int expectedSz = TPM2_GetHashDigestSize(sess->authHash);
         rc = FwPolicyParseTpm2b(cmd, cmdSize, templateHash,
             (UINT16)sizeof(templateHash), &templateHashSz);
-        if (rc == 0 && (expectedSz <= 0 ||
-                templateHashSz != (UINT16)expectedSz)) {
-            rc = TPM_RC_SIZE;
-        }
     }
     if (rc == 0) {
         /* cpHash, nameHash and templateHash share one session slot
          * (Part 3 Sec.23.19), so only a repeat of the same template is
          * accepted */
-        if (sess->cpHashA.size > 0 || sess->nameHash.size > 0 ||
-                sess->paramHash.size > 0) {
-            rc = TPM_RC_CPHASH;
-        }
-        else if (sess->templateHash.size > 0) {
+        if (sess->templateHash.size > 0) {
             /* Always run the compare so a size mismatch cannot short-circuit
              * the constant-time path */
             int sizeMismatch = (sess->templateHash.size != templateHashSz);
@@ -16295,8 +16323,17 @@ static TPM_RC FwCmd_PolicyTemplate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             if (sizeMismatch |
                 (TPM2_ConstantCompare(sess->templateHash.buffer, templateHash,
                     cmpSz) != 0)) {
-                rc = TPM_RC_VALUE;
+                rc = TPM_RC_CPHASH;
             }
+        }
+        else if (FwPolicyHashSlot(sess) != NULL) {
+            rc = TPM_RC_CPHASH;
+        }
+    }
+    if (rc == 0) {
+        int expectedSz = TPM2_GetHashDigestSize(sess->authHash);
+        if (expectedSz <= 0 || templateHashSz != (UINT16)expectedSz) {
+            rc = TPM_RC_SIZE;
         }
     }
     if (rc == 0) {
@@ -16351,14 +16388,10 @@ static TPM_RC FwCmd_PolicyCpHash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0) {
-        /* cpHash, nameHash, templateHash and paramHash share one slot */
-        if (sess->nameHash.size > 0 || sess->templateHash.size > 0 ||
-                sess->paramHash.size > 0) {
-            rc = TPM_RC_CPHASH;
-        }
-        /* If cpHashA already set, must be identical - always run
+        /* cpHash, nameHash, templateHash and paramHash share one slot.
+         * If cpHashA already set, must be identical - always run
          * TPM2_ConstantCompare so timing doesn't leak size match */
-        else if (sess->cpHashA.size > 0) {
+        if (sess->cpHashA.size > 0) {
             sizeMismatch = (sess->cpHashA.size != cpHashSz);
             cmpSz = (sess->cpHashA.size < cpHashSz) ?
                 sess->cpHashA.size : cpHashSz;
@@ -16367,6 +16400,9 @@ static TPM_RC FwCmd_PolicyCpHash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             if (sizeMismatch | cpDiff) {
                 rc = TPM_RC_CPHASH;
             }
+        }
+        else if (FwPolicyHashSlot(sess) != NULL) {
+            rc = TPM_RC_CPHASH;
         }
     }
     if (rc == 0) {
@@ -17366,12 +17402,8 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
     }
 
-    if (rc == 0 && cpHashASz > 0 &&
-            sess->cpHashA.size > 0 &&
-            (sess->cpHashA.size != cpHashASz ||
-             TPM2_ConstantCompare(sess->cpHashA.buffer, cpHashABuf,
-                 cpHashASz) != 0)) {
-        rc = TPM_RC_CPHASH;
+    if (rc == 0 && cpHashASz > 0) {
+        rc = FwPolicyCheckCpHashA(sess, cpHashABuf, cpHashASz);
     }
 
     /* Verify the authorization ticket over its policy qualifiers, timeout,
@@ -17434,8 +17466,7 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Store the already-validated cpHashA constraint if provided. */
     if (rc == 0 && cpHashASz > 0) {
-        sess->cpHashA.size = cpHashASz;
-        XMEMCPY(sess->cpHashA.buffer, cpHashABuf, cpHashASz);
+        FwPolicySetCpHashA(sess, cpHashABuf, cpHashASz);
     }
 
     if (rc == 0 &&

@@ -33276,6 +33276,121 @@ static void test_fwtpm_policy_trial_cphash(void)
     fwtpm_pass("Policy trial session cpHashA:", 0);
 }
 
+/* PolicyCpHash, PolicyNameHash, PolicyParameters or PolicyTemplate with a
+ * digest of size octets of fill */
+static TPM_RC SendPolicyDigest(FWTPM_CTX* ctx, UINT32 cc, UINT32 sessH,
+    byte fill, UINT16 size)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, cc);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU16BE(gCmd + pos, size); pos += 2;
+    memset(gCmd + pos, fill, size); pos += size;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* cpHash, nameHash, pHash and templateHash share one slot of the session.
+ * cpHashA of PolicySecret, PolicySigned and PolicyTicket is held to the
+ * digest in it, whatever its kind, and then makes it a cpHash too. A trial
+ * session takes any cpHashA. */
+static void test_fwtpm_policy_hash_slot(void)
+{
+    static const UINT32 other[] = {
+        TPM_CC_PolicyNameHash, TPM_CC_PolicyParameters, TPM_CC_PolicyTemplate
+    };
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    UINT32 keyH;
+    byte timeout[8];
+    byte authName[4];
+    byte digest[TPM_SHA384_DIGEST_SIZE];
+    int i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(timeout, 0, sizeof(timeout));
+    memset(digest, 0xAB, sizeof(digest));
+    PutU32BE(authName, TPM_RH_OWNER);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+
+    for (i = 0; i < (int)(sizeof(other) / sizeof(other[0])); i++) {
+        sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+        AssertIntEQ(SendPolicyDigest(&ctx, other[i], sess->handle, 0x3D, 32),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3C),
+            TPM_RC_CPHASH);
+        AssertIntEQ(SendPolicyCpHashA(&ctx, keyH, sess->handle, 0x3C),
+            TPM_RC_CPHASH);
+        AssertIntEQ(SendPolicyTicketSizes(&ctx, sess->handle, timeout, 8, 32,
+            authName, sizeof(authName), TPM_ST_AUTH_SECRET, TPM_RH_OWNER,
+            digest, sizeof(digest)), TPM_RC_CPHASH);
+        AssertIntEQ(sess->cpHashA.size, 0);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyCpHash, sess->handle,
+            0x3D, 32), TPM_RC_CPHASH);
+
+        /* the digest that is in the slot is taken, and is a cpHash then */
+        AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3D),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyCpHash, sess->handle,
+            0x3D, 32), TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyCpHash, sess->handle,
+            0x3C, 32), TPM_RC_CPHASH);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyNameHash,
+            sess->handle, 0x3D, 32), TPM_RC_CPHASH);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyParameters,
+            sess->handle, 0x3D, 32), TPM_RC_CPHASH);
+        FlushHandle(&ctx, sess->handle);
+
+        sess = StartPolicySecretSession(&ctx, TPM_SE_TRIAL);
+        AssertIntEQ(SendPolicyDigest(&ctx, other[i], sess->handle, 0x3D, 32),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3C),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyCpHash, sess->handle,
+            0x3D, 32), TPM_RC_CPHASH);
+        AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyCpHash, sess->handle,
+            0x3C, 32), TPM_RC_SUCCESS);
+        FlushHandle(&ctx, sess->handle);
+    }
+
+    /* a template is repeated, and nothing else follows it */
+    sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3D, 32), TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3D, 32), TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3C, 32), TPM_RC_CPHASH);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3D, 20), TPM_RC_CPHASH);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3D),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3D, 32), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, sess->handle);
+
+    sess = StartPolicySecretSession(&ctx, TPM_SE_TRIAL);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3D, 32), TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyCpHashA(&ctx, 0, sess->handle, 0x3C),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3D, 32), TPM_RC_CPHASH);
+    AssertIntEQ(SendPolicyDigest(&ctx, TPM_CC_PolicyTemplate, sess->handle,
+        0x3C, 32), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, sess->handle);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Policy session hash slot:", 0);
+}
+
 /* PolicySigned looks at cpHashA before the signature, and auth has to name
  * a signature scheme in a trial session as well (Part 3 Sec.23.3). */
 static void test_fwtpm_policysigned_check_order(void)
@@ -36080,6 +36195,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysecret_ticket();
     test_fwtpm_policy_trial_cphash();
     test_fwtpm_policysecret_auth_handle_type();
+    test_fwtpm_policy_hash_slot();
     test_fwtpm_policysigned_check_order();
     test_fwtpm_policy_parameter_numbers();
 #endif
