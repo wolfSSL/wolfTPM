@@ -3799,7 +3799,7 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &pcrHandle);
         if (pcrHandle > PCR_LAST) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -3908,7 +3908,7 @@ static TPM_RC FwCmd_PCR_Reset(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &pcrHandle);
         if (pcrHandle > PCR_LAST) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -3970,7 +3970,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &pcrHandle);
         if (pcrHandle > PCR_LAST) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -4095,7 +4095,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwSkipAuthArea(cmd, cmdSize);
 
     if (rc == 0 && authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_AUTH_TYPE;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     /* Parse TPML_PCR_SELECTION */
@@ -4209,7 +4209,7 @@ static TPM_RC FwCmd_PCR_SetAuthPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwSkipAuthArea(cmd, cmdSize);
 
     if (rc == 0 && authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_AUTH_TYPE;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     /* Parse authPolicy (TPM2B_DIGEST) */
@@ -4291,7 +4291,7 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwSkipAuthArea(cmd, cmdSize);
 
     if (rc == 0 && pcrHandle > PCR_LAST) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     /* Parse auth (TPM2B_AUTH) */
@@ -4406,7 +4406,7 @@ static TPM_RC FwCmd_ClockSet(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Only owner or platform hierarchy can set clock */
     if (authHandle != TPM_RH_OWNER && authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     /* New time must be >= current (can only advance) */
@@ -5005,16 +5005,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU32(cmd, &primaryHandle);
         seed = FwGetHierarchySeed(ctx, primaryHandle);
         if (seed == NULL) {
-            /* A permanent handle is a recognized hierarchy selector this
-             * fwTPM does not support (includes the v1.85 firmware- and
-             * SVN-limited hierarchies); any other value is not a valid
-             * TPMI_RH_HIERARCHY and is rejected as a malformed value. */
-            if ((primaryHandle & HR_RANGE_MASK) == HR_PERMANENT) {
-                rc = TPM_RC_HIERARCHY;
-            }
-            else {
-                rc = TPM_RC_VALUE;
-            }
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -7307,7 +7298,7 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         TPM2_Packet_ParseU32(cmd, &authHandle);
         /* Only platform and lockout can clear */
         if (authHandle != TPM_RH_PLATFORM && authHandle != TPM_RH_LOCKOUT) {
-            rc = TPM_RC_HIERARCHY;
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -7489,7 +7480,7 @@ static TPM_RC FwCmd_ChangeEPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &authHandle);
         if (authHandle != TPM_RH_PLATFORM) {
-            rc = TPM_RC_HIERARCHY;
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -7567,7 +7558,7 @@ static TPM_RC FwCmd_ChangePPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &authHandle);
         if (authHandle != TPM_RH_PLATFORM) {
-            rc = TPM_RC_HIERARCHY;
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -7651,7 +7642,7 @@ static TPM_RC FwCmd_ClearControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0 && authHandle != TPM_RH_PLATFORM &&
         authHandle != TPM_RH_LOCKOUT) {
-        rc = TPM_RC_HIERARCHY;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     /* Only platform can CLEAR disable (disable=NO=0) */
@@ -7703,7 +7694,13 @@ static TPM_RC FwCmd_HierarchyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         authHandle, enable, state);
 #endif
 
-    if (state > 1) {
+    if (rc == 0 && authHandle != TPM_RH_OWNER &&
+            authHandle != TPM_RH_ENDORSEMENT &&
+            authHandle != TPM_RH_PLATFORM) {
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
+    }
+
+    if (rc == 0 && state > 1) {
         rc = TPM_RC_VALUE;
     }
 
@@ -8070,7 +8067,9 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             case TPM_RH_ENDORSEMENT: auth = &ctx->endorsementAuth; break;
             case TPM_RH_PLATFORM:    auth = &ctx->platformAuth; break;
             case TPM_RH_LOCKOUT:     auth = &ctx->lockoutAuth; break;
-            default:                 rc = TPM_RC_HIERARCHY; break;
+            default:
+                rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
+                break;
         }
 
         if (rc == 0) {
@@ -8169,7 +8168,7 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 policyAlg = &ctx->lockoutPolicyAlg;
                 break;
             default:
-                rc = TPM_RC_HIERARCHY;
+                rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
                 break;
         }
         if (rc == 0 && policy != NULL) {
@@ -17729,7 +17728,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_HIERARCHY;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     /* 1st param: TPM2B_AUTH (NV auth value) */
@@ -17992,7 +17991,7 @@ static TPM_RC FwCmd_NV_UndefineSpace(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_HIERARCHY;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     nv = FwFindNvIndex(ctx, nvHandle);
@@ -18045,7 +18044,7 @@ static TPM_RC FwCmd_NV_UndefineSpaceSpecial(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Second handle must be TPM_RH_PLATFORM */
     if (rc == 0 && platformHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_HIERARCHY;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_2;
     }
 
     nv = FwFindNvIndex(ctx, nvHandle);
@@ -18839,7 +18838,7 @@ static TPM_RC FwCmd_NV_GlobalWriteLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_HIERARCHY;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     if (rc == 0) {
@@ -18882,7 +18881,7 @@ static TPM_RC FwCmd_DictionaryAttackLockReset(FWTPM_CTX* ctx,
         rc = FwSkipAuthArea(cmd, cmdSize);
 
     if (rc == 0 && lockHandle != TPM_RH_LOCKOUT) {
-        rc = TPM_RC_HIERARCHY;
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
     if (rc == 0) {
@@ -18935,15 +18934,15 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
         TPM2_Packet_ParseU32(cmd, &lockoutRecovery);
     }
 
+    if (rc == 0 && lockHandle != TPM_RH_LOCKOUT) {
+        rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
+    }
+
     /* Reject values the NV loader cannot preserve across restart. A
      * newMaxTries of zero is kept: it puts the TPM in lockout (Part 3
      * Sec.25.3). */
     if (rc == 0 && newMaxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
         rc = TPM_RC_VALUE;
-    }
-
-    if (rc == 0 && lockHandle != TPM_RH_LOCKOUT) {
-        rc = TPM_RC_HIERARCHY;
     }
 
     if (rc == 0) {
