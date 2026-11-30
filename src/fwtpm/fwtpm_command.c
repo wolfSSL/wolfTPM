@@ -4219,7 +4219,7 @@ static TPM_RC FwCmd_PCR_SetAuthPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &policySz);
         if (policySz > sizeof(policyBuf))
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && policySz > 0) {
         TPM2_Packet_ParseBytes(cmd, policyBuf, policySz);
@@ -4228,20 +4228,20 @@ static TPM_RC FwCmd_PCR_SetAuthPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse hashAlg and pcrNum */
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &hashAlg);
-        if (policySz > 0 && TPM2_GetHashDigestSize(hashAlg) <= 0) {
-            rc = TPM_RC_HASH;
+        if (hashAlg != TPM_ALG_NULL && TPM2_GetHashDigestSize(hashAlg) <= 0) {
+            rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_2;
         }
     }
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, &pcrNum);
         if (pcrNum > PCR_LAST) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
     }
-    /* authPolicy, when present, must match the hashAlg digest size */
-    if (rc == 0 && policySz > 0 &&
-            (int)policySz != TPM2_GetHashDigestSize(hashAlg)) {
-        rc = TPM_RC_SIZE;
+    /* authPolicy has the digest size of hashAlg, none for TPM_ALG_NULL */
+    if (rc == 0 && (int)policySz != ((hashAlg == TPM_ALG_NULL) ? 0 :
+            TPM2_GetHashDigestSize(hashAlg))) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
 
     if (rc == 0) {
@@ -7707,16 +7707,16 @@ static TPM_RC FwCmd_HierarchyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
     }
 
-    if (rc == 0 && state > 1) {
-        rc = TPM_RC_VALUE;
-    }
-
     /* Validate enable handle */
     if (rc == 0 && enable != TPM_RH_OWNER &&
         enable != TPM_RH_ENDORSEMENT &&
         enable != TPM_RH_PLATFORM &&
         enable != TPM_RH_PLATFORM_NV) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+    }
+
+    if (rc == 0 && state > 1) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
     }
 
     /* phEnable is restored only by Startup, never cleared-then-set here; the

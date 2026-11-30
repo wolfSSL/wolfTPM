@@ -18197,6 +18197,63 @@ static void test_fwtpm_nv_owner_access_platform_index(void)
     fwtpm_pass("NV owner access to platform index:", 0);
 }
 
+static TPM_RC SendPcrSetAuthPolicy(FWTPM_CTX* ctx, int policySz,
+    UINT16 hashAlg, UINT32 pcrNum)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_PCR_SetAuthPolicy);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, TPM_RH_PLATFORM); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, (UINT16)policySz); pos += 2;
+    memset(gCmd + pos, 0x3C, policySz); pos += policySz;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    PutU32BE(gCmd + pos, pcrNum); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* PCR_SetAuthPolicy names the parameter it refuses: authPolicy is
+ * parameter 1, hashAlg parameter 2 and pcrNum parameter 3. authPolicy has
+ * the digest size of hashAlg, so an empty one goes with TPM_ALG_NULL. */
+static void test_fwtpm_pcr_setauthpolicy_parameters(void)
+{
+    FWTPM_CTX ctx;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 0, TPM_ALG_NULL, TPM_RH_OWNER),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_3);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 0, TPM_ALG_NULL, PCR_LAST + 1),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_3);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 0, 0x0099, PCR_FIRST),
+        TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 0, 0x0099, TPM_RH_OWNER),
+        TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, TPM_MAX_DIGEST_SIZE + 1,
+        TPM_ALG_SHA256, PCR_FIRST), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 5, TPM_ALG_SHA256, PCR_FIRST),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 0, TPM_ALG_SHA256, PCR_FIRST),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, WC_SHA256_DIGEST_SIZE,
+        TPM_ALG_NULL, PCR_FIRST), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(ctx.pcrPolicy[0].size, 0);
+
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, WC_SHA256_DIGEST_SIZE,
+        TPM_ALG_SHA256, PCR_FIRST), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrPolicy[0].size, WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(SendPcrSetAuthPolicy(&ctx, 0, TPM_ALG_NULL, PCR_FIRST),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrPolicy[0].size, 0);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PCR_SetAuthPolicy parameter numbers:", 0);
+}
+
 static TPM_RC SendHierarchyControl(FWTPM_CTX* ctx, UINT32 authHandle,
     UINT32 enable, byte state)
 {
@@ -18243,10 +18300,15 @@ static void test_fwtpm_hierarchy_control(void)
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ppIdx, ppIdx, 1),
         TPM_RC_SUCCESS);
 
+    /* enable is parameter 1 and state parameter 2 */
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM, TPM_RH_OWNER, 2),
-        TPM_RC_VALUE);
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM, TPM_RH_LOCKOUT,
-        0), TPM_RC_VALUE);
+        0), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM, TPM_RH_NULL, 2),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM, NV_INDEX_FIRST,
+        1), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_OWNER, TPM_RH_ENDORSEMENT,
         0), TPM_RC_AUTH_TYPE);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_OWNER, TPM_RH_PLATFORM, 0),
@@ -38452,6 +38514,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_yes_no_range();
     test_fwtpm_clear_disabled();
     test_fwtpm_nv_owner_access_platform_index();
+    test_fwtpm_pcr_setauthpolicy_parameters();
     test_fwtpm_hierarchy_control();
     test_fwtpm_nv_read_zero_size();
     test_fwtpm_nv_buffer_max();
