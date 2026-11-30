@@ -25897,6 +25897,35 @@ static void test_fwtpm_nv_compaction_commit(void)
     fwtpm_pass("NV compaction is the commit:", 0);
 }
 
+/* Commit boundaries for the mock store: an aborted commit puts back what was
+ * there at its begin */
+static byte gMockNvAtBegin[MOCK_NV_SIZE];
+static int gMockNvInCommit;
+static int gMockNvAborts;
+static int mock_nv_begin(void* c)
+{
+    (void)c;
+    if (gMockNvInCommit) {
+        return TPM_RC_FAILURE;
+    }
+    memcpy(gMockNvAtBegin, gMockNvStore, sizeof(gMockNvAtBegin));
+    gMockNvInCommit = 1;
+    return TPM_RC_SUCCESS;
+}
+static int mock_nv_commit(void* c, int aborted)
+{
+    (void)c;
+    if (!gMockNvInCommit) {
+        return TPM_RC_FAILURE;
+    }
+    gMockNvInCommit = 0;
+    if (aborted) {
+        memcpy(gMockNvStore, gMockNvAtBegin, sizeof(gMockNvStore));
+        gMockNvAborts++;
+    }
+    return TPM_RC_SUCCESS;
+}
+
 /* Power cut injection: only the next gMockNvCutAfter writes reach the store */
 static int gMockNvCutAfter;
 static int mock_nv_write_cut(void* c, word32 off, const byte* buf, word32 sz)
@@ -25953,8 +25982,8 @@ static int mock_nv_reload_is_saved(FWTPM_NV_HAL* hal, const byte* seed,
 
 /* A full save that stops at any of its writes leaves a journal that a restart
  * loads whole or not at all, with or without an integrity key or an erase
- * callback. A later incremental save does not commit what the stopped one
- * left behind. */
+ * callback. A HAL with commit boundaries keeps the saved state every time. A
+ * later incremental save does not commit what the stopped one left behind. */
 static void test_fwtpm_nv_save_interrupted(void)
 {
     FWTPM_CTX ctx;
@@ -25962,13 +25991,14 @@ static void test_fwtpm_nv_save_interrupted(void)
     UINT32 nvIdx = 0x0150000B;
     UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
     byte seed[FWTPM_SEED_SIZE];
-    int mode, n, total, rspSize, cmdSz;
+    int mode, n, total, rspSize, cmdSz, saved, aborts;
 
     gMockNvFailHeader = 0;
     gMockNvFailAfterCompact = 0;
     gMockNvCompactSeen = 0;
     gMockNvCtx = NULL;
-    for (mode = 0; mode < 4; mode++) {
+    gMockNvInCommit = 0;
+    for (mode = 0; mode < 8; mode++) {
         memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
         memset(&ctx, 0, sizeof(ctx));
         memset(&hal, 0, sizeof(hal));
@@ -25976,6 +26006,8 @@ static void test_fwtpm_nv_save_interrupted(void)
         hal.write = mock_nv_write;
         hal.erase = (mode & 2) ? NULL : mock_nv_erase;
         hal.get_integrity_key = (mode & 1) ? mock_nv_key : NULL;
+        hal.begin = (mode & 4) ? mock_nv_begin : NULL;
+        hal.commit = (mode & 4) ? mock_nv_commit : NULL;
         hal.maxSize = MOCK_NV_SIZE;
         AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
         AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -25997,9 +26029,15 @@ static void test_fwtpm_nv_save_interrupted(void)
         for (n = 0; n < total; n++) {
             gMockNvCutAfter = total;
             AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+            aborts = gMockNvAborts;
             gMockNvCutAfter = n;
             AssertIntNE(FWTPM_NV_Save(&ctx), 0);
-            (void)mock_nv_reload_is_saved(&hal, seed, nvIdx);
+            AssertIntEQ(gMockNvInCommit, 0);
+            saved = mock_nv_reload_is_saved(&hal, seed, nvIdx);
+            if (mode & 4) {
+                AssertIntEQ(saved, 1);
+                AssertIntEQ(gMockNvAborts, aborts + 1);
+            }
 
             gMockNvCutAfter = total;
             AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
@@ -26654,10 +26692,15 @@ static void test_fwtpm_da_no_selfheal_wipe_on_reload(void)
 #define PL_F_SEED_E  0x20
 #define PL_F_SEED_P  0x40
 
-/* Results a restart may have. A journal written in place is discarded whole
- * when a cut tore it, and a cut inside the creation of its key file leaves
+/* Results a restart may have. A commit by atomic replace leaves the state
+ * before it or the state after it. A journal written in place is discarded
+ * whole when a cut tore it. A cut inside the creation of the key file leaves
  * one that is refused. */
-#define PL_CUT_OK    (PL_BEFORE | PL_AFTER | PL_FRESH)
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    #define PL_CUT_OK  (PL_BEFORE | PL_AFTER)
+#else
+    #define PL_CUT_OK  (PL_BEFORE | PL_AFTER | PL_FRESH)
+#endif
 #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER | PL_FRESH | PL_NOSTART)
 
 typedef struct PlDir {
@@ -26726,6 +26769,7 @@ static int gPlSteps;
 static int gPlCutStep;
 static FWTPM_CTX* gPlLive;
 static byte gPlLiveSeeds[3][FWTPM_SEED_SIZE];
+static byte gPlTrace[256];
 
 static UINT64 PlClock(void* c)
 {
@@ -26891,6 +26935,9 @@ static void PlLiveSeeds(FWTPM_CTX* ctx)
 
 static int PlHook(int step)
 {
+    if (gPlSteps < (int)sizeof(gPlTrace)) {
+        gPlTrace[gPlSteps] = (byte)step;
+    }
     gPlSteps++;
     if (gPlCutAt != 0 && gPlSteps == gPlCutAt) {
         gPlCutStep = step;
@@ -27053,10 +27100,13 @@ static int PlCutResult(int flags)
     res = PlClassify(&gPlGot, (flags & PL_F_FIRST) ? NULL : &gPlBefore,
         &gPlWant);
     /* A restart that loads the journal leaves it and its key file alone */
+    PlDirLoad(&gPlNow);
     if ((res & (PL_BEFORE | PL_AFTER | PL_PART)) != 0) {
-        PlDirLoad(&gPlNow);
         AssertTrue(PlDirSame(&gPlCut, &gPlNow));
     }
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntEQ(gPlNow.nvNewSz, -1);
+#endif
     return res;
 }
 
@@ -27516,6 +27566,226 @@ static void test_fwtpm_nv_file_power_cut(void)
     fwtpm_pass("NV file power cut:", 0);
 }
 
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+/* The steps from first on are one commit: the new file is created, written,
+ * fsynced, renamed over the journal, and the directory is fsynced last */
+static void PlCommitSteps(int first, int isSave)
+{
+    int i = first;
+
+    AssertIntGT(gPlSteps, first + 4);
+    AssertIntLE(gPlSteps, (int)sizeof(gPlTrace));
+    AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_CREATE);
+    if (isSave) {
+        AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_TRUNCATE);
+    }
+    AssertIntEQ(gPlTrace[i], FWTPM_NV_TEST_WRITE);
+    while (i < gPlSteps - 3) {
+        AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_WRITE);
+    }
+    AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_FSYNC);
+    AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_RENAME);
+    AssertIntEQ(gPlTrace[i], FWTPM_NV_TEST_DIRSYNC);
+}
+
+static void test_fwtpm_nv_file_commit_order(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    int isLive;
+
+    PlMakeBase();
+    AssertIntEQ(PlRunOp(PlOpFlags, 0, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    PlCommitSteps(0, 0);
+    AssertIntEQ(PlRunOp(PlOpSave, 0, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    PlCommitSteps(0, 1);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file commit order:", 0);
+}
+
+static int gPlFailDirSync;
+
+static int PlFailHook(int step)
+{
+    if (gPlSteps < (int)sizeof(gPlTrace)) {
+        gPlTrace[gPlSteps] = (byte)step;
+    }
+    gPlSteps++;
+    if (gPlFailDirSync && step == FWTPM_NV_TEST_DIRSYNC) {
+        return FWTPM_NV_TEST_IO_ERROR;
+    }
+    return 0;
+}
+
+static void PlFailArm(int failDirSync)
+{
+    gPlFailDirSync = failDirSync;
+    gPlSteps = 0;
+    FWTPM_NV_TestFileHook(PlFailHook, 0);
+}
+
+static int PlChangeOwnerAuth(FWTPM_CTX* ctx, const TPM2B_AUTH* cur,
+    byte fill)
+{
+    byte newAuth[8];
+    int rspSize = 0;
+    int pos = 0;
+    int rc;
+
+    memset(newAuth, fill, sizeof(newAuth));
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_HierarchyChangeAuth); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, cur->buffer, cur->size);
+    PutU16BE(gCmd + pos, (UINT16)sizeof(newAuth)); pos += 2;
+    memcpy(gCmd + pos, newAuth, sizeof(newAuth)); pos += sizeof(newAuth);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return (rc != 0) ? rc : (int)GetRspRC(gRsp);
+}
+
+/* The context and a restart from its files have the same owner auth */
+static void PlSameAsRestart(FWTPM_CTX* ctx)
+{
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, ctx->ownerAuth.size);
+    AssertIntEQ(memcmp(gPlGot.ownerAuth.buffer, ctx->ownerAuth.buffer,
+        ctx->ownerAuth.size), 0);
+}
+
+/* A directory fsync that fails comes after the rename, so the commit is in
+ * effect: the command succeeds and the context keeps the state that a restart
+ * loads. No further commit starts until the directory is synced. */
+static void test_fwtpm_nv_file_dirsync_error(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_CTX* ctx = &gPlRun;
+    TPM2B_AUTH cur;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+
+    cur = ctx->ownerAuth;
+    PlFailArm(1);
+    AssertIntEQ(PlChangeOwnerAuth(ctx, &cur, 0x61), 0);
+    AssertIntEQ(ctx->ownerAuth.size, 8);
+    AssertIntEQ(ctx->ownerAuth.buffer[0], 0x61);
+    PlSameAsRestart(ctx);
+
+    /* while the directory cannot be synced, which the restart above did not
+     * change, a second change is refused, with nothing written */
+    PlFailArm(1);
+    PlDirLoad(&gPlCut);
+    AssertIntNE(PlChangeOwnerAuth(ctx, &ctx->ownerAuth, 0x63), 0);
+    AssertIntEQ(ctx->ownerAuth.buffer[0], 0x61);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlCut, &gPlNow));
+
+    /* the next commit syncs the directory first */
+    cur = ctx->ownerAuth;
+    PlFailArm(0);
+    AssertIntEQ(PlChangeOwnerAuth(ctx, &cur, 0x64), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
+    AssertIntEQ(ctx->ownerAuth.buffer[0], 0x64);
+    PlSameAsRestart(ctx);
+
+    PlDrop(ctx);
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file directory fsync error:", 0);
+}
+/* A commit whose directory fsync failed stays pending over a new start in
+ * the same process: the start repeats the sync, and while that fails the
+ * next commit still syncs the directory before it creates its file. */
+static void test_fwtpm_nv_file_dirsync_restart(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_CTX* ctx = &gPlRun;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+
+    /* the directory fsync of the commit in FWTPM_Cleanup fails, and so does
+     * the one of the start */
+    PlFailArm(1);
+    (void)FWTPM_Cleanup(ctx);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    PlFailArm(0);
+    AssertIntEQ(PlOpFlags(ctx), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
+
+    /* a start that can sync the directory does it, and the commit after it
+     * has nothing left to wait for */
+    PlFailArm(1);
+    (void)FWTPM_Cleanup(ctx);
+    PlFailArm(0);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
+    PlFailArm(0);
+    AssertIntEQ(PlOpFlags(ctx), 0);
+    PlCommitSteps(0, 0);
+
+    PlDrop(ctx);
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file directory fsync, restart:", 0);
+}
+#endif /* !FWTPM_NV_FILE_NO_ATOMIC */
+
+/* Permission bits of a file, read from its descriptor; -1 when it cannot be
+ * opened */
+static int PlFileMode(const char* path)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    int mode = -1;
+
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0) {
+            mode = (int)(st.st_mode & 07777);
+        }
+        close(fd);
+    }
+    return mode;
+}
+
+/* The journal and the key file are owner read and write only, whatever the
+ * umask of the process is */
+static void test_fwtpm_nv_file_mode(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_CTX* ctx = &gPlRun;
+    mode_t old;
+    int rc;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    old = umask(0700);
+    rc = PlOpFlags(ctx);
+    (void)umask(old);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
+    old = umask(0700);
+    rc = FWTPM_NV_Save(ctx);
+    (void)umask(old);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
+    PlDrop(ctx);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file mode:", 0);
+}
+
 /* Files that a cut left beside the journal are not taken for it */
 static void test_fwtpm_nv_file_stale(void)
 {
@@ -27538,6 +27808,9 @@ static void test_fwtpm_nv_file_stale(void)
     AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
     PlDirLoad(&gPlNow);
     AssertTrue(PlDirSame(&gPlBase, &gPlNow));
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntEQ(gPlNow.nvNewSz, -1);
+#endif
 
     /* a complete journal that was not made current */
     AssertIntEQ(PlRunOp(PlOpFlags, 0, 0, &isLive), 0);
@@ -27551,6 +27824,9 @@ static void test_fwtpm_nv_file_stale(void)
     AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
     PlDirLoad(&gPlNow);
     AssertTrue(PlDirSame(&gPlBase, &gPlNow));
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntEQ(gPlNow.nvNewSz, -1);
+#endif
 
     /* the same remnants and no journal */
     gPlCut.nvSz = -1;
@@ -36998,7 +37274,13 @@ int fwtpm_unit_tests(int argc, char *argv[])
     !defined(_WIN32) && !defined(FWTPM_NO_NV)
     if (argc == 2 && XSTRCMP(argv[1], "nv-file") == 0) {
         test_fwtpm_nv_file_power_cut();
+    #ifndef FWTPM_NV_FILE_NO_ATOMIC
+        test_fwtpm_nv_file_commit_order();
+        test_fwtpm_nv_file_dirsync_error();
+        test_fwtpm_nv_file_dirsync_restart();
+    #endif
         test_fwtpm_nv_file_stale();
+        test_fwtpm_nv_file_mode();
         test_fwtpm_nv_file_damaged();
         test_fwtpm_nv_file_compat();
         return 0;
@@ -37915,7 +38197,13 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
     !defined(_WIN32)
     test_fwtpm_nv_file_power_cut();
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    test_fwtpm_nv_file_commit_order();
+    test_fwtpm_nv_file_dirsync_error();
+    test_fwtpm_nv_file_dirsync_restart();
+#endif
     test_fwtpm_nv_file_stale();
+    test_fwtpm_nv_file_mode();
     test_fwtpm_nv_file_damaged();
     test_fwtpm_nv_file_compat();
 #endif

@@ -831,6 +831,18 @@ struct FWTPM_NV_HAL_S {
     /* Append-only (write-once flash) mode; needs WOLFTPM_FWTPM_NV_APPEND_ONLY.
      * Remaining bits reserved. */
     unsigned int appendOnly : 1;
+    /* Optional commit boundaries, used when both are set and the journal is
+     * not append-only. begin is called before the reads, writes and erase of
+     * one journal commit (one appended entry, or one full save) and commit
+     * after them. When aborted is non-zero the commit did not complete and
+     * the media must be what it was at begin. commit returns non-zero only
+     * when the commit is not in effect and the media are what they were at
+     * begin: the change is then rolled back and reported as failed. A HAL
+     * that made the new journal current but could not confirm it durable
+     * returns zero and fails begin until it is durable. With both NULL every
+     * write goes to the media as it comes. */
+    int (*begin)(void* ctx);
+    int (*commit)(void* ctx, int aborted);
 };
 
 /* Clock HAL callbacks (optional - if not set, clockOffset used directly) */

@@ -383,9 +383,13 @@ WOLFTPM_API int FWTPM_NV_SavePrimaryCache(FWTPM_CTX* ctx, int slot);
 
 typedef int (*FWTPM_NV_TestFileCb)(int step);
 
+/* Returned by the hook to fail one step as an I/O error would */
+#define FWTPM_NV_TEST_IO_ERROR  2
+
 /* The hook is called before each step. A non-zero return stops the backend
  * there, as a power cut would: that step and every later file operation fail
- * without reaching the files. A non-zero dead starts it stopped. */
+ * without reaching the files. FWTPM_NV_TEST_IO_ERROR fails that step only.
+ * A non-zero dead starts it stopped. */
 void FWTPM_NV_TestFileHook(FWTPM_NV_TestFileCb cb, int dead);
 #endif
 
