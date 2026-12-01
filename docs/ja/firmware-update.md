@@ -3,6 +3,7 @@
 wolfTPM は、一部の TPM 2.0 モジュールのファームウェアを更新できます。`--enable-firmware` を指定して configure すると、サンプルとライブラリのサポートが有効になります。サポート対象は次のとおりです。
 
 - Infineon SLB9672 (SPI) および SLB9673 (I2C) TPM 2.0 モジュール。Infineon はファームウェアアップデートをオープンソース化しています。
+- Infineon SLB9670、SLI9670 および SLM9670 (SPI) TPM 2.0 モジュール。[Infineon SLB9670](#infineon-slb9670) を参照してください。
 - STMicroelectronics ST33KTPM TPM 2.0 モジュール。第 1 世代ファームウェア (RSA 署名付きマニフェスト)、512 未満の第 9 世代ファームウェア (ECDSA 署名付きマニフェスト)、512 以上の第 9 世代ファームウェア (LMS 署名が必須) をサポートします。
 
 ファームウェアアップデート用のプログラムは `examples/firmware/` にあります: `ifx_fw_extract.c`、`ifx_fw_update.c`、`st33_fw_update.c`、およびポリシーヘルパーの `firmware_policy.c` です。
@@ -110,6 +111,60 @@ Mfg IFX (1), Vendor SLB9673, Fw 26.13 (0x456a)
 Operational mode: Normal TPM operational mode (0x0)
 KeyGroupId 0x7, FwCounter 1253 (254 same)
 ```
+
+### Infineon SLB9670
+
+`./configure --enable-infineon=slb9670` でビルドします。SLI9670 (車載向け、AEC-Q100) と SLM9670 (産業向け、JEDEC JESD-47) は、同じアップデート方式と同じビルドオプションを使用します。ファームウェアは SLB9670 の 7.x に対して 13.x です。アップデートを実機で実行したのは SLB9670 のみです。
+
+SLB9670 は旧方式のアップデートを使用します。`.bin` には署名付きのポリシーパラメータブロック 1 つとファームウェアが含まれ、そこに列挙されたソースファームウェアバージョンにのみ適用できます。`TPM2_FieldUpgradeStartVendor` は、プラットフォームのポリシーセッションの下でポリシーパラメータブロックを送信します。これにはプラットフォーム認可が空である必要があります。その後 TPM はブートローダーに切り替わり、ブートローダーはファームウェアのデータブロックと完了について、TPM 1.2 形式の `TPM_FieldUpgrade` コマンドのみを受け付けます。
+
+`ifx_fw_extract` はイメージの種類を検出し、ソースバージョンとターゲットバージョンを表示し、イメージの CRC を検証して、ポリシーパラメータブロックをマニフェストファイルとして書き出します。キーグループはないため、`0` を指定します。
+
+```sh
+./ifx_fw_extract TPM20_7.83.3358.0_to_TPM20_7.85.4555.0.BIN 0 TPM20_7.85.MANIFEST TPM20_7.85.DATA
+Source versions: 7.83.3358.0
+Target version: 7.85.4555.0
+Manifest size is 586
+Data size is 399551
+CRC 0xb4868aff
+```
+
+SLI9670 と SLM9670 は同じファームウェアバージョンで動作し、TPM は一方向けのイメージと他方向けのイメージを区別しません。これらのイメージには製品名が含まれています。`ifx_fw_extract` はそれを `Model` として表示し、マニフェストファイル内のポリシーパラメータブロックの後ろに書き込みます。ライブラリは、それが TPM の報告するベンダー文字列と異なる場合、start コマンドの前にアップデートを拒否します。
+
+```sh
+./ifx_fw_extract SLI9670_TPM20_13.11.4555.0_to_TPM20_13.17.19691.2.BIN 0 SLI9670_13.17.MANIFEST SLI9670_13.17.DATA
+Source versions: 13.11.4555.0
+Target version: 13.17.19691.2
+Manifest size is 586
+Model: SLI9670
+```
+
+`ifx_fw_update` の引数は、他の Infineon 製品の場合と同じです。
+
+```sh
+# Display the firmware version and the number of updates remaining
+./ifx_fw_update
+Infineon Firmware Update Tool
+TPM2: Caps 0x30000697, Did 0x001b, Vid 0x15d1, Rid 0x16
+TPM2_Startup pass
+Mfg IFX (1), Vendor SLB9670, Fw 7.85 (0x11cb)
+Operational mode: Normal TPM operational mode (0x0)
+FwCounter 64
+
+# Update
+./ifx_fw_update TPM20_7.85.MANIFEST TPM20_7.85.DATA
+```
+
+注意事項:
+
+* アップデートを開始するたびに、`FwCounter` として表示される残りのアップデート回数を 1 回消費します。TPM が拒否した start では消費されません。中断後に再開したアップデートでは 2 回消費します。
+* イメージは、そこに列挙されたソースファームウェアバージョンにのみ適用でき、より新しいバージョンへの更新のみが可能です。
+* アップデートの完了後は、TPM をリセットするか電源を入れ直す必要があります。
+* アップデートが中断された場合、TPM はブートローダーにとどまります。TPM の電源を入れ直し、同じイメージのマニフェストとデータを指定して `ifx_fw_update` を再度実行すると再開できます。
+* 再開されたアップデートでは、イメージに記載された製品名との照合は行われません。ブートローダーは製品名を報告しないためです。
+* 中断されたアップデートは 7 回まで再試行できます。アップデートが完了しないまま 8 回試行すると、TPM は恒久的にブロックされます。アップデートが完了すると、この回数は初期値に戻ります。残り 1 回のアップデート中に中断すると、TPM はブートローダーにとどまったままになります。
+* TPM は受け付ける最大のデータブロックサイズ (1180 バイト) を報告します。`--enable-smallstack` のようにコマンドバッファが小さいビルドでは、より小さいブロックで送信します。
+* `--abandon` はこれらの製品ではサポートされません。
 
 ## ST33 ファームウェアアップデート
 

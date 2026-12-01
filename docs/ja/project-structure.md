@@ -30,7 +30,7 @@ wolfTPM/
 
 | ディレクトリ | 目的 |
 | --- | --- |
-| `src/` | TPM 2.0 コア (`tpm2.c`、`tpm2_packet.c`、`tpm2_tis.c`、`tpm2_param_enc.c`、`tpm2_crypto.c`、`tpm2_asn.c`) とラッパー API (`tpm2_wrap.c`)。 |
+| `src/` | TPM 2.0 コア (`tpm2.c`、`tpm2_packet.c`、`tpm2_tis.c`、`tpm2_param_enc.c`、`tpm2_crypto.c`、`tpm2_asn.c`、TPM 1.2 形式のコマンド用の `tpm12.c`) とラッパー API (`tpm2_wrap.c`)。 |
 | `src/fwtpm/` | ファームウェアTPM サーバー (`fwtpm_server`): コマンド処理、暗号、NV ストレージ、IO。 |
 | `src/spdm/` | SPDM レスポンダとベンダーアダプタ。 |
 | `wolftpm/` | `tpm2.h`、`tpm2_wrap.h`、`tpm2_types.h` を含む公開ヘッダ。 |

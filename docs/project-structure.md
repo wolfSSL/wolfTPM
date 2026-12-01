@@ -30,7 +30,7 @@ wolfTPM/
 
 | Directory | Purpose |
 | --- | --- |
-| `src/` | TPM 2.0 core (`tpm2.c`, `tpm2_packet.c`, `tpm2_tis.c`, `tpm2_param_enc.c`, `tpm2_crypto.c`, `tpm2_asn.c`) and the wrapper API (`tpm2_wrap.c`). |
+| `src/` | TPM 2.0 core (`tpm2.c`, `tpm2_packet.c`, `tpm2_tis.c`, `tpm2_param_enc.c`, `tpm2_crypto.c`, `tpm2_asn.c`, `tpm12.c` for TPM 1.2 framed commands) and the wrapper API (`tpm2_wrap.c`). |
 | `src/fwtpm/` | The firmware TPM server (`fwtpm_server`): command handling, crypto, NV storage and IO. |
 | `src/spdm/` | The SPDM responder and the vendor adapters. |
 | `wolftpm/` | Public headers, including `tpm2.h`, `tpm2_wrap.h` and `tpm2_types.h`. |

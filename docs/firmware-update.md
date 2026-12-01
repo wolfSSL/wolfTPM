@@ -3,6 +3,7 @@
 wolfTPM can update the firmware of some TPM 2.0 modules. Enable the examples and library support by configuring with `--enable-firmware`. Supported parts:
 
 - Infineon SLB9672 (SPI) and SLB9673 (I2C) TPM 2.0 modules. Infineon has open sourced its firmware update.
+- Infineon SLB9670, SLI9670 and SLM9670 (SPI) TPM 2.0 modules. See [Infineon SLB9670](#infineon-slb9670).
 - STMicroelectronics ST33KTPM TPM 2.0 modules. Support covers generation 1 firmware (RSA signed manifest), generation 9 firmware below 512 (ECDSA signed manifest) and generation 9 firmware at 512 and above (LMS signature requirement).
 
 Firmware update programs are in `examples/firmware/`: `ifx_fw_extract.c`, `ifx_fw_update.c`, `st33_fw_update.c` and the policy helper `firmware_policy.c`.
@@ -110,6 +111,59 @@ Mfg IFX (1), Vendor SLB9673, Fw 26.13 (0x456a)
 Operational mode: Normal TPM operational mode (0x0)
 KeyGroupId 0x7, FwCounter 1253 (254 same)
 ```
+
+### Infineon SLB9670
+
+Build with `./configure --enable-infineon=slb9670`. The SLI9670 (automotive, AEC-Q100) and SLM9670 (industrial, JEDEC JESD-47) use the same update scheme and the same build option; their firmware is 13.x where the SLB9670 runs 7.x. The update has been run on the SLB9670 only.
+
+The SLB9670 uses an older update scheme. The `.bin` holds one signed policy parameter block and the firmware, and applies to the source firmware versions it lists. `TPM2_FieldUpgradeStartVendor` sends the policy parameter block under a platform policy session, which requires an empty platform auth. The TPM then switches to its boot loader, which accepts only the TPM 1.2 framed `TPM_FieldUpgrade` command for the firmware data blocks and the completion.
+
+`ifx_fw_extract` detects the image type, prints the source and target versions, verifies the image CRC and writes the policy parameter block as the manifest file. There are no key groups, so pass `0`:
+
+```sh
+./ifx_fw_extract TPM20_7.83.3358.0_to_TPM20_7.85.4555.0.BIN 0 TPM20_7.85.MANIFEST TPM20_7.85.DATA
+Source versions: 7.83.3358.0
+Target version: 7.85.4555.0
+Manifest size is 586
+Data size is 399551
+CRC 0xb4868aff
+```
+
+The SLI9670 and SLM9670 run the same firmware versions, and the TPM does not tell an image for one from an image for the other. Their images name the part. `ifx_fw_extract` prints it as `Model` and writes it after the policy parameter block in the manifest file, and the library refuses the update before the start command when it differs from the vendor string the TPM reports:
+
+```sh
+./ifx_fw_extract SLI9670_TPM20_13.11.4555.0_to_TPM20_13.17.19691.2.BIN 0 SLI9670_13.17.MANIFEST SLI9670_13.17.DATA
+Source versions: 13.11.4555.0
+Target version: 13.17.19691.2
+Manifest size is 586
+Model: SLI9670
+```
+
+`ifx_fw_update` takes the same arguments as for the other Infineon parts:
+
+```sh
+# Display the firmware version and the number of updates remaining
+./ifx_fw_update
+Infineon Firmware Update Tool
+TPM2: Caps 0x30000697, Did 0x001b, Vid 0x15d1, Rid 0x16
+TPM2_Startup pass
+Mfg IFX (1), Vendor SLB9670, Fw 7.85 (0x11cb)
+Operational mode: Normal TPM operational mode (0x0)
+FwCounter 64
+
+# Update
+./ifx_fw_update TPM20_7.85.MANIFEST TPM20_7.85.DATA
+```
+
+Notes:
+
+* Each update start uses one of the remaining updates shown as `FwCounter`. A start the TPM refuses does not. An update that is interrupted and then resumed uses two.
+* An image applies only to the source firmware versions it lists, and only moves to a newer version.
+* The TPM must be reset or power cycled after the update completes.
+* If an update is interrupted the TPM stays in the boot loader. Power cycle the TPM and run `ifx_fw_update` again with the manifest and data from the same image to resume. A resumed update is not checked against the part named in the image, because the boot loader does not report the part.
+* An interrupted update can be retried seven times. After eight attempts without a completed update the TPM is blocked permanently; the count starts again once an update completes. An interruption during the last remaining update leaves the TPM in the boot loader for good.
+* The TPM reports the largest data block it takes (1180 bytes). A build with a smaller command buffer, such as `--enable-smallstack`, sends smaller blocks.
+* `--abandon` is not supported on these parts.
 
 ## ST33 firmware update
 

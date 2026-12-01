@@ -162,7 +162,7 @@ typedef struct WOLFTPM2_CAPS {
     word16 fwVerMajor;
     word16 fwVerMinor;
     word32 fwVerVendor;
-#ifdef WOLFTPM_IFX_FW_UPGRADE
+#if defined(WOLFTPM_IFX_FW_UPGRADE) || defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
     word32 keyGroupId;
     word16 fwCounter;
     word16 fwCounterSame;
@@ -5786,10 +5786,22 @@ WOLFTPM_API int wolfTPM2_FirmwareUpgradeHash(WOLFTPM2_DEV* dev,
           The caller must not flush it; wolfTPM2_UnloadHandle is a no-op on
           TPM_RH_NULL, so an unconditional cleanup call remains safe.
 
+    \note For the Infineon SLB9670 the manifest is the signed policy parameter
+          block from the firmware image and the manifest hash is not used. The
+          firmware data is sent with the TPM 1.2 framed TPM_FieldUpgrade
+          command. A TPM found in the boot loader skips the start and resumes
+          with the data, which must come from the same firmware image. The
+          TPM must be reset after a successful update. A model name after
+          the block, as an SLI9670 or SLM9670 image carries, must match the
+          TPM vendor string or the update is refused before the start.
+
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO and TPM return code)
     \return BAD_FUNC_ARG: check the provided arguments, or startSession is not
-            an unsalted/unbound policy session with no auth value
+            an unsalted/unbound policy session with no auth value, or the
+            firmware image is for a different part
+    \return BUFFER_E: the SLB9670 manifest is shorter than its policy
+            parameter block, or the TPM reports no data block size
 
     \param dev pointer to a TPM2_DEV struct
     \param hashAlg hash algorithm to use (TPM_ALG_SHA384 or TPM_ALG_SHA512)

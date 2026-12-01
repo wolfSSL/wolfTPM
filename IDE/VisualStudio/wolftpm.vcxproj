@@ -40,6 +40,7 @@
     <ClCompile Include="..\..\src\tpm2_cryptocb.c" />
     <ClCompile Include="..\..\src\tpm2_packet.c" />
     <ClCompile Include="..\..\src\tpm2_param_enc.c" />
+    <ClCompile Include="..\..\src\tpm12.c" />
     <ClCompile Include="..\..\src\tpm2_swtpm.c" />
     <ClCompile Include="..\..\src\tpm2_tis.c" />
     <ClCompile Include="..\..\src\tpm2_winapi.c" />
@@ -53,6 +54,7 @@
     <ClInclude Include="..\..\wolftpm\tpm2_linux.h" />
     <ClInclude Include="..\..\wolftpm\tpm2_packet.h" />
     <ClInclude Include="..\..\wolftpm\tpm2_param_enc.h" />
+    <ClInclude Include="..\..\wolftpm\tpm12.h" />
     <ClInclude Include="..\..\wolftpm\tpm2_socket.h" />
     <ClInclude Include="..\..\wolftpm\tpm2_swtpm.h" />
     <ClInclude Include="..\..\wolftpm\tpm2_tis.h" />

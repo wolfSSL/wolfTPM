@@ -31,11 +31,20 @@
 #ifndef WOLFTPM2_NO_WRAPPER
 #include <wolftpm/tpm2_wrap.h>
 #endif
+#include <wolftpm/tpm12.h>
 
 #include <stdio.h>
 #include <string.h>
 
 #define TEST_ERR 7
+
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && !defined(WOLFTPM2_NO_WRAPPER)
+    #if defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+        #define TEST_IFX12_FW_UPGRADE
+    #elif defined(WOLFTPM_IFX_FW_UPGRADE)
+        #define TEST_IFX_FW_UPGRADE
+    #endif
+#endif
 
 enum {
     RSP_OK,
@@ -265,6 +274,811 @@ static void test_wrapper_init(void)
 }
 #endif
 
+#if defined(TEST_IFX12_FW_UPGRADE) || defined(TEST_IFX_FW_UPGRADE)
+/* Stand-ins for Infineon parts behind the transport, so the firmware update
+ * flows run with no TPM */
+#define IFX_POLICY_SESSION  0x03000000
+#define IFX_FW_SZ           2500
+#define IFX_FW_COUNTER      64
+/* header, platform handle, auth size and a password-form session */
+#define IFX_START_BODY_POS  (TPM2_HEADER_SIZE + 4 + 4 + 9)
+#define IFX_GETCAP_CMD_SZ   (TPM2_HEADER_SIZE + 12)
+
+static byte ifxImage[IFX_FW_SZ];
+
+static UINT16 ifxGet16(const BYTE* b)
+{
+    return (UINT16)((b[0] << 8) | b[1]);
+}
+
+static UINT32 ifxGet32(const BYTE* b)
+{
+    return ((UINT32)b[0] << 24) | ((UINT32)b[1] << 16) |
+           ((UINT32)b[2] << 8) | b[3];
+}
+
+static void ifxPut16(BYTE* b, UINT16 v)
+{
+    b[0] = (BYTE)(v >> 8);
+    b[1] = (BYTE)v;
+}
+
+static void ifxPut32(BYTE* b, UINT32 v)
+{
+    ifxPut16(b, (UINT16)(v >> 16));
+    ifxPut16(&b[2], (UINT16)v);
+}
+
+static int ifxRsp(BYTE* rsp, UINT32* rspSz, UINT16 tag, UINT32 rc,
+    UINT32 bodySz)
+{
+    ifxPut16(rsp, tag);
+    ifxPut32(&rsp[2], TPM2_HEADER_SIZE + bodySz);
+    ifxPut32(&rsp[6], rc);
+    *rspSz = TPM2_HEADER_SIZE + bodySz;
+    return 0;
+}
+
+/* TPM_CAP_TPM_PROPERTIES holding the manufacturer and the vendor string,
+ * which names the part in up to sixteen characters */
+static int ifxRspProperties(BYTE* rsp, UINT32* rspSz, const char* model)
+{
+    BYTE* out = &rsp[TPM2_HEADER_SIZE];
+    BYTE name[16];
+    int i;
+
+    XMEMSET(name, 0, sizeof(name));
+    XMEMCPY(name, model, XSTRLEN(model));
+    out[0] = 0;
+    ifxPut32(&out[1], TPM_CAP_TPM_PROPERTIES);
+    ifxPut32(&out[5], 5);
+    ifxPut32(&out[9], TPM_PT_MANUFACTURER);
+    ifxPut32(&out[13], 0x49465800); /* "IFX" */
+    for (i = 0; i < 4; i++) {
+        ifxPut32(&out[17 + (i * 8)], TPM_PT_VENDOR_STRING_1 + i);
+        XMEMCPY(&out[21 + (i * 8)], &name[i * 4], 4);
+    }
+    return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, 0, 49);
+}
+
+static void ifxFill(byte* buf, UINT32 sz, byte seed)
+{
+    UINT32 i;
+
+    for (i = 0; i < sz; i++) {
+        buf[i] = (byte)(i * 7 + seed);
+    }
+}
+
+static int ifxDataCb(uint8_t* data, uint32_t data_req_sz, uint32_t offset,
+    void* cb_ctx)
+{
+    uint32_t sz = (uint32_t)sizeof(ifxImage) - offset;
+
+    if (sz > data_req_sz) {
+        sz = data_req_sz;
+    }
+    XMEMCPY(data, &((byte*)cb_ctx)[offset], sz);
+    return (int)sz;
+}
+
+/* The start command up to its vendor specific body */
+static void ifxCheckStart(const byte* start, UINT32 startSz, UINT32 expSz)
+{
+    CHECK(startSz == expSz);
+    CHECK(ifxGet16(start) == TPM_ST_SESSIONS);
+    CHECK(ifxGet32(&start[2]) == expSz);
+    CHECK(ifxGet32(&start[6]) == TPM_CC_FieldUpgradeStartVendor);
+    CHECK(ifxGet32(&start[10]) == TPM_RH_PLATFORM);
+    CHECK(ifxGet32(&start[14]) == 9);
+    CHECK(ifxGet32(&start[18]) == IFX_POLICY_SESSION);
+}
+#endif /* TEST_IFX12_FW_UPGRADE || TEST_IFX_FW_UPGRADE */
+
+#ifdef TEST_IFX12_FW_UPGRADE
+/* Infineon SLB9670: the start of an update is a TPM 2.0 command and the rest
+ * are TPM 1.2 framed commands to its boot loader. What the part answers to a
+ * command in the wrong framing, and that the boot loader takes the image
+ * from its beginning again after an interruption, are assumptions here. */
+enum {
+    IFX12_NORMAL,
+    IFX12_BOOTLOADER,
+    IFX12_DONE
+};
+
+#define IFX12_DID_VID       0x001B15D1
+#define IFX12_TAG_RSP       0x00C4
+#define IFX12_RC_BAD_PARAM  0x03
+#define IFX12_INFO_SZ       94
+#define IFX12_BLOCK_SZ      586
+#define IFX12_MODEL_SZ      8
+#define IFX12_MAX_DATA      256
+/* data that fits one update command: 14 bytes of framing, 2048 at most */
+#if MAX_COMMAND_SIZE >= (2048 + 14)
+    #define IFX12_BUF_DATA  2048
+#else
+    #define IFX12_BUF_DATA  (MAX_COMMAND_SIZE - 14)
+#endif
+
+/* A transport has no TIS registers to read the vendor id from. Each test
+ * runs with the id left at zero and with the transport supplying it. */
+static int ifx12VendorId;
+
+static struct {
+    int state;
+    int rejectStart;
+    int noLength; /* sub-command answered without its size field */
+    const char* model;
+    UINT16 maxData;
+    UINT16 fwCounter;
+    int starts;
+    int updates;
+    int completes;
+    int badCmds;
+    UINT32 dataSz;
+    UINT32 startCmdSz;
+    byte data[IFX_FW_SZ];
+    byte startCmd[IFX_START_BODY_POS + 3 + IFX12_BLOCK_SZ];
+} ifx12;
+
+/* policy parameter block, then the model when the image names one */
+static byte ifx12Manifest[IFX12_BLOCK_SZ + IFX12_MODEL_SZ];
+static UINT32 ifx12ManifestSz;
+
+/* Field upgrade information with one package and a six byte serial number */
+static void ifx12Info(BYTE* info)
+{
+    XMEMSET(info, 0, IFX12_INFO_SZ);
+    ifxPut16(&info[2], ifx12.maxData);
+    ifxPut16(&info[56], 1);
+    ifxPut16(&info[70], (UINT16)(ifx12.state == IFX12_BOOTLOADER ?
+        TPM_IFX_FU_STATUS_BOOTLOADER : TPM_IFX_FU_STATUS_NORMAL));
+    ifxPut16(&info[84], 6);
+    ifxPut16(&info[92], ifx12.fwCounter);
+}
+
+static int ifx12BootLoader(const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
+    UINT32* rspSz)
+{
+    const BYTE* body = &cmd[TPM2_HEADER_SIZE];
+    BYTE* out = &rsp[TPM2_HEADER_SIZE];
+    BYTE subCmd;
+    BYTE lrc = 0;
+    UINT16 sz;
+    UINT32 i;
+    int hasLrc;
+
+    if (cmdSz < TPM2_HEADER_SIZE + 3) {
+        ifx12.badCmds++;
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, IFX12_RC_BAD_PARAM, 0);
+    }
+    subCmd = body[0];
+    sz = ifxGet16(&body[1]);
+    hasLrc = (subCmd != TPM_IFX_FU_INFO_REQUEST2);
+    if (cmdSz != (UINT32)(TPM2_HEADER_SIZE + 3 + sz + hasLrc)) {
+        ifx12.badCmds++;
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, IFX12_RC_BAD_PARAM, 0);
+    }
+    for (i = 0; i < (UINT32)(3 + sz); i++) {
+        lrc ^= body[i];
+    }
+    if (hasLrc && lrc != body[3 + sz]) {
+        ifx12.badCmds++;
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, IFX12_RC_BAD_PARAM, 0);
+    }
+
+    if (ifx12.noLength != 0 && subCmd == ifx12.noLength) {
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, 0, 0);
+    }
+    if (subCmd == TPM_IFX_FU_INFO_REQUEST2 && sz == 0) {
+        ifxPut16(out, IFX12_INFO_SZ);
+        ifx12Info(&out[2]);
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, 0, 2 + IFX12_INFO_SZ);
+    }
+    if (subCmd == TPM_IFX_FU_UPDATE && sz > 0 && sz <= ifx12.maxData &&
+            ifx12.dataSz + sz <= sizeof(ifx12.data)) {
+        XMEMCPY(&ifx12.data[ifx12.dataSz], &body[3], sz);
+        ifx12.dataSz += sz;
+        ifx12.updates++;
+        ifxPut16(out, 0);
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, 0, 2);
+    }
+    if (subCmd == TPM_IFX_FU_COMPLETE && sz == 1 && body[3] == 0) {
+        ifx12.completes++;
+        ifx12.state = IFX12_DONE;
+        ifxPut16(out, 0);
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, 0, 2);
+    }
+    ifx12.badCmds++;
+    return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, IFX12_RC_BAD_PARAM, 0);
+}
+
+static int ifx12Send(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
+    UINT32 rspMax, UINT32* rspSz, void* userCtx)
+{
+    BYTE* out = &rsp[TPM2_HEADER_SIZE];
+    UINT16 tag;
+    UINT32 cc;
+    UINT32 cap = 0;
+
+    (void)userCtx;
+    if (cmdSz < TPM2_HEADER_SIZE ||
+            rspMax < TPM2_HEADER_SIZE + 11 + IFX12_INFO_SZ) {
+        return TEST_ERR;
+    }
+    ctx->did_vid = ifx12VendorId ? IFX12_DID_VID : 0;
+
+    tag = ifxGet16(cmd);
+    cc = ifxGet32(&cmd[6]);
+    if (ifx12.state == IFX12_DONE) {
+        return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_REBOOT, 0);
+    }
+    if (tag == TPM_TAG_RQU_COMMAND) {
+        if (ifx12.state == IFX12_BOOTLOADER && cc == TPM_ORD_FieldUpgrade) {
+            return ifx12BootLoader(cmd, cmdSz, rsp, rspSz);
+        }
+        return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_BAD_TAG, 0);
+    }
+    if (ifx12.state == IFX12_BOOTLOADER) {
+        return ifxRsp(rsp, rspSz, IFX12_TAG_RSP, TPM_RC_BAD_TAG, 0);
+    }
+
+    if (cc == TPM_CC_GetCapability && cmdSz == IFX_GETCAP_CMD_SZ) {
+        cap = ifxGet32(&cmd[TPM2_HEADER_SIZE]);
+    }
+    if (cap == TPM_CAP_TPM_PROPERTIES) {
+        return ifxRspProperties(rsp, rspSz, ifx12.model);
+    }
+    if (cap == TPM_CAP_VENDOR_PROPERTY) {
+        out[0] = 0;
+        ifxPut32(&out[1], TPM_CAP_VENDOR_PROPERTY);
+        ifxPut32(&out[5], 1);
+        ifxPut16(&out[9], IFX12_INFO_SZ);
+        ifx12Info(&out[11]);
+        return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, 0, 11 + IFX12_INFO_SZ);
+    }
+    if (cc == TPM_CC_FieldUpgradeStartVendor) {
+        ifx12.starts++;
+        ifx12.startCmdSz = cmdSz;
+        if (cmdSz <= sizeof(ifx12.startCmd)) {
+            XMEMCPY(ifx12.startCmd, cmd, cmdSz);
+        }
+        if (ifx12.rejectStart) {
+            return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_VALUE, 0);
+        }
+        ifx12.state = IFX12_BOOTLOADER;
+        ifx12.fwCounter--;
+    }
+    return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, 0, 0);
+}
+
+static void ifx12Setup(int state)
+{
+    XMEMSET(&ifx12, 0, sizeof(ifx12));
+    ifx12.state = state;
+    ifx12.maxData = IFX12_MAX_DATA;
+    ifx12.fwCounter = IFX_FW_COUNTER;
+    ifx12.model = "SLB9670";
+    ifxFill(ifxImage, (UINT32)sizeof(ifxImage), 1);
+    ifxFill(ifx12Manifest, IFX12_BLOCK_SZ, 3);
+    /* tag, version and the size of the rest of the block */
+    ifxPut16(ifx12Manifest, 0x0201);
+    ifxPut16(&ifx12Manifest[2], 2);
+    ifxPut16(&ifx12Manifest[4], IFX12_BLOCK_SZ - 6);
+    ifx12ManifestSz = IFX12_BLOCK_SZ;
+}
+
+/* An image for a part that shares its firmware with another names the part */
+static void ifx12SetModel(const char* chip, const char* image)
+{
+    ifx12.model = chip;
+    XMEMSET(&ifx12Manifest[IFX12_BLOCK_SZ], 0, IFX12_MODEL_SZ);
+    XMEMCPY(&ifx12Manifest[IFX12_BLOCK_SZ], image, XSTRLEN(image));
+    ifx12ManifestSz = IFX12_BLOCK_SZ + IFX12_MODEL_SZ;
+}
+
+static int ifx12Upgrade(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* session)
+{
+    return wolfTPM2_FirmwareUpgradeHash_ex(dev, TPM_ALG_SHA384, NULL, 0,
+        ifx12Manifest, ifx12ManifestSz, ifxDataCb, ifxImage, session);
+}
+
+static void ifx12CheckImage(void)
+{
+    /* a block is the size the part reports or what the command buffer holds */
+    int blk = ifx12.maxData;
+
+    if (blk > IFX12_BUF_DATA) {
+        blk = IFX12_BUF_DATA;
+    }
+    CHECK(ifx12.badCmds == 0);
+    CHECK(ifx12.updates == (IFX_FW_SZ + blk - 1) / blk);
+    CHECK(ifx12.dataSz == sizeof(ifxImage));
+    CHECK(XMEMCMP(ifx12.data, ifxImage, sizeof(ifxImage)) == 0);
+    CHECK(ifx12.completes == 1);
+    CHECK(ifx12.state == IFX12_DONE);
+}
+
+/* Start under a caller's policy session, then data blocks and complete. The
+ * part is recognized by its vendor id or, without one, its manufacturer. */
+static void test_ifx12_fw_upgrade(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_SESSION session;
+    const byte* start = ifx12.startCmd;
+
+    ifx12Setup(IFX12_NORMAL);
+    XMEMSET(&session, 0, sizeof(session));
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx12Upgrade(&dev, &session) == TPM_RC_SUCCESS);
+
+    CHECK(ifx12.starts == 1);
+    ifxCheckStart(start, ifx12.startCmdSz, (UINT32)sizeof(ifx12.startCmd));
+    CHECK(start[IFX_START_BODY_POS] == TPM_IFX_FU_START);
+    CHECK(ifxGet16(&start[IFX_START_BODY_POS + 1]) == IFX12_BLOCK_SZ);
+    CHECK(XMEMCMP(&start[IFX_START_BODY_POS + 3], ifx12Manifest,
+        IFX12_BLOCK_SZ) == 0);
+    CHECK(session.handle.hndl == TPM_RH_NULL);
+    CHECK(ifx12.fwCounter == IFX_FW_COUNTER - 1);
+    ifx12CheckImage();
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: SLB9670 firmware upgrade done\n");
+}
+
+/* A part found in the boot loader is reported by the init and takes the
+ * image again without a second start */
+static void test_ifx12_fw_resume(void)
+{
+    WOLFTPM2_DEV dev;
+
+    ifx12Setup(IFX12_BOOTLOADER);
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_UPGRADE);
+    CHECK(ifx12Upgrade(&dev, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx12.starts == 0);
+    CHECK(ifx12.fwCounter == IFX_FW_COUNTER);
+    ifx12CheckImage();
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: SLB9670 firmware resume done\n");
+}
+
+/* Every successful boot loader response starts with a size, and a command
+ * that does not fit the buffer is refused before it is built */
+static void test_ifx12_fw_response(void)
+{
+    WOLFTPM2_DEV dev;
+    static byte big[XFER_MAX_SIZE];
+    static const byte infoReq[3] = { TPM_IFX_FU_INFO_REQUEST2, 0, 0 };
+    uint16_t need, outSz;
+    int outSz12;
+    int rc;
+
+    ifx12Setup(IFX12_BOOTLOADER);
+    ifx12.noLength = TPM_IFX_FU_INFO_REQUEST2;
+    rc = wolfTPM2_Init(&dev, ifx12Send, NULL);
+    CHECK(rc != TPM_RC_SUCCESS && rc != TPM_RC_UPGRADE);
+
+    ifx12Setup(IFX12_BOOTLOADER);
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_UPGRADE);
+    ifx12.noLength = TPM_IFX_FU_UPDATE;
+    CHECK(ifx12Upgrade(&dev, NULL) == TPM_RC_SIZE);
+    CHECK(ifx12.completes == 0);
+    ifx12.noLength = TPM_IFX_FU_COMPLETE;
+    CHECK(ifx12Upgrade(&dev, NULL) == TPM_RC_SIZE);
+    CHECK(ifx12.state == IFX12_BOOTLOADER);
+    ifx12.noLength = 0;
+
+    XMEMSET(big, 0, sizeof(big));
+    CHECK(TPM12_SendCommand(TPM_ORD_FieldUpgrade, big,
+        (int)sizeof(big) - TPM2_HEADER_SIZE + 1, NULL, NULL) == BUFFER_E);
+    CHECK(TPM12_SendCommand(TPM_ORD_FieldUpgrade, big, 0x7FFFFFFF, NULL,
+        NULL) == BUFFER_E);
+    CHECK(TPM12_SendCommand(TPM_ORD_FieldUpgrade, big,
+        (int)sizeof(big) - TPM2_HEADER_SIZE, NULL, NULL) != BUFFER_E);
+    CHECK(TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_UPDATE, big,
+        (uint16_t)(sizeof(big) - TPM2_HEADER_SIZE - 3), NULL, NULL) ==
+        BUFFER_E);
+    CHECK(TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_UPDATE, big,
+        (uint16_t)(sizeof(big) - TPM2_HEADER_SIZE - 4), NULL, NULL) !=
+        BUFFER_E);
+
+    /* an output buffer that is too small gets the size needed */
+    need = (uint16_t)sizeof(big);
+    CHECK(TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
+        big, &need) == TPM_RC_SUCCESS);
+    CHECK(need > 1);
+    outSz = (uint16_t)(need - 1);
+    CHECK(TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
+        big, &outSz) == BUFFER_E);
+    CHECK(outSz == need);
+    outSz = 0;
+    CHECK(TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
+        big, &outSz) == BUFFER_E);
+    CHECK(outSz == need);
+    outSz12 = (int)need + 1;
+    CHECK(TPM12_SendCommand(TPM_ORD_FieldUpgrade, infoReq,
+        (int)sizeof(infoReq), big, &outSz12) == BUFFER_E);
+    CHECK(outSz12 == (int)need + 2);
+    CHECK(TPM12_SendCommand(TPM_ORD_FieldUpgrade, infoReq,
+        (int)sizeof(infoReq), big, &outSz12) == TPM_RC_SUCCESS);
+    CHECK(outSz12 == (int)need + 2);
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: SLB9670 firmware response done\n");
+}
+
+/* Nothing is sent to the boot loader when the start is refused, and the
+ * start is not sent when the part cannot take the update */
+static void test_ifx12_fw_refused(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_SESSION session;
+
+    ifx12Setup(IFX12_NORMAL);
+    ifx12.rejectStart = 1;
+    XMEMSET(&session, 0, sizeof(session));
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx12Upgrade(&dev, &session) == TPM_RC_VALUE);
+    CHECK(ifx12.starts == 1);
+    CHECK(ifx12.state == IFX12_NORMAL);
+    CHECK(ifx12.updates == 0 && ifx12.completes == 0);
+
+    ifx12.rejectStart = 0;
+    ifx12.starts = 0;
+    ifx12.fwCounter = 0;
+    CHECK(ifx12Upgrade(&dev, &session) == TPM_RC_FAILURE);
+    ifx12.fwCounter = IFX_FW_COUNTER;
+    ifx12.maxData = 0;
+    CHECK(ifx12Upgrade(&dev, &session) == BUFFER_E);
+    CHECK(ifx12.starts == 0);
+    CHECK(ifx12.state == IFX12_NORMAL);
+
+    /* a block larger than the command buffer is sent in smaller ones */
+    ifx12.maxData = 0xFFFF;
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(ifx12Upgrade(&dev, &session) == TPM_RC_SUCCESS);
+    ifx12CheckImage();
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: SLB9670 firmware refused done\n");
+}
+
+/* The image must name the part it is sent to. The boot loader cannot say
+ * which part it is, so a resumed update is not checked. */
+static void test_ifx12_fw_model(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_SESSION session;
+
+    ifx12Setup(IFX12_NORMAL);
+    ifx12SetModel("SLI9670 FIPS", "SLI9670");
+    XMEMSET(&session, 0, sizeof(session));
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx12Upgrade(&dev, &session) == TPM_RC_SUCCESS);
+    CHECK(ifx12.starts == 1);
+    CHECK(ifx12.startCmdSz == sizeof(ifx12.startCmd));
+    ifx12CheckImage();
+    (void)wolfTPM2_Cleanup(&dev);
+
+    ifx12Setup(IFX12_NORMAL);
+    ifx12SetModel("SLI9670", "SLM9670");
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx12Upgrade(&dev, &session) == BAD_FUNC_ARG);
+    ifx12SetModel("SLI9670", "SLI967");
+    CHECK(ifx12Upgrade(&dev, &session) == BAD_FUNC_ARG);
+    ifx12SetModel("SLI9670", "SLI96701");
+    CHECK(ifx12Upgrade(&dev, &session) == BAD_FUNC_ARG);
+    /* these parts do not take an image without a name */
+    ifx12ManifestSz = IFX12_BLOCK_SZ;
+    CHECK(ifx12Upgrade(&dev, &session) == BAD_FUNC_ARG);
+    ifx12.model = "SLM9670 FIPS";
+    CHECK(ifx12Upgrade(&dev, &session) == BAD_FUNC_ARG);
+    ifx12.model = "SLI9670";
+    ifx12ManifestSz = IFX12_BLOCK_SZ - 1;
+    CHECK(ifx12Upgrade(&dev, &session) == BUFFER_E);
+    CHECK(ifx12.starts == 0);
+    CHECK(ifx12.state == IFX12_NORMAL);
+    CHECK(ifx12.fwCounter == IFX_FW_COUNTER);
+    (void)wolfTPM2_Cleanup(&dev);
+
+    ifx12Setup(IFX12_BOOTLOADER);
+    ifx12SetModel("SLI9670", "SLM9670");
+    CHECK(wolfTPM2_Init(&dev, ifx12Send, NULL) == TPM_RC_UPGRADE);
+    CHECK(ifx12Upgrade(&dev, NULL) == TPM_RC_SUCCESS);
+    ifx12CheckImage();
+    (void)wolfTPM2_Cleanup(&dev);
+
+    printf("Test user transport: SLB9670 firmware model done\n");
+}
+#endif /* TEST_IFX12_FW_UPGRADE */
+
+#ifdef TEST_IFX_FW_UPGRADE
+/* Infineon SLB9672, SLB9673 or SLB9678: the whole update is TPM 2.0 vendor
+ * commands, and the operational mode says how far a previous one got */
+#define IFX_MODE_NORMAL     0x00
+#define IFX_MODE_UPDATE     0x01
+#define IFX_MODE_FINALIZE   0x03
+#define IFX_PT_VENDOR_FIX   0x80000000
+#define IFX_KEYGROUP_ID     7
+#define IFX_MANIFEST_SZ     2500
+#define IFX_CHUNK_SZ        1024
+#define IFX_HASH_SZ         TPM_SHA384_DIGEST_SIZE
+
+static struct {
+    byte opMode;
+    int rejectStart;
+    int manifestDone;
+    int starts;
+    int manifestBlocks;
+    int dataBlocks;
+    int finals;
+    int abandons;
+    int badCmds;
+    UINT32 manifestSz;
+    UINT32 dataSz;
+    UINT32 startCmdSz;
+    byte manifest[IFX_MANIFEST_SZ];
+    byte data[IFX_FW_SZ];
+    byte startCmd[IFX_START_BODY_POS + 5 + IFX_HASH_SZ];
+} ifx;
+
+static byte ifxManifest[IFX_MANIFEST_SZ];
+static byte ifxHash[IFX_HASH_SZ];
+
+static int ifxRspVendorProp(UINT32 property, BYTE* rsp, UINT32* rspSz)
+{
+    BYTE* out = &rsp[TPM2_HEADER_SIZE];
+    UINT16 len;
+
+    out[0] = 0;
+    ifxPut32(&out[1], TPM_CAP_VENDOR_PROPERTY);
+    ifxPut32(&out[5], 1);
+    if (property == IFX_PT_VENDOR_FIX + 7) {
+        len = 1;
+        out[11] = ifx.opMode;
+    }
+    else if (property == IFX_PT_VENDOR_FIX + 8) {
+        len = 4;
+        ifxPut32(&out[11], IFX_KEYGROUP_ID);
+    }
+    else if (property == IFX_PT_VENDOR_FIX + 3 ||
+             property == IFX_PT_VENDOR_FIX + 4) {
+        len = 2;
+        ifxPut16(&out[11], IFX_FW_COUNTER);
+    }
+    else {
+        return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_VALUE, 0);
+    }
+    ifxPut16(&out[9], len);
+    return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, 0, (UINT32)11 + len);
+}
+
+/* The manifest arrives in blocks marked first, more or last */
+static int ifxManifestBlock(const BYTE* body, UINT32 bodySz)
+{
+    BYTE state;
+    UINT16 sz;
+
+    if (ifx.opMode != IFX_MODE_UPDATE || ifx.manifestDone || bodySz < 3) {
+        return 0;
+    }
+    state = body[0];
+    sz = ifxGet16(&body[1]);
+    if (bodySz != (UINT32)3 + sz || sz == 0 || sz > IFX_CHUNK_SZ ||
+            ifx.manifestSz + sz > sizeof(ifx.manifest)) {
+        return 0;
+    }
+    if (!(state == 0 || (state == 1 && ifx.manifestSz == 0) ||
+            (state == 2 && ifx.manifestSz > 0))) {
+        return 0;
+    }
+    XMEMCPY(&ifx.manifest[ifx.manifestSz], &body[3], sz);
+    ifx.manifestSz += sz;
+    ifx.manifestBlocks++;
+    ifx.manifestDone = (state == 0);
+    return 1;
+}
+
+static int ifxDataBlock(const BYTE* body, UINT32 bodySz)
+{
+    UINT16 sz;
+
+    if (ifx.opMode != IFX_MODE_UPDATE || !ifx.manifestDone || bodySz < 2) {
+        return 0;
+    }
+    sz = ifxGet16(body);
+    if (bodySz != (UINT32)2 + sz || sz == 0 || sz > IFX_CHUNK_SZ ||
+            ifx.dataSz + sz > sizeof(ifx.data)) {
+        return 0;
+    }
+    XMEMCPY(&ifx.data[ifx.dataSz], &body[2], sz);
+    ifx.dataSz += sz;
+    ifx.dataBlocks++;
+    return 1;
+}
+
+static int ifxSend(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
+    UINT32 rspMax, UINT32* rspSz, void* userCtx)
+{
+    const BYTE* body = &cmd[TPM2_HEADER_SIZE];
+    UINT32 bodySz = cmdSz - TPM2_HEADER_SIZE;
+    UINT32 cc;
+    int ok = 1;
+
+    (void)ctx;
+    (void)userCtx;
+    if (cmdSz < TPM2_HEADER_SIZE || rspMax < TPM2_HEADER_SIZE + 49) {
+        return TEST_ERR;
+    }
+
+    cc = ifxGet32(&cmd[6]);
+    if (cc == TPM_CC_Startup && ifx.opMode != IFX_MODE_NORMAL) {
+        return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_UPGRADE, 0);
+    }
+    if (cc == TPM_CC_GetCapability && cmdSz == IFX_GETCAP_CMD_SZ) {
+        if (ifxGet32(body) == TPM_CAP_VENDOR_PROPERTY) {
+            return ifxRspVendorProp(ifxGet32(&body[4]), rsp, rspSz);
+        }
+        return ifxRspProperties(rsp, rspSz, "SLB9672");
+    }
+    if (cc == TPM_CC_FieldUpgradeStartVendor) {
+        ifx.starts++;
+        ifx.startCmdSz = cmdSz;
+        if (cmdSz <= sizeof(ifx.startCmd)) {
+            XMEMCPY(ifx.startCmd, cmd, cmdSz);
+        }
+        if (ifx.rejectStart) {
+            return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_VALUE, 0);
+        }
+        ok = (ifx.opMode == IFX_MODE_NORMAL);
+        ifx.opMode = IFX_MODE_UPDATE;
+    }
+    else if (cc == TPM_CC_FieldUpgradeManifestVendor) {
+        ok = ifxManifestBlock(body, bodySz);
+    }
+    else if (cc == TPM_CC_FieldUpgradeDataVendor) {
+        ok = ifxDataBlock(body, bodySz);
+    }
+    else if (cc == TPM_CC_FieldUpgradeFinalizeVendor) {
+        ok = (bodySz == 2 && ifxGet16(body) == 0 &&
+            (ifx.opMode == IFX_MODE_FINALIZE ||
+             (ifx.opMode == IFX_MODE_UPDATE && ifx.dataSz > 0)));
+        ifx.finals++;
+    }
+    else if (cc == TPM_CC_FieldUpgradeAbandonVendor) {
+        ok = (bodySz == 2 && ifxGet16(body) == 0 &&
+            ifx.opMode != IFX_MODE_NORMAL);
+        ifx.abandons++;
+        ifx.opMode = IFX_MODE_NORMAL;
+    }
+    if (!ok) {
+        ifx.badCmds++;
+        return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, TPM_RC_VALUE, 0);
+    }
+    return ifxRsp(rsp, rspSz, TPM_ST_NO_SESSIONS, 0, 0);
+}
+
+static void ifxSetup(byte opMode)
+{
+    XMEMSET(&ifx, 0, sizeof(ifx));
+    ifx.opMode = opMode;
+    ifxFill(ifxImage, (UINT32)sizeof(ifxImage), 1);
+    ifxFill(ifxManifest, (UINT32)sizeof(ifxManifest), 5);
+    ifxFill(ifxHash, (UINT32)sizeof(ifxHash), 9);
+}
+
+static int ifxUpgrade(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* session)
+{
+    return wolfTPM2_FirmwareUpgradeHash_ex(dev, TPM_ALG_SHA384,
+        ifxHash, (uint32_t)sizeof(ifxHash),
+        ifxManifest, (uint32_t)sizeof(ifxManifest), ifxDataCb, ifxImage,
+        session);
+}
+
+static void ifxCheckImage(void)
+{
+    CHECK(ifx.badCmds == 0);
+    CHECK(ifx.manifestBlocks ==
+        (IFX_MANIFEST_SZ + IFX_CHUNK_SZ - 1) / IFX_CHUNK_SZ);
+    CHECK(ifx.manifestSz == sizeof(ifxManifest));
+    CHECK(XMEMCMP(ifx.manifest, ifxManifest, sizeof(ifxManifest)) == 0);
+    CHECK(ifx.dataBlocks == (IFX_FW_SZ + IFX_CHUNK_SZ - 1) / IFX_CHUNK_SZ);
+    CHECK(ifx.dataSz == sizeof(ifxImage));
+    CHECK(XMEMCMP(ifx.data, ifxImage, sizeof(ifxImage)) == 0);
+    CHECK(ifx.finals == 1);
+}
+
+/* Start with the manifest hash under a caller's policy session, then the
+ * manifest, the data and finalize */
+static void test_ifx_fw_upgrade(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_SESSION session;
+    const byte* start = ifx.startCmd;
+
+    ifxSetup(IFX_MODE_NORMAL);
+    XMEMSET(&session, 0, sizeof(session));
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(wolfTPM2_Init(&dev, ifxSend, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifxUpgrade(&dev, &session) == TPM_RC_SUCCESS);
+
+    CHECK(ifx.starts == 1);
+    ifxCheckStart(start, ifx.startCmdSz, (UINT32)sizeof(ifx.startCmd));
+    CHECK(start[IFX_START_BODY_POS] == 0x01);
+    CHECK(ifxGet16(&start[IFX_START_BODY_POS + 1]) == 2 + sizeof(ifxHash));
+    CHECK(ifxGet16(&start[IFX_START_BODY_POS + 3]) == TPM_ALG_SHA384);
+    CHECK(XMEMCMP(&start[IFX_START_BODY_POS + 5], ifxHash,
+        sizeof(ifxHash)) == 0);
+    CHECK(session.handle.hndl == TPM_RH_NULL);
+    ifxCheckImage();
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: Infineon firmware upgrade done\n");
+}
+
+/* A part left in firmware update mode takes the manifest and data again
+ * without a second start */
+static void test_ifx_fw_recover(void)
+{
+    WOLFTPM2_DEV dev;
+
+    ifxSetup(IFX_MODE_UPDATE);
+    CHECK(wolfTPM2_Init(&dev, ifxSend, NULL) == TPM_RC_UPGRADE);
+    CHECK(ifxUpgrade(&dev, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx.starts == 0);
+    ifxCheckImage();
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: Infineon firmware recover done\n");
+}
+
+/* A part that has the whole image only needs the finalize */
+static void test_ifx_fw_finalize(void)
+{
+    WOLFTPM2_DEV dev;
+
+    ifxSetup(IFX_MODE_FINALIZE);
+    CHECK(wolfTPM2_Init(&dev, ifxSend, NULL) == TPM_RC_UPGRADE);
+    CHECK(ifxUpgrade(&dev, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifx.badCmds == 0);
+    CHECK(ifx.starts == 0 && ifx.manifestBlocks == 0 && ifx.dataBlocks == 0);
+    CHECK(ifx.finals == 1);
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: Infineon firmware finalize done\n");
+}
+
+/* Nothing follows a refused start, and a cancel sends the abandon */
+static void test_ifx_fw_refused(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_SESSION session;
+
+    ifxSetup(IFX_MODE_NORMAL);
+    ifx.rejectStart = 1;
+    XMEMSET(&session, 0, sizeof(session));
+    session.handle.hndl = IFX_POLICY_SESSION;
+    CHECK(wolfTPM2_Init(&dev, ifxSend, NULL) == TPM_RC_SUCCESS);
+    CHECK(ifxUpgrade(&dev, &session) == TPM_RC_VALUE);
+    CHECK(ifx.starts == 1);
+    CHECK(ifx.opMode == IFX_MODE_NORMAL);
+    CHECK(ifx.manifestBlocks == 0 && ifx.dataBlocks == 0 && ifx.finals == 0);
+
+    ifx.opMode = IFX_MODE_UPDATE;
+    CHECK(wolfTPM2_FirmwareUpgradeCancel(&dev) == TPM_RC_SUCCESS);
+    CHECK(ifx.abandons == 1);
+    CHECK(ifx.badCmds == 0);
+
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: Infineon firmware refused done\n");
+}
+#endif /* TEST_IFX_FW_UPGRADE */
+
 int main(void)
 {
     test_init_args();
@@ -276,6 +1090,21 @@ int main(void)
     test_per_context();
 #ifndef WOLFTPM2_NO_WRAPPER
     test_wrapper_init();
+#endif
+#ifdef TEST_IFX12_FW_UPGRADE
+    for (ifx12VendorId = 0; ifx12VendorId <= 1; ifx12VendorId++) {
+        test_ifx12_fw_upgrade();
+        test_ifx12_fw_resume();
+        test_ifx12_fw_response();
+        test_ifx12_fw_refused();
+        test_ifx12_fw_model();
+    }
+#endif
+#ifdef TEST_IFX_FW_UPGRADE
+    test_ifx_fw_upgrade();
+    test_ifx_fw_recover();
+    test_ifx_fw_finalize();
+    test_ifx_fw_refused();
 #endif
 
     printf("User transport tests: %s\n", gFailures == 0 ? "passed" : "failed");

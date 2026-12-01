@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Added firmware update support for the Infineon SLB9670, SLI9670 and SLM9670 (`--enable-infineon=slb9670`).
+  - `wolfTPM2_FirmwareUpgrade` sends the signed policy parameter block with
+    `TPM2_FieldUpgradeStartVendor`, then the firmware with the TPM 1.2 framed
+    `TPM_FieldUpgrade` command the boot loader requires. An update found in
+    the boot loader is resumed.
+  - `ifx_fw_extract` splits an SLB9670 `.BIN` into the manifest and data files.
+  - An SLI9670 or SLM9670 image names its part, and the update is refused when
+    that differs from the vendor string the TPM reports.
+
 * Added `wolfTPM2_AllocatePCRBanks` for changing which PCR banks a TPM allocates.
   - Added `examples/pcr/allocate` to report and re-provision the banks.
   - Fixed the fwTPM applying the allocation immediately instead of at the next

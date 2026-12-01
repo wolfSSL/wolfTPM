@@ -68,6 +68,21 @@ static void wolfTPM2_CopyNvPublic(TPMS_NV_PUBLIC* out, const TPMS_NV_PUBLIC* in)
 /* --- BEGIN Wrapper Device Functions -- */
 /******************************************************************************/
 
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+/* The SLB9670 boot loader rejects TPM 2.0 framing, so ask it directly. The
+ * vendor id comes from the TIS registers; a transport that does not supply
+ * one reads as zero, which does not rule the part out. */
+static int tpm2_ifx12_in_bootloader(void)
+{
+    TPM2_IFX_FU_INFO info;
+    UINT16 vid = TPM2_GetVendorID();
+
+    return (vid == TPM_VENDOR_INFINEON || vid == 0) &&
+        TPM2_IFX_FieldUpgradeInfo12(&info) == TPM_RC_SUCCESS &&
+        info.status == TPM_IFX_FU_STATUS_BOOTLOADER;
+}
+#endif
+
 static int wolfTPM2_Init_ex(TPM2_CTX* ctx, TPM2HalIoCb ioCb, void* userCtx,
     int timeoutTries)
 {
@@ -162,6 +177,12 @@ static int wolfTPM2_Init_ex(TPM2_CTX* ctx, TPM2HalIoCb ioCb, void* userCtx,
     XMEMSET(&startupIn, 0, sizeof(Startup_In));
     startupIn.startupType = TPM_SU_CLEAR;
     rc = TPM2_Startup(&startupIn);
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+    if (rc != TPM_RC_SUCCESS && rc != TPM_RC_INITIALIZE &&
+            rc != TPM_RC_REBOOT && tpm2_ifx12_in_bootloader()) {
+        rc = TPM_RC_UPGRADE;
+    }
+#endif
     if (rc != TPM_RC_SUCCESS &&
         rc != TPM_RC_INITIALIZE /* TPM_RC_INITIALIZE = Already started */ &&
         rc != TPM_RC_UPGRADE /* TPM_RC_UPGRADE = In firmware upgrade mode */ ) {
@@ -1176,6 +1197,46 @@ static int tpm2_ifx_cap_vendor_get(WOLFTPM2_CAPS* cap, uint32_t property,
 }
 #endif
 
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+#define TPM_PT_VENDOR_FIX_SMLI2 0x80000001
+
+/* TPM 2.0 mode: vendor property holding the field upgrade information */
+static int tpm2_ifx12_info_cap(TPM2_IFX_FU_INFO* info)
+{
+    int rc;
+    GetCapability_In  in;
+    GetCapability_Out out;
+    TPM2B_MAX_BUFFER* buf;
+    TPM2_Packet packet;
+    UINT32 count = 0;
+    UINT16 len = 0;
+
+    XMEMSET(info, 0, sizeof(*info));
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(&out, 0, sizeof(out));
+    in.capability = TPM_CAP_VENDOR_PROPERTY;
+    in.property = TPM_PT_VENDOR_FIX_SMLI2;
+    in.propertyCount = 1;
+    rc = TPM2_GetCapability(&in, &out);
+    if (rc == TPM_RC_SUCCESS) {
+        buf = &out.capabilityData.data.vendor;
+        TPM2_Packet_InitBuf(&packet, buf->buffer, buf->size);
+        packet.pos = 0; /* no command header */
+        TPM2_Packet_ParseU32(&packet, &count);
+        TPM2_Packet_ParseU16(&packet, &len);
+        if (packet.overflow || count != 1 ||
+                (int)len > packet.size - packet.pos) {
+            rc = TPM_RC_SIZE;
+        }
+        else {
+            rc = TPM2_IFX_ParseFieldUpgradeInfo(&buf->buffer[packet.pos],
+                len, info);
+        }
+    }
+    return rc;
+}
+#endif
+
 static int wolfTPM2_GetCapabilities_NoDev(WOLFTPM2_CAPS* cap)
 {
     int rc;
@@ -1247,6 +1308,14 @@ static int wolfTPM2_GetCapabilities_NoDev(WOLFTPM2_CAPS* cap)
             printf("Error getting Infineon vendor capabilities 0x%x: %s\n",
                 rc_ifx, TPM2_GetRCString(rc_ifx));
         #endif
+        }
+    }
+#endif
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
+    if (rc == 0 && cap->mfg == TPM_MFG_INFINEON) {
+        TPM2_IFX_FU_INFO ifxInfo;
+        if (tpm2_ifx12_info_cap(&ifxInfo) == TPM_RC_SUCCESS) {
+            cap->fwCounter = ifxInfo.fwCounter;
         }
     }
 #endif
@@ -12760,7 +12829,7 @@ static int tpm2_firmware_check_session(WOLFTPM2_SESSION* startSession)
     return TPM_RC_SUCCESS;
 }
 
-#ifdef WOLFTPM_IFX_FW_UPGRADE
+#if defined(WOLFTPM_IFX_FW_UPGRADE) || defined(WOLFTPM_IFX_FW_UPGRADE_TPM12)
 
 /* Maximum size of firmware chunks */
 #define IFX_FW_MAX_CHUNK_SZ 1024
@@ -12801,6 +12870,319 @@ static int tpm2_ifx_firmware_enable_policy(WOLFTPM2_DEV* dev)
 #endif
     return rc;
 }
+#endif /* WOLFTPM_IFX_FW_UPGRADE || WOLFTPM_IFX_FW_UPGRADE_TPM12 */
+
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+
+/* TPM header (10) + sub-command (1) + size (2) + LRC (1) */
+#define IFX12_FU_OVERHEAD 14
+/* Largest data block sent per TPM_FieldUpgrade update command. The TPM
+ * reports the largest block it takes (1180 on firmware 7.85) and accepts
+ * smaller ones, so a smaller command buffer sends smaller blocks. */
+#ifndef IFX12_MAX_CHUNK_SZ
+    #if MAX_COMMAND_SIZE >= (2048 + IFX12_FU_OVERHEAD)
+        #define IFX12_MAX_CHUNK_SZ 2048
+    #else
+        #define IFX12_MAX_CHUNK_SZ (MAX_COMMAND_SIZE - IFX12_FU_OVERHEAD)
+    #endif
+#endif
+/* Wait for the boot loader after the start command */
+#define IFX12_START_RETRIES     16
+#define IFX12_START_RETRY_MS    1000
+#define IFX12_COMPLETE_WAIT_MS  2000
+
+static int tpm2_ifx12_firmware_start(WOLFTPM2_DEV* dev,
+    uint8_t* manifest, uint32_t manifest_sz, WOLFTPM2_SESSION* startSession)
+{
+    int rc;
+    WOLFTPM2_SESSION tpmSession;
+    TPM_HANDLE sessionHandle = TPM_RH_NULL;
+    int ownSession = 0;
+
+    if (manifest == NULL || manifest_sz == 0) {
+        return BAD_FUNC_ARG;
+    }
+    if (manifest_sz > 0xFFFF) {
+        return BUFFER_E;
+    }
+
+    XMEMSET(&tpmSession, 0, sizeof(tpmSession));
+
+    if (startSession != NULL) {
+        /* Caller has already satisfied the platform policy on this session */
+        sessionHandle = startSession->handle.hndl;
+        rc = TPM_RC_SUCCESS;
+    }
+    else {
+        rc = wolfTPM2_StartSession(dev, &tpmSession, NULL, NULL,
+            TPM_SE_POLICY, TPM_ALG_NULL);
+        if (rc == TPM_RC_SUCCESS) {
+            ownSession = 1;
+            sessionHandle = tpmSession.handle.hndl;
+            rc = wolfTPM2_PolicyCommandCode(dev, &tpmSession,
+                TPM_CC_FieldUpgradeStartVendor);
+        }
+    }
+
+    if (rc == TPM_RC_SUCCESS) {
+        rc = TPM2_IFX_FieldUpgradeStart12(sessionHandle,
+            manifest, (uint16_t)manifest_sz);
+    }
+
+    if (rc == TPM_RC_SUCCESS) {
+        /* The TPM consumed the session entering the boot loader; mark a
+         * caller-supplied session released so the caller does not flush it */
+        if (startSession != NULL) {
+            startSession->handle.hndl = TPM_RH_NULL;
+        }
+
+        /* delay to give the TPM time to switch modes */
+        XSLEEP_MS(300);
+
+    #if !defined(WOLFTPM_LINUX_DEV) && !defined(WOLFTPM_SWTPM) && \
+        !defined(WOLFTPM_OPTEE) && !defined(WOLFTPM_WINAPI) && \
+        !defined(WOLFTPM_PIKEOS) && !defined(WOLFTPM_USER_TRANSPORT)
+        /* Do chip startup and request locality again */
+    #ifdef WOLFTPM_LINUX_DEV_AUTODETECT
+        if (dev->ctx.fd < 0) /* Only needed for SPI path */
+    #endif
+        rc = TPM2_ChipStartup(&dev->ctx, 10);
+    #endif
+    }
+    else if (ownSession) {
+        /* only release a session we started ourselves */
+        wolfTPM2_UnloadHandle(dev, &tpmSession.handle);
+    }
+#ifdef DEBUG_WOLFTPM
+    if (rc != TPM_RC_SUCCESS) {
+        printf("Firmware upgrade start failed 0x%x: %s\n",
+            rc, TPM2_GetRCString(rc));
+    }
+#endif
+    return rc;
+}
+
+static int tpm2_ifx12_firmware_data(word16 maxDataSz,
+    wolfTPM2FwDataCb cb, void* cb_ctx)
+{
+    int rc;
+    uint32_t offset, chunk_sz;
+    uint8_t data[IFX12_MAX_CHUNK_SZ];
+
+    for (offset = 0; ; offset += chunk_sz) {
+        /* get chunk */
+        rc = cb(data, maxDataSz, offset, cb_ctx);
+        if (rc > 0 && rc <= (int)maxDataSz) {
+            chunk_sz = (uint32_t)rc;
+        }
+        else if (rc == 0) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Firmware data done\n");
+        #endif
+            break;
+        }
+        else {
+        #ifdef DEBUG_WOLFTPM
+            printf("Firmware data callback error! %d\n", rc);
+        #endif
+            if (rc > 0) {
+                rc = BUFFER_E;
+            }
+            break;
+        }
+
+    #ifdef DEBUG_WOLFTPM
+        printf("Firmware data chunk offset %u\n", offset);
+    #endif
+
+        rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_UPDATE,
+            data, (uint16_t)chunk_sz, NULL, NULL);
+        if (rc != TPM_RC_SUCCESS) {
+            break;
+        }
+    }
+#ifdef DEBUG_WOLFTPM
+    if (rc != TPM_RC_SUCCESS) {
+        printf("Firmware upgrade data failed 0x%x: %s\n",
+            rc, TPM2_GetRCString(rc));
+    }
+#endif
+    return rc;
+}
+
+static int tpm2_ifx12_firmware_final(WOLFTPM2_DEV* dev)
+{
+    int rc;
+    uint8_t cmd[1];
+    uint16_t respSz = 0;
+
+    (void)dev;
+    cmd[0] = 0;
+    rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_COMPLETE,
+        cmd, (uint16_t)sizeof(cmd), NULL, &respSz);
+    if (rc == TPM_RC_SUCCESS && respSz != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        /* Give the TPM time to activate the new firmware. It answers
+         * TPM_RC_REBOOT until it is reset. */
+        XSLEEP_MS(IFX12_COMPLETE_WAIT_MS);
+
+    #if !defined(WOLFTPM_LINUX_DEV) && !defined(WOLFTPM_SWTPM) && \
+        !defined(WOLFTPM_OPTEE) && !defined(WOLFTPM_WINAPI) && \
+        !defined(WOLFTPM_PIKEOS) && !defined(WOLFTPM_USER_TRANSPORT)
+        /* The TPM left the boot loader, so request locality again or the
+         * next command waits out the TIS timeout */
+    #ifdef WOLFTPM_LINUX_DEV_AUTODETECT
+        if (dev->ctx.fd < 0) /* Only needed for SPI path */
+    #endif
+        rc = TPM2_ChipStartup(&dev->ctx, 10);
+    #endif
+    }
+#ifdef DEBUG_WOLFTPM
+    else {
+        printf("Firmware complete failed 0x%x: %s\n",
+            rc, TPM2_GetRCString(rc));
+    }
+#endif
+    return rc;
+}
+
+/* The policy parameter block starts with a tag (2), a version (2) and the
+ * size of the rest (2). An image for a part that shares its firmware with
+ * another model (SLI9670 and SLM9670) names the part after the block, and the
+ * TPM does not check that, so compare it with the vendor string here. */
+#define IFX12_BLOCK_HDR_SZ      6
+static int tpm2_ifx12_manifest_model(WOLFTPM2_DEV* dev,
+    const uint8_t* manifest, uint32_t* manifest_sz)
+{
+    int rc = TPM_RC_SUCCESS;
+    WOLFTPM2_CAPS caps;
+    uint32_t blockSz, modelSz;
+
+    if (manifest == NULL || *manifest_sz < IFX12_BLOCK_HDR_SZ) {
+        return BAD_FUNC_ARG;
+    }
+    blockSz = IFX12_BLOCK_HDR_SZ +
+        (((uint32_t)manifest[4] << 8) | manifest[5]);
+    if (blockSz > *manifest_sz) {
+        return BUFFER_E;
+    }
+    modelSz = *manifest_sz - blockSz;
+    while (modelSz > 0 && manifest[blockSz + modelSz - 1] == 0) {
+        modelSz--;
+    }
+    *manifest_sz = blockSz;
+
+    rc = wolfTPM2_GetCapabilities(dev, &caps);
+    if (rc == TPM_RC_SUCCESS && modelSz == 0) {
+        /* a part that shares its firmware only takes an image that names it */
+        if (XSTRNCMP(caps.vendorStr, "SLI9670", 7) == 0 ||
+                XSTRNCMP(caps.vendorStr, "SLM9670", 7) == 0) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Firmware does not name the part, the TPM is %s\n",
+                caps.vendorStr);
+        #endif
+            rc = BAD_FUNC_ARG;
+        }
+    }
+    /* the vendor string can go on after the name, as in "SLB9670 FIPS" */
+    else if (rc == TPM_RC_SUCCESS && (XSTRLEN(caps.vendorStr) < modelSz ||
+            XMEMCMP(caps.vendorStr, &manifest[blockSz], modelSz) != 0 ||
+            (caps.vendorStr[modelSz] != '\0' &&
+             caps.vendorStr[modelSz] != ' '))) {
+    #ifdef DEBUG_WOLFTPM
+        printf("Firmware is for %.*s, the TPM is %s\n", (int)modelSz,
+            (const char*)&manifest[blockSz], caps.vendorStr);
+    #endif
+        rc = BAD_FUNC_ARG;
+    }
+    return rc;
+}
+
+/* The manifest is the signed policy parameter block from the firmware image.
+ * A TPM found in the boot loader resumes with the data, which must come from
+ * the same image the interrupted update used. */
+static int tpm2_ifx12_firmware_upgrade(WOLFTPM2_DEV* dev,
+    uint8_t* manifest, uint32_t manifest_sz,
+    wolfTPM2FwDataCb cb, void* cb_ctx, WOLFTPM2_SESSION* startSession)
+{
+    int rc;
+    TPM2_IFX_FU_INFO info;
+    int tries;
+
+    if (dev == NULL || cb == NULL) {
+        return BAD_FUNC_ARG;
+    }
+
+    rc = tpm2_ifx12_info_cap(&info);
+    if (rc == TPM_RC_SUCCESS) {
+        /* normal TPM 2.0 mode: check the limits before the start command,
+         * which uses up one of the remaining field upgrades */
+        if (info.fwCounter == 0) {
+        #ifdef DEBUG_WOLFTPM
+            printf("No firmware updates remaining\n");
+        #endif
+            rc = TPM_RC_FAILURE;
+        }
+        else if (info.maxDataSz == 0) {
+            rc = BUFFER_E;
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            rc = tpm2_ifx12_manifest_model(dev, manifest, &manifest_sz);
+        }
+        if (rc == TPM_RC_SUCCESS && startSession == NULL) {
+            rc = tpm2_ifx_firmware_enable_policy(dev);
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            rc = tpm2_ifx12_firmware_start(dev, manifest, manifest_sz,
+                startSession);
+        }
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
+        }
+    }
+
+    for (tries = 0; tries < IFX12_START_RETRIES; tries++) {
+        rc = TPM2_IFX_FieldUpgradeInfo12(&info);
+        if (rc == TPM_RC_SUCCESS &&
+                info.status == TPM_IFX_FU_STATUS_BOOTLOADER) {
+            break;
+        }
+        XSLEEP_MS(IFX12_START_RETRY_MS);
+    }
+    if (rc == TPM_RC_SUCCESS && info.status != TPM_IFX_FU_STATUS_BOOTLOADER) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == TPM_RC_SUCCESS && info.maxDataSz == 0) {
+        rc = BUFFER_E;
+    }
+    if (rc == TPM_RC_SUCCESS && info.maxDataSz > IFX12_MAX_CHUNK_SZ) {
+        info.maxDataSz = IFX12_MAX_CHUNK_SZ;
+    }
+#ifdef DEBUG_WOLFTPM
+    if (rc == TPM_RC_SUCCESS) {
+        printf("Firmware boot loader active, max data %u, updates left %u\n",
+            info.maxDataSz, info.fwCounter);
+    }
+#endif
+    if (rc == TPM_RC_SUCCESS) {
+        rc = tpm2_ifx12_firmware_data(info.maxDataSz, cb, cb_ctx);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = tpm2_ifx12_firmware_final(dev);
+    }
+#ifdef DEBUG_WOLFTPM
+    if (rc != TPM_RC_SUCCESS) {
+        printf("Firmware update failed 0x%x: %s\n", rc, TPM2_GetRCString(rc));
+    }
+#endif
+    return rc;
+}
+
+#endif /* WOLFTPM_IFX_FW_UPGRADE_TPM12 */
+
+#ifdef WOLFTPM_IFX_FW_UPGRADE
 
 static int tpm2_ifx_firmware_start(WOLFTPM2_DEV* dev, TPM_ALG_ID hashAlg,
     uint8_t* manifest_hash, uint32_t manifest_hash_sz,
@@ -13031,6 +13413,7 @@ static int tpm2_ifx_firmware_final(WOLFTPM2_DEV* dev)
 /* Public Firmware Upgrade APIs - routes to appropriate vendor implementation
  * Available when any firmware upgrade vendor support is enabled */
 #if (defined(WOLFTPM_IFX_FW_UPGRADE) || \
+     defined(WOLFTPM_IFX_FW_UPGRADE_TPM12) || \
      defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT))
 
 /* Forward declarations for vendor-specific firmware functions */
@@ -13068,11 +13451,38 @@ int wolfTPM2_FirmwareUpgradeHash_ex(WOLFTPM2_DEV* dev, TPM_ALG_ID hashAlg,
         return rc;
     }
 
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    /* The boot loader does not answer TPM2_GetCapability, so route on the
+     * TIS vendor id first. The start command carries the manifest itself,
+     * which leaves the manifest hash unused. */
+    (void)hashAlg;
+    (void)manifest_hash;
+    (void)manifest_hash_sz;
+    if (TPM2_GetVendorID() == TPM_VENDOR_INFINEON) {
+        return tpm2_ifx12_firmware_upgrade(dev, manifest, manifest_sz,
+            cb, cb_ctx, startSession);
+    }
+#endif
+
     /* Get capabilities to determine manufacturer */
     rc = wolfTPM2_GetCapabilities(dev, &caps);
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    if (rc != TPM_RC_SUCCESS && tpm2_ifx12_in_bootloader()) {
+        return tpm2_ifx12_firmware_upgrade(dev, manifest, manifest_sz,
+            cb, cb_ctx, startSession);
+    }
+#endif
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
+
+#ifdef WOLFTPM_IFX_FW_UPGRADE_TPM12
+    /* transports that do not read the TIS vendor id */
+    if (caps.mfg == TPM_MFG_INFINEON) {
+        return tpm2_ifx12_firmware_upgrade(dev, manifest, manifest_sz,
+            cb, cb_ctx, startSession);
+    }
+#endif
 
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
     if (caps.mfg == TPM_MFG_STM) {
@@ -13241,7 +13651,8 @@ int wolfTPM2_FirmwareUpgradeCancel(WOLFTPM2_DEV* dev)
     return TPM_RC_COMMAND_CODE;
 }
 
-#endif /* WOLFTPM_IFX_FW_UPGRADE || WOLFTPM_ST33 || WOLFTPM_AUTODETECT */
+#endif /* WOLFTPM_IFX_FW_UPGRADE || WOLFTPM_IFX_FW_UPGRADE_TPM12 ||
+        * WOLFTPM_ST33 || WOLFTPM_AUTODETECT */
 
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
 
