@@ -3167,6 +3167,10 @@ static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
     TPM_RC rc = TPM_RC_SUCCESS;
     (void)checkPubSize;
 
+    if (pub->nameAlg != TPM_ALG_NULL &&
+            FwGetWcHashType(pub->nameAlg) == WC_HASH_TYPE_NONE) {
+        return TPM_RC_HASH;
+    }
     if (pub->authPolicy.size > 0 &&
             (int)pub->authPolicy.size !=
                 TPM2_GetHashDigestSize(pub->nameAlg)) {
@@ -3436,6 +3440,17 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #endif
+    /* A parent needs a symmetric algorithm for its children, and an ECC
+     * signing key has no KDF (Part 2 Sec.12.2.3.5 and 12.2.3.6) */
+    if (asymmetric && restricted && decrypt &&
+            (pub->type == TPM_ALG_RSA || pub->type == TPM_ALG_ECC) &&
+            pub->parameters.asymDetail.symmetric.algorithm == TPM_ALG_NULL) {
+        return TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2;
+    }
+    if (pub->type == TPM_ALG_ECC && sign && !decrypt &&
+            pub->parameters.eccDetail.kdf.scheme != TPM_ALG_NULL) {
+        return TPM_RC_KDF | TPM_RC_P | TPM_RC_2;
+    }
     return FwValidateKeyUsage(pub);
 }
 
@@ -3660,6 +3675,11 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
             TPM2_Packet_ParseU16(cmd, &selections[s].hashAlg);
             TPM2_Packet_ParseU8(cmd, &selections[s].sizeOfSelect);
+            if (FwGetWcHashType(selections[s].hashAlg) ==
+                    WC_HASH_TYPE_NONE) {
+                rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_1;
+                break;
+            }
             if (selections[s].sizeOfSelect > PCR_SELECT_MAX) {
                 rc = TPM_RC_SIZE;
                 break;
@@ -5480,7 +5500,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #endif /* !NO_AES */
 
             default:
-                rc = TPM_RC_TYPE;
+                rc = TPM_RC_TYPE | TPM_RC_P | TPM_RC_2;
                 break;
         }
     }
@@ -8183,7 +8203,8 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse hashAlg */
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &hashAlg);
-        if (policySz > 0 && TPM2_GetHashDigestSize(hashAlg) <= 0) {
+        if (hashAlg != TPM_ALG_NULL &&
+                FwGetWcHashType(hashAlg) == WC_HASH_TYPE_NONE) {
             rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_2;
         }
         /* Per TPM 2.0 Part 3 Sec.23.1, authPolicy.size must equal the
@@ -9072,7 +9093,8 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        rc = FwValidatePublicTemplate(&inPublic.publicArea, 0);
+        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic.publicArea, 0),
+            TPM_RC_P | TPM_RC_2);
     }
 #ifdef WOLFTPM_V185
     if (rc == 0) {
@@ -9389,7 +9411,8 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Validate ML public parameters and the supplied public key size before
      * the object is created (Part 3 Sec.18.4). */
     if (rc == 0) {
-        rc = FwValidatePublicTemplate(&inPublic.publicArea, 1);
+        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic.publicArea, 1),
+            TPM_RC_P | TPM_RC_2);
     }
 #ifdef HAVE_ECC
     /* The coordinates of a public-only ECC key are curve sized */
@@ -10029,7 +10052,8 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        rc = FwValidatePublicTemplate(&objectPublic->publicArea, 0);
+        rc = FwRcAddIndex(FwValidatePublicTemplate(
+            &objectPublic->publicArea, 0), TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
         rc = FwValidateKeyUsage(&objectPublic->publicArea);

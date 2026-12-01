@@ -7238,44 +7238,44 @@ static void test_fwtpm_loadexternal_ml_validation(void)
     /* Unsupported parameter set. */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_MLDSA, 0x0099, NO, 0, gNistMldsa44Pk, n);
     printf("  MLDSA bad ps rc=0x%x\n", rc);
-    AssertIntEQ(rc, TPM_RC_PARMS);
+    AssertIntEQ(rc, TPM_RC_PARMS | TPM_RC_P | TPM_RC_2);
 
     /* allowExternalMu out of range (TPMI_YES_NO). */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_MLDSA, TPM_MLDSA_44, 0x02, 0,
         gNistMldsa44Pk, n);
     printf("  MLDSA bad ext-mu rc=0x%x\n", rc);
-    AssertIntEQ(rc, TPM_RC_VALUE);
+    AssertIntEQ(rc, TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
 
     /* allowExternalMu=YES not honored. */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_MLDSA, TPM_MLDSA_44, YES, 0,
         gNistMldsa44Pk, n);
     printf("  MLDSA ext-mu=YES rc=0x%x\n", rc);
-    AssertIntEQ(rc, TPM_RC_EXT_MU);
+    AssertIntEQ(rc, TPM_RC_EXT_MU | TPM_RC_P | TPM_RC_2);
 
     /* Public key size inconsistent with the parameter set. */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_MLDSA, TPM_MLDSA_44, NO, 0,
         gNistMldsa44Pk, n - 1);
     printf("  MLDSA short pub rc=0x%x\n", rc);
-    AssertIntEQ(rc, TPM_RC_KEY_SIZE);
+    AssertIntEQ(rc, TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_2);
 
 #ifdef WOLFTPM_HASH_MLDSA
     /* Hash-ML-DSA with an invalid pre-hash algorithm. */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_HASH_MLDSA, TPM_MLDSA_44, 0,
         TPM_ALG_NULL, gNistMldsa44Pk, n);
     printf("  HASH_MLDSA bad hash rc=0x%x\n", rc);
-    AssertIntEQ(rc, TPM_RC_HASH);
+    AssertIntEQ(rc, TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 #endif /* WOLFTPM_HASH_MLDSA */
 
     /* ML-KEM unsupported parameter set. */
     rc = tmp_load_mlkem(&ctx, 0x0099, TPM_ALG_NULL, 0, 8);
     printf("  MLKEM bad ps rc=0x%x\n", rc);
-    AssertIntEQ(rc, TPM_RC_PARMS);
+    AssertIntEQ(rc, TPM_RC_PARMS | TPM_RC_P | TPM_RC_2);
 
     /* ML-KEM invalid symmetric (AES with bogus keyBits). */
     rc = tmp_load_mlkem(&ctx, FWTPM_TEST_MLKEM_PS, TPM_ALG_AES, 7, 8);
     printf("  MLKEM bad symmetric rc=0x%x\n", rc);
     /* Field-specific error from FwTestSymDef (bad AES key size). */
-    AssertIntEQ(rc, TPM_RC_KEY_SIZE);
+    AssertIntEQ(rc, TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_2);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("LoadExternal ML validation:", 1);
@@ -39074,6 +39074,126 @@ static void test_fwtpm_sign_ticket_codes(void)
 }
 #endif /* HAVE_ECC */
 
+#ifdef HAVE_ECC
+/* An algorithm this TPM does not have, and a template that Part 2
+ * Sec.12.2.3.5 and 12.2.3.6 do not allow, are refused with the number of
+ * the parameter. */
+static void test_fwtpm_unknown_alg_and_template_codes(void)
+{
+    static const byte pcrSel[] = { 0, 0, 0, 1, 0, 0x99, PCR_SELECT_MAX, 1,
+        0, 0 };
+    static const byte policyAlg[] = { 0, 0, 0, 0x99 };
+    static const byte badType[] = {
+        0, 4, 0, 0, 0, 0,
+        0, 10, 0, 0x99, 0, 0x0B, 0, 0x04, 0x04, 0x72, 0, 0,
+        0, 0, 0, 0, 0, 0
+    };
+    FWTPM_CTX ctx;
+    UINT32 h = TPM_RH_OWNER;
+    TPM_RC rc;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_PCR_Read, NULL, 0, 0, NULL, 0,
+        pcrSel, 7 + PCR_SELECT_MAX), TPM_RC_HASH | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_SetPrimaryPolicy, &h, 1, 1,
+        NULL, 0, policyAlg, (int)sizeof(policyAlg)),
+        TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1, NULL,
+        0, badType, (int)sizeof(badType)), TPM_RC_TYPE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendCreatePrimaryEcc(&ctx, 0x0099, 0x00040472, TPM_ALG_NULL,
+        TPM_ALG_ECDSA, TPM_ALG_NULL), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    /* a storage key with no symmetric algorithm for its children */
+    AssertIntEQ(SendCreatePrimaryEcc(&ctx, TPM_ALG_SHA256, 0x00030472,
+        TPM_ALG_NULL, TPM_ALG_NULL, TPM_ALG_NULL),
+        TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2);
+    rc = SendCreatePrimaryEcc(&ctx, TPM_ALG_SHA256, 0x00030472, TPM_ALG_AES,
+        TPM_ALG_NULL, TPM_ALG_NULL);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+    /* a signing key with a KDF */
+    AssertIntEQ(SendCreatePrimaryEcc(&ctx, TPM_ALG_SHA256, 0x00040472,
+        TPM_ALG_NULL, TPM_ALG_ECDSA, TPM_ALG_KDF1_SP800_108),
+        TPM_RC_KDF | TPM_RC_P | TPM_RC_2);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Unknown alg and template codes:", 0);
+}
+
+/* A public area that Load, LoadExternal or Import refuses is parameter 2 of
+ * each (Part 3 Sec.12.2, 12.3 and 13.3). */
+static void test_fwtpm_unknown_name_alg_load(void)
+{
+    FWTPM_CTX ctx;
+    byte pub[96];
+    byte p[160];
+    UINT32 parentH;
+    int pubSz = 0;
+    int pos;
+    TPM_RC rc;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(SendCreatePrimaryEcc(&ctx, TPM_ALG_SHA256, 0x00030472,
+        TPM_ALG_AES, TPM_ALG_NULL, TPM_ALG_NULL), TPM_RC_SUCCESS);
+    parentH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* TPM2B_PUBLIC of an ECC P-256 signing key with an unknown nameAlg */
+    pubSz += 2;
+    PutU16BE(pub + pubSz, TPM_ALG_ECC); pubSz += 2;
+    PutU16BE(pub + pubSz, 0x0099); pubSz += 2;
+    PutU32BE(pub + pubSz, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign);
+    pubSz += 4;
+    PutU16BE(pub + pubSz, 0); pubSz += 2; /* authPolicy */
+    PutU16BE(pub + pubSz, TPM_ALG_NULL); pubSz += 2; /* symmetric */
+    PutU16BE(pub + pubSz, TPM_ALG_NULL); pubSz += 2; /* scheme */
+    PutU16BE(pub + pubSz, TPM_ECC_NIST_P256); pubSz += 2;
+    PutU16BE(pub + pubSz, TPM_ALG_NULL); pubSz += 2; /* kdf */
+    PutU16BE(pub + pubSz, 32); pubSz += 2;
+    memset(pub + pubSz, 0x11, 32); pubSz += 32;
+    PutU16BE(pub + pubSz, 32); pubSz += 2;
+    memset(pub + pubSz, 0x22, 32); pubSz += 32;
+    PutU16BE(pub, (UINT16)(pubSz - 2));
+
+    /* Load: inPrivate, inPublic */
+    pos = 0;
+    PutU16BE(p + pos, 16); pos += 2;
+    memset(p + pos, 0x33, 16); pos += 16;
+    memcpy(p + pos, pub, pubSz); pos += pubSz;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_Load, &parentH, 1, 1, NULL, 0,
+        p, pos), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+
+    /* LoadExternal: inPrivate, inPublic, hierarchy */
+    pos = 0;
+    PutU16BE(p + pos, 0); pos += 2;
+    memcpy(p + pos, pub, pubSz); pos += pubSz;
+    PutU32BE(p + pos, TPM_RH_NULL); pos += 4;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_LoadExternal, NULL, 0, 0, NULL,
+        0, p, pos), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+
+    /* Import: encryptionKey, objectPublic, duplicate, inSymSeed,
+     * symmetricAlg */
+    pos = 0;
+    PutU16BE(p + pos, 0); pos += 2;
+    memcpy(p + pos, pub, pubSz); pos += pubSz;
+    PutU16BE(p + pos, 16); pos += 2;
+    memset(p + pos, 0x33, 16); pos += 16;
+    PutU16BE(p + pos, 0); pos += 2;
+    PutU16BE(p + pos, TPM_ALG_NULL); pos += 2;
+    rc = SendHandleParams(&ctx, TPM_CC_Import, &parentH, 1, 1, NULL, 0, p,
+        pos);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    }
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Unknown nameAlg in Load and Import:", 0);
+}
+#endif /* HAVE_ECC */
+
 #ifndef NO_MAIN_DRIVER
 int main(int argc, char *argv[])
 #else
@@ -40098,6 +40218,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_parameter_numbers();
 #ifdef HAVE_ECC
     test_fwtpm_sign_ticket_codes();
+    test_fwtpm_unknown_alg_and_template_codes();
+    test_fwtpm_unknown_name_alg_load();
 #endif
 
     /* Destructive tests last (Clear changes state) */
