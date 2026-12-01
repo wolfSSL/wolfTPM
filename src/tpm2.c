@@ -336,7 +336,9 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
             keySz = session->noSessionKey ? 0 :
                 (UINT16)TPM2_GetHashDigestSize(session->authHash);
             if (session->auth.size > sizeof(session->auth.buffer) ||
-                    keySz > session->auth.size) {
+                    keySz > session->auth.size ||
+                    session->auth.size - keySz >
+                        (int)sizeof(authCmd.hmac.buffer)) {
                 TPM2_ForceZero(&authCmd, sizeof(authCmd));
                 return BUFFER_E;
             }
