@@ -4551,6 +4551,27 @@ static int FwObjectStClear(const FWTPM_Object* obj)
         obj->ancestorStClear;
 }
 
+/* Add a parameter or handle number to a format-one response code that has
+ * none. */
+static TPM_RC FwRcAddIndex(TPM_RC rc, TPM_RC index)
+{
+    if ((rc & RC_FMT1) != 0 && (rc & (TPM_RC_P | 0xF00)) == 0) {
+        rc |= index;
+    }
+    return rc;
+}
+
+/* An object that can have children: a restricted decryption key that has its
+ * sensitive area. A KEYEDHASH one is a derivation parent, which only
+ * TPM2_CreateLoaded takes (Part 3 Sec.12.1 and 12.9). */
+static int FwObjectIsParent(const FWTPM_Object* obj, int derivation)
+{
+    return (obj->pub.objectAttributes & TPMA_OBJECT_restricted) != 0 &&
+        (obj->pub.objectAttributes & TPMA_OBJECT_decrypt) != 0 &&
+        obj->privKeySize > 0 &&
+        (derivation || obj->pub.type != TPM_ALG_KEYEDHASH);
+}
+
 /** \brief Find a loaded object by handle (transient or persistent). */
 static FWTPM_Object* FwFindObject(FWTPM_CTX* ctx, TPM_HANDLE handle)
 {
@@ -8498,6 +8519,9 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (parent == NULL) {
             rc = TPM_RC_HANDLE;
         }
+        else if (!FwObjectIsParent(parent, 0)) {
+            rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
+        }
     }
 
     /* Skip auth area */
@@ -9002,6 +9026,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         parent = FwFindObject(ctx, parentHandle);
         if (parent == NULL) {
             rc = TPM_RC_HANDLE;
+        }
+        else if (!FwObjectIsParent(parent, 0)) {
+            rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -9580,16 +9607,6 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
 
 #ifndef FWTPM_NO_KEY_MIGRATION
-/* Add a parameter or handle number to a format-one response code that has
- * none. */
-static TPM_RC FwRcAddIndex(TPM_RC rc, TPM_RC index)
-{
-    if ((rc & RC_FMT1) != 0 && (rc & (TPM_RC_P | 0xF00)) == 0) {
-        rc |= index;
-    }
-    return rc;
-}
-
 /* Marshal the TPM2B_SENSITIVE of an object for duplication: one prime for
  * RSA, the private scalar for ECC and the stored key octets for the other
  * types. The authValue is zero padded to the nameAlg digest size. */
@@ -10013,7 +10030,10 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0 && (objectPublic->publicArea.objectAttributes &
             (TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent)) != 0) {
-        rc = TPM_RC_ATTRIBUTES;
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (rc == 0 && !FwObjectIsParent(parent, 0)) {
+        rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
 #ifdef WOLFTPM_V185
     if (rc == 0) {
@@ -10827,6 +10847,9 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (parent == NULL) {
             rc = TPM_RC_HANDLE;
         }
+        else if (!FwObjectIsParent(parent, 1)) {
+            rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
+        }
     }
 
     /* Skip auth area */
@@ -11396,7 +11419,17 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* parameterSize */
         paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
 
-        rc = FwVerifySignatureCore(obj, digest.buffer, digest.size, &sig);
+        if ((obj->pub.objectAttributes & TPMA_OBJECT_sign) == 0) {
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
+        }
+        else if (obj->pub.type == TPM_ALG_KEYEDHASH &&
+                sig.sigAlg != TPM_ALG_HMAC) {
+            rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+        }
+        else {
+            rc = FwRcAddIndex(FwVerifySignatureCore(obj, digest.buffer,
+                digest.size, &sig), TPM_RC_P | TPM_RC_2);
+        }
     }
 
     if (rc == 0) {
@@ -11463,13 +11496,13 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         if (obj->pub.type != TPM_ALG_RSA) {
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
         }
     }
     /* Verify key has decrypt attribute (encrypt uses public portion) */
     if (rc == 0) {
         if (!(obj->pub.objectAttributes & TPMA_OBJECT_decrypt))
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
     }
 
     /* Skip auth area */
@@ -11645,18 +11678,18 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         if (obj->pub.type != TPM_ALG_RSA) {
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
         }
     }
     /* Verify key has decrypt attribute */
     if (rc == 0) {
         if (!(obj->pub.objectAttributes & TPMA_OBJECT_decrypt))
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
     }
     /* Storage keys must not act as a raw decryption oracle (Part 3 Sec.14.3) */
     if (rc == 0) {
         if ((obj->pub.objectAttributes & TPMA_OBJECT_restricted) != 0)
-            rc = TPM_RC_ATTRIBUTES;
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
     }
     if (rc == 0) {
         if (obj->privKeySize == 0) {
@@ -11938,14 +11971,14 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Verify key has sign attribute for HMAC */
     if (rc == 0) {
         if (!(obj->pub.objectAttributes & TPMA_OBJECT_sign))
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
     }
     if (rc == 0 && obj->pub.type != TPM_ALG_KEYEDHASH) {
-        rc = TPM_RC_TYPE;
+        rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
     if (rc == 0 &&
             (obj->pub.objectAttributes & TPMA_OBJECT_restricted)) {
-        rc = TPM_RC_ATTRIBUTES;
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
     }
 
     /* Skip auth area */
@@ -11984,11 +12017,11 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
             else if (hashAlg != obj->pub.parameters.keyedHashDetail.scheme
                     .details.hmac.hashAlg) {
-                rc = TPM_RC_VALUE;
+                rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
             }
         }
         else if (hashAlg == TPM_ALG_NULL) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
         }
 
         if (rc == 0) {
@@ -12024,10 +12057,8 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = wc_HmacFinal(hmac, digest);
     }
-    if (rc != 0 && rc != TPM_RC_COMMAND_SIZE && rc != TPM_RC_HANDLE &&
-        rc != TPM_RC_SIZE && rc != TPM_RC_HASH && rc != TPM_RC_KEY &&
-        rc != TPM_RC_TYPE && rc != TPM_RC_ATTRIBUTES &&
-        rc != TPM_RC_VALUE) {
+    /* a wolfCrypt error, which is negative */
+    if ((int)rc < 0) {
         rc = TPM_RC_FAILURE;
     }
 
@@ -12126,16 +12157,16 @@ static TPM_RC FwCmd_HMAC_Start(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_HANDLE;
     }
     if (rc == 0 && obj->pub.type != TPM_ALG_KEYEDHASH) {
-        rc = TPM_RC_TYPE;
+        rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
     /* Verify key has sign attribute for HMAC */
     if (rc == 0) {
         if (!(obj->pub.objectAttributes & TPMA_OBJECT_sign))
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
     }
     if (rc == 0 &&
             (obj->pub.objectAttributes & TPMA_OBJECT_restricted)) {
-        rc = TPM_RC_ATTRIBUTES;
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
     }
 
     /* Skip auth area */
@@ -12180,11 +12211,11 @@ static TPM_RC FwCmd_HMAC_Start(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
             else if (hashAlg != obj->pub.parameters.keyedHashDetail.scheme
                     .details.hmac.hashAlg) {
-                rc = TPM_RC_VALUE;
+                rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
             }
         }
         else if (hashAlg == TPM_ALG_NULL) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
         }
 
         if (rc == 0) {
@@ -12395,11 +12426,11 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 && seq == NULL
     #endif
                 ) {
-            rc = TPM_RC_HANDLE;
+            rc = TPM_RC_MODE | TPM_RC_H | TPM_RC_1;
         }
 #else
         if (seq == NULL) {
-            rc = TPM_RC_HANDLE;
+            rc = TPM_RC_MODE | TPM_RC_H | TPM_RC_1;
         }
 #endif
     }
@@ -12600,10 +12631,10 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
              * NOT freed: this path runs before the auth area is parsed, so
              * freeing would let an unauthenticated caller destroy any sequence
              * by guessing its handle. FlushContext releases those slots. */
-            rc = TPM_RC_HANDLE;
+            rc = TPM_RC_MODE | TPM_RC_H | TPM_RC_1;
         }
         else if (!seq->isHmac && seq->hashAlg == TPM_ALG_NULL) {
-            rc = TPM_RC_MODE;
+            rc = TPM_RC_MODE | TPM_RC_H | TPM_RC_1;
         }
         else {
             hashAlg = seq->hashAlg;
@@ -12782,11 +12813,8 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU32(cmd, &seqHandle);
 
         seq = FwFindHashSeq(ctx, seqHandle);
-        if (seq == NULL) {
-            rc = TPM_RC_HANDLE;
-        }
-        else if (seq->isHmac || seq->hashAlg != TPM_ALG_NULL) {
-            rc = TPM_RC_MODE;
+        if (seq == NULL || seq->isHmac || seq->hashAlg != TPM_ALG_NULL) {
+            rc = TPM_RC_MODE | TPM_RC_H | TPM_RC_2;
         }
     }
 
@@ -12971,7 +12999,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         if (obj->pub.type != TPM_ALG_ECC) {
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
         }
     }
     /* Key agreement requires a decryption key (Part 3 Sec.14.3.3) */
@@ -13108,7 +13136,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         if (obj->pub.type != TPM_ALG_ECC) {
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
         }
     }
     if (rc == 0) {
@@ -13120,7 +13148,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         if ((obj->pub.objectAttributes & TPMA_OBJECT_restricted) != 0 ||
             (obj->pub.objectAttributes & TPMA_OBJECT_decrypt) == 0) {
-            rc = TPM_RC_ATTRIBUTES;
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -14433,14 +14461,14 @@ static TPM_RC FwCmd_Unseal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0 && obj->pub.type != TPM_ALG_KEYEDHASH) {
-        rc = TPM_RC_TYPE;
+        rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
     /* Per TPM 2.0 Part 3 Section 12.7.2: Unseal requires that the object
      * has neither sign nor decrypt attributes (sealed data, not an HMAC key) */
     if (rc == 0) {
         if (obj->pub.objectAttributes &
                 (TPMA_OBJECT_sign | TPMA_OBJECT_decrypt)) {
-            rc = TPM_RC_ATTRIBUTES;
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
         }
     }
 
@@ -19176,12 +19204,12 @@ static TPM_RC FwEncryptDecryptCore(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Only SYMCIPHER keys supported */
     if (rc == 0) {
         if (obj->pub.type != TPM_ALG_SYMCIPHER) {
-            rc = TPM_RC_KEY;
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
         }
     }
     if (rc == 0 &&
             (obj->pub.objectAttributes & TPMA_OBJECT_restricted)) {
-        rc = TPM_RC_ATTRIBUTES;
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
     }
     if (rc == 0) {
         if (obj->privKeySize <= 0 || obj->privKeySize > 32) {
@@ -20485,7 +20513,7 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 &&
         (((keyObj->pub.objectAttributes & TPMA_OBJECT_restricted) == 0) ||
          ((keyObj->pub.objectAttributes & TPMA_OBJECT_decrypt) == 0))) {
-        rc = TPM_RC_ATTRIBUTES;
+        rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
     /* Credential protection derives the HMAC under the key's nameAlg and the
      * symmetric key at its declared AES-CFB size (Part 1 Sec.24). Reject a key

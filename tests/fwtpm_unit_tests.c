@@ -3479,7 +3479,7 @@ static void test_fwtpm_rsassa_sha512_sign_verify(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, (int)GetU32BE(gCmd + 2), gRsp,
         &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
 
     /* So must changing the last signature byte. */
     gCmd[pos] ^= 0x01;
@@ -3489,7 +3489,7 @@ static void test_fwtpm_rsassa_sha512_sign_verify(void)
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
 
     FWTPM_Cleanup(&ctx);
     FWTPM_FREE_BUF(sig);
@@ -16621,7 +16621,7 @@ static void test_fwtpm_ecdh_zgen_signkey_returns_attributes(void)
     PutU16BE(gCmd + pos, 0); pos += 2; /* y.size */
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -25234,7 +25234,7 @@ static void test_fwtpm_decrypt_primitives_reject_storage_key(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
     FlushHandle(&ctx, keyH);
 #endif
 
@@ -25250,7 +25250,7 @@ static void test_fwtpm_decrypt_primitives_reject_storage_key(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
 
 #ifndef FWTPM_NO_ZGEN_2PHASE
     pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ZGen_2Phase);
@@ -35209,8 +35209,8 @@ static void test_fwtpm_ecc_verify_scheme(void)
         PutU32BE(gCmd + 2, (UINT32)pos);
         rspSize = 0;
         FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-        AssertIntEQ(GetRspRC(gRsp), (i == 0) ? TPM_RC_SCHEME :
-            TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), (i == 0) ?
+            (TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2) : TPM_RC_SUCCESS);
     }
 
     /* A changed digest, r or s does not verify. */
@@ -35225,7 +35225,7 @@ static void test_fwtpm_ecc_verify_scheme(void)
         gCmd[off] ^= 0x01;
         rspSize = 0;
         FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
         gCmd[off] ^= 0x01;
     }
     rspSize = 0;
@@ -38377,10 +38377,11 @@ static void test_fwtpm_getcap_input_validation(void)
 }
 
 
-/* Command cc with the n handles, nAuth password authorizations of pw and no
- * parameters. */
-static TPM_RC SendHandleArea(FWTPM_CTX* ctx, UINT32 cc, const UINT32* handles,
-    int n, int nAuth, const byte* pw, int pwSz)
+/* Command cc with the n handles, nAuth password authorizations of pw and
+ * the parameters. */
+static TPM_RC SendHandleParams(FWTPM_CTX* ctx, UINT32 cc,
+    const UINT32* handles, int n, int nAuth, const byte* pw, int pwSz,
+    const byte* params, int paramsSz)
 {
     int pos, i, rspSize = 0;
 
@@ -38401,9 +38402,18 @@ static TPM_RC SendHandleArea(FWTPM_CTX* ctx, UINT32 cc, const UINT32* handles,
             }
         }
     }
+    if (paramsSz > 0) {
+        memcpy(gCmd + pos, params, paramsSz); pos += paramsSz;
+    }
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return GetRspRC(gRsp);
+}
+
+static TPM_RC SendHandleArea(FWTPM_CTX* ctx, UINT32 cc, const UINT32* handles,
+    int n, int nAuth, const byte* pw, int pwSz)
+{
+    return SendHandleParams(ctx, cc, handles, n, nAuth, pw, pwSz, NULL, 0);
 }
 
 /* The handle area is unmarshaled ahead of the authorization area (Part 3
@@ -38637,6 +38647,213 @@ static void test_fwtpm_handle_area_types(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Handle area types:", 0);
 }
+
+
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
+    !defined(FWTPM_NO_NV)
+/* CreatePrimary of a KEYEDHASH object: an HMAC key when scheme is
+ * TPM_ALG_HMAC, a data object otherwise. Returns its handle or 0. */
+static UINT32 CreateKeyedHashPrimary(FWTPM_CTX* ctx, UINT32 attributes,
+    UINT16 scheme)
+{
+    byte p[64];
+    int pos = 0, pubStart;
+    UINT32 owner = TPM_RH_OWNER;
+
+    PutU16BE(p + pos, (UINT16)(scheme == TPM_ALG_HMAC ? 4 : 12)); pos += 2;
+    PutU16BE(p + pos, 0); pos += 2; /* userAuth */
+    if (scheme == TPM_ALG_HMAC) {
+        PutU16BE(p + pos, 0); pos += 2;
+    }
+    else {
+        PutU16BE(p + pos, 8); pos += 2; /* data */
+        memset(p + pos, 0x6B, 8); pos += 8;
+    }
+    pubStart = pos;
+    pos += 2;
+    PutU16BE(p + pos, TPM_ALG_KEYEDHASH); pos += 2;
+    PutU16BE(p + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(p + pos, attributes); pos += 4;
+    PutU16BE(p + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(p + pos, scheme); pos += 2;
+    if (scheme == TPM_ALG_HMAC) {
+        PutU16BE(p + pos, TPM_ALG_SHA256); pos += 2;
+    }
+    PutU16BE(p + pos, 0); pos += 2; /* unique */
+    PutU16BE(p + pubStart, (UINT16)(pos - pubStart - 2));
+    PutU16BE(p + pos, 0); pos += 2; /* outsideInfo */
+    PutU32BE(p + pos, 0); pos += 4; /* creationPCR */
+    if (SendHandleParams(ctx, TPM_CC_CreatePrimary, &owner, 1, 1, NULL, 0, p,
+            pos) != TPM_RC_SUCCESS) {
+        return 0;
+    }
+    return GetU32BE(gRsp + TPM2_HEADER_SIZE);
+}
+
+/* A key of the wrong kind for a command is reported with the number of its
+ * handle, as the reference does: TPM_RC_TYPE, TPM_RC_KEY, TPM_RC_ATTRIBUTES
+ * or TPM_RC_MODE (Part 3, the error table of each command). A parent is a
+ * restricted decryption key, and TPM2_VerifySignature takes a signing key. */
+static void test_fwtpm_key_kind_codes(void)
+{
+    static const struct {
+        UINT32 cc;
+        int nAuth;
+        TPM_RC rc;
+    } signKeyCmds[] = {
+        { TPM_CC_Unseal, 1, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_HMAC, 1, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_HMAC_Start, 1, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_RSA_Decrypt, 1, TPM_RC_KEY | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_RSA_Encrypt, 0, TPM_RC_KEY | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_EncryptDecrypt, 1, TPM_RC_KEY | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_EncryptDecrypt2, 1, TPM_RC_KEY | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_ECDH_ZGen, 1, TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_MakeCredential, 0, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_Create, 1, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_Load, 1, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_CreateLoaded, 1, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_SequenceUpdate, 1, TPM_RC_MODE | TPM_RC_H | TPM_RC_1 },
+        { TPM_CC_SequenceComplete, 1, TPM_RC_MODE | TPM_RC_H | TPM_RC_1 }
+    };
+    FWTPM_CTX ctx;
+    UINT32 signH, storageH, khH, h[2];
+    byte pub[sizeof(TPM2B_PUBLIC)];
+    byte p[sizeof(TPM2B_PUBLIC) + 128];
+    int i, pos, pubSz;
+    TPM_RC rc;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    signH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_NULL,
+        TPM_ALG_NULL);
+    storageH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(signH, 0);
+    AssertIntNE(storageH, 0);
+
+    for (i = 0; i < (int)(sizeof(signKeyCmds) / sizeof(signKeyCmds[0]));
+            i++) {
+        rc = SendHandleArea(&ctx, signKeyCmds[i].cc, &signH, 1,
+            signKeyCmds[i].nAuth, NULL, 0);
+        if (rc == TPM_RC_COMMAND_CODE) {
+            continue; /* not in this build */
+        }
+        if (rc != signKeyCmds[i].rc) {
+            printf("CC 0x%x: 0x%x\n", (unsigned)signKeyCmds[i].cc,
+                (unsigned)rc);
+        }
+        AssertIntEQ(rc, signKeyCmds[i].rc);
+    }
+    h[0] = PCR_FIRST;
+    h[1] = signH;
+    rc = SendHandleArea(&ctx, TPM_CC_EventSequenceComplete, h, 2, 2, NULL, 0);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_MODE | TPM_RC_H | TPM_RC_2);
+    }
+    rc = SendHandleArea(&ctx, TPM_CC_ECDH_ZGen, &storageH, 1, 1, NULL, 0);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
+    }
+
+    /* Import under a key that is no parent, of a public area without
+     * fixedTPM and fixedParent */
+    AssertIntEQ(SendReadPublic(&ctx, signH), TPM_RC_SUCCESS);
+    pubSz = 2 + GetU16BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntLE(pubSz, (int)sizeof(pub));
+    memcpy(pub, gRsp + TPM2_HEADER_SIZE, pubSz);
+    PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign);
+    pos = 0;
+    PutU16BE(p + pos, 0); pos += 2; /* encryptionKey */
+    memcpy(p + pos, pub, pubSz); pos += pubSz;
+    PutU16BE(p + pos, 0); pos += 2; /* duplicate */
+    PutU16BE(p + pos, 0); pos += 2; /* inSymSeed */
+    PutU16BE(p + pos, TPM_ALG_NULL); pos += 2;
+    rc = SendHandleParams(&ctx, TPM_CC_Import, &signH, 1, 1, NULL, 0, p, pos);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_TYPE | TPM_RC_H | TPM_RC_1);
+        PutU32BE(p + 2 + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign |
+            TPMA_OBJECT_fixedParent);
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_Import, &storageH, 1, 1,
+            NULL, 0, p, pos), TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    }
+
+    /* VerifySignature of an ECDSA signature with a key that does not sign,
+     * and below with an HMAC key */
+    pos = 0;
+    PutU16BE(p + pos, 32); pos += 2;
+    memset(p + pos, 0x11, 32); pos += 32;
+    PutU16BE(p + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(p + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(p + pos, 32); pos += 2;
+    memset(p + pos, 0x01, 32); pos += 32;
+    PutU16BE(p + pos, 32); pos += 2;
+    memset(p + pos, 0x01, 32); pos += 32;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_VerifySignature, &storageH, 1,
+        0, NULL, 0, p, pos), TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_VerifySignature, &signH, 1, 0,
+        NULL, 0, p, pos), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+    FlushHandle(&ctx, signH);
+
+    khH = CreateKeyedHashPrimary(&ctx, TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_sign | TPMA_OBJECT_sensitiveDataOrigin, TPM_ALG_HMAC);
+    AssertIntNE(khH, 0);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_VerifySignature, &khH, 1, 0,
+        NULL, 0, p, pos), TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendHandleArea(&ctx, TPM_CC_Unseal, &khH, 1, 1, NULL, 0),
+        TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
+    AssertIntEQ(SendHandleArea(&ctx, TPM_CC_Create, &khH, 1, 1, NULL, 0),
+        TPM_RC_TYPE | TPM_RC_H | TPM_RC_1);
+    rc = SendHandleArea(&ctx, TPM_CC_ECDH_KeyGen, &khH, 1, 0, NULL, 0);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
+        AssertIntEQ(SendHandleArea(&ctx, TPM_CC_ECDH_ZGen, &khH, 1, 1, NULL,
+            0), TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
+    }
+    /* a hashAlg that is not the one of the key's scheme */
+    pos = 0;
+    PutU16BE(p + pos, 3); pos += 2;
+    memcpy(p + pos, "abc", 3); pos += 3;
+    PutU16BE(p + pos, TPM_ALG_SHA384); pos += 2;
+    PutU32BE(p + pos, TPM_RH_NULL); pos += 4;
+    rc = SendHandleParams(&ctx, TPM_CC_HMAC, &khH, 1, 1, NULL, 0, p, pos);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+        pos = 0;
+        PutU16BE(p + pos, 0); pos += 2; /* auth */
+        PutU16BE(p + pos, TPM_ALG_SHA384); pos += 2;
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_HMAC_Start, &khH, 1, 1,
+            NULL, 0, p, pos), TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+    }
+    FlushHandle(&ctx, khH);
+
+    /* a data object and a restricted key are no HMAC keys */
+    khH = CreateKeyedHashPrimary(&ctx, TPMA_OBJECT_userWithAuth,
+        TPM_ALG_NULL);
+    AssertIntNE(khH, 0);
+    rc = SendHandleArea(&ctx, TPM_CC_HMAC, &khH, 1, 1, NULL, 0);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
+        AssertIntEQ(SendHandleArea(&ctx, TPM_CC_HMAC_Start, &khH, 1, 1, NULL,
+            0), TPM_RC_KEY | TPM_RC_H | TPM_RC_1);
+    }
+    FlushHandle(&ctx, khH);
+    khH = CreateKeyedHashPrimary(&ctx, TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_sign | TPMA_OBJECT_restricted |
+        TPMA_OBJECT_sensitiveDataOrigin, TPM_ALG_HMAC);
+    AssertIntNE(khH, 0);
+    rc = SendHandleArea(&ctx, TPM_CC_HMAC, &khH, 1, 1, NULL, 0);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
+        AssertIntEQ(SendHandleArea(&ctx, TPM_CC_HMAC_Start, &khH, 1, 1, NULL,
+            0), TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1);
+    }
+    FlushHandle(&ctx, khH);
+
+    FlushHandle(&ctx, storageH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Key kind codes:", 0);
+}
+#endif /* HAVE_ECC && !FWTPM_NO_ATTESTATION && !FWTPM_NO_NV */
 
 
 #ifndef NO_MAIN_DRIVER
@@ -39656,6 +39873,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_getcap_auth_policies();
     test_fwtpm_getcap_input_validation();
     test_fwtpm_handle_area_types();
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
+    !defined(FWTPM_NO_NV)
+    test_fwtpm_key_kind_codes();
+#endif
 
     /* Destructive tests last (Clear changes state) */
     test_fwtpm_change_eps();
