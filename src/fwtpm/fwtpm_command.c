@@ -440,6 +440,16 @@ static int FwGetPcrBankIndex(UINT16 hashAlg)
     }
 }
 
+/* Add a parameter or handle number to a format-one response code that has
+ * none. */
+static TPM_RC FwRcAddIndex(TPM_RC rc, TPM_RC index)
+{
+    if ((rc & RC_FMT1) != 0 && (rc & (TPM_RC_P | 0xF00)) == 0) {
+        rc |= index;
+    }
+    return rc;
+}
+
 static TPM_RC FwValidatePcrSelection(TPM2_Packet* cmd, int cmdSize)
 {
     TPM2_Packet check;
@@ -1197,15 +1207,15 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         rc = TPM_RC_COMMAND_SIZE;
     }
 
+    if (rc == 0 && ctx->wasStarted) {
+        rc = TPM_RC_INITIALIZE;
+    }
+
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &startupType);
         if (startupType != TPM_SU_CLEAR && startupType != TPM_SU_STATE) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
-    }
-
-    if (rc == 0 && ctx->wasStarted) {
-        rc = TPM_RC_INITIALIZE;
     }
 
     if (rc == 0 && !ctx->powerOn) {
@@ -1216,7 +1226,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         stateShutdown = ctx->shutdownStateSaved;
         /* Startup(STATE) is only valid after an orderly Shutdown(STATE). */
         if (startupType == TPM_SU_STATE && !stateShutdown) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -1505,7 +1515,7 @@ static TPM_RC FwCmd_Shutdown(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &shutdownType);
         if (shutdownType != TPM_SU_CLEAR && shutdownType != TPM_SU_STATE) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -3620,7 +3630,8 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         rc = TPM_RC_COMMAND_SIZE;
     }
     if (rc == 0) {
-        rc = FwValidatePcrSelection(cmd, cmdSize);
+        rc = FwRcAddIndex(FwValidatePcrSelection(cmd, cmdSize),
+            TPM_RC_P | TPM_RC_1);
     }
 
     if (rc == 0) {
@@ -3633,7 +3644,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         /* Reject more banks than the implementation supports rather than
          * echoing a count that exceeds the emitted selections */
         if (pcrSelCount > HASH_COUNT) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -3878,7 +3889,7 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         if (dSize == 0) {
             /* Unknown hash algorithm — cannot determine digest size to skip,
              * so reject rather than desync the command buffer parser. */
-            rc = TPM_RC_HASH;
+            rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_1;
             break;
         }
         if (cmd->pos + dSize > cmdSize) {
@@ -4014,7 +4025,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &eventSize);
         if (eventSize > FWTPM_MAX_DATA_BUF)
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && cmd->pos + eventSize > cmdSize) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -4123,7 +4134,8 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Parse TPML_PCR_SELECTION */
     if (rc == 0) {
-        rc = FwValidatePcrSelection(cmd, cmdSize);
+        rc = FwRcAddIndex(FwValidatePcrSelection(cmd, cmdSize),
+            TPM_RC_P | TPM_RC_1);
     }
     if (rc == 0) {
         /* Only the listed banks change; the others keep their current
@@ -4131,7 +4143,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         newBanks = ctx->pcrAllocatedBanks;
         TPM2_Packet_ParseU32(cmd, &count);
         if (count > FWTPM_PCR_BANKS * 4) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
         for (c = 0; c < count && rc == 0; c++) {
             UINT16 hashAlg;
@@ -4447,7 +4459,7 @@ static TPM_RC FwCmd_ClockSet(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * absolute clock limit. */
         if (newTime < currentTime ||
                 newTime > 0xFFFF000000000000ULL) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -4549,16 +4561,6 @@ static int FwObjectStClear(const FWTPM_Object* obj)
 {
     return (obj->pub.objectAttributes & TPMA_OBJECT_stClear) != 0 ||
         obj->ancestorStClear;
-}
-
-/* Add a parameter or handle number to a format-one response code that has
- * none. */
-static TPM_RC FwRcAddIndex(TPM_RC rc, TPM_RC index)
-{
-    if ((rc & RC_FMT1) != 0 && (rc & (TPM_RC_P | 0xF00)) == 0) {
-        rc |= index;
-    }
-    return rc;
 }
 
 /* An object that can have children: a restricted decryption key that has its
@@ -5081,10 +5083,12 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        rc = FwValidatePublicTemplate(&inPublic->publicArea, 0);
+        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic->publicArea,
+            0), TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
-        rc = FwTestCreateParms(&inPublic->publicArea);
+        rc = FwRcAddIndex(FwTestCreateParms(&inPublic->publicArea),
+            TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
         rc = FwValidateCreateAttributes(&inPublic->publicArea, NULL,
@@ -7271,7 +7275,7 @@ static TPM_RC FwCmd_ContextLoad(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         FwRspFinalize(rsp, TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS);
     }
 
-    return rc;
+    return FwRcAddIndex(rc, TPM_RC_P | TPM_RC_1);
 }
 #endif /* !FWTPM_NO_CONTEXT */
 
@@ -8091,7 +8095,7 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &newAuthSize);
         if (newAuthSize > (UINT16)sizeof(newAuthBuf)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
         else if (newAuthSize > 0 && cmd->pos + newAuthSize > cmdSize) {
             rc = TPM_RC_COMMAND_SIZE;
@@ -8103,7 +8107,7 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Hierarchy auth must not exceed the SHA-256 digest size */
     if (rc == 0 && (int)newAuthSize > TPM2_GetHashDigestSize(TPM_ALG_SHA256)) {
-        rc = TPM_RC_SIZE;
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -8170,7 +8174,7 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &policySz);
         if (policySz > sizeof(policyBuf))
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && policySz > 0) {
         TPM2_Packet_ParseBytes(cmd, policyBuf, policySz);
@@ -8180,7 +8184,7 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &hashAlg);
         if (policySz > 0 && TPM2_GetHashDigestSize(hashAlg) <= 0) {
-            rc = TPM_RC_HASH;
+            rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_2;
         }
         /* Per TPM 2.0 Part 3 Sec.23.1, authPolicy.size must equal the
          * digest size of hashAlg. A mismatched length installs a policy
@@ -8188,7 +8192,7 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * permanently locking the hierarchy out of policy-based access. */
         if (rc == 0 && policySz > 0 &&
                 (int)policySz != TPM2_GetHashDigestSize(hashAlg)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
         if (policySz == 0) {
             hashAlg = TPM_ALG_NULL;
@@ -8546,10 +8550,12 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        rc = FwValidatePublicTemplate(&inPublic->publicArea, 0);
+        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic->publicArea,
+            0), TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
-        rc = FwTestCreateParms(&inPublic->publicArea);
+        rc = FwRcAddIndex(FwTestCreateParms(&inPublic->publicArea),
+            TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
         rc = FwValidateCreateAttributes(&inPublic->publicArea, parent,
@@ -10902,10 +10908,12 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * Tables 204/207/208/229-231). The unique public key is produced by
      * key generation, so no size check applies here. */
     if (rc == 0) {
-        rc = FwValidatePublicTemplate(&inPublic->publicArea, 0);
+        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic->publicArea,
+            0), TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
-        rc = FwTestCreateParms(&inPublic->publicArea);
+        rc = FwRcAddIndex(FwTestCreateParms(&inPublic->publicArea),
+            TPM_RC_P | TPM_RC_2);
     }
 
     /* Generate key -- same logic as Create */
@@ -11284,8 +11292,11 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU16(cmd, &ticketTag);
         TPM2_Packet_ParseU32(cmd, &ticketHier);
         TPM2_Packet_ParseU16(cmd, &vdSz);
-        if (vdSz > sizeof(ticketDigest)) {
-            rc = TPM_RC_SIZE;
+        if (ticketTag != TPM_ST_HASHCHECK) {
+            rc = TPM_RC_TAG | TPM_RC_P | TPM_RC_3;
+        }
+        else if (vdSz > sizeof(ticketDigest)) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
         }
         else if (vdSz > 0) {
             if (cmd->pos + vdSz > cmdSize) {
@@ -11304,12 +11315,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         ticketSupplied = (ticketHier != TPM_RH_NULL && vdSz > 0);
         if ((obj->pub.objectAttributes & TPMA_OBJECT_restricted) &&
                 !ticketSupplied) {
-            rc = TPM_RC_TICKET;
-        }
-    }
-    if (rc == 0 && ticketSupplied) {
-        if (ticketTag != TPM_ST_HASHCHECK) {
-            rc = TPM_RC_TICKET;
+            rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_3;
         }
     }
     if (rc == 0 && ticketSupplied) {
@@ -11327,7 +11333,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             (word32)vdSz : (word32)expectedSz;
         diff = TPM2_ConstantCompare(ticketDigest, expectedHmac, cmpLen);
         if (hmacRc != 0 || (sizeMismatch | (UINT16)(diff != 0))) {
-            rc = TPM_RC_TICKET;
+            rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_3;
         }
         TPM2_ForceZero(expectedHmac, sizeof(expectedHmac));
     }
@@ -12302,7 +12308,7 @@ static TPM_RC FwCmd_HashSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &authSize);
         if (authSize > sizeof(auth.buffer)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0) {
@@ -12320,7 +12326,7 @@ static TPM_RC FwCmd_HashSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         else {
             wcHash = FwGetWcHashType(hashAlg);
             if (wcHash == WC_HASH_TYPE_NONE) {
-                rc = TPM_RC_HASH;
+                rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_2;
             }
         }
     }
@@ -13845,7 +13851,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &nonceCallerSize);
         if (nonceCallerSize > sizeof(nonceCaller)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0 && nonceCallerSize > 0) {
@@ -13856,7 +13862,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &encSaltSize);
         if (encSaltSize > FWTPM_MAX_PUB_BUF) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
         }
         else if (encSaltSize > 0) {
             TPM2_Packet_ParseBytes(cmd, encSalt, encSaltSize);
@@ -13874,7 +13880,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         if (sessionType != TPM_SE_HMAC && sessionType != TPM_SE_POLICY &&
             sessionType != TPM_SE_TRIAL) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
     }
 
@@ -13882,7 +13888,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
 #ifdef FWTPM_NO_PARAM_ENC
         if (symmetric.algorithm != TPM_ALG_NULL) {
-            rc = TPM_RC_SYMMETRIC;
+            rc = TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_4;
         }
 #else
         if (symmetric.algorithm == TPM_ALG_XOR) {
@@ -13895,6 +13901,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_MODE;
             }
         }
+        rc = FwRcAddIndex(rc, TPM_RC_P | TPM_RC_4);
 #endif
     }
 
@@ -13902,14 +13909,14 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         nonceSize = TPM2_GetHashDigestSize(authHash);
         if (nonceSize == 0) {
-            rc = TPM_RC_HASH;
+            rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_5;
         }
     }
 
     /* nonceCaller must be 16..digest(authHash) octets (Part 3 Sec.11.1.1). */
     if (rc == 0 && (nonceCallerSize < 16 ||
             nonceCallerSize > (UINT16)nonceSize)) {
-        rc = TPM_RC_SIZE;
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -14282,7 +14289,8 @@ static TPM_RC FwCmd_PolicyPCR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Parse PCR selection */
     if (rc == 0) {
-        rc = FwValidatePcrSelection(cmd, cmdSize);
+        rc = FwRcAddIndex(FwValidatePcrSelection(cmd, cmdSize),
+            TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
         TPM2_Packet_ParsePCR(cmd, &pcrs);
@@ -14362,7 +14370,7 @@ static TPM_RC FwCmd_PolicyPCR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             if (rc == 0 && pcrDigestSize != 0 &&
                 (pcrDigestSize != digestSz ||
                  TPM2_ConstantCompare(pcrDigest, liveDigest, digestSz) != 0)) {
-                rc = TPM_RC_VALUE;
+                rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
             }
             if (rc == 0) {
                 pcrDigestSize = (UINT16)digestSz;
@@ -14673,10 +14681,10 @@ static TPM_RC FwCmd_PolicyCommandCode(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* A session may only be bound to one command code */
     if (rc == 0 && sess->commandCode != 0 &&
         sess->commandCode != commandCode) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && !FwCommandIsImplemented(commandCode)) {
-        rc = TPM_RC_POLICY_CC;
+        rc = TPM_RC_POLICY_CC | TPM_RC_P | TPM_RC_1;
     }
 
     if (rc == 0) {
@@ -15217,7 +15225,7 @@ static TPM_RC FwCmd_PolicyAuthorize(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     TPM2_Packet_ParseU16(cmd, &approvedPolicySz);
     if (approvedPolicySz > sizeof(approvedPolicy)) {
-        rc = TPM_RC_SIZE;
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0) {
         if (approvedPolicySz > 0)
@@ -15225,7 +15233,7 @@ static TPM_RC FwCmd_PolicyAuthorize(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         TPM2_Packet_ParseU16(cmd, &policyRefSz);
         if (policyRefSz > sizeof(policyRef)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
         }
     }
     if (rc == 0) {
@@ -15234,7 +15242,7 @@ static TPM_RC FwCmd_PolicyAuthorize(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         TPM2_Packet_ParseU16(cmd, &keySignNameSz);
         if (keySignNameSz > sizeof(keySignName)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
         }
     }
     if (rc == 0) {
@@ -15250,14 +15258,14 @@ static TPM_RC FwCmd_PolicyAuthorize(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 ((UINT16)keySignName[0] << 8) | keySignName[1]);
             keyNameDigestSz = TPM2_GetHashDigestSize(keyNameAlg);
             if (keyNameDigestSz <= 0) {
-                rc = TPM_RC_HASH;
+                rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_3;
             }
             else if (keySignNameSz != (UINT16)(2 + keyNameDigestSz)) {
-                rc = TPM_RC_SIZE;
+                rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
             }
         }
         else {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
         }
     }
     if (rc == 0) {
@@ -15546,20 +15554,20 @@ static TPM_RC FwCmd_PolicyLocality(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0 && locality == 0) {
-        rc = TPM_RC_RANGE;
+        rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && sess->hasRequiredLocality) {
         if ((sess->requiredLocality < 32) != (locality < 32)) {
-            rc = TPM_RC_RANGE;
+            rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
         }
         else if (locality < 32) {
             allowedLocality = sess->requiredLocality & locality;
             if (allowedLocality == 0) {
-                rc = TPM_RC_RANGE;
+                rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
             }
         }
         else if (sess->requiredLocality != locality) {
-            rc = TPM_RC_RANGE;
+            rc = TPM_RC_RANGE | TPM_RC_P | TPM_RC_1;
         }
     }
     else {
@@ -16331,13 +16339,13 @@ static TPM_RC FwCmd_PolicyNvWritten(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU8(cmd, &writtenSet);
         if (writtenSet > 1) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
     }
     /* A session may only assert one written state */
     if (rc == 0 && sess->checkNvWritten &&
         (sess->nvWrittenState != 0) != (writtenSet != 0)) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0) {
     #ifdef DEBUG_WOLFTPM
@@ -16663,7 +16671,7 @@ static TPM_RC FwCmd_PolicyDuplicationSelect(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_COMMAND_SIZE;
         }
         else if (includeObject > 1) {
-            rc = TPM_RC_VALUE;
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
     }
     /* Binds both a command code and a name hash, so neither may already
@@ -16809,6 +16817,9 @@ static TPM_RC FwCmd_PolicyCounterTimer(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU16(cmd, &operation);
         if (cmd->overflow) {
             rc = TPM_RC_COMMAND_SIZE;
+        }
+        else if (operation > TPM_EO_BITCLEAR) {
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
     }
 
@@ -17915,7 +17926,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU16(cmd, &publicInfo.nvPublic.authPolicy.size);
         if (publicInfo.nvPublic.authPolicy.size >
                 sizeof(publicInfo.nvPublic.authPolicy.buffer)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
         }
     }
 
@@ -17971,7 +17982,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         int digestSz = TPM2_GetHashDigestSize(publicInfo.nvPublic.nameAlg);
         if (digestSz <= 0 ||
                 (int)publicInfo.nvPublic.authPolicy.size != digestSz) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
         }
     }
 
@@ -19746,7 +19757,8 @@ static TPM_RC FwCmd_Quote(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* PCRselect */
     if (rc == 0) {
-        rc = FwValidatePcrSelection(cmd, cmdSize);
+        rc = FwRcAddIndex(FwValidatePcrSelection(cmd, cmdSize),
+            TPM_RC_P | TPM_RC_3);
         if (rc == TPM_RC_SIZE) {
             rc |= TPM_RC_P | TPM_RC_3;
         }
@@ -20061,7 +20073,7 @@ static TPM_RC FwCmd_CertifyCreation(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseU16(cmd, &tickDSz);
 
         if (tickDSz > sizeof(ticketDigest)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_4;
         }
         else if (tickDSz > 0 && cmd->pos + tickDSz <= cmdSize) {
             TPM2_Packet_ParseBytes(cmd, ticketDigest, tickDSz);
@@ -20072,14 +20084,14 @@ static TPM_RC FwCmd_CertifyCreation(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         /* Verify ticket: tag must be TPM_ST_CREATION and HMAC must match */
         if (rc == 0 && tag != TPM_ST_CREATION) {
-            rc = TPM_RC_TICKET;
+            rc = TPM_RC_TAG | TPM_RC_P | TPM_RC_4;
         }
         /* A zero-length ticket digest cannot bind the creationHash to the
          * object name. Without this guard, the attestation embeds the
          * caller-supplied creationHash verbatim with no cryptographic
          * proof of provenance. */
         if (rc == 0 && tickDSz == 0) {
-            rc = TPM_RC_TICKET;
+            rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_4;
         }
         if (rc == 0) {
             byte ticketData[TPM_MAX_DIGEST_SIZE + sizeof(TPM2B_NAME)];
@@ -20115,7 +20127,7 @@ static TPM_RC FwCmd_CertifyCreation(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             diff = TPM2_ConstantCompare(ticketDigest, expectedHmac,
                 cmpLen);
             if (hmacRc != 0 || (sizeMismatch | (UINT16)(diff != 0))) {
-                rc = TPM_RC_TICKET;
+                rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_4;
             }
             TPM2_ForceZero(expectedHmac, sizeof(expectedHmac));
         }
@@ -20913,7 +20925,7 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         curveInfo = FwGetEccCurveInfo(curveID);
         params = FwGetEccCurveParams(curveID);
         if (curveInfo == NULL || params == NULL) {
-            rc = TPM_RC_CURVE;
+            rc = TPM_RC_CURVE | TPM_RC_P | TPM_RC_1;
         }
     }
     keyBits = (curveInfo != NULL) ? curveInfo->keyBits : 0;
