@@ -82,11 +82,426 @@
 
 #ifndef NO_FILESYSTEM
 
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+static FWTPM_NV_TestFileCb fwNvFileTestCb;
+static int fwNvFileTestDead;
+
+void FWTPM_NV_TestFileHook(FWTPM_NV_TestFileCb cb, int dead)
+{
+    fwNvFileTestCb = cb;
+    fwNvFileTestDead = dead;
+}
+
+/* Step 0 only asks whether the backend is stopped */
+static int FwNvFileTestStep(int step)
+{
+    int ret;
+
+    if (!fwNvFileTestDead && step != 0 && fwNvFileTestCb != NULL) {
+        ret = fwNvFileTestCb(step);
+        if (ret == FWTPM_NV_TEST_IO_ERROR) {
+            return 1;
+        }
+        if (ret != 0) {
+            fwNvFileTestDead = 1;
+        }
+    }
+    return fwNvFileTestDead;
+}
+    #define FW_NV_FILE_TEST_STEP(step)  FwNvFileTestStep(step)
+#else
+    #define FW_NV_FILE_TEST_STEP(step)  (0)
+#endif
+
+/* The journal file is replaced as a whole on every commit, unless the build
+ * opts out with FWTPM_NV_FILE_NO_ATOMIC or has no rename over an open file
+ * and no directory fsync to make it durable. It is then written in place. */
+#if !defined(_WIN32) && !defined(FWTPM_NV_FILE_NO_ATOMIC)
+    #define FWTPM_NV_FILE_ATOMIC
+#endif
+
+#ifdef FWTPM_NV_FILE_ATOMIC
+/* Longest journal path, with its NUL. The names beside it are built on the
+ * stack. */
+#ifndef FWTPM_NV_PATH_MAX
+#define FWTPM_NV_PATH_MAX  256
+#endif
+#define FWTPM_NV_SIDE_MAX  (FWTPM_NV_PATH_MAX + 8) /* room for ".key.new" */
+
+/* Name of a file beside the journal: its path with a suffix */
+static int FwNvFilePath(const char* path, const char* suffix, char* out,
+    size_t outSz)
+{
+    size_t len;
+    size_t suffixLen = XSTRLEN(suffix) + 1;
+
+    if (path == NULL) {
+        return TPM_RC_FAILURE;
+    }
+    len = XSTRLEN(path);
+    if (len >= FWTPM_NV_PATH_MAX || len + suffixLen > outSz) {
+        return TPM_RC_FAILURE;
+    }
+    XMEMCPY(out, path, len);
+    XMEMCPY(out + len, suffix, suffixLen);
+    return TPM_RC_SUCCESS;
+}
+
+/* The commit that is being built, in <path>.new. There is one journal file
+ * and one commit at a time. */
+static int fwNvFileNewFd = -1;
+static int fwNvFileNewEmpty; /* the journal has not been copied into it yet */
+/* The last rename is in effect but its directory fsync failed. The
+ * directory stays open when it could be opened, so that the sync is repeated
+ * on the directory of that journal. */
+static int fwNvFileDirPending;
+static int fwNvFileDirFd = -1;
+
+static int FwNvFileOpenFlags(int oflags)
+{
+    #ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+    #endif
+    #ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+    #endif
+    return oflags;
+}
+
+static int FwNvFilePwrite(int fd, word32 offset, const byte* buf, word32 size)
+{
+    ssize_t n;
+
+    while (size > 0) {
+        n = pwrite(fd, buf, size, (off_t)offset);
+        if (n <= 0) {
+            return TPM_RC_FAILURE;
+        }
+        buf += n;
+        offset += (word32)n;
+        size -= (word32)n;
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* Copy the journal into the new file before its first read or write. A full
+ * save erases first and so skips the copy. */
+static int FwNvFileNewLoad(const char* path)
+{
+    byte chunk[1024];
+    word32 offset = 0;
+    ssize_t n;
+    int rc = TPM_RC_SUCCESS;
+    int fd;
+
+    if (!fwNvFileNewEmpty) {
+        return TPM_RC_SUCCESS;
+    }
+    fd = open(path, FwNvFileOpenFlags(O_RDONLY));
+    if (fd < 0) {
+        if (errno != ENOENT) {
+            return TPM_RC_FAILURE;
+        }
+        fwNvFileNewEmpty = 0;
+        return TPM_RC_SUCCESS;
+    }
+    while (rc == TPM_RC_SUCCESS) {
+        n = read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else if (n == 0) {
+            break;
+        }
+        else {
+            rc = FwNvFilePwrite(fwNvFileNewFd, offset, chunk, (word32)n);
+            offset += (word32)n;
+        }
+    }
+    close(fd);
+    wc_ForceZero(chunk, sizeof(chunk));
+    if (rc == TPM_RC_SUCCESS) {
+        fwNvFileNewEmpty = 0;
+    }
+    return rc;
+}
+
+/* Open the directory of the journal. Returns the descriptor, or -1. */
+static int FwNvFileOpenDir(const char* path)
+{
+    char dir[FWTPM_NV_PATH_MAX];
+    size_t len = XSTRLEN(path);
+    int oflags = O_RDONLY;
+
+    while (len > 0 && path[len - 1] != '/') {
+        len--;
+    }
+    if (len == 0) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    }
+    else {
+        /* keep the slash of the root directory only */
+        if (len > 1) {
+            len--;
+        }
+        if (len + 1 > sizeof(dir)) {
+            return -1;
+        }
+        XMEMCPY(dir, path, len);
+        dir[len] = '\0';
+    }
+    #ifdef O_DIRECTORY
+    oflags |= O_DIRECTORY;
+    #endif
+    #ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+    #endif
+    return open(dir, oflags);
+}
+
+/* fsync the directory of the journal, which makes a rename in it durable */
+static int FwNvFileSyncDir(const char* path)
+{
+    int fd = FwNvFileOpenDir(path);
+    int rc = TPM_RC_SUCCESS;
+
+    if (fd < 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (fsync(fd) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    close(fd);
+    return rc;
+}
+
+/* Repeat the directory fsync that failed after the last rename. The commit
+ * stays pending when it fails again. */
+static int FwNvFileSyncPending(const char* path)
+{
+    int rc;
+
+    if (!fwNvFileDirPending) {
+        return TPM_RC_SUCCESS;
+    }
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC)) {
+        return TPM_RC_FAILURE;
+    }
+    if (fwNvFileDirFd >= 0) {
+        rc = (fsync(fwNvFileDirFd) == 0) ? TPM_RC_SUCCESS : TPM_RC_FAILURE;
+    }
+    else {
+        rc = FwNvFileSyncDir(path);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        if (fwNvFileDirFd >= 0) {
+            close(fwNvFileDirFd);
+            fwNvFileDirFd = -1;
+        }
+        fwNvFileDirPending = 0;
+    }
+    return rc;
+}
+
+/* Start a commit. Its reads, writes and erase go to <path>.new, and the
+ * journal is not touched until FwNvFileCommit renames the new file over it. */
+static int FwNvFileBegin(void* ctx)
+{
+    const char* path = (const char*)ctx;
+    char newPath[FWTPM_NV_SIDE_MAX];
+
+    if (fwNvFileNewFd >= 0 ||
+            FwNvFilePath(path, ".new", newPath, sizeof(newPath)) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    /* The commit before this one has to be durable first */
+    if (FwNvFileSyncPending(path) != TPM_RC_SUCCESS) {
+        return TPM_RC_FAILURE;
+    }
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_CREATE)) {
+        return TPM_RC_FAILURE;
+    }
+    /* A power loss can leave one behind */
+    (void)unlink(newPath);
+    fwNvFileNewFd = open(newPath,
+        FwNvFileOpenFlags(O_RDWR | O_CREAT | O_EXCL), S_IRUSR | S_IWUSR);
+    if (fwNvFileNewFd < 0) {
+        return TPM_RC_FAILURE;
+    }
+    /* The mode of open() is subject to the umask, and this file becomes the
+     * journal */
+    if (fchmod(fwNvFileNewFd, S_IRUSR | S_IWUSR) != 0) {
+        close(fwNvFileNewFd);
+        fwNvFileNewFd = -1;
+        (void)unlink(newPath);
+        return TPM_RC_FAILURE;
+    }
+    fwNvFileNewEmpty = 1;
+    return TPM_RC_SUCCESS;
+}
+
+/* End a commit: fsync the new file, rename it over the journal and fsync the
+ * directory. After a power loss the directory names the old journal or the
+ * new one, each complete. An aborted commit removes the new file. Returns
+ * non-zero only while the journal is still the old one. */
+static int FwNvFileCommit(void* ctx, int aborted)
+{
+    const char* path = (const char*)ctx;
+    char newPath[FWTPM_NV_SIDE_MAX];
+    int fd = fwNvFileNewFd;
+    int dirFd;
+    int rc = TPM_RC_SUCCESS;
+
+    if (fd < 0) {
+        return aborted ? TPM_RC_SUCCESS : TPM_RC_FAILURE;
+    }
+    if (!aborted) {
+        rc = FwNvFileNewLoad(path);
+    }
+    if (rc == TPM_RC_SUCCESS && !aborted &&
+            (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_FSYNC) || fsync(fd) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    fwNvFileNewFd = -1;
+    close(fd);
+    if (FwNvFilePath(path, ".new", newPath, sizeof(newPath)) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (rc == TPM_RC_SUCCESS && !aborted) {
+        if (!FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_RENAME) &&
+                rename(newPath, path) == 0) {
+            /* When this fails the journal is the new one, so the commit is
+             * in effect, but a power loss can still bring the old one back.
+             * FwNvFileBegin syncs the directory before the next commit. */
+            dirFd = FwNvFileOpenDir(path);
+            if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC) || dirFd < 0 ||
+                    fsync(dirFd) != 0) {
+                fwNvFileDirPending = 1;
+                fwNvFileDirFd = dirFd;
+            }
+            else {
+                close(dirFd);
+            }
+            return TPM_RC_SUCCESS;
+        }
+        rc = TPM_RC_FAILURE;
+    }
+    if (!FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_UNLINK)) {
+        (void)unlink(newPath);
+    }
+    return rc;
+}
+
+/* Remove what a power loss during a commit, or during the creation of the
+ * key file, left behind */
+static void FwNvFileDiscardNew(const char* path)
+{
+    char newPath[FWTPM_NV_SIDE_MAX];
+    int removed = 0;
+
+    /* A commit that is not durable yet stays pending over a start, and holds
+     * back the next commit, while the directory cannot be synced. Nothing in
+     * the directory is changed then. */
+    if (FwNvFileSyncPending(path) != TPM_RC_SUCCESS) {
+        return;
+    }
+    /* A start loads the journal that the directory names */
+    fwNvFileDirPending = 0;
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_UNLINK)) {
+        return;
+    }
+    if (FwNvFilePath(path, ".new", newPath, sizeof(newPath)) == 0 &&
+            unlink(newPath) == 0) {
+        removed = 1;
+    }
+    if (FwNvFilePath(path, ".key.new", newPath, sizeof(newPath)) == 0 &&
+            unlink(newPath) == 0) {
+        removed = 1;
+    }
+    if (removed && !FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC)) {
+        (void)FwNvFileSyncDir(path);
+    }
+}
+
+/* Create the key file so that it is complete and durable before a journal
+ * is sealed with it: written to <path>.key.new, fsynced, linked to its name
+ * and the directory fsynced. link() fails when a key file is there, so one
+ * is never replaced. */
+static int FwNvFileCreateKey(const char* path, const char* keyPath,
+    const byte* key)
+{
+    char newPath[FWTPM_NV_SIDE_MAX];
+    int fd;
+    int rc = TPM_RC_SUCCESS;
+
+    if (FwNvFilePath(path, ".key.new", newPath, sizeof(newPath)) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE)) {
+        return TPM_RC_FAILURE;
+    }
+    (void)unlink(newPath);
+    fd = open(newPath, FwNvFileOpenFlags(O_WRONLY | O_CREAT | O_EXCL),
+        S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_WRITE) ||
+            FwNvFilePwrite(fd, 0, key, FWTPM_NV_KEY_SIZE) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_FSYNC) ||
+            fsync(fd) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    close(fd);
+    if (rc == TPM_RC_SUCCESS &&
+            (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME) ||
+             link(newPath, keyPath) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (!FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_UNLINK)) {
+        (void)unlink(newPath);
+    }
+    if (rc == TPM_RC_SUCCESS &&
+            (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC) ||
+             FwNvFileSyncDir(path) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    return rc;
+}
+#endif /* FWTPM_NV_FILE_ATOMIC */
+
 static int FwNvFileRead(void* ctx, word32 offset, byte* buf, word32 size)
 {
     const char* path = (const char*)ctx;
     FILE* f;
     int ret;
+
+    if (FW_NV_FILE_TEST_STEP(0)) {
+        return TPM_RC_FAILURE;
+    }
+#ifdef FWTPM_NV_FILE_ATOMIC
+    if (fwNvFileNewFd >= 0) {
+        ssize_t n = 0;
+        word32 done = 0;
+
+        if (FwNvFileNewLoad(path) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        while (done < size) {
+            n = pread(fwNvFileNewFd, buf + done, size - done,
+                (off_t)(offset + done));
+            if (n <= 0) {
+                break;
+            }
+            done += (word32)n;
+        }
+        if (n < 0) {
+            return TPM_RC_FAILURE;
+        }
+        XMEMSET(buf + done, 0xFF, size - done);
+        return TPM_RC_SUCCESS;
+    }
+#endif
 
     /* A missing file and the region past its end read as erased NV, which is
      * how the journal recognizes first use. Anything else is a read error,
@@ -132,6 +547,20 @@ static int FwNvFileWrite(void* ctx, word32 offset, const byte* buf,
 #if !defined(_WIN32)
     int fd;
     int oflags = O_RDWR | O_CREAT;
+#endif
+
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_WRITE)) {
+        return TPM_RC_FAILURE;
+    }
+#ifdef FWTPM_NV_FILE_ATOMIC
+    if (fwNvFileNewFd >= 0) {
+        if (FwNvFileNewLoad(path) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        return FwNvFilePwrite(fwNvFileNewFd, offset, buf, size);
+    }
+#endif
+#if !defined(_WIN32)
     #ifdef O_CLOEXEC
     oflags |= O_CLOEXEC;
     #endif
@@ -189,7 +618,7 @@ static int FwNvFileWrite(void* ctx, word32 offset, const byte* buf,
         return TPM_RC_FAILURE;
     }
 #if !defined(_WIN32)
-    if (fsync(fileno(f)) != 0) {
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_FSYNC) || fsync(fileno(f)) != 0) {
         fclose(f);
         return TPM_RC_FAILURE;
     }
@@ -214,6 +643,17 @@ static int FwNvFileErase(void* ctx, word32 offset, word32 size)
 #endif
     (void)offset;
     (void)size;
+
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_TRUNCATE)) {
+        return TPM_RC_FAILURE;
+    }
+#ifdef FWTPM_NV_FILE_ATOMIC
+    if (fwNvFileNewFd >= 0) {
+        fwNvFileNewEmpty = 0;
+        return (ftruncate(fwNvFileNewFd, 0) == 0) ?
+            TPM_RC_SUCCESS : TPM_RC_FAILURE;
+    }
+#endif
 
     /* For file-based backend, truncate the file (owner-only, see write).
      * Truncate only after the permission check so a failed hardening does
@@ -257,7 +697,14 @@ static FWTPM_NV_HAL fwNvDefaultHal = {
     FWTPM_NV_MAX_SIZE,
     NULL, /* get_integrity_key: file backend uses a key file */
     0,    /* writeAlign: none */
-    0     /* appendOnly: 0 (byte-addressable) */
+    0,    /* appendOnly: 0 (byte-addressable) */
+#ifdef FWTPM_NV_FILE_ATOMIC
+    FwNvFileBegin,
+    FwNvFileCommit
+#else
+    NULL, /* begin, commit: the journal is written in place */
+    NULL
+#endif
 };
 
 #endif /* !NO_FILESYSTEM */
@@ -855,17 +1302,21 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
  * backend so journal integrity is enabled without integrator action. Returns
  * 1 with the key, and a negative value when the key file is there but not
  * trusted or not readable, or cannot be created: the journal is then not
- * taken as one without a key. */
-static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
+ * taken as one without a key. Without create a missing key file is an error,
+ * for a journal that is already sealed with one. */
+static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz,
+    int create)
 {
     const char* nvPath = (const char*)ctx->nvHal.ctx;
     char keyPath[256];
     size_t nvLen;
     int ok = 0;
 #if !defined(_WIN32)
+    #ifndef FWTPM_NV_FILE_ATOMIC
     int kfd;
-    int rfd;
     int kflags = O_CREAT | O_EXCL | O_WRONLY;
+    #endif
+    int rfd;
     int rflags = O_RDONLY;
     struct stat kst;
 #else
@@ -874,6 +1325,9 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
 
     if (nvPath == NULL) {
         return 0;
+    }
+    if (FW_NV_FILE_TEST_STEP(0)) {
+        return -1;
     }
     nvLen = XSTRLEN(nvPath);
     if (nvLen + 5 > sizeof(keyPath)) { /* ".key" + NUL */
@@ -900,15 +1354,27 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         close(rfd);
     }
     else {
-        if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
+        if (!create ||
+                wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
             return -1;
         }
+    #ifdef FWTPM_NV_FILE_ATOMIC
+        ok = (FwNvFileCreateKey(nvPath, keyPath, key) == TPM_RC_SUCCESS);
+    #else
         /* O_EXCL prevents a pre-creation race */
         #ifdef O_NOFOLLOW
         kflags |= O_NOFOLLOW;
         #endif
+        if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE)) {
+            return -1;
+        }
         kfd = open(keyPath, kflags, S_IRUSR | S_IWUSR);
         if (kfd >= 0) {
+            if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY |
+                    FWTPM_NV_TEST_WRITE)) {
+                close(kfd);
+                return -1;
+            }
             ok = (write(kfd, key, FWTPM_NV_KEY_SIZE) ==
                 (ssize_t)FWTPM_NV_KEY_SIZE);
             close(kfd);
@@ -917,6 +1383,7 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
                 (void)unlink(keyPath);
             }
         }
+    #endif /* FWTPM_NV_FILE_ATOMIC */
     }
 #else
     f = fopen(keyPath, "rb");
@@ -925,7 +1392,8 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
         fclose(f);
     }
     else {
-        if (wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
+        if (!create ||
+                wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
             return -1;
         }
         f = fopen(keyPath, "wb");
@@ -951,7 +1419,8 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz)
  * with a key and 0 when there is none. A HAL key callback that fails, or a
  * key file that can be neither read nor created, returns a negative value:
  * the journal it authenticates must then be neither loaded nor written. */
-static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
+static int FwNvGetIntegrityKeyEx(FWTPM_CTX* ctx, byte* key, word32* keySz,
+    int createFile)
 {
     *keySz = 0;
     if (ctx->nvHal.get_integrity_key != NULL) {
@@ -965,10 +1434,17 @@ static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
     }
 #if !defined(NO_FILESYSTEM)
     if (ctx->nvHal.read == FwNvFileRead) {
-        return FwNvLoadOrCreateKeyFile(ctx, key, keySz);
+        return FwNvLoadOrCreateKeyFile(ctx, key, keySz, createFile);
     }
+#else
+    (void)createFile;
 #endif
     return 0;
+}
+
+static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
+{
+    return FwNvGetIntegrityKeyEx(ctx, key, keySz, 1);
 }
 
 /* Write via the HAL. Byte-addressable backends pass through. In append-only
@@ -1202,6 +1678,13 @@ static int FwNvAppendCheckpoint(FWTPM_CTX* ctx)
 }
 #endif /* WOLFTPM_FWTPM_NV_APPEND_ONLY */
 
+/* A byte-addressable HAL may take a journal commit as a whole */
+static int FwNvHalHasCommit(const FWTPM_NV_HAL* hal)
+{
+    return !FW_NV_APPEND_ONLY(hal) && hal->begin != NULL &&
+        hal->commit != NULL;
+}
+
 /* A deletion cannot be captured by compaction of the live context (which
  * still holds the item), so these tombstone tags must not be treated as
  * committed-by-compaction. */
@@ -1225,6 +1708,8 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
     byte key[FWTPM_NV_KEY_SIZE];
     word32 keySz = 0;
     word32 savedWritePos;
+    int hasCommit;
+    int inCommit = 0;
     int rc;
 
     if (compacted != NULL) {
@@ -1290,6 +1775,16 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
         return TPM_RC_FAILURE;
     }
 
+    /* One appended entry is one commit; a compaction is one as a whole */
+    hasCommit = FwNvHalHasCommit(hal);
+    if (hasCommit && !ctx->nvCompacting) {
+        if (hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+            TPM2_ForceZero(key, sizeof(key));
+            return TPM_RC_FAILURE;
+        }
+        inCommit = 1;
+    }
+
     /* Write TLV header */
     FwStoreU16LE(tlvHdr, tag);
     FwStoreU16LE(tlvHdr + 2, valueLen);
@@ -1323,6 +1818,10 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
             rc = FwNvWriteHeader(ctx, key, keySz);
         }
     }
+    if (rc == TPM_RC_SUCCESS && inCommit) {
+        inCommit = 0;
+        rc = hal->commit(hal->ctx, 0);
+    }
     if (rc != TPM_RC_SUCCESS) {
         /* A failed append must leave no committable remnant. On a byte-
          * addressable backend roll the write cursor back so the partial entry
@@ -1334,8 +1833,12 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
             ctx->nvWritePos = savedWritePos;
             /* The entry went over the journal MAC. Put the header and MAC of
              * the last commit back, or a restart would discard the journal;
-             * a medium that still fails leaves this to the next append. */
-            if (keySz > 0 && !ctx->nvCompacting) {
+             * a medium that still fails leaves this to the next append. A
+             * HAL with commit boundaries drops the commit instead. */
+            if (inCommit) {
+                (void)hal->commit(hal->ctx, 1);
+            }
+            else if (keySz > 0 && !ctx->nvCompacting && !hasCommit) {
                 (void)FwNvWriteHeader(ctx, key, keySz);
             }
         }
@@ -2155,6 +2658,75 @@ static int FwNvGenFreshState(FWTPM_CTX* ctx)
     return rc;
 }
 
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+/* Blank media read as erased over the whole region. Returns 1 when they do,
+ * 0 when not, and a negative value on a read error. */
+static int FwNvIsErased(FWTPM_NV_HAL* hal)
+{
+    byte chunk[256];
+    word32 pos = 0;
+    word32 n;
+    word32 i;
+
+    while (pos < hal->maxSize) {
+        n = hal->maxSize - pos;
+        if (n > sizeof(chunk)) {
+            n = sizeof(chunk);
+        }
+        if (hal->read(hal->ctx, pos, chunk, n) != TPM_RC_SUCCESS) {
+            wc_ForceZero(chunk, sizeof(chunk));
+            return -1;
+        }
+        for (i = 0; i < n; i++) {
+            if (chunk[i] != 0xFF) {
+                wc_ForceZero(chunk, sizeof(chunk));
+                return 0;
+            }
+        }
+        pos += n;
+    }
+    return 1;
+}
+#endif
+
+/* Every save writes the three hierarchy seeds, so a journal without one of
+ * them is not a state to start from. Scans the entries below end. Returns 1
+ * when all three are there, 0 when not, and a negative value on a read
+ * error. */
+static int FwNvJournalHasSeeds(FWTPM_CTX* ctx, word32 end)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte tlvHdr[TLV_HDR_SIZE];
+    word32 pos = (word32)sizeof(FWTPM_NV_HEADER);
+    UINT16 tag, len;
+    int seen = 0;
+
+    while (pos + TLV_HDR_SIZE <= end) {
+        if (hal->read(hal->ctx, pos, tlvHdr, TLV_HDR_SIZE)
+                != TPM_RC_SUCCESS) {
+            return -1;
+        }
+        tag = FwLoadU16LE(tlvHdr);
+        len = FwLoadU16LE(tlvHdr + 2);
+        if (tag == FWTPM_NV_TAG_FREE || pos + TLV_HDR_SIZE + len > end) {
+            break;
+        }
+        if (len == FWTPM_SEED_SIZE) {
+            if (tag == FWTPM_NV_TAG_OWNER_SEED) {
+                seen |= 1;
+            }
+            else if (tag == FWTPM_NV_TAG_ENDORSEMENT_SEED) {
+                seen |= 2;
+            }
+            else if (tag == FWTPM_NV_TAG_PLATFORM_SEED) {
+                seen |= 4;
+            }
+        }
+        pos += TLV_HDR_SIZE + len;
+    }
+    return seen == 7;
+}
+
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
 /* Decide whether a checkpoint entry that failed authentication is a torn
  * (power-loss) write rather than tamper. Append-only programs whole writeAlign
@@ -2209,6 +2781,7 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     word32 pos;
     UINT16 tag, len;
     int haveKey;
+    int haveSeeds;
     int tamper = 0;
     int dirtyTail = 0;
     int rc = TPM_RC_SUCCESS;
@@ -2289,6 +2862,14 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     committedEnd = lastMacStart;   /* replay data before this checkpoint */
     ctx->nvWritePos = lastMacEnd;  /* next append position (aligned) */
 
+    haveSeeds = FwNvJournalHasSeeds(ctx, committedEnd);
+    if (haveSeeds < 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (!haveSeeds) {
+        return TPM_RC_NV_UNINITIALIZED;
+    }
+
     /* Pass 2: replay committed data entries (skip MAC checkpoints). */
     pos = (word32)sizeof(FWTPM_NV_HEADER);
     while (pos + TLV_HDR_SIZE <= committedEnd) {
@@ -2362,6 +2943,11 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     byte vKey[FWTPM_NV_KEY_SIZE];
     word32 vKeySz = 0;
     int haveKey;
+    int haveSeeds;
+    int failClosed = 0;
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+    int erased;
+#endif
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
@@ -2406,6 +2992,17 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     }
 #endif
 
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+    if (hal->read == FwNvFileRead) {
+        FwNvFileDiscardNew((const char*)hal->ctx);
+        /* Every commit replaces the journal file as a whole, so no power
+         * loss leaves one that is there but does not load. Such a journal is
+         * damaged, and it is kept: FWTPM_NV_Init fails instead of replacing
+         * the state with a new one. */
+        failClosed = (hal->begin == FwNvFileBegin);
+    }
+#endif
+
     /* Allocate value read buffer */
     valueBuf = (byte*)XMALLOC(valueBufSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     if (valueBuf == NULL) {
@@ -2447,7 +3044,7 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         hdr.magic == FWTPM_NV_MAGIC &&
         hdr.version == FWTPM_NV_VERSION) {
         ctx->nvWritePos = hdr.writePos;
-        haveKey = FwNvGetIntegrityKey(ctx, vKey, &vKeySz);
+        haveKey = FwNvGetIntegrityKeyEx(ctx, vKey, &vKeySz, !failClosed);
         if (haveKey < 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -2469,7 +3066,35 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
             }
             TPM2_ForceZero(vKey, sizeof(vKey));
         }
+        if (rc == TPM_RC_SUCCESS) {
+            haveSeeds = FwNvJournalHasSeeds(ctx, hdr.writePos);
+            if (haveSeeds < 0) {
+                rc = TPM_RC_FAILURE;
+            }
+            else if (!haveSeeds) {
+                rc = TPM_RC_NV_UNINITIALIZED;
+            }
+        }
     }
+
+#if !defined(NO_FILESYSTEM) && defined(FWTPM_NV_FILE_ATOMIC)
+    if (failClosed) {
+        /* Only blank media, or a journal of another format version, start
+         * with a new state */
+        if (rc == TPM_RC_SUCCESS && hdr.magic != FWTPM_NV_MAGIC) {
+            erased = FwNvIsErased(hal);
+            if (erased <= 0) {
+                rc = (erased < 0) ? TPM_RC_FAILURE : TPM_RC_NV_UNINITIALIZED;
+            }
+        }
+        if (rc == TPM_RC_NV_UNINITIALIZED) {
+            fprintf(stderr, "fwTPM NV journal %s is damaged and is kept as "
+                "it is. Remove it to start with a new state.\n",
+                (const char*)hal->ctx);
+            rc = TPM_RC_FAILURE;
+        }
+    }
+#endif
 
     /* Append-only journals derive writePos by scanning (see FwNvInitAppendOnly). */
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
@@ -2609,6 +3234,8 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     word32 keySz = 0;
     int haveKey;
     int erased = 0;
+    int hasCommit;
+    int commitRc;
     UINT64 clockValue = 0;
     int clockSafe;
 
@@ -2637,6 +3264,13 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     if (buf == NULL) {
         TPM2_ForceZero(key, sizeof(key));
         return TPM_RC_MEMORY;
+    }
+
+    hasCommit = FwNvHalHasCommit(hal);
+    if (hasCommit && hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+        TPM2_ForceZero(key, sizeof(key));
+        XFREE(buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        return TPM_RC_FAILURE;
     }
 
     ctx->nvCompacting = 1;
@@ -3023,6 +3657,12 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
 #endif
     if (rc == 0 && !FW_NV_APPEND_ONLY(hal)) {
         rc = FwNvWriteHeader(ctx, key, keySz);
+    }
+    if (hasCommit) {
+        commitRc = hal->commit(hal->ctx, rc != 0);
+        if (rc == 0) {
+            rc = commitRc;
+        }
     }
     TPM2_ForceZero(key, sizeof(key));
     /* An append must not seal what an incomplete rewrite left behind: a full

@@ -62,6 +62,8 @@
     #include <arpa/inet.h>
     #include <errno.h>
     #include <fcntl.h>
+    #include <stddef.h>
+    #include <stdlib.h>
     #include <sys/socket.h>
     #include <sys/stat.h>
     #include <unistd.h>
@@ -25895,6 +25897,35 @@ static void test_fwtpm_nv_compaction_commit(void)
     fwtpm_pass("NV compaction is the commit:", 0);
 }
 
+/* Commit boundaries for the mock store: an aborted commit puts back what was
+ * there at its begin */
+static byte gMockNvAtBegin[MOCK_NV_SIZE];
+static int gMockNvInCommit;
+static int gMockNvAborts;
+static int mock_nv_begin(void* c)
+{
+    (void)c;
+    if (gMockNvInCommit) {
+        return TPM_RC_FAILURE;
+    }
+    memcpy(gMockNvAtBegin, gMockNvStore, sizeof(gMockNvAtBegin));
+    gMockNvInCommit = 1;
+    return TPM_RC_SUCCESS;
+}
+static int mock_nv_commit(void* c, int aborted)
+{
+    (void)c;
+    if (!gMockNvInCommit) {
+        return TPM_RC_FAILURE;
+    }
+    gMockNvInCommit = 0;
+    if (aborted) {
+        memcpy(gMockNvStore, gMockNvAtBegin, sizeof(gMockNvStore));
+        gMockNvAborts++;
+    }
+    return TPM_RC_SUCCESS;
+}
+
 /* Power cut injection: only the next gMockNvCutAfter writes reach the store */
 static int gMockNvCutAfter;
 static int mock_nv_write_cut(void* c, word32 off, const byte* buf, word32 sz)
@@ -25951,8 +25982,8 @@ static int mock_nv_reload_is_saved(FWTPM_NV_HAL* hal, const byte* seed,
 
 /* A full save that stops at any of its writes leaves a journal that a restart
  * loads whole or not at all, with or without an integrity key or an erase
- * callback. A later incremental save does not commit what the stopped one
- * left behind. */
+ * callback. A HAL with commit boundaries keeps the saved state every time. A
+ * later incremental save does not commit what the stopped one left behind. */
 static void test_fwtpm_nv_save_interrupted(void)
 {
     FWTPM_CTX ctx;
@@ -25960,13 +25991,14 @@ static void test_fwtpm_nv_save_interrupted(void)
     UINT32 nvIdx = 0x0150000B;
     UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
     byte seed[FWTPM_SEED_SIZE];
-    int mode, n, total, rspSize, cmdSz;
+    int mode, n, total, rspSize, cmdSz, saved, aborts;
 
     gMockNvFailHeader = 0;
     gMockNvFailAfterCompact = 0;
     gMockNvCompactSeen = 0;
     gMockNvCtx = NULL;
-    for (mode = 0; mode < 4; mode++) {
+    gMockNvInCommit = 0;
+    for (mode = 0; mode < 8; mode++) {
         memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
         memset(&ctx, 0, sizeof(ctx));
         memset(&hal, 0, sizeof(hal));
@@ -25974,6 +26006,8 @@ static void test_fwtpm_nv_save_interrupted(void)
         hal.write = mock_nv_write;
         hal.erase = (mode & 2) ? NULL : mock_nv_erase;
         hal.get_integrity_key = (mode & 1) ? mock_nv_key : NULL;
+        hal.begin = (mode & 4) ? mock_nv_begin : NULL;
+        hal.commit = (mode & 4) ? mock_nv_commit : NULL;
         hal.maxSize = MOCK_NV_SIZE;
         AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
         AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -25995,9 +26029,15 @@ static void test_fwtpm_nv_save_interrupted(void)
         for (n = 0; n < total; n++) {
             gMockNvCutAfter = total;
             AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+            aborts = gMockNvAborts;
             gMockNvCutAfter = n;
             AssertIntNE(FWTPM_NV_Save(&ctx), 0);
-            (void)mock_nv_reload_is_saved(&hal, seed, nvIdx);
+            AssertIntEQ(gMockNvInCommit, 0);
+            saved = mock_nv_reload_is_saved(&hal, seed, nvIdx);
+            if (mode & 4) {
+                AssertIntEQ(saved, 1);
+                AssertIntEQ(gMockNvAborts, aborts + 1);
+            }
 
             gMockNvCutAfter = total;
             AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
@@ -26256,23 +26296,42 @@ static void PutU16LE(byte* p, UINT16 v)
     p[1] = (byte)((v >> 8) & 0xFF);
 }
 
+/* Offset of the first entry of a hand-made journal, behind the three
+ * hierarchy seed records that a journal has to have */
+#define MOCK_NV_ENTRY0  (16 + 3 * (4 + FWTPM_SEED_SIZE))
+
+static void MockNvPutSeeds(void)
+{
+    word32 pos = 16;
+    UINT16 tag;
+
+    for (tag = FWTPM_NV_TAG_OWNER_SEED; tag <= FWTPM_NV_TAG_PLATFORM_SEED;
+            tag++) {
+        PutU16LE(gMockNvStore + pos, tag);
+        PutU16LE(gMockNvStore + pos + 2, FWTPM_SEED_SIZE);
+        memset(gMockNvStore + pos + 4, 0xC0 + (int)tag, FWTPM_SEED_SIZE);
+        pos += 4 + FWTPM_SEED_SIZE;
+    }
+}
+
 static int NvLoadCraftedEntry(FWTPM_CTX* ctx, UINT16 tag,
     const byte* value, UINT16 valueLen)
 {
     FWTPM_NV_HAL hal;
-    word32 writePos = (word32)sizeof(FWTPM_NV_HEADER) + 4 + valueLen;
+    word32 writePos = MOCK_NV_ENTRY0 + 4 + valueLen;
 
     memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
     PutU32LE(gMockNvStore + 0, 0x66775450);   /* magic "fwTP" */
     PutU32LE(gMockNvStore + 4, 4);            /* version (TLV journal) */
     PutU32LE(gMockNvStore + 8, writePos);
     PutU32LE(gMockNvStore + 12, MOCK_NV_SIZE);
-    gMockNvStore[16] = (byte)(tag & 0xFF);
-    gMockNvStore[17] = (byte)((tag >> 8) & 0xFF);
-    gMockNvStore[18] = (byte)(valueLen & 0xFF);
-    gMockNvStore[19] = (byte)((valueLen >> 8) & 0xFF);
+    MockNvPutSeeds();
+    gMockNvStore[MOCK_NV_ENTRY0] = (byte)(tag & 0xFF);
+    gMockNvStore[MOCK_NV_ENTRY0 + 1] = (byte)((tag >> 8) & 0xFF);
+    gMockNvStore[MOCK_NV_ENTRY0 + 2] = (byte)(valueLen & 0xFF);
+    gMockNvStore[MOCK_NV_ENTRY0 + 3] = (byte)((valueLen >> 8) & 0xFF);
     if (valueLen > 0) {
-        memcpy(gMockNvStore + 20, value, valueLen);
+        memcpy(gMockNvStore + MOCK_NV_ENTRY0 + 4, value, valueLen);
     }
 
     memset(ctx, 0, sizeof(*ctx));
@@ -26400,6 +26459,7 @@ static void test_fwtpm_nv_semantic_entry_skipped(void)
     byte valid[19];
     byte value[19];
     FWTPM_NV_HAL hal;
+    byte* entry;
     word32 writePos;
     word32 pos = 0;
     int i;
@@ -26430,18 +26490,19 @@ static void test_fwtpm_nv_semantic_entry_skipped(void)
      * snapshot of the same index rather than restoring stale authorization or
      * data. */
     XMEMSET(gMockNvStore, 0xFF, sizeof(gMockNvStore));
-    writePos = (word32)sizeof(FWTPM_NV_HEADER) + 8 + sizeof(valid) +
-        sizeof(value);
+    writePos = MOCK_NV_ENTRY0 + 8 + sizeof(valid) + sizeof(value);
     PutU32LE(gMockNvStore + 0, 0x66775450);
     PutU32LE(gMockNvStore + 4, 4);
     PutU32LE(gMockNvStore + 8, writePos);
     PutU32LE(gMockNvStore + 12, MOCK_NV_SIZE);
-    PutU16LE(gMockNvStore + 16, FWTPM_NV_TAG_NV_INDEX);
-    PutU16LE(gMockNvStore + 18, (UINT16)sizeof(valid));
-    XMEMCPY(gMockNvStore + 20, valid, sizeof(valid));
-    PutU16LE(gMockNvStore + 20 + sizeof(valid), FWTPM_NV_TAG_NV_INDEX);
-    PutU16LE(gMockNvStore + 22 + sizeof(valid), (UINT16)sizeof(value));
-    XMEMCPY(gMockNvStore + 24 + sizeof(valid), value, sizeof(value));
+    MockNvPutSeeds();
+    entry = gMockNvStore + MOCK_NV_ENTRY0;
+    PutU16LE(entry, FWTPM_NV_TAG_NV_INDEX);
+    PutU16LE(entry + 2, (UINT16)sizeof(valid));
+    XMEMCPY(entry + 4, valid, sizeof(valid));
+    PutU16LE(entry + 4 + sizeof(valid), FWTPM_NV_TAG_NV_INDEX);
+    PutU16LE(entry + 6 + sizeof(valid), (UINT16)sizeof(value));
+    XMEMCPY(entry + 8 + sizeof(valid), value, sizeof(value));
     XMEMSET(&ctx, 0, sizeof(ctx));
     XMEMSET(&hal, 0, sizeof(hal));
     hal.read = mock_nv_read;
@@ -26463,24 +26524,27 @@ static void test_fwtpm_nv_semantic_entry_skipped(void)
 
 #ifndef FWTPM_NO_DA
 
-/* Build a minimal NV journal (header + one FLAGS entry) in gMockNvStore and
- * load it through the mock HAL (no integrity key, so the MAC check is skipped).
+/* Build a minimal NV journal (header, seeds, one FLAGS entry) in gMockNvStore
+ * and load it through the mock HAL (no integrity key, so no MAC check).
  * This lets the FLAGS reload paths be exercised with hand-crafted bytes. */
 static void DaLoadCraftedFlags(FWTPM_CTX* ctx, const byte* flagsVal,
     int flagsLen)
 {
     FWTPM_NV_HAL hal;
-    word32 writePos = 16 + 4 + (word32)flagsLen; /* header + TLV hdr + value */
+    byte* entry = gMockNvStore + MOCK_NV_ENTRY0;
+    /* header + seeds + TLV hdr + value */
+    word32 writePos = MOCK_NV_ENTRY0 + 4 + (word32)flagsLen;
 
     memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
     PutU32LE(gMockNvStore + 0, 0x66775450);   /* magic "fwTP" */
     PutU32LE(gMockNvStore + 4, 4);            /* version (TLV journal) */
     PutU32LE(gMockNvStore + 8, writePos);
     PutU32LE(gMockNvStore + 12, MOCK_NV_SIZE);
-    gMockNvStore[16] = 0x30; gMockNvStore[17] = 0x00;  /* FLAGS tag (LE) */
-    gMockNvStore[18] = (byte)(flagsLen & 0xFF);
-    gMockNvStore[19] = (byte)((flagsLen >> 8) & 0xFF);
-    memcpy(gMockNvStore + 20, flagsVal, (size_t)flagsLen);
+    MockNvPutSeeds();
+    entry[0] = 0x30; entry[1] = 0x00;  /* FLAGS tag (LE) */
+    entry[2] = (byte)(flagsLen & 0xFF);
+    entry[3] = (byte)((flagsLen >> 8) & 0xFF);
+    memcpy(entry + 4, flagsVal, (size_t)flagsLen);
 
     memset(ctx, 0, sizeof(*ctx));
     memset(&hal, 0, sizeof(hal));   /* get_integrity_key == NULL -> no MAC */
@@ -26621,6 +26685,1750 @@ static void test_fwtpm_da_no_selfheal_wipe_on_reload(void)
     fwtpm_pass("DA no self-heal wipe on reload:", 0);
 }
 #endif /* !FWTPM_NO_DA */
+
+/* Take the records with one tag out of the journal in the mock store.
+ * Without an integrity key the journal stays one that loads. */
+static void MockNvStripTag(UINT16 strip)
+{
+    word32 pos = 16;
+    word32 out = 16;
+    word32 sz;
+    UINT16 tag;
+
+    while (pos + 4 <= MOCK_NV_SIZE) {
+        tag = FwLoadU16LE(gMockNvStore + pos);
+        if (tag == FWTPM_NV_TAG_FREE) {
+            break;
+        }
+        sz = 4 + (word32)FwLoadU16LE(gMockNvStore + pos + 2);
+        if (tag != strip) {
+            memmove(gMockNvStore + out, gMockNvStore + pos, sz);
+            out += sz;
+        }
+        pos += sz;
+    }
+    AssertTrue(out < pos);
+    memset(gMockNvStore + out, 0xFF, pos - out);
+    PutU32LE(gMockNvStore + 8, out);
+}
+
+/* A journal without one of the three hierarchy seed records is not loaded:
+ * the context starts with new seeds and with none of that journal's state,
+ * not with a seed of zeros. */
+static void test_fwtpm_nv_seed_records_required(void)
+{
+    static FWTPM_CTX ctx;
+    static byte store[MOCK_NV_SIZE];
+    FWTPM_NV_HAL hal;
+    UINT32 nvIdx = 0x0150000D;
+    UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
+    byte seed[FWTPM_SEED_SIZE];
+    byte zero[FWTPM_SEED_SIZE];
+    int mode, rspSize, cmdSz;
+    UINT16 tag;
+
+    memset(zero, 0, sizeof(zero));
+    gMockNvFailHeader = 0;
+    gMockNvFailAfterCompact = 0;
+    gMockNvCompactSeen = 0;
+    gMockNvCtx = NULL;
+    for (mode = 0; mode < 2; mode++) {
+        memset(&hal, 0, sizeof(hal));
+        hal.read = mock_nv_read;
+        hal.write = mock_nv_write;
+        hal.erase = mock_nv_erase;
+        hal.maxSize = MOCK_NV_SIZE;
+        if (mode == 1) {
+    #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+            hal.appendOnly = 1;
+            hal.writeAlign = 1;
+    #else
+            break;
+    #endif
+        }
+        memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+        memset(&ctx, 0, sizeof(ctx));
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+        cmdSz = BuildNvDefineCmd(gCmd, nvIdx, 8, attrs);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        ctx.ownerAuth.size = 4;
+        memset(ctx.ownerAuth.buffer, 0x5C, 4);
+        memcpy(seed, ctx.ownerSeed, sizeof(seed));
+        FWTPM_Cleanup(&ctx);
+        memcpy(store, gMockNvStore, sizeof(store));
+        AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 1);
+
+        for (tag = FWTPM_NV_TAG_OWNER_SEED;
+                tag <= FWTPM_NV_TAG_PLATFORM_SEED; tag++) {
+            memcpy(gMockNvStore, store, sizeof(store));
+            MockNvStripTag(tag);
+            AssertIntEQ(mock_nv_reload_is_saved(&hal, seed, nvIdx), 0);
+        }
+    }
+    TPM2_ForceZero(seed, sizeof(seed));
+    TPM2_ForceZero(store, sizeof(store));
+    fwtpm_pass("NV seed records required:", 0);
+}
+
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
+    !defined(_WIN32)
+/* Power cut tests for the file backend. They run in a directory of their own.
+ * The fault hook stops the backend before a chosen step, the context is
+ * dropped with the backend still stopped, and a new context is started on the
+ * files as the cut left them. */
+#define PL_KEY_FILE      FWTPM_NV_FILE ".key"
+#define PL_NEW_FILE      FWTPM_NV_FILE ".new"
+#define PL_KEY_NEW_FILE  FWTPM_NV_FILE ".key.new"
+#define PL_KEY_MAX       64
+#define PL_NV_INDEX      0x01500020
+#define PL_PERSISTENT    0x81000020
+
+/* What a restart after a cut found */
+#define PL_BEFORE   0x01 /* the state before the commit */
+#define PL_AFTER    0x02 /* the state after it */
+#define PL_PART     0x04 /* each field from before or after */
+#define PL_FRESH    0x08 /* other seeds: the state is lost */
+#define PL_NOSTART  0x10 /* FWTPM_Init fails */
+#define PL_OTHER    0x20
+
+/* What a sequence is */
+#define PL_F_FIRST   0x01 /* starts the context itself, without a journal */
+#define PL_F_KEEPKEY 0x02 /* ... but with the key file */
+#define PL_F_MULTI   0x04 /* more than one commit */
+#define PL_F_STARTUP 0x08 /* a command: needs TPM2_Startup first */
+#define PL_F_SEED_O  0x10 /* generates this seed */
+#define PL_F_SEED_E  0x20
+#define PL_F_SEED_P  0x40
+
+/* Results a restart may have. A commit by atomic replace leaves the state
+ * before it or the state after it. A journal written in place is discarded
+ * whole when a cut tore it, and a cut inside the creation of its key file
+ * leaves one that is refused. */
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    #define PL_CUT_OK    (PL_BEFORE | PL_AFTER)
+    #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER)
+#else
+    #define PL_CUT_OK    (PL_BEFORE | PL_AFTER | PL_FRESH)
+    #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER | PL_FRESH | PL_NOSTART)
+#endif
+
+typedef struct PlDir {
+    int nvSz; /* -1 when the file is not there */
+    int keySz;
+    int nvNewSz;
+    int keyNewSz;
+    byte nv[FWTPM_NV_MAX_SIZE];
+    byte nvNew[FWTPM_NV_MAX_SIZE];
+    byte key[PL_KEY_MAX];
+    byte keyNew[PL_KEY_MAX];
+} PlDir;
+
+typedef struct PlState {
+    byte ownerSeed[FWTPM_SEED_SIZE];
+    byte endorsementSeed[FWTPM_SEED_SIZE];
+    byte platformSeed[FWTPM_SEED_SIZE];
+    TPM2B_AUTH ownerAuth;
+    TPM2B_AUTH endorsementAuth;
+    TPM2B_AUTH platformAuth;
+    TPM2B_AUTH lockoutAuth;
+    FWTPM_NvIndex nvIndex;
+    FWTPM_Object persistent;
+    UINT64 clock;
+    byte pcrDigest[sizeof(((FWTPM_CTX*)0)->pcrDigest)];
+    UINT32 pcrUpdateCounter;
+    TPM2B_AUTH pcrAuth;
+    byte pcrBanks[3];
+    TPM2B_DIGEST ownerPolicy;
+    byte flags[3];
+    byte cacheHash[WC_SHA256_DIGEST_SIZE];
+} PlState;
+
+typedef struct PlField {
+    const char* name;
+    size_t off;
+    size_t sz;
+} PlField;
+
+#define PL_FIELD(m) { #m, offsetof(PlState, m), sizeof(((PlState*)0)->m) }
+static const PlField gPlFields[] = {
+    PL_FIELD(ownerSeed), PL_FIELD(endorsementSeed), PL_FIELD(platformSeed),
+    PL_FIELD(ownerAuth), PL_FIELD(endorsementAuth), PL_FIELD(platformAuth),
+    PL_FIELD(lockoutAuth), PL_FIELD(nvIndex), PL_FIELD(persistent),
+    PL_FIELD(clock), PL_FIELD(pcrDigest), PL_FIELD(pcrUpdateCounter),
+    PL_FIELD(pcrAuth), PL_FIELD(pcrBanks), PL_FIELD(ownerPolicy),
+    PL_FIELD(flags), PL_FIELD(cacheHash)
+};
+#define PL_FIELD_COUNT ((int)(sizeof(gPlFields) / sizeof(gPlFields[0])))
+
+typedef int (*PlOp)(FWTPM_CTX* ctx);
+
+static FWTPM_CTX gPlRun;
+static FWTPM_CTX gPlLoad;
+static PlDir gPlBase;
+static PlDir gPlCut;
+static PlDir gPlNow;
+static PlState gPlBefore;
+static PlState gPlAfter;
+static PlState gPlWant;
+static PlState gPlGot;
+static UINT64 gPlClockMs;
+static int gPlArg;
+static int gPlCutAt;
+static int gPlSteps;
+static int gPlCutStep;
+static FWTPM_CTX* gPlLive;
+static byte gPlLiveSeeds[3][FWTPM_SEED_SIZE];
+static byte gPlTrace[256];
+
+static UINT64 PlClock(void* c)
+{
+    (void)c;
+    return gPlClockMs;
+}
+
+static int PlFileLoad(const char* path, byte* buf, int maxSz)
+{
+    int fd = open(path, O_RDONLY);
+    int n = 0;
+    ssize_t r;
+
+    if (fd < 0) {
+        return -1;
+    }
+    while (n < maxSz) {
+        r = read(fd, buf + n, (size_t)(maxSz - n));
+        if (r <= 0) {
+            break;
+        }
+        n += (int)r;
+    }
+    close(fd);
+    return n;
+}
+
+static void PlFileStore(const char* path, const byte* buf, int sz)
+{
+    int fd;
+
+    (void)unlink(path);
+    if (sz < 0) {
+        return;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    AssertIntNE(fd, -1);
+    AssertIntEQ((int)write(fd, buf, (size_t)sz), sz);
+    close(fd);
+}
+
+static void PlDirLoad(PlDir* d)
+{
+    d->nvSz = PlFileLoad(FWTPM_NV_FILE, d->nv, (int)sizeof(d->nv));
+    d->keySz = PlFileLoad(PL_KEY_FILE, d->key, (int)sizeof(d->key));
+    d->nvNewSz = PlFileLoad(PL_NEW_FILE, d->nvNew, (int)sizeof(d->nvNew));
+    d->keyNewSz = PlFileLoad(PL_KEY_NEW_FILE, d->keyNew,
+        (int)sizeof(d->keyNew));
+}
+
+static void PlDirStore(const PlDir* d)
+{
+    PlFileStore(FWTPM_NV_FILE, d->nv, d->nvSz);
+    PlFileStore(PL_KEY_FILE, d->key, d->keySz);
+    PlFileStore(PL_NEW_FILE, d->nvNew, d->nvNewSz);
+    PlFileStore(PL_KEY_NEW_FILE, d->keyNew, d->keyNewSz);
+}
+
+static void PlDirEmpty(PlDir* d)
+{
+    memset(d, 0, sizeof(*d));
+    d->nvSz = -1;
+    d->keySz = -1;
+    d->nvNewSz = -1;
+    d->keyNewSz = -1;
+}
+
+/* The journal and its key file are the same in both */
+static int PlDirSame(const PlDir* a, const PlDir* b)
+{
+    return a->nvSz == b->nvSz && a->keySz == b->keySz &&
+        (a->nvSz <= 0 || memcmp(a->nv, b->nv, (size_t)a->nvSz) == 0) &&
+        (a->keySz <= 0 || memcmp(a->key, b->key, (size_t)a->keySz) == 0);
+}
+
+/* No journal has been committed: the header reads as erased */
+static int PlDirBlank(const PlDir* d)
+{
+    int i;
+
+    for (i = 0; i < d->nvSz && i < (int)sizeof(FWTPM_NV_HEADER); i++) {
+        if (d->nv[i] != 0xFF) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int PlNvSlot(FWTPM_CTX* ctx)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+        if (ctx->nvIndices[i].inUse &&
+                ctx->nvIndices[i].nvPublic.nvIndex == PL_NV_INDEX) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int PlPersSlot(FWTPM_CTX* ctx)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx->persistent[i].used &&
+                ctx->persistent[i].handle == PL_PERSISTENT) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The persistent state of a context that was loaded from the journal */
+static void PlCapture(FWTPM_CTX* ctx, PlState* st)
+{
+    int i;
+
+    memset(st, 0, sizeof(*st));
+    memcpy(st->ownerSeed, ctx->ownerSeed, FWTPM_SEED_SIZE);
+    memcpy(st->endorsementSeed, ctx->endorsementSeed, FWTPM_SEED_SIZE);
+    memcpy(st->platformSeed, ctx->platformSeed, FWTPM_SEED_SIZE);
+    memcpy(&st->ownerAuth, &ctx->ownerAuth, sizeof(st->ownerAuth));
+    memcpy(&st->endorsementAuth, &ctx->endorsementAuth,
+        sizeof(st->endorsementAuth));
+    memcpy(&st->platformAuth, &ctx->platformAuth, sizeof(st->platformAuth));
+    memcpy(&st->lockoutAuth, &ctx->lockoutAuth, sizeof(st->lockoutAuth));
+    i = PlNvSlot(ctx);
+    if (i >= 0) {
+        memcpy(&st->nvIndex, &ctx->nvIndices[i], sizeof(st->nvIndex));
+    }
+    i = PlPersSlot(ctx);
+    if (i >= 0) {
+        memcpy(&st->persistent, &ctx->persistent[i], sizeof(st->persistent));
+    }
+    st->clock = ctx->clockNvValue;
+    memcpy(st->pcrDigest, ctx->pcrDigest, sizeof(st->pcrDigest));
+    st->pcrUpdateCounter = ctx->pcrUpdateCounter;
+    memcpy(&st->pcrAuth, &ctx->pcrAuth[0], sizeof(st->pcrAuth));
+    st->pcrBanks[0] = ctx->pcrAllocatedBanks;
+    st->pcrBanks[1] = ctx->pcrAllocatedBanksPending;
+    st->pcrBanks[2] = ctx->pcrAllocPending;
+    memcpy(&st->ownerPolicy, &ctx->ownerPolicy, sizeof(st->ownerPolicy));
+    st->flags[0] = (byte)(ctx->disableClear != 0);
+    st->flags[1] = ctx->configEnable[0];
+    st->flags[2] = (byte)(ctx->nvOrderly != 0);
+    for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+        if (ctx->primaryCache[i].used) {
+            memcpy(st->cacheHash, ctx->primaryCache[i].templateHash,
+                sizeof(st->cacheHash));
+            break;
+        }
+    }
+}
+
+static void PlLiveSeeds(FWTPM_CTX* ctx)
+{
+    memcpy(gPlLiveSeeds[0], ctx->ownerSeed, FWTPM_SEED_SIZE);
+    memcpy(gPlLiveSeeds[1], ctx->endorsementSeed, FWTPM_SEED_SIZE);
+    memcpy(gPlLiveSeeds[2], ctx->platformSeed, FWTPM_SEED_SIZE);
+}
+
+static int PlHook(int step)
+{
+    if (gPlSteps < (int)sizeof(gPlTrace)) {
+        gPlTrace[gPlSteps] = (byte)step;
+    }
+    gPlSteps++;
+    if (gPlCutAt != 0 && gPlSteps == gPlCutAt) {
+        gPlCutStep = step;
+        if (gPlLive != NULL) {
+            PlLiveSeeds(gPlLive);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Cut before step cutAt, counted from here. live is the context whose seeds
+ * are the ones being written when the cut comes. */
+static void PlArm(FWTPM_CTX* live, int cutAt)
+{
+    gPlLive = live;
+    gPlCutAt = cutAt;
+    gPlSteps = 0;
+    gPlCutStep = 0;
+    FWTPM_NV_TestFileHook(PlHook, 0);
+}
+
+static int PlStart(FWTPM_CTX* ctx, int startup)
+{
+    int rc;
+    int rspSize = 0;
+    int cmdSz;
+
+    memset(ctx, 0, sizeof(*ctx));
+    AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+    rc = FWTPM_Init(ctx);
+    if (rc == 0 && startup) {
+        cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Startup);
+        PutU16BE(gCmd + cmdSz, TPM_SU_CLEAR);
+        cmdSz += 2;
+        rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        if (rc == 0) {
+            rc = (int)GetRspRC(gRsp);
+        }
+    }
+    return rc;
+}
+
+/* Drop a context with the backend stopped, so that nothing it does on the way
+ * out reaches the files */
+static void PlDrop(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_TestFileHook(NULL, 1);
+    (void)FWTPM_Cleanup(ctx);
+    FWTPM_NV_TestFileHook(NULL, 0);
+}
+
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+static const char* PlStepName(int step)
+{
+    switch (step) {
+        case FWTPM_NV_TEST_CREATE:   return "create";
+        case FWTPM_NV_TEST_WRITE:    return "write";
+        case FWTPM_NV_TEST_TRUNCATE: return "truncate";
+        case FWTPM_NV_TEST_FSYNC:    return "fsync";
+        case FWTPM_NV_TEST_RENAME:   return "rename";
+        case FWTPM_NV_TEST_UNLINK:   return "unlink";
+        case FWTPM_NV_TEST_DIRSYNC:  return "dir fsync";
+        case FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE:  return "key create";
+        case FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_WRITE:   return "key write";
+        case FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_FSYNC:   return "key fsync";
+        case FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME:  return "key rename";
+        case FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_UNLINK:  return "key unlink";
+        case FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC: return "key dir fsync";
+        default: break;
+    }
+    return "?";
+}
+
+static const char* PlResultName(int res)
+{
+    switch (res) {
+        case PL_BEFORE:  return "state before";
+        case PL_AFTER:   return "state after";
+        case PL_PART:    return "part of the change";
+        case PL_FRESH:   return "STATE LOST, fresh seeds";
+        case PL_NOSTART: return "INIT FAILS";
+        default: break;
+    }
+    return "OTHER STATE";
+}
+#endif
+
+/* Start a new context on the files as they are and say what it loaded */
+static int PlRestart(PlState* got)
+{
+    int rc = PlStart(&gPlLoad, 0);
+
+    if (rc != 0) {
+        return rc;
+    }
+    PlCapture(&gPlLoad, got);
+    PlDrop(&gPlLoad);
+    return 0;
+}
+
+static int PlClassify(const PlState* got, const PlState* before,
+    const PlState* after)
+{
+    int i;
+    int isBefore = (before != NULL);
+    int isAfter = 1;
+    int isPart = (before != NULL);
+    int eqB, eqA;
+
+    for (i = 0; i < PL_FIELD_COUNT; i++) {
+        eqB = (before != NULL && memcmp((const byte*)got + gPlFields[i].off,
+            (const byte*)before + gPlFields[i].off, gPlFields[i].sz) == 0);
+        eqA = (memcmp((const byte*)got + gPlFields[i].off,
+            (const byte*)after + gPlFields[i].off, gPlFields[i].sz) == 0);
+        isBefore &= eqB;
+        isAfter &= eqA;
+        isPart &= (eqB || eqA);
+        /* the three seeds come first */
+        if (i == 2 && !isPart && !isAfter) {
+            return PL_FRESH;
+        }
+    }
+    if (isBefore) {
+        return PL_BEFORE;
+    }
+    if (isAfter) {
+        return PL_AFTER;
+    }
+    return isPart ? PL_PART : PL_OTHER;
+}
+
+/* Restart after a cut. A sequence that generates seeds is committed with the
+ * ones the cut context was writing. */
+static int PlCutResult(int flags)
+{
+    int blank;
+    int res;
+
+    PlDirLoad(&gPlCut);
+    blank = PlDirBlank(&gPlCut);
+    if (PlRestart(&gPlGot) != 0) {
+        PlDirLoad(&gPlNow);
+        AssertTrue(PlDirSame(&gPlCut, &gPlNow));
+        return PL_NOSTART;
+    }
+    if ((flags & PL_F_FIRST) && blank) {
+        return PL_BEFORE;
+    }
+    memcpy(&gPlWant, &gPlAfter, sizeof(gPlWant));
+    if (flags & PL_F_SEED_O) {
+        memcpy(gPlWant.ownerSeed, gPlLiveSeeds[0], FWTPM_SEED_SIZE);
+    }
+    if (flags & PL_F_SEED_E) {
+        memcpy(gPlWant.endorsementSeed, gPlLiveSeeds[1], FWTPM_SEED_SIZE);
+    }
+    if (flags & PL_F_SEED_P) {
+        memcpy(gPlWant.platformSeed, gPlLiveSeeds[2], FWTPM_SEED_SIZE);
+    }
+    res = PlClassify(&gPlGot, (flags & PL_F_FIRST) ? NULL : &gPlBefore,
+        &gPlWant);
+    /* A restart that loads the journal leaves it and its key file alone */
+    PlDirLoad(&gPlNow);
+    if ((res & (PL_BEFORE | PL_AFTER | PL_PART)) != 0) {
+        AssertTrue(PlDirSame(&gPlCut, &gPlNow));
+    }
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntEQ(gPlNow.nvNewSz, -1);
+    AssertIntEQ(gPlNow.keyNewSz, -1);
+#endif
+    return res;
+}
+
+/* Run a sequence on the base files, cut before step cutAt (0 for no cut).
+ * The context is left stopped. Returns what the sequence returned. */
+static int PlRunOp(PlOp op, int flags, int cutAt, int* isLive)
+{
+    static PlDir first;
+    FWTPM_CTX* ctx = &gPlRun;
+    int rc;
+
+    gPlClockMs = 1000;
+    if (flags & PL_F_FIRST) {
+        PlDirEmpty(&first);
+        if (flags & PL_F_KEEPKEY) {
+            first.keySz = gPlBase.keySz;
+            memcpy(first.key, gPlBase.key, sizeof(first.key));
+        }
+        PlDirStore(&first);
+        memset(ctx, 0, sizeof(*ctx));
+        AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+        PlArm(ctx, cutAt);
+        rc = op(ctx);
+        *isLive = (rc == 0);
+    }
+    else {
+        PlDirStore(&gPlBase);
+        AssertIntEQ(PlStart(ctx, flags & PL_F_STARTUP), 0);
+        PlArm(ctx, cutAt);
+        rc = op(ctx);
+        *isLive = 1;
+    }
+    if (cutAt == 0) {
+        PlLiveSeeds(ctx);
+    }
+    FWTPM_NV_TestFileHook(NULL, 1);
+    return rc;
+}
+
+static void PlRunDrop(int isLive)
+{
+    if (isLive) {
+        PlDrop(&gPlRun);
+    }
+    FWTPM_NV_TestFileHook(NULL, 0);
+}
+
+static void PlCheck(const char* name, int n, int total, int m, int res,
+    int allowed)
+{
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    (void)allowed;
+    if (m == 0) {
+        printf("  %-22s cut %2d/%-2d before %-13s -> %s\n", name, n, total,
+            PlStepName(gPlCutStep), PlResultName(res));
+    }
+    else {
+        printf("  %-22s cut %2d/%-2d, restart cut %d before %-13s -> %s\n",
+            name, n, total, m, PlStepName(gPlCutStep), PlResultName(res));
+    }
+#else
+    (void)name;
+    (void)n;
+    (void)total;
+    (void)m;
+    AssertIntNE(res & allowed, 0);
+#endif
+}
+
+/* Cut a sequence before each of its steps and restart. Then cut that restart
+ * before each of its own steps and restart again. */
+static void PlRunCuts(const char* name, PlOp op, int flags, int allowed)
+{
+    static PlDir afterCut;
+    int n, m, total, isLive, rc, fired, res;
+
+    if (flags & PL_F_MULTI) {
+        allowed |= PL_PART;
+    }
+    if (!(flags & PL_F_FIRST)) {
+        PlDirStore(&gPlBase);
+        AssertIntEQ(PlStart(&gPlRun, flags & PL_F_STARTUP), 0);
+        PlDrop(&gPlRun);
+        AssertIntEQ(PlRestart(&gPlBefore), 0);
+    }
+
+    AssertIntEQ(PlRunOp(op, flags, 0, &isLive), 0);
+    total = gPlSteps;
+    PlRunDrop(isLive);
+    AssertIntGT(total, 0);
+    AssertIntEQ(PlRestart(&gPlAfter), 0);
+    if (!(flags & PL_F_FIRST)) {
+        AssertIntNE(memcmp(&gPlBefore, &gPlAfter, sizeof(gPlAfter)), 0);
+    }
+    AssertIntEQ(PlCutResult(flags), PL_AFTER);
+
+    for (n = 1; n <= total; n++) {
+        (void)PlRunOp(op, flags, n, &isLive);
+        AssertIntNE(gPlCutStep, 0);
+        PlRunDrop(isLive);
+        res = PlCutResult(flags);
+        PlCheck(name, n, total, 0, res, allowed);
+        memcpy(&afterCut, &gPlCut, sizeof(afterCut));
+
+        for (m = 1; m < 100 && res != PL_FRESH; m++) {
+            PlDirStore(&afterCut);
+            gPlClockMs = 1000;
+            memset(&gPlRun, 0, sizeof(gPlRun));
+            AssertIntEQ(FWTPM_Clock_SetHAL(&gPlRun, PlClock, NULL), 0);
+            /* A restart that finds no journal generates the seeds */
+            PlArm(PlDirBlank(&afterCut) ? &gPlRun : NULL, m);
+            rc = FWTPM_Init(&gPlRun);
+            fired = (gPlCutStep != 0);
+            FWTPM_NV_TestFileHook(NULL, 1);
+            PlRunDrop(rc == 0);
+            if (!fired) {
+                break;
+            }
+            res = PlCutResult(flags);
+            PlCheck(name, n, total, m, res, allowed);
+        }
+        AssertIntLE(m, 99);
+    }
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  %-22s %d cut points\n", name, total);
+#endif
+}
+
+static int PlOpSeeds(FWTPM_CTX* ctx)
+{
+    memset(ctx->ownerSeed, 0x31, FWTPM_SEED_SIZE);
+    memset(ctx->endorsementSeed, 0x32, FWTPM_SEED_SIZE);
+    memset(ctx->platformSeed, 0x33, FWTPM_SEED_SIZE);
+    return FWTPM_NV_SaveSeeds(ctx);
+}
+
+/* gPlArg is the hierarchy */
+static int PlOpAuth(FWTPM_CTX* ctx)
+{
+    TPM2B_AUTH* auth = &ctx->ownerAuth;
+
+    if (gPlArg == (int)TPM_RH_ENDORSEMENT) {
+        auth = &ctx->endorsementAuth;
+    }
+    else if (gPlArg == (int)TPM_RH_PLATFORM) {
+        auth = &ctx->platformAuth;
+    }
+    else if (gPlArg == (int)TPM_RH_LOCKOUT) {
+        auth = &ctx->lockoutAuth;
+    }
+    auth->size = 9;
+    memset(auth->buffer, 0x41, 9);
+    return FWTPM_NV_SaveAuth(ctx, (UINT32)gPlArg);
+}
+
+static int PlOpPcrState(FWTPM_CTX* ctx)
+{
+    memset(ctx->pcrDigest, 0x51, 16);
+    ctx->pcrUpdateCounter += 3;
+    return FWTPM_NV_SavePcrState(ctx);
+}
+
+static int PlOpPcrAuth(FWTPM_CTX* ctx)
+{
+    ctx->pcrAuth[0].size = 5;
+    memset(ctx->pcrAuth[0].buffer, 0x52, 5);
+    return FWTPM_NV_SavePcrAuth(ctx);
+}
+
+static int PlOpFlags(FWTPM_CTX* ctx)
+{
+    ctx->disableClear = 1;
+    return FWTPM_NV_SaveFlags(ctx);
+}
+
+static int PlOpConfigs(FWTPM_CTX* ctx)
+{
+    ctx->configEnable[0] = 1;
+    return FWTPM_NV_SaveConfigs(ctx);
+}
+
+static int PlOpClock(FWTPM_CTX* ctx)
+{
+    gPlClockMs += 5000;
+    return FWTPM_NV_SaveClock(ctx);
+}
+
+static int PlOpPolicy(FWTPM_CTX* ctx)
+{
+    ctx->ownerPolicyAlg = TPM_ALG_SHA256;
+    ctx->ownerPolicy.size = TPM_SHA256_DIGEST_SIZE;
+    memset(ctx->ownerPolicy.buffer, 0x61, TPM_SHA256_DIGEST_SIZE);
+    return FWTPM_NV_SaveHierarchyPolicy(ctx, TPM_RH_OWNER);
+}
+
+static int PlOpNvIndex(FWTPM_CTX* ctx)
+{
+    int slot = PlNvSlot(ctx);
+
+    AssertIntNE(slot, -1);
+    memset(ctx->nvIndices[slot].data, 0x71, 8);
+    return FWTPM_NV_SaveNvIndex(ctx, slot);
+}
+
+static int PlOpNvDelete(FWTPM_CTX* ctx)
+{
+    return FWTPM_NV_DeleteNvIndex(ctx, PL_NV_INDEX);
+}
+
+static int PlOpNvGlobalLock(FWTPM_CTX* ctx)
+{
+    return FWTPM_NV_GlobalWriteLock(ctx);
+}
+
+static int PlOpPersistent(FWTPM_CTX* ctx)
+{
+    int slot = PlPersSlot(ctx);
+
+    AssertIntNE(slot, -1);
+    ctx->persistent[slot].authValue.size = 7;
+    memset(ctx->persistent[slot].authValue.buffer, 0x81, 7);
+    return FWTPM_NV_SavePersistent(ctx, slot);
+}
+
+static int PlOpPersistentDelete(FWTPM_CTX* ctx)
+{
+    return FWTPM_NV_DeletePersistent(ctx, PL_PERSISTENT);
+}
+
+static int PlOpPrimaryCache(FWTPM_CTX* ctx)
+{
+    int slot = PlPersSlot(ctx);
+    FWTPM_PrimaryCache* cache = &ctx->primaryCache[0];
+
+    AssertIntNE(slot, -1);
+    memset(cache, 0, sizeof(*cache));
+    cache->used = 1;
+    cache->hierarchy = TPM_RH_OWNER;
+    memset(cache->templateHash, 0x91, sizeof(cache->templateHash));
+    memcpy(&cache->pub, &ctx->persistent[slot].pub, sizeof(cache->pub));
+    cache->privKeySize = 16;
+    memset(cache->privKey, 0x92, 16);
+    return FWTPM_NV_SavePrimaryCache(ctx, 0);
+}
+
+static int PlOpSave(FWTPM_CTX* ctx)
+{
+    gPlClockMs += 5000;
+    ctx->disableClear = 1;
+    return FWTPM_NV_Save(ctx);
+}
+
+/* An append that finds the journal full and compacts it instead */
+static int PlOpFull(FWTPM_CTX* ctx)
+{
+    ctx->nvHal.maxSize = ctx->nvWritePos + WC_SHA256_DIGEST_SIZE + 2;
+    ctx->disableClear = 1;
+    return FWTPM_NV_SaveFlags(ctx);
+}
+
+static int PlOpFullDelete(FWTPM_CTX* ctx)
+{
+    ctx->nvHal.maxSize = ctx->nvWritePos + WC_SHA256_DIGEST_SIZE + 2;
+    return FWTPM_NV_DeleteNvIndex(ctx, PL_NV_INDEX);
+}
+
+static int PlOpShutdown(FWTPM_CTX* ctx)
+{
+    int rspSize = 0;
+    int cmdSz;
+    int rc;
+
+    gPlClockMs += 5000;
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Shutdown);
+    PutU16BE(gCmd + cmdSz, TPM_SU_CLEAR);
+    cmdSz += 2;
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    return (rc != 0) ? rc : (int)GetRspRC(gRsp);
+}
+
+/* gPlArg is the command: Clear, ChangeEPS or ChangePPS */
+static int PlOpPlatformCmd(FWTPM_CTX* ctx)
+{
+    return (int)SendSimpleSessionCmd(ctx, (UINT32)gPlArg, TPM_RH_PLATFORM);
+}
+
+static int PlOpPcrAllocate(FWTPM_CTX* ctx)
+{
+    UINT16 alg = TPM_ALG_SHA256;
+    int rspSize = 0;
+    int cmdSz;
+    int rc;
+
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, &alg, 1, 1);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    return (rc != 0) ? rc : (int)GetRspRC(gRsp);
+}
+
+static int PlOpFirstStart(FWTPM_CTX* ctx)
+{
+    return FWTPM_Init(ctx);
+}
+
+/* Give the context a state with every kind of record and save it as the base
+ * files of the sequences */
+static void PlMakeBase(void)
+{
+    static PlDir none;
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NvIndex* nv;
+    FWTPM_Object* obj;
+
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    gPlClockMs = 1000;
+    AssertIntEQ(PlStart(ctx, 1), 0);
+
+    ctx->ownerAuth.size = 4;
+    memset(ctx->ownerAuth.buffer, 0x11, 4);
+    ctx->endorsementAuth.size = 5;
+    memset(ctx->endorsementAuth.buffer, 0x12, 5);
+    ctx->lockoutAuth.size = 6;
+    memset(ctx->lockoutAuth.buffer, 0x13, 6);
+
+    nv = &ctx->nvIndices[0];
+    memset(nv, 0, sizeof(*nv));
+    nv->inUse = 1;
+    nv->nvPublic.nvIndex = PL_NV_INDEX;
+    nv->nvPublic.nameAlg = TPM_ALG_SHA256;
+    nv->nvPublic.attributes = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+        TPMA_NV_NO_DA | TPMA_NV_GLOBALLOCK | TPMA_NV_WRITTEN;
+    nv->nvPublic.dataSize = 8;
+    nv->authValue.size = 3;
+    memset(nv->authValue.buffer, 0x21, 3);
+    nv->written = 1;
+    memset(nv->data, 0x22, 8);
+
+    obj = &ctx->persistent[0];
+    memset(obj, 0, sizeof(*obj));
+    obj->used = 1;
+    obj->handle = PL_PERSISTENT;
+    obj->hierarchy = TPM_RH_OWNER;
+    obj->pub.type = TPM_ALG_KEYEDHASH;
+    obj->pub.nameAlg = TPM_ALG_SHA256;
+    obj->pub.objectAttributes = TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign |
+        TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent;
+    obj->pub.parameters.keyedHashDetail.scheme.scheme = TPM_ALG_NULL;
+    obj->pub.unique.keyedHash.size = TPM_SHA256_DIGEST_SIZE;
+    memset(obj->pub.unique.keyedHash.buffer, 0x31, TPM_SHA256_DIGEST_SIZE);
+    obj->authValue.size = 2;
+    memset(obj->authValue.buffer, 0x32, 2);
+    obj->privKeySize = 32;
+    memset(obj->privKey, 0x33, 32);
+    obj->name.size = 2 + TPM_SHA256_DIGEST_SIZE;
+    obj->name.name[1] = TPM_ALG_SHA256;
+    memset(obj->name.name + 2, 0x34, TPM_SHA256_DIGEST_SIZE);
+    memcpy(&obj->qualifiedName, &obj->name, sizeof(obj->name));
+
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    AssertIntGT(gPlBase.nvSz, 0);
+    AssertIntEQ(gPlBase.keySz, 32);
+
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, 4);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+    AssertIntEQ((int)gPlGot.clock, 1000);
+}
+
+/* Enter a new directory for the files of one test. The tests fsync a lot, so
+ * it is in a memory file system where there is one. */
+static int PlEnterDir(char* dir, size_t dirSz)
+{
+    int cwd = open(".", O_RDONLY);
+
+    AssertIntNE(cwd, -1);
+    AssertTrue(dirSz >= sizeof("/dev/shm/fwtpm_nv_cut_XXXXXX"));
+    memcpy(dir, "/dev/shm/fwtpm_nv_cut_XXXXXX",
+        sizeof("/dev/shm/fwtpm_nv_cut_XXXXXX"));
+    if (mkdtemp(dir) == NULL) {
+        memcpy(dir, "fwtpm_nv_cut_XXXXXX", sizeof("fwtpm_nv_cut_XXXXXX"));
+        AssertNotNull(mkdtemp(dir));
+    }
+    AssertIntEQ(chdir(dir), 0);
+    return cwd;
+}
+
+static void PlLeaveDir(int cwd, const char* dir)
+{
+    static PlDir none;
+
+    FWTPM_NV_TestFileHook(NULL, 0);
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(fchdir(cwd), 0);
+    close(cwd);
+    AssertIntEQ(rmdir(dir), 0);
+}
+
+/* A power cut at any step of a commit leaves the state before it or the state
+ * after it, and so does a second cut while the restart recovers. */
+static void test_fwtpm_nv_file_power_cut(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    int i;
+    static const int hier[4] = {
+        (int)TPM_RH_OWNER, (int)TPM_RH_ENDORSEMENT, (int)TPM_RH_PLATFORM,
+        (int)TPM_RH_LOCKOUT
+    };
+    static const char* const hierName[4] = {
+        "owner auth", "endorsement auth", "platform auth", "lockout auth"
+    };
+
+    PlMakeBase();
+
+    PlRunCuts("seeds", PlOpSeeds, PL_F_MULTI, PL_CUT_OK);
+    for (i = 0; i < 4; i++) {
+        gPlArg = hier[i];
+        PlRunCuts(hierName[i], PlOpAuth, 0, PL_CUT_OK);
+    }
+    PlRunCuts("PCR state", PlOpPcrState, 0, PL_CUT_OK);
+    PlRunCuts("PCR auth", PlOpPcrAuth, 0, PL_CUT_OK);
+    PlRunCuts("flags", PlOpFlags, 0, PL_CUT_OK);
+    PlRunCuts("configs", PlOpConfigs, 0, PL_CUT_OK);
+    PlRunCuts("clock", PlOpClock, 0, PL_CUT_OK);
+    PlRunCuts("hierarchy policy", PlOpPolicy, 0, PL_CUT_OK);
+    PlRunCuts("NV index", PlOpNvIndex, 0, PL_CUT_OK);
+    PlRunCuts("NV index delete", PlOpNvDelete, 0, PL_CUT_OK);
+    PlRunCuts("NV global lock", PlOpNvGlobalLock, 0, PL_CUT_OK);
+    PlRunCuts("persistent", PlOpPersistent, 0, PL_CUT_OK);
+    PlRunCuts("persistent delete", PlOpPersistentDelete, 0, PL_CUT_OK);
+    PlRunCuts("primary cache", PlOpPrimaryCache, 0, PL_CUT_OK);
+    PlRunCuts("full save", PlOpSave, 0, PL_CUT_OK);
+    PlRunCuts("journal full", PlOpFull, 0, PL_CUT_OK);
+    PlRunCuts("journal full, delete", PlOpFullDelete, 0, PL_CUT_OK);
+    PlRunCuts("Shutdown", PlOpShutdown, PL_F_STARTUP, PL_CUT_OK);
+    gPlArg = (int)TPM_CC_Clear;
+    PlRunCuts("Clear", PlOpPlatformCmd,
+        PL_F_STARTUP | PL_F_MULTI | PL_F_SEED_O, PL_CUT_OK);
+    gPlArg = (int)TPM_CC_ChangeEPS;
+    PlRunCuts("ChangeEPS", PlOpPlatformCmd, PL_F_STARTUP | PL_F_SEED_E,
+        PL_CUT_OK);
+    gPlArg = (int)TPM_CC_ChangePPS;
+    PlRunCuts("ChangePPS", PlOpPlatformCmd, PL_F_STARTUP | PL_F_SEED_P,
+        PL_CUT_OK);
+    PlRunCuts("PCR_Allocate", PlOpPcrAllocate, PL_F_STARTUP, PL_CUT_OK);
+    PlRunCuts("first start", PlOpFirstStart,
+        PL_F_FIRST | PL_F_SEED_O | PL_F_SEED_E | PL_F_SEED_P, PL_FIRST_OK);
+    PlRunCuts("first start, key kept", PlOpFirstStart,
+        PL_F_FIRST | PL_F_KEEPKEY | PL_F_SEED_O | PL_F_SEED_E | PL_F_SEED_P,
+        PL_FIRST_OK);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file power cut:", 0);
+}
+
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+/* The steps from first on are one commit: the new file is created, written,
+ * fsynced, renamed over the journal, and the directory is fsynced last */
+static void PlCommitSteps(int first, int isSave)
+{
+    int i = first;
+
+    AssertIntGT(gPlSteps, first + 4);
+    AssertIntLE(gPlSteps, (int)sizeof(gPlTrace));
+    AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_CREATE);
+    if (isSave) {
+        AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_TRUNCATE);
+    }
+    AssertIntEQ(gPlTrace[i], FWTPM_NV_TEST_WRITE);
+    while (i < gPlSteps - 3) {
+        AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_WRITE);
+    }
+    AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_FSYNC);
+    AssertIntEQ(gPlTrace[i++], FWTPM_NV_TEST_RENAME);
+    AssertIntEQ(gPlTrace[i], FWTPM_NV_TEST_DIRSYNC);
+}
+
+static void test_fwtpm_nv_file_commit_order(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    int isLive;
+
+    PlMakeBase();
+    AssertIntEQ(PlRunOp(PlOpFlags, 0, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    PlCommitSteps(0, 0);
+    AssertIntEQ(PlRunOp(PlOpSave, 0, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    PlCommitSteps(0, 1);
+
+    /* The key file is created and made durable before the first journal:
+     * written to a file of its own, fsynced, linked to its name without
+     * replacing one that is there, and the directory fsynced */
+    AssertIntEQ(PlRunOp(PlOpFirstStart, PL_F_FIRST, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_UNLINK);
+    AssertIntEQ(gPlTrace[1], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE);
+    AssertIntEQ(gPlTrace[2], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_WRITE);
+    AssertIntEQ(gPlTrace[3], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_FSYNC);
+    AssertIntEQ(gPlTrace[4], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME);
+    AssertIntEQ(gPlTrace[5], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_UNLINK);
+    AssertIntEQ(gPlTrace[6], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(7, 1);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file commit order:", 0);
+}
+
+static int gPlFailDirSync;
+
+static int PlFailHook(int step)
+{
+    if (gPlSteps < (int)sizeof(gPlTrace)) {
+        gPlTrace[gPlSteps] = (byte)step;
+    }
+    gPlSteps++;
+    if (gPlFailDirSync && step == FWTPM_NV_TEST_DIRSYNC) {
+        return FWTPM_NV_TEST_IO_ERROR;
+    }
+    return 0;
+}
+
+static void PlFailArm(int failDirSync)
+{
+    gPlFailDirSync = failDirSync;
+    gPlSteps = 0;
+    FWTPM_NV_TestFileHook(PlFailHook, 0);
+}
+
+static int PlChangeOwnerAuth(FWTPM_CTX* ctx, const TPM2B_AUTH* cur,
+    byte fill)
+{
+    byte newAuth[8];
+    int rspSize = 0;
+    int pos = 0;
+    int rc;
+
+    memset(newAuth, fill, sizeof(newAuth));
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_HierarchyChangeAuth); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, cur->buffer, cur->size);
+    PutU16BE(gCmd + pos, (UINT16)sizeof(newAuth)); pos += 2;
+    memcpy(gCmd + pos, newAuth, sizeof(newAuth)); pos += sizeof(newAuth);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return (rc != 0) ? rc : (int)GetRspRC(gRsp);
+}
+
+/* The context and a restart from its files have the same owner auth */
+static void PlSameAsRestart(FWTPM_CTX* ctx)
+{
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, ctx->ownerAuth.size);
+    AssertIntEQ(memcmp(gPlGot.ownerAuth.buffer, ctx->ownerAuth.buffer,
+        ctx->ownerAuth.size), 0);
+}
+
+/* A directory fsync that fails comes after the rename, so the commit is in
+ * effect: the command succeeds and the context keeps the state that a restart
+ * loads. No further commit starts until the directory is synced. */
+static void test_fwtpm_nv_file_dirsync_error(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_CTX* ctx = &gPlRun;
+    TPM2B_AUTH cur;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+
+    cur = ctx->ownerAuth;
+    PlFailArm(1);
+    AssertIntEQ(PlChangeOwnerAuth(ctx, &cur, 0x61), 0);
+    AssertIntEQ(ctx->ownerAuth.size, 8);
+    AssertIntEQ(ctx->ownerAuth.buffer[0], 0x61);
+    PlSameAsRestart(ctx);
+
+    /* while the directory cannot be synced, which the restart above did not
+     * change, a second change is refused, with nothing written */
+    PlFailArm(1);
+    PlDirLoad(&gPlCut);
+    AssertIntNE(PlChangeOwnerAuth(ctx, &ctx->ownerAuth, 0x63), 0);
+    AssertIntEQ(ctx->ownerAuth.buffer[0], 0x61);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlCut, &gPlNow));
+
+    /* the next commit syncs the directory first */
+    cur = ctx->ownerAuth;
+    PlFailArm(0);
+    AssertIntEQ(PlChangeOwnerAuth(ctx, &cur, 0x64), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
+    AssertIntEQ(ctx->ownerAuth.buffer[0], 0x64);
+    PlSameAsRestart(ctx);
+
+    PlDrop(ctx);
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file directory fsync error:", 0);
+}
+/* A commit whose directory fsync failed stays pending over a new start in
+ * the same process: the start repeats the sync, and while that fails the
+ * next commit still syncs the directory before it creates its file. */
+static void test_fwtpm_nv_file_dirsync_restart(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_CTX* ctx = &gPlRun;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+
+    /* the directory fsync of the commit in FWTPM_Cleanup fails, and so does
+     * the one of the start */
+    PlFailArm(1);
+    (void)FWTPM_Cleanup(ctx);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    PlFailArm(0);
+    AssertIntEQ(PlOpFlags(ctx), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
+
+    /* a start that can sync the directory does it, and the commit after it
+     * has nothing left to wait for */
+    PlFailArm(1);
+    (void)FWTPM_Cleanup(ctx);
+    PlFailArm(0);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
+    PlFailArm(0);
+    AssertIntEQ(PlOpFlags(ctx), 0);
+    PlCommitSteps(0, 0);
+
+    PlDrop(ctx);
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file directory fsync, restart:", 0);
+}
+#endif /* !FWTPM_NV_FILE_NO_ATOMIC */
+
+/* Permission bits of a file, read from its descriptor; -1 when it cannot be
+ * opened */
+static int PlFileMode(const char* path)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    int mode = -1;
+
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0) {
+            mode = (int)(st.st_mode & 07777);
+        }
+        close(fd);
+    }
+    return mode;
+}
+
+/* The journal and the key file are owner read and write only, whatever the
+ * umask of the process is */
+static void test_fwtpm_nv_file_mode(void)
+{
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    static PlDir none;
+#endif
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_CTX* ctx = &gPlRun;
+    mode_t old;
+    int rc;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    old = umask(0700);
+    rc = PlOpFlags(ctx);
+    (void)umask(old);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
+    old = umask(0700);
+    rc = FWTPM_NV_Save(ctx);
+    (void)umask(old);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
+    PlDrop(ctx);
+
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    /* first start: the key file is created as well */
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    old = umask(0700);
+    rc = PlStart(ctx, 0);
+    (void)umask(old);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(PlFileMode(FWTPM_NV_FILE), 0600);
+    AssertIntEQ(PlFileMode(PL_KEY_FILE), 0600);
+    PlDrop(ctx);
+#endif
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file mode:", 0);
+}
+
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+#define PL_LONG_DIR  200
+
+/* Start, commit and restart on a journal whose path is len bytes long.
+ * Returns the result of the first start. */
+static int PlLongPath(const FWTPM_NV_HAL* fileHal, int len, int keyed)
+{
+    static char path[300];
+    static char side[310];
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NV_HAL hal;
+    byte seed[FWTPM_SEED_SIZE];
+    int rc;
+
+    AssertTrue(len > PL_LONG_DIR + 1 && len < (int)sizeof(path));
+    memset(path, 'j', (size_t)len);
+    memset(path, 'd', PL_LONG_DIR);
+    path[PL_LONG_DIR] = '/';
+    path[len] = '\0';
+    memcpy(&hal, fileHal, sizeof(hal));
+    hal.ctx = path;
+
+    memset(ctx, 0, sizeof(*ctx));
+    AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+    AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+    rc = FWTPM_Init(ctx);
+    if (rc == 0) {
+        memcpy(seed, ctx->ownerSeed, sizeof(seed));
+        AssertIntEQ(PlOpFlags(ctx), 0);
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+        PlDrop(ctx);
+
+        memset(ctx, 0, sizeof(*ctx));
+        AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+        AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+        AssertIntEQ(FWTPM_Init(ctx), 0);
+        AssertIntEQ(memcmp(seed, ctx->ownerSeed, sizeof(seed)), 0);
+        AssertIntEQ((int)ctx->disableClear, 1);
+        PlDrop(ctx);
+    }
+
+    memcpy(side, path, (size_t)len);
+    memcpy(side + len, ".key", sizeof(".key"));
+    AssertIntEQ(PlFileMode(side) >= 0, keyed);
+    (void)unlink(side);
+    memcpy(side + len, ".new", sizeof(".new"));
+    AssertIntEQ(PlFileMode(side), -1);
+    memcpy(side + len, ".key.new", sizeof(".key.new"));
+    AssertIntEQ(PlFileMode(side), -1);
+    (void)unlink(path);
+    return rc;
+}
+
+/* The journal path can be 255 bytes long. The key file beside it is used up
+ * to 251, and the files that a commit and the key file creation write beside
+ * it have room up to those lengths. */
+static void test_fwtpm_nv_file_long_path(void)
+{
+    char dir[40];
+    char sub[PL_LONG_DIR + 1];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_NV_HAL fileHal;
+
+    /* the file backend, as a start without a HAL sets it */
+    PlMakeBase();
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    memcpy(&fileHal, &gPlRun.nvHal, sizeof(fileHal));
+    PlDrop(&gPlRun);
+
+    memset(sub, 'd', PL_LONG_DIR);
+    sub[PL_LONG_DIR] = '\0';
+    AssertIntEQ(mkdir(sub, 0700), 0);
+
+    AssertIntEQ(PlLongPath(&fileHal, 247, 1), 0);
+    AssertIntEQ(PlLongPath(&fileHal, 248, 1), 0);
+    AssertIntEQ(PlLongPath(&fileHal, 251, 1), 0);
+    /* no room for the name of the key file: a journal without one */
+    AssertIntEQ(PlLongPath(&fileHal, 252, 0), 0);
+    AssertIntEQ(PlLongPath(&fileHal, 255, 0), 0);
+    AssertIntNE(PlLongPath(&fileHal, 256, 0), 0);
+
+    AssertIntEQ(rmdir(sub), 0);
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file long path:", 0);
+}
+#endif /* !FWTPM_NV_FILE_NO_ATOMIC */
+
+/* Files that a cut left beside the journal are not taken for it */
+static void test_fwtpm_nv_file_stale(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    int isLive;
+
+    PlMakeBase();
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlRestart(&gPlBefore), 0);
+
+    /* remnants of a commit and of a key file creation */
+    memcpy(&gPlCut, &gPlBase, sizeof(gPlCut));
+    gPlCut.nvNewSz = 40;
+    memset(gPlCut.nvNew, 0x5A, 40);
+    gPlCut.keyNewSz = 20;
+    memset(gPlCut.keyNew, 0xA5, 20);
+    PlDirStore(&gPlCut);
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlBase, &gPlNow));
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntEQ(gPlNow.nvNewSz, -1);
+    AssertIntEQ(gPlNow.keyNewSz, -1);
+#endif
+
+    /* a complete journal that was not made current */
+    AssertIntEQ(PlRunOp(PlOpFlags, 0, 0, &isLive), 0);
+    PlRunDrop(isLive);
+    PlDirLoad(&gPlNow);
+    memcpy(&gPlCut, &gPlBase, sizeof(gPlCut));
+    gPlCut.nvNewSz = gPlNow.nvSz;
+    memcpy(gPlCut.nvNew, gPlNow.nv, sizeof(gPlCut.nvNew));
+    PlDirStore(&gPlCut);
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlBase, &gPlNow));
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntEQ(gPlNow.nvNewSz, -1);
+#endif
+
+    /* the same remnants and no journal */
+    gPlCut.nvSz = -1;
+    gPlCut.keySz = -1;
+    gPlCut.keyNewSz = 32;
+    memcpy(gPlCut.keyNew, gPlBase.key, 32);
+    PlDirStore(&gPlCut);
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(PlRestart(&gPlWant), 0);
+    AssertIntEQ(memcmp(&gPlGot, &gPlWant, sizeof(gPlGot)), 0);
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    /* a key file that was not made current is not the key */
+    PlDirLoad(&gPlNow);
+    AssertIntEQ(gPlNow.keyNewSz, -1);
+    AssertIntEQ(gPlNow.keySz, 32);
+    AssertIntNE(memcmp(gPlNow.key, gPlBase.key, 32), 0);
+#endif
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file stale files:", 0);
+}
+
+static void PlJournalMac(const PlDir* d, word32 end, byte* mac)
+{
+    Hmac hmac;
+
+    AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, d->key, (word32)d->keySz), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, d->nv + sizeof(FWTPM_NV_HEADER),
+        end - (word32)sizeof(FWTPM_NV_HEADER)), 0);
+    AssertIntEQ(wc_HmacFinal(&hmac, mac), 0);
+    wc_HmacFree(&hmac);
+}
+
+/* The journal is in the format that every release reads: a header with the
+ * write position, the records, and the MAC of the records behind them */
+static void PlJournalCheck(const PlDir* d)
+{
+    byte mac[WC_SHA256_DIGEST_SIZE];
+    word32 end;
+
+    AssertIntGT(d->nvSz, (int)sizeof(FWTPM_NV_HEADER));
+    AssertIntEQ(d->keySz, 32);
+    AssertTrue(FwLoadU32LE(d->nv) == FWTPM_NV_MAGIC);
+    AssertTrue(FwLoadU32LE(d->nv + 4) == FWTPM_NV_VERSION);
+    end = FwLoadU32LE(d->nv + 8);
+    AssertTrue(end >= sizeof(FWTPM_NV_HEADER));
+    AssertIntEQ(d->nvSz, (int)(end + sizeof(mac)));
+    PlJournalMac(d, end, mac);
+    AssertIntEQ(memcmp(mac, d->nv + end, sizeof(mac)), 0);
+}
+
+/* Take the hierarchy seed records out of a journal and seal it again */
+static void PlStripSeeds(PlDir* d)
+{
+    word32 end = FwLoadU32LE(d->nv + 8);
+    word32 pos = (word32)sizeof(FWTPM_NV_HEADER);
+    word32 out = pos;
+    word32 sz;
+    UINT16 tag;
+
+    while (pos + 4 <= end) {
+        tag = FwLoadU16LE(d->nv + pos);
+        sz = 4 + (word32)FwLoadU16LE(d->nv + pos + 2);
+        if (tag != FWTPM_NV_TAG_OWNER_SEED &&
+                tag != FWTPM_NV_TAG_ENDORSEMENT_SEED &&
+                tag != FWTPM_NV_TAG_PLATFORM_SEED) {
+            memmove(d->nv + out, d->nv + pos, sz);
+            out += sz;
+        }
+        pos += sz;
+    }
+    AssertTrue(out < end);
+    PutU32LE(d->nv + 8, out);
+    PlJournalMac(d, out, d->nv + out);
+    d->nvSz = (int)(out + WC_SHA256_DIGEST_SIZE);
+}
+
+/* Start on the given files. A start that fails leaves them as they are. */
+static int PlStartOn(const PlDir* d)
+{
+    int rc;
+
+    PlDirStore(d);
+    rc = PlStart(&gPlLoad, 0);
+    if (rc == 0) {
+        PlCapture(&gPlLoad, &gPlGot);
+        PlDrop(&gPlLoad);
+    }
+    else {
+        PlDirLoad(&gPlNow);
+        AssertTrue(PlDirSame(d, &gPlNow));
+        AssertIntEQ(gPlNow.nvNewSz, -1);
+        AssertIntEQ(gPlNow.keyNewSz, -1);
+    }
+    return rc;
+}
+
+/* No power cut leaves a damaged journal where commits are atomic, so one is
+ * refused and kept. A journal written in place can be torn by a cut and is
+ * replaced. */
+static void PlDamaged(const char* what, const PlDir* d)
+{
+    int rc = PlStartOn(d);
+
+#if defined(FWTPM_TEST_NV_CUT_REPORT)
+    printf("  damaged: %-28s -> %s\n", what,
+        (rc != 0) ? "refused, files kept" : "REPLACED, fresh state");
+#elif !defined(FWTPM_NV_FILE_NO_ATOMIC)
+    (void)what;
+    AssertIntNE(rc, 0);
+#else
+    (void)what;
+    (void)rc;
+#endif
+}
+
+/* A journal that is there but cannot be used, and media with no journal */
+static void test_fwtpm_nv_file_damaged(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    PlDir* d = &gPlCut;
+    byte zero[FWTPM_SEED_SIZE];
+
+    memset(zero, 0, sizeof(zero));
+    PlMakeBase();
+    PlJournalCheck(&gPlBase);
+    AssertIntEQ(PlStartOn(&gPlBase), 0);
+    memcpy(&gPlBefore, &gPlGot, sizeof(gPlBefore));
+
+    /* a flipped bit in a record, and in the MAC */
+    memcpy(d, &gPlBase, sizeof(*d));
+    d->nv[sizeof(FWTPM_NV_HEADER) + 9] ^= 0x04;
+    PlDamaged("flipped bit in a record", d);
+    memcpy(d, &gPlBase, sizeof(*d));
+    d->nv[d->nvSz - 1] ^= 0x80;
+    PlDamaged("flipped bit in the MAC", d);
+
+    /* truncated: half of it, the header alone, one byte short */
+    memcpy(d, &gPlBase, sizeof(*d));
+    d->nvSz /= 2;
+    PlDamaged("truncated to half", d);
+    d->nvSz = (int)sizeof(FWTPM_NV_HEADER);
+    PlDamaged("truncated to the header", d);
+    d->nvSz = gPlBase.nvSz - 1;
+    PlDamaged("truncated by one byte", d);
+
+    /* a write position outside the journal */
+    memcpy(d, &gPlBase, sizeof(*d));
+    PutU32LE(d->nv + 8, FWTPM_NV_MAX_SIZE + 1);
+    PlDamaged("write position too large", d);
+    PutU32LE(d->nv + 8, 8);
+    PlDamaged("write position too small", d);
+
+    /* sealed with the key, but without the hierarchy seeds: none of it is
+     * loaded */
+    memcpy(d, &gPlBase, sizeof(*d));
+    PlStripSeeds(d);
+    PlJournalCheck(d);
+    PlDamaged("no seed records", d);
+#ifdef FWTPM_NV_FILE_NO_ATOMIC
+    AssertIntNE(memcmp(gPlGot.ownerSeed, zero, FWTPM_SEED_SIZE), 0);
+    AssertIntNE(memcmp(gPlGot.endorsementSeed, zero, FWTPM_SEED_SIZE), 0);
+    AssertIntNE(memcmp(gPlGot.platformSeed, zero, FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, 0);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 0);
+#endif
+
+    /* not a journal */
+    memcpy(d, &gPlBase, sizeof(*d));
+    memset(d->nv, 0, sizeof(FWTPM_NV_HEADER));
+    PlDamaged("not a journal", d);
+
+    /* its key file is gone, and no other key is made for it */
+    memcpy(d, &gPlBase, sizeof(*d));
+    d->keySz = -1;
+    PlDamaged("key file missing", d);
+
+    /* The refused journal loads once it is whole again */
+    AssertIntEQ(PlStartOn(&gPlBase), 0);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+
+    /* A journal of another format version is replaced */
+    memcpy(d, &gPlBase, sizeof(*d));
+    PutU32LE(d->nv + 4, FWTPM_NV_VERSION - 1);
+    AssertIntEQ(PlStartOn(d), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+
+    /* Blank media start with new seeds: no journal, an empty one, and one
+     * that reads as erased. Removing the journal file is the way to reset. */
+    memcpy(d, &gPlBase, sizeof(*d));
+    d->nvSz = -1;
+    AssertIntEQ(PlStartOn(d), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, zero, FWTPM_SEED_SIZE), 0);
+    PlDirLoad(&gPlNow);
+    PlJournalCheck(&gPlNow);
+    AssertIntEQ(memcmp(gPlNow.key, gPlBase.key, 32), 0);
+    d->nvSz = 0;
+    AssertIntEQ(PlStartOn(d), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    d->nvSz = 4096;
+    memset(d->nv, 0xFF, 4096);
+    AssertIntEQ(PlStartOn(d), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    PlDirEmpty(d);
+    AssertIntEQ(PlStartOn(d), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, zero, FWTPM_SEED_SIZE), 0);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file damaged journal:", 0);
+}
+
+/* Journal and key file written by the release before the atomic replace
+ * (upstream edf1a1cf, default configure): a full save of a known state and
+ * one appended lockoutAuth record. The PCR state record is all zero and is
+ * left out between the two parts. */
+static const byte gPlFixtureHead[] = {
+    0x50, 0x54, 0x77, 0x66, 0x04, 0x00, 0x00, 0x00, 0xE3, 0x13, 0x00, 0x00,
+    0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x30, 0x00, 0xA1, 0xA1, 0xA1, 0xA1,
+    0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1,
+    0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1,
+    0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1,
+    0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0xA1, 0x02, 0x00, 0x30, 0x00,
+    0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2,
+    0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2,
+    0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2,
+    0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2, 0xA2,
+    0x03, 0x00, 0x30, 0x00, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3,
+    0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3,
+    0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3,
+    0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3,
+    0xA3, 0xA3, 0xA3, 0xA3, 0x10, 0x00, 0x06, 0x00, 0x04, 0x00, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x00, 0x07, 0x00, 0x05, 0x00, 0x12, 0x12, 0x12, 0x12,
+    0x12, 0x12, 0x00, 0x02, 0x00, 0x00, 0x00, 0x13, 0x00, 0x02, 0x00, 0x00,
+    0x00, 0x20, 0x00, 0x04, 0x12
+};
+#define PL_FIXTURE_PCR_SZ  4612
+static const byte gPlFixtureTail[] = {
+    0x30, 0x00, 0x23, 0x00, 0x04, 0x20, 0x00, 0x00, 0x00, 0x58, 0x02, 0x00,
+    0x00, 0x80, 0x51, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x38, 0x00, 0x08, 0x00, 0x88, 0x13, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x40, 0x00, 0x1E, 0x00, 0x20, 0x00, 0x50, 0x01, 0x0B,
+    0x00, 0x02, 0x00, 0x02, 0x22, 0x00, 0x00, 0x08, 0x00, 0x03, 0x00, 0x21,
+    0x21, 0x21, 0x01, 0x08, 0x00, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+    0x22, 0x50, 0x00, 0xA9, 0x00, 0x20, 0x00, 0x00, 0x81, 0x00, 0x2E, 0x00,
+    0x08, 0x00, 0x0B, 0x00, 0x04, 0x00, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x20, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
+    0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
+    0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x02, 0x00, 0x32,
+    0x32, 0x20, 0x00, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x22,
+    0x00, 0x00, 0x0B, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34,
+    0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34,
+    0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x01,
+    0x00, 0x00, 0x40, 0x22, 0x00, 0x00, 0x0B, 0x34, 0x34, 0x34, 0x34, 0x34,
+    0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34,
+    0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34,
+    0x34, 0x34, 0x34, 0x00, 0x00, 0x00, 0x13, 0x00, 0x08, 0x00, 0x06, 0x00,
+    0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x05, 0xF4, 0x58, 0xE2, 0x21, 0x77,
+    0xF7, 0x06, 0x72, 0x56, 0x0C, 0x7F, 0x5E, 0x22, 0x42, 0x43, 0x0F, 0x26,
+    0x10, 0x34, 0x41, 0xA5, 0xF6, 0xBC, 0x15, 0x40, 0x02, 0x0E, 0x0A, 0x30,
+    0x24, 0x05
+};
+static const byte gPlFixtureKey[] = {
+    0xE1, 0x19, 0x38, 0xCF, 0x4C, 0x68, 0xAD, 0x9A, 0x48, 0x93, 0xA8, 0x05,
+    0xFA, 0x66, 0x65, 0x62, 0x22, 0x37, 0x35, 0x6B, 0x24, 0x19, 0xC4, 0xD3,
+    0x24, 0x05, 0xA5, 0xF7, 0x80, 0x8C, 0xB2, 0xBB
+};
+
+/* A journal of the earlier release loads, takes an append and a full save,
+ * and stays in the format that release reads. */
+static void test_fwtpm_nv_file_compat(void)
+{
+    char dir[40];
+    int cwd;
+    PlDir* d = &gPlCut;
+    FWTPM_CTX* ctx = &gPlRun;
+    byte want[FWTPM_SEED_SIZE];
+    int slot;
+    int oldEnd;
+    int skip = (sizeof(ctx->pcrDigest) + 4 != PL_FIXTURE_PCR_SZ);
+
+#ifdef FWTPM_NO_DA
+    /* The fixture is from a build with dictionary attack protection. Its
+     * flags record has the DA fields, which this build does not read. */
+    skip = 1;
+#endif
+    if (skip) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "NV file journal of earlier release:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+
+    PlDirEmpty(d);
+    memcpy(d->nv, gPlFixtureHead, sizeof(gPlFixtureHead));
+    memcpy(d->nv + sizeof(gPlFixtureHead) + PL_FIXTURE_PCR_SZ, gPlFixtureTail,
+        sizeof(gPlFixtureTail));
+    d->nvSz = (int)(sizeof(gPlFixtureHead) + PL_FIXTURE_PCR_SZ +
+        sizeof(gPlFixtureTail));
+    memcpy(d->key, gPlFixtureKey, sizeof(gPlFixtureKey));
+    d->keySz = (int)sizeof(gPlFixtureKey);
+    PlJournalCheck(d);
+    oldEnd = d->nvSz - WC_SHA256_DIGEST_SIZE;
+    PlDirStore(d);
+
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    memset(want, 0xA1, sizeof(want));
+    AssertIntEQ(memcmp(ctx->ownerSeed, want, sizeof(want)), 0);
+    memset(want, 0xA2, sizeof(want));
+    AssertIntEQ(memcmp(ctx->endorsementSeed, want, sizeof(want)), 0);
+    memset(want, 0xA3, sizeof(want));
+    AssertIntEQ(memcmp(ctx->platformSeed, want, sizeof(want)), 0);
+    AssertIntEQ(ctx->ownerAuth.size, 4);
+    AssertIntEQ(ctx->ownerAuth.buffer[3], 0x11);
+    AssertIntEQ(ctx->endorsementAuth.size, 5);
+    AssertIntEQ(ctx->lockoutAuth.size, 6);
+    AssertIntEQ(ctx->lockoutAuth.buffer[5], 0x13);
+    slot = PlNvSlot(ctx);
+    AssertIntNE(slot, -1);
+    AssertIntEQ(ctx->nvIndices[slot].nvPublic.dataSize, 8);
+    AssertIntEQ(ctx->nvIndices[slot].data[7], 0x22);
+    slot = PlPersSlot(ctx);
+    AssertIntNE(slot, -1);
+    AssertIntEQ(ctx->persistent[slot].privKeySize, 32);
+    AssertIntEQ(ctx->persistent[slot].privKey[31], 0x33);
+    AssertIntEQ((int)ctx->clockNvValue, 5000);
+
+    /* An append adds to the records that are there */
+    ctx->lockoutAuth.size = 7;
+    memset(ctx->lockoutAuth.buffer, 0x14, 7);
+    AssertIntEQ(FWTPM_NV_SaveAuth(ctx, TPM_RH_LOCKOUT), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    PlJournalCheck(&gPlNow);
+    AssertIntGT(gPlNow.nvSz, d->nvSz);
+    AssertIntEQ(memcmp(gPlNow.nv + sizeof(FWTPM_NV_HEADER),
+        d->nv + sizeof(FWTPM_NV_HEADER),
+        (size_t)oldEnd - sizeof(FWTPM_NV_HEADER)), 0);
+    AssertIntEQ(memcmp(gPlNow.key, gPlFixtureKey, sizeof(gPlFixtureKey)), 0);
+    AssertIntEQ(PlRestart(&gPlBefore), 0);
+    AssertIntEQ(gPlBefore.lockoutAuth.size, 7);
+    AssertIntEQ(gPlBefore.ownerAuth.size, 4);
+    AssertIntEQ(gPlBefore.nvIndex.inUse, 1);
+    AssertIntEQ(gPlBefore.persistent.used, 1);
+
+    /* So does a full save */
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    PlJournalCheck(&gPlNow);
+    AssertIntEQ(memcmp(gPlNow.key, gPlFixtureKey, sizeof(gPlFixtureKey)), 0);
+    AssertIntEQ(PlRestart(&gPlGot), 0);
+    gPlBefore.clock = gPlGot.clock;
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file journal of earlier release:", 0);
+}
+#endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
 
 /* Register a mock NV HAL before FWTPM_Init and verify that NV writes
@@ -35731,6 +37539,27 @@ int fwtpm_unit_tests(int argc, char *argv[])
     }
 #endif
 
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
+    !defined(_WIN32) && !defined(FWTPM_NO_NV)
+    if (argc == 2 && XSTRCMP(argv[1], "nv-file") == 0) {
+        test_fwtpm_nv_seed_records_required();
+        test_fwtpm_nv_file_power_cut();
+    #ifndef FWTPM_NV_FILE_NO_ATOMIC
+        test_fwtpm_nv_file_commit_order();
+        test_fwtpm_nv_file_dirsync_error();
+        test_fwtpm_nv_file_dirsync_restart();
+    #endif
+    #ifndef FWTPM_NV_FILE_NO_ATOMIC
+        test_fwtpm_nv_file_long_path();
+    #endif
+        test_fwtpm_nv_file_stale();
+        test_fwtpm_nv_file_mode();
+        test_fwtpm_nv_file_damaged();
+        test_fwtpm_nv_file_compat();
+        return 0;
+    }
+#endif
+
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     if (argc == 2 && XSTRCMP(argv[1], "mssim-hash-data") == 0) {
         test_fwtpm_mssim_hash_data_framing();
@@ -36638,6 +38467,23 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_save_interrupted();
     test_fwtpm_nv_append_failure_keeps_mac();
     test_fwtpm_nv_delete_at_capacity();
+    test_fwtpm_nv_seed_records_required();
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
+    !defined(_WIN32)
+    test_fwtpm_nv_file_power_cut();
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    test_fwtpm_nv_file_commit_order();
+    test_fwtpm_nv_file_dirsync_error();
+    test_fwtpm_nv_file_dirsync_restart();
+#endif
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    test_fwtpm_nv_file_long_path();
+#endif
+    test_fwtpm_nv_file_stale();
+    test_fwtpm_nv_file_mode();
+    test_fwtpm_nv_file_damaged();
+    test_fwtpm_nv_file_compat();
+#endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */
     #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_HASHDRBG)

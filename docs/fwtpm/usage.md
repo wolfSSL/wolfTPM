@@ -79,6 +79,8 @@ tpm2_getrandom 8
 
 The server stores persistent state (hierarchy seeds, auth values, PCR state, NV indices) in `fwtpm_nv.bin` (configurable with `FWTPM_NV_FILE`). On first start, seeds are randomly generated and saved. Later starts reload the existing state.
 
+On POSIX platforms, unless built with `FWTPM_NV_FILE_NO_ATOMIC`, every change is committed by replacing `fwtpm_nv.bin` atomically, so a power loss keeps either the state before or the state after the commit. In that mode a damaged journal file makes the server fail to start instead of generating new seeds; `--clear` removes it. Windows and `FWTPM_NV_FILE_NO_ATOMIC` builds write the journal in place, with the behavior described under [Power loss](hal-and-porting.md#power-loss).
+
 Embedded targets replace the file backend with a flash, EEPROM, or other NV HAL, including an append-only mode for write-once flash. See [HAL and Porting](hal-and-porting.md).
 
 ## Transport Modes

@@ -166,9 +166,15 @@ typedef struct FWTPM_NV_HEADER {
     \ingroup wolfTPM_fwTPM_NV
     \brief Initialize the NV subsystem. Loads an existing journal (via
     the file backend or the registered HAL) or creates a new empty one.
+    Unless it writes in place (Windows, FWTPM_NV_FILE_NO_ATOMIC), the file
+    backend replaces its journal file atomically on every commit, so a
+    journal file that is there but does not load is damaged: it is left as
+    it is and an error is returned. Blank media (no file, an empty file, or
+    one that reads as erased) start with new seeds.
 
     \return 0 on success
-    \return a nonzero error code on I/O or format error
+    \return a nonzero error code on I/O or format error, or on a damaged
+        journal file
 
     \param ctx pointer to an initialized FWTPM_CTX
 
@@ -368,6 +374,30 @@ WOLFTPM_API int FWTPM_NV_DeletePersistent(FWTPM_CTX* ctx, UINT32 handle);
     \param slot index into ctx->primaryCache
 */
 WOLFTPM_API int FWTPM_NV_SavePrimaryCache(FWTPM_CTX* ctx, int slot);
+
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM)
+/* Steps of the file backend reported to the unit-test fault hook. A step on
+ * the key file has FWTPM_NV_TEST_KEY set. */
+#define FWTPM_NV_TEST_CREATE    1
+#define FWTPM_NV_TEST_WRITE     2
+#define FWTPM_NV_TEST_TRUNCATE  3
+#define FWTPM_NV_TEST_FSYNC     4
+#define FWTPM_NV_TEST_RENAME    5
+#define FWTPM_NV_TEST_UNLINK    6
+#define FWTPM_NV_TEST_DIRSYNC   7
+#define FWTPM_NV_TEST_KEY       0x10
+
+typedef int (*FWTPM_NV_TestFileCb)(int step);
+
+/* Returned by the hook to fail one step as an I/O error would */
+#define FWTPM_NV_TEST_IO_ERROR  2
+
+/* The hook is called before each step. A non-zero return stops the backend
+ * there, as a power cut would: that step and every later file operation fail
+ * without reaching the files. FWTPM_NV_TEST_IO_ERROR fails that step only.
+ * A non-zero dead starts it stopped. */
+void FWTPM_NV_TestFileHook(FWTPM_NV_TestFileCb cb, int dead);
+#endif
 
 #ifdef __cplusplus
     }  /* extern "C" */
