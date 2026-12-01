@@ -5460,6 +5460,85 @@ TPM_RC TPM2_PolicyCpHash(PolicyCpHash_In* in)
     return rc;
 }
 
+#ifdef WOLFTPM_POLICY_CAP_PARAMS
+TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM_ST st;
+
+    if (ctx == NULL || in == NULL)
+        return BAD_FUNC_ARG;
+    if (in->operandB.size > sizeof(in->operandB.buffer))
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = CMD_FLAG_ENC2;
+
+        TPM2_Packet_Init(ctx, &packet);
+
+        TPM2_Packet_AppendU32(&packet, in->policySession);
+        st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
+
+        TPM2_Packet_AppendU16(&packet, in->operandB.size);
+        TPM2_Packet_AppendBytes(&packet, in->operandB.buffer,
+            in->operandB.size);
+        TPM2_Packet_AppendU16(&packet, in->offset);
+        TPM2_Packet_AppendU16(&packet, in->operation);
+        TPM2_Packet_AppendU32(&packet, in->capability);
+        TPM2_Packet_AppendU32(&packet, in->property);
+
+        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyCapability);
+
+        /* send command */
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+
+TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM_ST st;
+
+    if (ctx == NULL || in == NULL)
+        return BAD_FUNC_ARG;
+    if (in->pHash.size > sizeof(in->pHash.buffer))
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = CMD_FLAG_ENC2;
+
+        TPM2_Packet_Init(ctx, &packet);
+
+        TPM2_Packet_AppendU32(&packet, in->policySession);
+        st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
+
+        TPM2_Packet_AppendU16(&packet, in->pHash.size);
+        TPM2_Packet_AppendBytes(&packet, in->pHash.buffer, in->pHash.size);
+
+        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyParameters);
+
+        /* send command */
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+#endif /* WOLFTPM_POLICY_CAP_PARAMS */
+
 TPM_RC TPM2_PolicyNameHash(PolicyNameHash_In* in)
 {
     TPM_RC rc;

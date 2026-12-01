@@ -91,6 +91,11 @@
     !defined(WOLFTPM_ECC_ENCRYPT)
     #define WOLFTPM_ECC_ENCRYPT
 #endif
+/* TPM2_PolicyCapability and TPM2_PolicyParameters */
+#if defined(WOLFTPM_V185) && !defined(WOLFTPM_NO_POLICY_CAP_PARAMS) && \
+    !defined(WOLFTPM_POLICY_CAP_PARAMS)
+    #define WOLFTPM_POLICY_CAP_PARAMS
+#endif
 /* Tier 2: PQC algorithm families. */
 #ifdef WOLFTPM_PQC
     #if !defined(WOLFTPM_NO_MLDSA) && !defined(WOLFTPM_MLDSA)

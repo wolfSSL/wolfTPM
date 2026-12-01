@@ -3299,6 +3299,29 @@ typedef struct {
 } PolicyCpHash_In;
 WOLFTPM_API TPM_RC TPM2_PolicyCpHash(PolicyCpHash_In* in);
 
+#ifdef WOLFTPM_POLICY_CAP_PARAMS
+/* TPM2_PolicyCapability (TPM 2.0 Library v1.83). Compares operandB with the
+ * capability data of one property, starting at offset. */
+typedef struct {
+    TPMI_SH_POLICY policySession;
+    TPM2B_OPERAND operandB;
+    UINT16 offset;
+    TPM_EO operation;
+    TPM_CAP capability;
+    UINT32 property;
+} PolicyCapability_In;
+WOLFTPM_API TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in);
+
+/* TPM2_PolicyParameters (TPM 2.0 Library v1.83). Binds the policy to pHash,
+ * the digest of the command code and parameters of the authorized command
+ * without its handle Names. */
+typedef struct {
+    TPMI_SH_POLICY policySession;
+    TPM2B_DIGEST pHash;
+} PolicyParameters_In;
+WOLFTPM_API TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in);
+#endif
+
 typedef struct {
     TPMI_SH_POLICY policySession;
     TPM2B_DIGEST nameHash;
