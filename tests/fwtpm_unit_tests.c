@@ -19394,8 +19394,8 @@ static void test_fwtpm_sessions_short_authcount_rejected(void)
     PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
     PutU32BE(gCmd + pos, 0); pos += 4;
     PutU32BE(gCmd + pos, TPM_CC_EventSequenceComplete); pos += 4;
-    PutU32BE(gCmd + pos, seqH); pos += 4;            /* handle 1 */
-    PutU32BE(gCmd + pos, TPM_RH_PLATFORM); pos += 4;  /* handle 2 */
+    PutU32BE(gCmd + pos, PCR_FIRST); pos += 4;        /* pcrHandle */
+    PutU32BE(gCmd + pos, seqH); pos += 4;             /* sequenceHandle */
     pos = AppendPwAuth(gCmd, pos, NULL, 0);           /* single auth entry */
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
@@ -23746,17 +23746,16 @@ static void test_fwtpm_param_enc_pcr_zero(void)
     fwtpm_pass("PCR0 parameter encryption includes auth:", 0);
 }
 
-/* Command with nHandles copies of handle, an optional password
- * authorization, an HMAC session and a 2-byte parameter. Returns the command
- * size. */
-static int BuildHmacSessionCmd(UINT32 cc, int nHandles, UINT32 handle,
+/* Command with the nHandles handles, an optional password authorization, an
+ * HMAC session and a 2-byte parameter. Returns the command size. */
+static int BuildHmacSessionCmd(UINT32 cc, int nHandles, const UINT32* handles,
     int withPw, UINT32 sessionH, const byte* nonceCaller, int nonceCallerSz,
     UINT8 attrs, const byte* hmac, int hmacSz)
 {
     int pos, authStart, h;
     pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
     for (h = 0; h < nHandles; h++) {
-        PutU32BE(gCmd + pos, handle); pos += 4;
+        PutU32BE(gCmd + pos, handles[h]); pos += 4;
     }
     authStart = pos; pos += 4;
     if (withPw) {
@@ -23782,8 +23781,8 @@ static int BuildHmacSessionCmd(UINT32 cc, int nHandles, UINT32 handle,
  * same command with the correct HMAC must then pass authorization, and a
  * successful response must carry the session. */
 static void SweepSessionHmac(FWTPM_CTX* ctx, FWTPM_Session* sess, UINT32 cc,
-    int nHandles, UINT32 handle, const byte* name, int nameSz, int withPw,
-    TPM_RC expectRc)
+    int nHandles, const UINT32* handles, const byte* const* names,
+    const int* nameSzs, int withPw, TPM_RC expectRc)
 {
     byte nonceCaller[16];
     byte nonceTPM[TPM_MAX_DIGEST_SIZE];
@@ -23803,7 +23802,7 @@ static void SweepSessionHmac(FWTPM_CTX* ctx, FWTPM_Session* sess, UINT32 cc,
     XMEMCPY(nonceTPM, sess->nonceTPM.buffer, nonceSz);
     PutU32BE(cpBuf + cpSz, cc); cpSz += 4;
     for (h = 0; h < nHandles; h++) {
-        XMEMCPY(cpBuf + cpSz, name, nameSz); cpSz += nameSz;
+        XMEMCPY(cpBuf + cpSz, names[h], nameSzs[h]); cpSz += nameSzs[h];
     }
     PutU16BE(cpBuf + cpSz, 16); cpSz += 2;
     AssertIntEQ(wc_Sha256Hash(cpBuf, cpSz, pHash), 0);
@@ -23812,7 +23811,7 @@ static void SweepSessionHmac(FWTPM_CTX* ctx, FWTPM_Session* sess, UINT32 cc,
             pHash, nonceCaller, sizeof(nonceCaller), nonceTPM, nonceSz,
             NULL, 0, attrs, authHmac);
         authHmac[0] ^= (byte)bad;
-        pos = BuildHmacSessionCmd(cc, nHandles, handle, withPw, sess->handle,
+        pos = BuildHmacSessionCmd(cc, nHandles, handles, withPw, sess->handle,
             nonceCaller, sizeof(nonceCaller), attrs, authHmac,
             sizeof(authHmac));
         rspSize = 0;
@@ -23851,11 +23850,10 @@ static void SweepSessionHmac(FWTPM_CTX* ctx, FWTPM_Session* sess, UINT32 cc,
  * TPM_RC_BAD_AUTH and leaves the session nonce unchanged, and the correct
  * HMAC passes. A password authorization on a command with no handle to
  * authorize fails with TPM_RC_HANDLE (Part 1 Sec.19.4). The listed commands
- * reject the owner-handle authorization
- * area before any HMAC is checked: the context commands take no sessions,
- * two authorized handles need two sessions, and a hierarchy in the ADMIN or
- * DUP role needs a policy session. The ADMIN-role commands are swept again
- * with a key that accepts an HMAC session or password in that role. */
+ * reject the authorization area before any HMAC is checked: the context
+ * commands take no sessions, two authorized handles need two sessions, and
+ * an NV index in the ADMIN role or a key in the DUP role needs a policy
+ * session. */
 static void test_fwtpm_session_hmac_sweep(void)
 {
     static const struct {
@@ -23875,19 +23873,10 @@ static void test_fwtpm_session_hmac_sweep(void)
     #endif
         { TPM_CC_NV_UndefineSpaceSpecial, TPM_RC_AUTH_MISSING,
           TPM_RC_AUTH_TYPE },
-        { TPM_CC_ActivateCredential, TPM_RC_AUTH_MISSING, TPM_RC_AUTH_TYPE },
-        { TPM_CC_Certify,      TPM_RC_AUTH_MISSING, TPM_RC_AUTH_TYPE },
+        { TPM_CC_ActivateCredential, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+        { TPM_CC_Certify,      TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
         { TPM_CC_NV_ChangeAuth, TPM_RC_AUTH_TYPE,   TPM_RC_AUTH_TYPE },
-        { TPM_CC_ObjectChangeAuth, TPM_RC_AUTH_TYPE, TPM_RC_AUTH_TYPE },
         { TPM_CC_Duplicate,    TPM_RC_AUTH_TYPE,    TPM_RC_AUTH_TYPE },
-    };
-    static const struct {
-        UINT32 cc;
-        TPM_RC rc;      /* HMAC session only */
-    } adminCmds[] = {
-        { TPM_CC_ObjectChangeAuth,   TPM_RC_BAD_AUTH },
-        { TPM_CC_Certify,            TPM_RC_AUTH_MISSING },
-        { TPM_CC_ActivateCredential, TPM_RC_AUTH_MISSING },
     };
     /* commands whose handles need no authorization */
     static const UINT32 noAuth[] = {
@@ -23920,12 +23909,18 @@ static void test_fwtpm_session_hmac_sweep(void)
     FWTPM_Session* sess;
     FWTPM_Object* key = NULL;
     UINT32 tpmaList[512];
-    UINT32 count, i, j, cc, sessionH, keyH;
-    byte ownerName[4];
+    UINT32 count, i, j, cc, sessionH, keyH = 0, polH = 0;
+    const UINT32 nvIdx = 0x01500041;
+    UINT32 handles[3];
+    const byte* names[3];
+    int nameSzs[3];
+    byte handleNames[3][4];
+    byte nvName[sizeof(TPMU_NAME)];
+    int nvNameSz = 0;
     byte nonceTPM[TPM_MAX_DIGEST_SIZE];
     UINT16 nonceSz;
     TPM_RC expectRc;
-    int pos, rspSize, nHandles, withPw;
+    int pos, rspSize, nHandles, withPw, h;
 
     (void)remove(FWTPM_NV_FILE);
     XMEMSET(&ctx, 0, sizeof(ctx));
@@ -23944,19 +23939,6 @@ static void test_fwtpm_session_hmac_sweep(void)
         tpmaList[i] = GetU32BE(gRsp + TPM2_HEADER_SIZE + 9 + (int)(i * 4));
     }
 
-#ifdef HAVE_ECC
-    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
-#else
-    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
-#endif
-    AssertIntNE(keyH, 0);
-    for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
-        if (ctx.objects[i].used && ctx.objects[i].handle == keyH) {
-            key = &ctx.objects[i];
-        }
-    }
-    AssertNotNull(key);
-
     sessionH = StartParamEncSessionHelper(&ctx, TPM_SE_HMAC, TPM_ALG_XOR,
         nonceTPM, &nonceSz);
     AssertIntNE(sessionH, 0);
@@ -23964,12 +23946,11 @@ static void test_fwtpm_session_hmac_sweep(void)
     AssertIntEQ(sess->handle, sessionH);
     sess->sessionKey.size = TPM_SHA256_DIGEST_SIZE;
     XMEMSET(sess->sessionKey.buffer, 0xA3, sess->sessionKey.size);
-    /* Permanent handles are their own names */
-    PutU32BE(ownerName, TPM_RH_OWNER);
 
     for (i = 0; i < count; i++) {
         cc = TpmaCcToCmdCode(tpmaList[i]);
         nHandles = (int)TpmaCcHandles(tpmaList[i]);
+        AssertIntLE(nHandles, 3);
         for (withPw = 0; withPw <= 1; withPw++) {
             expectRc = TPM_RC_BAD_AUTH;
             if (withPw && nHandles == 0) {
@@ -23986,17 +23967,98 @@ static void test_fwtpm_session_hmac_sweep(void)
                     expectRc = withPw ? early[j].rcPw : early[j].rc;
                 }
             }
-            SweepSessionHmac(&ctx, sess, cc, nHandles, TPM_RH_OWNER,
-                ownerName, sizeof(ownerName), withPw, expectRc);
-            AssertIntEQ(sess->handle, sessionH);
-        }
-    }
-
-    for (i = 0; i < sizeof(adminCmds) / sizeof(adminCmds[0]); i++) {
-        for (withPw = 0; withPw <= 1; withPw++) {
-            SweepSessionHmac(&ctx, sess, adminCmds[i].cc, 2, keyH,
-                key->name.name, key->name.size, withPw,
-                withPw ? TPM_RC_BAD_AUTH : adminCmds[i].rc);
+            /* A handle of the wrong type is refused ahead of the authorization
+             * area, so each position gets a handle of the type it takes: a key,
+             * a policy session, an NV index, or the owner hierarchy. A command
+             * swept earlier may have used one of them up. */
+            if (key == NULL || !key->used || key->handle != keyH) {
+            #ifdef HAVE_ECC
+                keyH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+            #else
+                keyH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+            #endif
+                AssertIntNE(keyH, 0);
+                key = NULL;
+                for (j = 0; j < FWTPM_MAX_OBJECTS; j++) {
+                    if (ctx.objects[j].used && ctx.objects[j].handle == keyH) {
+                        key = &ctx.objects[j];
+                    }
+                }
+                AssertNotNull(key);
+            }
+            for (j = 0; j < FWTPM_MAX_SESSIONS; j++) {
+                if (ctx.sessions[j].used && ctx.sessions[j].handle == polH) {
+                    break;
+                }
+            }
+            if (polH == 0 || j == FWTPM_MAX_SESSIONS) {
+                polH = StartSessionHelper(&ctx, TPM_SE_POLICY);
+                AssertIntNE(polH, 0);
+            }
+        #ifndef FWTPM_NO_NV
+            for (j = 0; j < 2; j++) {
+                pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+                    TPM_CC_NV_ReadPublic);
+                PutU32BE(gCmd + pos, nvIdx); pos += 4;
+                PutU32BE(gCmd + 2, (UINT32)pos);
+                rspSize = 0;
+                FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+                if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+                    break;
+                }
+                AssertIntEQ(j, 0);
+                pos = BuildNvDefineCmd(gCmd, nvIdx, 8,
+                    TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_AUTHREAD |
+                    TPMA_NV_AUTHWRITE | TPMA_NV_NO_DA);
+                rspSize = 0;
+                FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+                AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+            }
+            pos = TPM2_HEADER_SIZE + 2 + GetU16BE(gRsp + TPM2_HEADER_SIZE);
+            nvNameSz = GetU16BE(gRsp + pos);
+            AssertIntLE(nvNameSz, (int)sizeof(nvName));
+            XMEMCPY(nvName, gRsp + pos + 2, nvNameSz);
+        #endif
+            for (h = 0; h < nHandles; h++) {
+                handles[h] = TPM_RH_OWNER;
+                switch (FwCmdHandleKind(cc, h)) {
+                    case FW_HK_OBJECT:
+                    case FW_HK_OBJECT_NULL:
+                    case FW_HK_ENTITY:
+                    case FW_HK_ENTITY_NULL:
+                    case FW_HK_CONTEXT:
+                        handles[h] = keyH;
+                        break;
+                    case FW_HK_POLICY:
+                        handles[h] = polH;
+                        break;
+                    case FW_HK_NV_INDEX:
+                        handles[h] = nvIdx;
+                        break;
+                    case FW_HK_ENDORSEMENT:
+                        handles[h] = TPM_RH_ENDORSEMENT;
+                        break;
+                    case FW_HK_PCR_NULL:
+                        handles[h] = PCR_FIRST;
+                        break;
+                    default:
+                        break;
+                }
+                /* a permanent, PCR or session handle is its own Name */
+                PutU32BE(handleNames[h], handles[h]);
+                names[h] = handleNames[h];
+                nameSzs[h] = 4;
+                if (handles[h] == keyH) {
+                    names[h] = key->name.name;
+                    nameSzs[h] = key->name.size;
+                }
+                else if (handles[h] == nvIdx) {
+                    names[h] = nvName;
+                    nameSzs[h] = nvNameSz;
+                }
+            }
+            SweepSessionHmac(&ctx, sess, cc, nHandles, handles, names,
+                nameSzs, withPw, expectRc);
             AssertIntEQ(sess->handle, sessionH);
         }
     }
@@ -24975,7 +25037,7 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
     rspSize = FWTPM_MAX_COMMAND_SIZE;
     AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
         TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_S0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_H0);
     FWTPM_Cleanup(&ctx);
 #endif
 
@@ -34210,7 +34272,8 @@ static void test_fwtpm_change_seed_evicts_persistent(void)
 
     AssertIntEQ(SendSimpleSessionCmd(&ctx, TPM_CC_ChangeEPS, TPM_RH_PLATFORM),
         TPM_RC_SUCCESS);
-    AssertIntEQ(SendReadPublic(&ctx, endorseP), TPM_RC_HANDLE);
+    AssertIntEQ(SendReadPublic(&ctx, endorseP),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_SUCCESS);
     AssertIntEQ(SendReadPublic(&ctx, platformP), TPM_RC_SUCCESS);
 
@@ -34218,12 +34281,14 @@ static void test_fwtpm_change_seed_evicts_persistent(void)
     FWTPM_Cleanup(&ctx);
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
-    AssertIntEQ(SendReadPublic(&ctx, endorseP), TPM_RC_HANDLE);
+    AssertIntEQ(SendReadPublic(&ctx, endorseP),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendReadPublic(&ctx, platformP), TPM_RC_SUCCESS);
 
     AssertIntEQ(SendSimpleSessionCmd(&ctx, TPM_CC_ChangePPS, TPM_RH_PLATFORM),
         TPM_RC_SUCCESS);
-    AssertIntEQ(SendReadPublic(&ctx, platformP), TPM_RC_HANDLE);
+    AssertIntEQ(SendReadPublic(&ctx, platformP),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_SUCCESS);
 
     AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, ownerP, ownerP),
@@ -34254,7 +34319,8 @@ static void test_fwtpm_evictcontrol_platform_evicts_owner(void)
 
     AssertIntEQ(SendEvictControl(&ctx, TPM_RH_PLATFORM, ownerP, ownerP),
         TPM_RC_SUCCESS);
-    AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_HANDLE);
+    AssertIntEQ(SendReadPublic(&ctx, ownerP),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("EvictControl platform evicts owner object:", 0);
@@ -34326,7 +34392,8 @@ static void test_fwtpm_evictcontrol_handle_types(void)
         TRANSIENT_FIRST), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, PCR_FIRST,
         TRANSIENT_FIRST), TPM_RC_VALUE | TPM_RC_H | TPM_RC_2);
-    AssertIntEQ(SendReadPublic(&ctx, ownerP), TPM_RC_HANDLE);
+    AssertIntEQ(SendReadPublic(&ctx, ownerP),
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
 
     FlushHandle(&ctx, ownerH);
     FWTPM_Cleanup(&ctx);
@@ -37677,7 +37744,8 @@ static void test_fwtpm_evictcontrol_public_only_persists(void)
     /* Evicting it frees the slot */
     AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, persistH, persistH),
         TPM_RC_SUCCESS);
-    AssertIntEQ(SendReadPublic(&ctx, persistH), TPM_RC_HANDLE);
+    AssertIntEQ(SendReadPublic(&ctx, persistH), TPM_RC_HANDLE | TPM_RC_H |
+        TPM_RC_1);
     for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
         AssertIntEQ(ctx.persistent[i].used, 0);
     }
@@ -38306,6 +38374,268 @@ static void test_fwtpm_getcap_input_validation(void)
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("GetCapability input validation:", 0);
+}
+
+
+/* Command cc with the n handles, nAuth password authorizations of pw and no
+ * parameters. */
+static TPM_RC SendHandleArea(FWTPM_CTX* ctx, UINT32 cc, const UINT32* handles,
+    int n, int nAuth, const byte* pw, int pwSz)
+{
+    int pos, i, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, (UINT16)(nAuth > 0 ? TPM_ST_SESSIONS :
+        TPM_ST_NO_SESSIONS), 0, cc);
+    for (i = 0; i < n; i++) {
+        PutU32BE(gCmd + pos, handles[i]); pos += 4;
+    }
+    if (nAuth > 0) {
+        PutU32BE(gCmd + pos, (UINT32)(nAuth * (9 + pwSz))); pos += 4;
+        for (i = 0; i < nAuth; i++) {
+            PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+            PutU16BE(gCmd + pos, 0); pos += 2;
+            gCmd[pos++] = 0;
+            PutU16BE(gCmd + pos, (UINT16)pwSz); pos += 2;
+            if (pwSz > 0) {
+                memcpy(gCmd + pos, pw, pwSz); pos += pwSz;
+            }
+        }
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* The handle area is unmarshaled ahead of the authorization area (Part 3
+ * Sec.5.2 and 5.3): a handle of a type the position does not take is
+ * TPM_RC_VALUE, a persistent object or NV index that does not exist
+ * TPM_RC_HANDLE, each with the handle number, and a transient object or
+ * session that is not loaded TPM_RC_REFERENCE_H0 plus the handle index. */
+static void test_fwtpm_handle_area_types(void)
+{
+    /* o: TPMI_DH_OBJECT, n: TPMI_DH_OBJECT+, e: TPMI_DH_ENTITY,
+     * E: TPMI_DH_ENTITY+, c: TPMI_DH_CONTEXT, p: TPMI_SH_POLICY,
+     * a: TPMI_RH_NV_AUTH, v: TPMI_RH_NV_INDEX, r: TPMI_RH_PROVISION,
+     * d: TPMI_RH_ENDORSEMENT, q: TPMI_DH_PCR+ */
+    static const struct {
+        UINT32 cc;
+        int nAuth;
+        const char* kinds;
+    } cmds[] = {
+        { TPM_CC_ReadPublic, 0, "o" },       { TPM_CC_ContextSave, 0, "c" },
+        { TPM_CC_Certify, 2, "on" },
+        { TPM_CC_CertifyCreation, 1, "no" },
+        { TPM_CC_Quote, 1, "n" },            { TPM_CC_GetTime, 2, "dn" },
+        { TPM_CC_Sign, 1, "o" },             { TPM_CC_VerifySignature, 0, "o" },
+        { TPM_CC_Create, 1, "o" },           { TPM_CC_Load, 1, "o" },
+        { TPM_CC_Unseal, 1, "o" },
+        { TPM_CC_ObjectChangeAuth, 1, "oo" },
+        { TPM_CC_ECDH_KeyGen, 0, "o" },      { TPM_CC_ECDH_ZGen, 1, "o" },
+        { TPM_CC_MakeCredential, 0, "o" },
+        { TPM_CC_ActivateCredential, 2, "oo" },
+        { TPM_CC_StartAuthSession, 0, "nE" }, { TPM_CC_EvictControl, 1, "ro" },
+        { TPM_CC_RSA_Encrypt, 0, "o" },      { TPM_CC_RSA_Decrypt, 1, "o" },
+        { TPM_CC_HMAC, 1, "o" },             { TPM_CC_HMAC_Start, 1, "o" },
+        { TPM_CC_EncryptDecrypt, 1, "o" },   { TPM_CC_EncryptDecrypt2, 1, "o" },
+        { TPM_CC_Duplicate, 1, "on" },       { TPM_CC_Rewrap, 1, "nn" },
+        { TPM_CC_Import, 1, "o" },           { TPM_CC_SequenceUpdate, 1, "o" },
+        { TPM_CC_SequenceComplete, 1, "o" },
+        { TPM_CC_EventSequenceComplete, 2, "qo" },
+        { TPM_CC_PolicySigned, 0, "op" },    { TPM_CC_PolicySecret, 1, "ep" },
+        { TPM_CC_PolicyTicket, 0, "p" },     { TPM_CC_PolicyOR, 0, "p" },
+        { TPM_CC_PolicyPCR, 0, "p" },        { TPM_CC_PolicyLocality, 0, "p" },
+        { TPM_CC_PolicyNV, 1, "avp" },
+        { TPM_CC_PolicyCounterTimer, 0, "p" },
+        { TPM_CC_PolicyCommandCode, 0, "p" },
+        { TPM_CC_PolicyPhysicalPresence, 0, "p" },
+        { TPM_CC_PolicyCpHash, 0, "p" },     { TPM_CC_PolicyNameHash, 0, "p" },
+        { TPM_CC_PolicyDuplicationSelect, 0, "p" },
+        { TPM_CC_PolicyAuthorize, 0, "p" },  { TPM_CC_PolicyAuthValue, 0, "p" },
+        { TPM_CC_PolicyPassword, 0, "p" },   { TPM_CC_PolicyGetDigest, 0, "p" },
+        { TPM_CC_PolicyNvWritten, 0, "p" },  { TPM_CC_PolicyTemplate, 0, "p" },
+        { TPM_CC_PolicyAuthorizeNV, 1, "avp" },
+        { TPM_CC_PolicyRestart, 0, "p" },    { TPM_CC_NV_ReadPublic, 0, "v" },
+        { TPM_CC_NV_ChangeAuth, 1, "v" },
+        { TPM_CC_NV_UndefineSpace, 1, "rv" },
+        { TPM_CC_NV_Certify, 2, "nav" },     { TPM_CC_NV_Read, 1, "av" },
+        { TPM_CC_NV_Write, 1, "av" },        { TPM_CC_NV_Increment, 1, "av" },
+        { TPM_CC_NV_Extend, 1, "av" },       { TPM_CC_NV_SetBits, 1, "av" },
+        { TPM_CC_NV_WriteLock, 1, "av" },    { TPM_CC_NV_ReadLock, 1, "av" }
+    };
+    const UINT32 nvIdx = 0x01500042;
+#ifndef FWTPM_NO_NV
+    const UINT32 noNv = 0x01500043;
+#endif
+    const UINT32 noPersistent = PERSISTENT_FIRST + 0x99;
+    const UINT32 noTransient = TRANSIENT_FIRST + FWTPM_MAX_OBJECTS - 1;
+    const UINT32 badTransient = TRANSIENT_FIRST + 0x00FFFFF0;
+    FWTPM_CTX ctx;
+    UINT32 keyH, hmacH, polH, valid, h[3], bad[12];
+    TPM_RC rc, pos;
+    int c, i, j, n, nBad;
+    char k;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#ifdef HAVE_ECC
+    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+#else
+    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(keyH, 0);
+    AssertIntNE(keyH, noTransient);
+    hmacH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    polH = StartSessionHelper(&ctx, TPM_SE_POLICY);
+    AssertIntNE(hmacH, 0);
+    AssertIntNE(polH, 0);
+#ifndef FWTPM_NO_NV
+    i = BuildNvDefineCmd(gCmd, nvIdx, 8, TPMA_NV_OWNERWRITE |
+        TPMA_NV_OWNERREAD | TPMA_NV_AUTHREAD | TPMA_NV_AUTHWRITE |
+        TPMA_NV_NO_DA);
+    j = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, i, gRsp, &j, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+#endif
+
+    for (c = 0; c < (int)(sizeof(cmds) / sizeof(cmds[0])); c++) {
+        n = (int)strlen(cmds[c].kinds);
+        for (i = 0; i < n; i++) {
+            /* every other position holds a handle of its own type */
+            for (j = 0; j < n; j++) {
+                k = cmds[c].kinds[j];
+                h[j] = (k == 'p') ? polH : (k == 'v') ? nvIdx :
+                    (k == 'a' || k == 'r') ? (UINT32)TPM_RH_OWNER :
+                    (k == 'd') ? (UINT32)TPM_RH_ENDORSEMENT :
+                    (k == 'q') ? (UINT32)PCR_FIRST : keyH;
+            }
+            valid = h[i];
+            k = cmds[c].kinds[i];
+            pos = (TPM_RC)(i + 1) << 8;
+
+            nBad = 0;
+            bad[nBad++] = TPM_RH_LOCKOUT + 0x100;
+            bad[nBad++] = badTransient;
+            if (k != 'c') {
+                bad[nBad++] = hmacH;
+            }
+            if (k != 'c' && k != 'p') {
+                bad[nBad++] = polH;
+            }
+            if (k != 'e' && k != 'E' && k != 'a' && k != 'r') {
+                bad[nBad++] = TPM_RH_OWNER;
+            }
+            if (k != 'n' && k != 'E' && k != 'q') {
+                bad[nBad++] = TPM_RH_NULL;
+            }
+            if (k != 'e' && k != 'E' && k != 'a' && k != 'v') {
+                bad[nBad++] = nvIdx;
+            }
+            if (k != 'e' && k != 'E' && k != 'q') {
+                bad[nBad++] = PCR_FIRST;
+            }
+            if (k != 'o' && k != 'n' && k != 'e' && k != 'E' && k != 'c') {
+                bad[nBad++] = keyH;
+            }
+            if (k != 'o' && k != 'n' && k != 'e' && k != 'E') {
+                bad[nBad++] = noPersistent;
+            }
+            for (j = 0; j < nBad; j++) {
+                h[i] = bad[j];
+                rc = SendHandleArea(&ctx, cmds[c].cc, h, n, cmds[c].nAuth,
+                    NULL, 0);
+                if (rc == TPM_RC_COMMAND_CODE) {
+                    break; /* not in this build */
+                }
+                if (rc != (TPM_RC_VALUE | TPM_RC_H | pos)) {
+                    printf("CC 0x%x handle %d = 0x%x: 0x%x\n",
+                        (unsigned)cmds[c].cc, i + 1, (unsigned)bad[j],
+                        (unsigned)rc);
+                }
+                AssertIntEQ(rc, TPM_RC_VALUE | TPM_RC_H | pos);
+            }
+            if (rc == TPM_RC_COMMAND_CODE) {
+                break;
+            }
+
+            /* the right type, naming nothing */
+            if (k == 'o' || k == 'n' || k == 'e' || k == 'E') {
+                h[i] = noPersistent;
+                AssertIntEQ(SendHandleArea(&ctx, cmds[c].cc, h, n,
+                    cmds[c].nAuth, NULL, 0), TPM_RC_HANDLE | TPM_RC_H | pos);
+            }
+            if (k == 'o' || k == 'n' || k == 'e' || k == 'E' || k == 'c') {
+                h[i] = noTransient;
+                AssertIntEQ(SendHandleArea(&ctx, cmds[c].cc, h, n,
+                    cmds[c].nAuth, NULL, 0), TPM_RC_REFERENCE_H0 + i);
+            }
+        #ifndef FWTPM_NO_NV
+            if (k == 'v' || k == 'a' || k == 'e' || k == 'E') {
+                h[i] = noNv;
+                AssertIntEQ(SendHandleArea(&ctx, cmds[c].cc, h, n,
+                    cmds[c].nAuth, NULL, 0), TPM_RC_HANDLE | TPM_RC_H | pos);
+            }
+        #endif
+            if (k == 'p' || k == 'c') {
+                h[i] = polH + 0x55;
+                AssertIntEQ(SendHandleArea(&ctx, cmds[c].cc, h, n,
+                    cmds[c].nAuth, NULL, 0), TPM_RC_REFERENCE_H0 + i);
+            }
+
+            /* a handle of the right type gets past the handle area */
+            h[i] = valid;
+            if (cmds[c].cc == TPM_CC_NV_UndefineSpace) {
+                continue;
+            }
+            rc = SendHandleArea(&ctx, cmds[c].cc, h, n, cmds[c].nAuth, NULL,
+                0);
+            AssertIntNE(rc, TPM_RC_VALUE | TPM_RC_H | pos);
+            AssertIntNE(rc, TPM_RC_HANDLE | TPM_RC_H | pos);
+            AssertIntNE(rc, TPM_RC_REFERENCE_H0 + i);
+            if (rc == TPM_RC_SUCCESS &&
+                    cmds[c].cc == TPM_CC_StartAuthSession) {
+                FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+            }
+        }
+    }
+
+    /* The handle is refused before a wrong password or a missing
+     * authorization area is */
+    h[0] = TPM_RH_OWNER;
+    h[1] = keyH;
+    rc = SendHandleArea(&ctx, TPM_CC_Certify, h, 2, 2, (const byte*)"x", 1);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc, TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+    }
+    h[0] = noPersistent;
+    AssertIntEQ(SendHandleArea(&ctx, TPM_CC_Sign, h, 1, 1, (const byte*)"x",
+        1), TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
+    h[0] = TPM_RH_OWNER;
+    AssertIntEQ(SendHandleArea(&ctx, TPM_CC_Unseal, h, 1, 0, NULL, 0),
+        TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+
+    /* flushHandle is a parameter (Part 3 Sec.28.4) */
+    bad[0] = TPM_RH_OWNER;
+    bad[1] = noPersistent;
+    bad[2] = nvIdx;
+    bad[3] = PCR_FIRST;
+    bad[4] = badTransient;
+    for (j = 0; j < 5; j++) {
+        AssertIntEQ(SendHandleArea(&ctx, TPM_CC_FlushContext, &bad[j], 1, 0,
+            NULL, 0), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    }
+    bad[0] = noTransient;
+    bad[1] = polH + 0x55;
+    bad[2] = hmacH + 0x55;
+    for (j = 0; j < 3; j++) {
+        AssertIntEQ(SendHandleArea(&ctx, TPM_CC_FlushContext, &bad[j], 1, 0,
+            NULL, 0), TPM_RC_HANDLE | TPM_RC_P | TPM_RC_1);
+    }
+
+    FlushHandle(&ctx, hmacH);
+    FlushHandle(&ctx, polH);
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Handle area types:", 0);
 }
 
 
@@ -39325,6 +39655,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_getcap_auth_policies();
     test_fwtpm_getcap_input_validation();
+    test_fwtpm_handle_area_types();
 
     /* Destructive tests last (Clear changes state) */
     test_fwtpm_change_eps();

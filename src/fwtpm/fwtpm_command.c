@@ -93,6 +93,7 @@ static TPM_RC FwNvCheckHandleTypes(FWTPM_CTX* ctx, TPM_HANDLE authHandle,
     TPM_HANDLE nvHandle, TPM_RC authPos);
 #endif
 static FWTPM_Object* FwFindObject(FWTPM_CTX* ctx, TPM_HANDLE handle);
+static int FwHandleKindValid(int kind, TPM_HANDLE handle);
 #ifndef FWTPM_NO_DA
 static int FwHandleIsNoDA(FWTPM_CTX* ctx, TPM_HANDLE handle);
 static UINT64 FwDaNowMs(FWTPM_CTX* ctx);
@@ -5567,17 +5568,20 @@ static TPM_RC FwCmd_FlushContext(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         printf("fwTPM: FlushContext(handle=0x%x)\n", flushHandle);
     #endif
 
-        /* Check if it's a session handle */
-        if ((flushHandle & 0xFF000000) == HMAC_SESSION_FIRST ||
+        /* flushHandle is a TPMI_DH_CONTEXT */
+        if (!FwHandleKindValid(FW_HK_CONTEXT, flushHandle)) {
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+        }
+        else if ((flushHandle & 0xFF000000) == HMAC_SESSION_FIRST ||
             (flushHandle & 0xFF000000) == POLICY_SESSION_FIRST) {
             FWTPM_Session* sess = FwFindSession(ctx, flushHandle);
             if (sess == NULL) {
             #ifndef FWTPM_NO_CONTEXT
                 if (!FwFlushSavedSession(ctx, flushHandle)) {
-                    rc = TPM_RC_HANDLE;
+                    rc = TPM_RC_HANDLE | TPM_RC_P | TPM_RC_1;
                 }
             #else
-                rc = TPM_RC_HANDLE;
+                rc = TPM_RC_HANDLE | TPM_RC_P | TPM_RC_1;
             #endif
             }
             else if (cmdTag != TPM_ST_SESSIONS) {
@@ -5585,11 +5589,6 @@ static TPM_RC FwCmd_FlushContext(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
             /* For a sessions-tagged command, the dispatcher keeps the target
              * alive until it has generated the response authorization area. */
-        }
-        else if ((flushHandle & 0xFF000000) ==
-                 (PERSISTENT_FIRST & 0xFF000000)) {
-            /* Persistent objects cannot be flushed — use EvictControl */
-            rc = TPM_RC_HANDLE;
         }
         else {
             /* Transient handle: search objects first, then v1.85 sign
@@ -5616,10 +5615,10 @@ static TPM_RC FwCmd_FlushContext(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     FwFreeSignSeq(seq);
                 }
                 else {
-                    rc = TPM_RC_HANDLE;
+                    rc = TPM_RC_HANDLE | TPM_RC_P | TPM_RC_1;
                 }
             #else
-                rc = TPM_RC_HANDLE;
+                rc = TPM_RC_HANDLE | TPM_RC_P | TPM_RC_1;
             #endif
                 }
             }
@@ -23645,6 +23644,174 @@ static int FwTransientHandleLoaded(FWTPM_CTX* ctx, TPM_HANDLE handle)
     return 0;
 }
 
+WOLFTPM_TEST_VIS int FwCmdHandleKind(TPM_CC cc, int idx)
+{
+    switch (cc) {
+        case TPM_CC_ReadPublic:
+        case TPM_CC_Sign:
+        case TPM_CC_VerifySignature:
+        case TPM_CC_Create:
+        case TPM_CC_Load:
+        case TPM_CC_Unseal:
+        case TPM_CC_ObjectChangeAuth:
+        case TPM_CC_ECDH_KeyGen:
+        case TPM_CC_ECDH_ZGen:
+        case TPM_CC_MakeCredential:
+        case TPM_CC_ActivateCredential:
+        case TPM_CC_RSA_Encrypt:
+        case TPM_CC_RSA_Decrypt:
+        case TPM_CC_HMAC:
+        case TPM_CC_HMAC_Start:
+        case TPM_CC_EncryptDecrypt:
+        case TPM_CC_EncryptDecrypt2:
+        case TPM_CC_Import:
+        case TPM_CC_SequenceUpdate:
+        case TPM_CC_SequenceComplete:
+            return FW_HK_OBJECT;
+        case TPM_CC_Certify:
+        case TPM_CC_Duplicate:
+            return (idx == 0) ? FW_HK_OBJECT : FW_HK_OBJECT_NULL;
+        case TPM_CC_CertifyCreation:
+            return (idx == 0) ? FW_HK_OBJECT_NULL : FW_HK_OBJECT;
+        case TPM_CC_Quote:
+        case TPM_CC_Rewrap:
+            return FW_HK_OBJECT_NULL;
+        case TPM_CC_GetTime:
+            return (idx == 1) ? FW_HK_OBJECT_NULL : FW_HK_ENDORSEMENT;
+        case TPM_CC_EvictControl:
+            return (idx == 1) ? FW_HK_OBJECT : FW_HK_PROVISION;
+        case TPM_CC_EventSequenceComplete:
+            return (idx == 1) ? FW_HK_OBJECT : FW_HK_PCR_NULL;
+        case TPM_CC_StartAuthSession:
+            return (idx == 0) ? FW_HK_OBJECT_NULL : FW_HK_ENTITY_NULL;
+        case TPM_CC_ContextSave:
+            return FW_HK_CONTEXT;
+        case TPM_CC_PolicySigned:
+            return (idx == 0) ? FW_HK_OBJECT : FW_HK_POLICY;
+        case TPM_CC_PolicySecret:
+            return (idx == 0) ? FW_HK_ENTITY : FW_HK_POLICY;
+        case TPM_CC_PolicyNV:
+        case TPM_CC_PolicyAuthorizeNV:
+            if (idx == 2) {
+                return FW_HK_POLICY;
+            }
+            return (idx == 0) ? FW_HK_NV_AUTH : FW_HK_NV_INDEX;
+        case TPM_CC_PolicyTicket:
+        case TPM_CC_PolicyOR:
+        case TPM_CC_PolicyPCR:
+        case TPM_CC_PolicyLocality:
+        case TPM_CC_PolicyCounterTimer:
+        case TPM_CC_PolicyCommandCode:
+        case TPM_CC_PolicyPhysicalPresence:
+        case TPM_CC_PolicyCpHash:
+        case TPM_CC_PolicyNameHash:
+        case TPM_CC_PolicyDuplicationSelect:
+        case TPM_CC_PolicyAuthorize:
+        case TPM_CC_PolicyAuthValue:
+        case TPM_CC_PolicyPassword:
+        case TPM_CC_PolicyGetDigest:
+        case TPM_CC_PolicyNvWritten:
+        case TPM_CC_PolicyTemplate:
+        case TPM_CC_PolicyRestart:
+            return FW_HK_POLICY;
+        case TPM_CC_NV_ReadPublic:
+        case TPM_CC_NV_ChangeAuth:
+            return FW_HK_NV_INDEX;
+        case TPM_CC_NV_UndefineSpace:
+            return (idx == 1) ? FW_HK_NV_INDEX : FW_HK_PROVISION;
+        case TPM_CC_NV_Certify:
+            if (idx == 0) {
+                return FW_HK_OBJECT_NULL;
+            }
+            return (idx == 1) ? FW_HK_NV_AUTH : FW_HK_NV_INDEX;
+        case TPM_CC_NV_Write:
+        case TPM_CC_NV_Read:
+        case TPM_CC_NV_Increment:
+        case TPM_CC_NV_Extend:
+        case TPM_CC_NV_SetBits:
+        case TPM_CC_NV_WriteLock:
+        case TPM_CC_NV_ReadLock:
+            return (idx == 0) ? FW_HK_NV_AUTH : FW_HK_NV_INDEX;
+        default:
+            break;
+    }
+    return FW_HK_ANY;
+}
+
+/* Return 1 if the handle is of a type the kind takes. A transient handle is
+ * one of the object and sequence slots. */
+static int FwHandleKindValid(int kind, TPM_HANDLE handle)
+{
+    UINT32 range = handle & HR_RANGE_MASK;
+    UINT32 slotCount = FWTPM_MAX_OBJECTS + FWTPM_MAX_HASH_SEQ;
+    int isTransient, isObject, isNv;
+
+#ifdef WOLFTPM_MLDSA
+    slotCount += FWTPM_MAX_SIGN_SEQ;
+#endif
+    isTransient = (range == HR_TRANSIENT &&
+        handle - TRANSIENT_FIRST < slotCount);
+    isObject = isTransient || range == HR_PERSISTENT;
+    isNv = (range == HR_NV_INDEX);
+
+    switch (kind) {
+        case FW_HK_OBJECT:
+            return isObject;
+        case FW_HK_OBJECT_NULL:
+            return isObject || handle == TPM_RH_NULL;
+        case FW_HK_ENTITY:
+        case FW_HK_ENTITY_NULL:
+            return isObject || isNv || handle <= PCR_LAST ||
+                handle == TPM_RH_OWNER || handle == TPM_RH_ENDORSEMENT ||
+                handle == TPM_RH_PLATFORM || handle == TPM_RH_LOCKOUT ||
+                (kind == FW_HK_ENTITY_NULL && handle == TPM_RH_NULL);
+        case FW_HK_CONTEXT:
+            return isTransient || range == HR_HMAC_SESSION ||
+                range == HR_POLICY_SESSION;
+        case FW_HK_POLICY:
+            return range == HR_POLICY_SESSION;
+        case FW_HK_NV_AUTH:
+            return isNv || handle == TPM_RH_OWNER ||
+                handle == TPM_RH_PLATFORM;
+        case FW_HK_NV_INDEX:
+            return isNv;
+        case FW_HK_PROVISION:
+            return handle == TPM_RH_OWNER || handle == TPM_RH_PLATFORM;
+        case FW_HK_ENDORSEMENT:
+            return handle == TPM_RH_ENDORSEMENT;
+        case FW_HK_PCR_NULL:
+            return handle <= PCR_LAST || handle == TPM_RH_NULL;
+        default:
+            break;
+    }
+    return 1;
+}
+
+/* A handle of the right type that names nothing: TPM_RC_HANDLE for a
+ * persistent object or an NV index, TPM_RC_REFERENCE_H0 for a session. An
+ * unloaded transient object is found by the caller. */
+static TPM_RC FwHandleKindMissing(FWTPM_CTX* ctx, int kind, TPM_HANDLE handle)
+{
+    UINT32 range = handle & HR_RANGE_MASK;
+
+    if (kind == FW_HK_ANY) {
+        return TPM_RC_SUCCESS;
+    }
+    if (range == HR_HMAC_SESSION || range == HR_POLICY_SESSION) {
+        return (FwFindSession(ctx, handle) == NULL) ?
+            TPM_RC_REFERENCE_H0 : TPM_RC_SUCCESS;
+    }
+    if (range == HR_PERSISTENT && FwFindObject(ctx, handle) == NULL) {
+        return TPM_RC_HANDLE;
+    }
+#ifndef FWTPM_NO_NV
+    if (range == HR_NV_INDEX && FwFindNvIndex(ctx, handle) == NULL) {
+        return TPM_RC_HANDLE;
+    }
+#endif
+    return TPM_RC_SUCCESS;
+}
+
 #ifndef FWTPM_NO_DA
 /* Return 1 if the handle names an entity exempt from dictionary-attack
  * lockout: a permanent hierarchy other than lockout, a sequence, an NV index
@@ -24263,6 +24430,21 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
         return TPM_RC_SUCCESS;
     }
 
+    /* A handle of the wrong type for its position (Part 2 Sec.9) */
+    for (transientIdx = 0;
+            transientIdx < (int)entry->inHandleCnt && transientIdx < 4;
+            transientIdx++) {
+        transientHandle = FwLoadU32BE(cmdBuf + TPM2_HEADER_SIZE +
+            transientIdx * 4);
+        if (!FwHandleKindValid(FwCmdHandleKind(cmdCode, transientIdx),
+                transientHandle)) {
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, TPM_RC_VALUE | TPM_RC_H |
+                ((TPM_RC)(transientIdx + 1) << 8));
+            return TPM_RC_SUCCESS;
+        }
+    }
+
     /* Per TPM 2.0 Part 3, any command with an @auth role on a handle must
      * carry tag = TPM_ST_SESSIONS. NO_SESSIONS leaves the auth area unparsed
      * and bypasses every downstream auth/HMAC/policy enforcement loop, so
@@ -24295,6 +24477,21 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
                 !FwTransientHandleLoaded(ctx, transientHandle)) {
             *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
                 TPM_ST_NO_SESSIONS, TPM_RC_REFERENCE_H0 + transientIdx);
+            return TPM_RC_SUCCESS;
+        }
+    }
+    for (transientIdx = 0;
+            transientIdx < (int)entry->inHandleCnt && transientIdx < 4;
+            transientIdx++) {
+        transientHandle = FwLoadU32BE(cmdBuf + TPM2_HEADER_SIZE +
+            transientIdx * 4);
+        rc = FwHandleKindMissing(ctx,
+            FwCmdHandleKind(cmdCode, transientIdx), transientHandle);
+        if (rc != TPM_RC_SUCCESS) {
+            rc = (rc == TPM_RC_REFERENCE_H0) ? rc + (TPM_RC)transientIdx :
+                (rc | TPM_RC_H | ((TPM_RC)(transientIdx + 1) << 8));
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, rc);
             return TPM_RC_SUCCESS;
         }
     }
