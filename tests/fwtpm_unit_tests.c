@@ -34969,7 +34969,8 @@ static TPM_RC SendEccSign(FWTPM_CTX* ctx, UINT32 keyH, UINT16 sigScheme,
 
 #ifdef WOLFTPM_V185
 /* LoadExternal of the TPM2B_PUBLIC pub with no sensitive area, or Import of
- * it under parentH with nothing else. An object that loads is flushed. */
+ * it under parentH with nothing else, or Load of it with a private area
+ * that is not one. An object that loads is flushed. */
 static TPM_RC SendPublicOnly(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
     const byte* pub, int pubSz)
 {
@@ -34980,6 +34981,14 @@ static TPM_RC SendPublicOnly(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
         PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
         memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
         PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    }
+    else if (cc == TPM_CC_Load) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+        PutU32BE(gCmd + pos, parentH); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU16BE(gCmd + pos, 16); pos += 2; /* inPrivate */
+        memset(gCmd + pos, 0x5A, 16); pos += 16;
+        memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
     }
     else {
         pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
@@ -35028,7 +35037,8 @@ static int BuildKeyedHashPublic(byte* pub, UINT32 attributes, int hmac)
  * parameter 2 of both commands. */
 static void test_fwtpm_x509sign_load_import(void)
 {
-    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import };
+    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import,
+        TPM_CC_Load };
     FWTPM_CTX ctx;
     UINT32 keyH, parentH;
     byte pub[sizeof(TPM2B_PUBLIC)];
@@ -35083,7 +35093,8 @@ static void test_fwtpm_x509sign_load_import(void)
         AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
             TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
 
-        /* with sign it loads; the Import goes on to its empty duplicate */
+        /* with sign it loads; the Import goes on to its empty duplicate and
+         * the Load to its private area */
         PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign |
             TPMA_OBJECT_x509sign);
         rc = SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz);
@@ -35119,7 +35130,7 @@ static void test_fwtpm_x509sign_load_import(void)
 
     FlushHandle(&ctx, parentH);
     FWTPM_Cleanup(&ctx);
-    fwtpm_pass("x509sign in LoadExternal and Import:", 0);
+    fwtpm_pass("x509sign in LoadExternal, Import and Load:", 0);
 }
 #endif /* WOLFTPM_V185 */
 

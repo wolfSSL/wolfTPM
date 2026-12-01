@@ -9100,6 +9100,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwValidateLimitedAttributes(&inPublic.publicArea);
     }
+    if (rc == 0 && FwX509SignMisused(&inPublic.publicArea)) {
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
 #endif /* WOLFTPM_V185 */
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
