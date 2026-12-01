@@ -837,6 +837,8 @@ typedef enum {
     TPM_HT_LOADED_SESSION   = 0x02,
     TPM_HT_POLICY_SESSION   = 0x03,
     TPM_HT_ACTIVE_SESSION   = 0x03,
+    TPM_HT_EXTERNAL_NV      = 0x11,
+    TPM_HT_PERMANENT_NV     = 0x12,
     TPM_HT_PERMANENT        = 0x40,
     TPM_HT_TRANSIENT        = 0x80,
     TPM_HT_PERSISTENT       = 0x81,
@@ -2020,6 +2022,40 @@ typedef struct TPM2B_NV_PUBLIC {
     UINT16 size;
     TPMS_NV_PUBLIC nvPublic;
 } TPM2B_NV_PUBLIC;
+
+#ifdef WOLFTPM_NV_PUBLIC_2
+/* TPMA_NV in the low 32 bits */
+typedef UINT64 TPMA_NV_EXP;
+#define TPMA_EXTERNAL_NV_ENCRYPTION   ((TPMA_NV_EXP)1 << 32)
+#define TPMA_EXTERNAL_NV_INTEGRITY    ((TPMA_NV_EXP)1 << 33)
+#define TPMA_EXTERNAL_NV_ANTIROLLBACK ((TPMA_NV_EXP)1 << 34)
+
+typedef TPM_HANDLE TPMI_RH_NV_EXP_INDEX;
+
+typedef struct TPMS_NV_PUBLIC_EXP_ATTR {
+    TPMI_RH_NV_EXP_INDEX nvIndex;
+    TPMI_ALG_HASH nameAlg;
+    TPMA_NV_EXP attributes;
+    TPM2B_DIGEST authPolicy;
+    UINT16 dataSize;
+} TPMS_NV_PUBLIC_EXP_ATTR;
+
+typedef union TPMU_NV_PUBLIC_2 {
+    TPMS_NV_PUBLIC nvIndex;             /* TPM_HT_NV_INDEX */
+    TPMS_NV_PUBLIC_EXP_ATTR externalNV; /* TPM_HT_EXTERNAL_NV */
+    TPMS_NV_PUBLIC permanentNV;         /* TPM_HT_PERMANENT_NV */
+} TPMU_NV_PUBLIC_2;
+
+typedef struct TPMT_NV_PUBLIC_2 {
+    TPM_HT handleType;
+    TPMU_NV_PUBLIC_2 publicArea;
+} TPMT_NV_PUBLIC_2;
+
+typedef struct TPM2B_NV_PUBLIC_2 {
+    UINT16 size;
+    TPMT_NV_PUBLIC_2 nvPublic;
+} TPM2B_NV_PUBLIC_2;
+#endif /* WOLFTPM_NV_PUBLIC_2 */
 
 
 /* Context Data */
@@ -3562,6 +3598,27 @@ typedef struct {
     TPM2B_NAME nvName;
 } NV_ReadPublic_Out;
 WOLFTPM_API TPM_RC TPM2_NV_ReadPublic(NV_ReadPublic_In* in, NV_ReadPublic_Out* out);
+
+#ifdef WOLFTPM_NV_PUBLIC_2
+/* TPM2_NV_DefineSpace2 and TPM2_NV_ReadPublic2 (TPM 2.0 Library v1.83). The
+ * public area is a TPM2B_NV_PUBLIC_2, whose handleType selects the form. */
+typedef struct {
+    TPMI_RH_PROVISION authHandle;
+    TPM2B_AUTH auth;
+    TPM2B_NV_PUBLIC_2 publicInfo;
+} NV_DefineSpace2_In;
+WOLFTPM_API TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in);
+
+typedef struct {
+    TPMI_RH_NV_INDEX nvIndex;
+} NV_ReadPublic2_In;
+typedef struct {
+    TPM2B_NV_PUBLIC_2 nvPublic;
+    TPM2B_NAME nvName;
+} NV_ReadPublic2_Out;
+WOLFTPM_API TPM_RC TPM2_NV_ReadPublic2(NV_ReadPublic2_In* in,
+    NV_ReadPublic2_Out* out);
+#endif
 
 typedef struct {
     TPMI_RH_NV_AUTH authHandle;

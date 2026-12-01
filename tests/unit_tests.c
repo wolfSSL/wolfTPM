@@ -2620,6 +2620,272 @@ static void test_TPM2_PolicyParameters(void)
 #endif
 }
 
+/* A TPM2B_NV_PUBLIC_2 keeps its 64-bit attributes in the external form, and
+ * what follows it is found by its size when the selector is not known. */
+static void test_TPM2_Packet_NvPublic2(void)
+{
+#ifdef WOLFTPM_NV_PUBLIC_2
+    int rc;
+    TPM2_Packet packet;
+    byte buf[96];
+    TPM2B_NV_PUBLIC_2 in;
+    TPM2B_NV_PUBLIC_2 out;
+    TPMS_NV_PUBLIC_EXP_ATTR* ext;
+
+    XMEMSET(&in, 0, sizeof(in));
+    in.nvPublic.handleType = TPM_HT_EXTERNAL_NV;
+    ext = &in.nvPublic.publicArea.externalNV;
+    ext->nvIndex = ((UINT32)TPM_HT_EXTERNAL_NV << 24) + 5;
+    ext->nameAlg = TPM_ALG_SHA256;
+    ext->attributes = TPMA_EXTERNAL_NV_INTEGRITY | TPMA_NV_AUTHREAD |
+        TPMA_NV_AUTHWRITE;
+    ext->authPolicy.size = 4;
+    XMEMSET(ext->authPolicy.buffer, 0xA5, 4);
+    ext->dataSize = 48;
+
+    XMEMSET(buf, 0, sizeof(buf));
+    XMEMSET(&packet, 0, sizeof(packet));
+    packet.buf = buf;
+    packet.size = (int)sizeof(buf);
+    TPM2_Packet_AppendNvPublic2(&packet, &in);
+    /* handleType, nvIndex, nameAlg, attributes, authPolicy, dataSize */
+    AssertIntEQ(in.size, 1 + 4 + 2 + 8 + 2 + 4 + 2);
+    AssertIntEQ(packet.pos, 2 + in.size);
+    AssertIntEQ(buf[1], in.size);
+    AssertIntEQ(buf[2], TPM_HT_EXTERNAL_NV);
+    /* attributes are big-endian: bit 33 is in the fourth byte */
+    AssertIntEQ(buf[2 + 1 + 4 + 2 + 3], 0x02);
+
+    packet.size = packet.pos;
+    packet.pos = 0;
+    XMEMSET(&out, 0, sizeof(out));
+    rc = TPM2_Packet_ParseNvPublic2(&packet, &out);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(packet.pos, packet.size);
+    AssertIntEQ(out.size, in.size);
+    AssertIntEQ(out.nvPublic.handleType, TPM_HT_EXTERNAL_NV);
+    AssertIntEQ(XMEMCMP(&out.nvPublic.publicArea.externalNV, ext,
+        sizeof(*ext)), 0);
+
+    /* an unknown selector: skip the body */
+    buf[2] = TPM_HT_TRANSIENT;
+    packet.pos = 0;
+    XMEMSET(&out, 0, sizeof(out));
+    rc = TPM2_Packet_ParseNvPublic2(&packet, &out);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(packet.pos, packet.size);
+    AssertIntEQ(packet.overflow, 0);
+    AssertIntEQ(out.nvPublic.publicArea.nvIndex.nvIndex, 0);
+    buf[2] = TPM_HT_EXTERNAL_NV;
+
+    /* a size that ends before the fields do */
+    buf[1] = 1;
+    packet.pos = 0;
+    rc = TPM2_Packet_ParseNvPublic2(&packet, &out);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+    AssertIntEQ(packet.overflow, 1);
+    AssertIntEQ(out.nvPublic.publicArea.externalNV.nvIndex, 0);
+
+    /* a size that runs on after the fields */
+    buf[1] = (byte)(in.size + 2);
+    packet.size += 2;
+    packet.pos = 0;
+    packet.overflow = 0;
+    rc = TPM2_Packet_ParseNvPublic2(&packet, &out);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+    AssertIntEQ(packet.overflow, 1);
+    packet.size -= 2;
+
+    /* a size past the end of the response */
+    buf[1] = (byte)(in.size + 1);
+    packet.pos = 0;
+    packet.overflow = 0;
+    rc = TPM2_Packet_ParseNvPublic2(&packet, &out);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+    AssertIntEQ(packet.overflow, 1);
+
+    /* a response cut short inside the fields */
+    buf[1] = (byte)in.size;
+    packet.size -= 3;
+    packet.pos = 0;
+    packet.overflow = 0;
+    rc = TPM2_Packet_ParseNvPublic2(&packet, &out);
+    AssertIntEQ(rc, TPM_RC_SIZE);
+    AssertIntEQ(packet.overflow, 1);
+
+    /* a policy size past its buffer is cut to the buffer */
+    ext->authPolicy.size = (UINT16)sizeof(ext->authPolicy.buffer) + 1;
+    XMEMSET(&packet, 0, sizeof(packet));
+    packet.buf = buf;
+    packet.size = (int)sizeof(buf);
+    TPM2_Packet_AppendNvPublic2(&packet, &in);
+    AssertIntEQ(packet.overflow, 0);
+    AssertIntEQ(ext->authPolicy.size, sizeof(ext->authPolicy.buffer));
+    AssertIntEQ(in.size, 1 + 4 + 2 + 8 + 2 + ext->authPolicy.size + 2);
+
+    printf("Test TPM2: %-47s Passed\n", "NV public 2 marshal:");
+#else
+    printf("Test TPM2: %-47s Skipped\n", "NV public 2 marshal:");
+#endif
+}
+
+/* NV_DefineSpace2 defines an ordinary index that NV_ReadPublic2 reports with
+ * the same public area and Name as NV_ReadPublic, with and without a
+ * parameter encryption session. */
+static void test_TPM2_NV_DefineSpace2_ReadPublic2(void)
+{
+#if defined(WOLFTPM_SWTPM) && !defined(WOLFTPM2_NO_WOLFCRYPT) && \
+    !defined(NO_SHA256) && MAX_SESSION_NUM > 1 && defined(WOLFTPM_NV_PUBLIC_2)
+    int rc;
+    int i;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_SESSION encSess;
+    WOLFTPM2_HANDLE nvHandle;
+    TPM2B_NONCE nonceTPM;
+    NV_DefineSpace2_In defineIn;
+    NV_ReadPublic2_In readPubIn;
+    NV_ReadPublic2_Out readOut;
+    NV_ReadPublic_In read1In;
+    NV_ReadPublic_Out read1Out;
+    NV_UndefineSpace_In undefIn;
+    TPMS_NV_PUBLIC* pub;
+    const word32 nvIndex = TPM_20_OWNER_NV_SPACE + 0x218;
+    const byte nvAuth[] = "definespace2";
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&encSess, 0, sizeof(encSess));
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM2: %-47s Skipped\n", "NV_DefineSpace2/NV_ReadPublic2:");
+        return;
+    }
+    wolfTPM2_SetAuthPassword(&dev, 0, NULL);
+
+    AssertIntEQ(TPM2_NV_DefineSpace2(NULL), BAD_FUNC_ARG);
+    AssertIntEQ(TPM2_NV_ReadPublic2(NULL, &readOut), BAD_FUNC_ARG);
+    AssertIntEQ(TPM2_NV_ReadPublic2(&readPubIn, NULL), BAD_FUNC_ARG);
+
+    /* a size past its buffer is refused before anything is sent */
+    XMEMSET(&defineIn, 0, sizeof(defineIn));
+    defineIn.authHandle = TPM_RH_OWNER;
+    defineIn.publicInfo.nvPublic.handleType = TPM_HT_NV_INDEX;
+    defineIn.auth.size = (UINT16)sizeof(defineIn.auth.buffer) + 1;
+    AssertIntEQ(TPM2_NV_DefineSpace2(&defineIn), BAD_FUNC_ARG);
+    defineIn.auth.size = 0;
+    pub = &defineIn.publicInfo.nvPublic.publicArea.nvIndex;
+    pub->authPolicy.size = (UINT16)sizeof(pub->authPolicy.buffer) + 1;
+    AssertIntEQ(TPM2_NV_DefineSpace2(&defineIn), BAD_FUNC_ARG);
+    XMEMSET(&defineIn.publicInfo, 0, sizeof(defineIn.publicInfo));
+    defineIn.publicInfo.nvPublic.handleType = TPM_HT_EXTERNAL_NV;
+    defineIn.publicInfo.nvPublic.publicArea.externalNV.authPolicy.size =
+        (UINT16)sizeof(pub->authPolicy.buffer) + 1;
+    AssertIntEQ(TPM2_NV_DefineSpace2(&defineIn), BAD_FUNC_ARG);
+
+    XMEMSET(&undefIn, 0, sizeof(undefIn));
+    undefIn.authHandle = TPM_RH_OWNER;
+    undefIn.nvIndex = nvIndex;
+    (void)TPM2_NV_UndefineSpace(&undefIn);
+
+    XMEMSET(&readPubIn, 0, sizeof(readPubIn));
+    readPubIn.nvIndex = nvIndex;
+    XMEMSET(&read1In, 0, sizeof(read1In));
+    read1In.nvIndex = nvIndex;
+
+    /* a handle type that selects no public area */
+    XMEMSET(&defineIn, 0, sizeof(defineIn));
+    defineIn.authHandle = TPM_RH_OWNER;
+    defineIn.publicInfo.nvPublic.handleType = TPM_HT_TRANSIENT;
+    rc = TPM2_NV_DefineSpace2(&defineIn);
+    if (WOLFTPM_IS_COMMAND_UNAVAILABLE(rc)) {
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM2: %-47s Skipped\n", "NV_DefineSpace2/NV_ReadPublic2:");
+        return;
+    }
+    AssertIntEQ(rc & ~(0xF00 | TPM_RC_P), TPM_RC_SELECTOR);
+
+    defineIn.auth.size = (UINT16)sizeof(nvAuth) - 1;
+    XMEMCPY(defineIn.auth.buffer, nvAuth, defineIn.auth.size);
+    defineIn.publicInfo.nvPublic.handleType = TPM_HT_NV_INDEX;
+    pub = &defineIn.publicInfo.nvPublic.publicArea.nvIndex;
+    pub->nvIndex = nvIndex;
+    pub->nameAlg = TPM_ALG_SHA256;
+    pub->attributes = (TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+        TPMA_NV_AUTHREAD | TPMA_NV_NO_DA);
+    pub->dataSize = 32;
+
+    XMEMSET(&nvHandle, 0, sizeof(nvHandle));
+    nvHandle.hndl = nvIndex;
+    nvHandle.name.size = (UINT16)sizeof(nvHandle.name.name);
+    AssertIntEQ(TPM2_HashNvPublic(pub, nvHandle.name.name,
+        &nvHandle.name.size), 0);
+
+    for (i = 0; i < 2; i++) {
+        if (i == 1) {
+            rc = wolfTPM2_StartSession(&dev, &encSess, NULL, NULL,
+                TPM_SE_HMAC, TPM_ALG_CFB);
+            AssertIntEQ(rc, TPM_RC_SUCCESS);
+            rc = wolfTPM2_SetAuthSession(&dev, 1, &encSess,
+                (TPMA_SESSION_decrypt | TPMA_SESSION_encrypt |
+                 TPMA_SESSION_continueSession));
+            AssertIntEQ(rc, TPM_RC_SUCCESS);
+        }
+
+        XMEMCPY(&nonceTPM, &dev.session[1].nonceTPM, sizeof(nonceTPM));
+        rc = TPM2_NV_DefineSpace2(&defineIn);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        if (i == 1) {
+            AssertIntNE(XMEMCMP(&nonceTPM, &dev.session[1].nonceTPM,
+                sizeof(nonceTPM)), 0);
+        }
+        AssertIntEQ(TPM2_NV_DefineSpace2(&defineIn), TPM_RC_NV_DEFINED);
+
+        /* a session HMAC would cover the Name, which this is the way to
+         * learn, so the read takes no session */
+        XMEMCPY(&nonceTPM, &dev.session[1].nonceTPM, sizeof(nonceTPM));
+        XMEMSET(&readOut, 0, sizeof(readOut));
+        rc = TPM2_NV_ReadPublic2(&readPubIn, &readOut);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(XMEMCMP(&nonceTPM, &dev.session[1].nonceTPM,
+            sizeof(nonceTPM)), 0);
+        XMEMSET(&read1Out, 0, sizeof(read1Out));
+        rc = TPM2_NV_ReadPublic(&read1In, &read1Out);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+
+        AssertIntEQ(readOut.nvPublic.nvPublic.handleType, TPM_HT_NV_INDEX);
+        AssertIntEQ(readOut.nvPublic.size, read1Out.nvPublic.size + 1);
+        pub = &readOut.nvPublic.nvPublic.publicArea.nvIndex;
+        AssertIntEQ(pub->nvIndex, nvIndex);
+        AssertIntEQ(pub->nameAlg, TPM_ALG_SHA256);
+        AssertIntEQ(pub->attributes, read1Out.nvPublic.nvPublic.attributes);
+        AssertIntEQ(pub->attributes & ~TPMA_NV_WRITTEN,
+            (TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_AUTHREAD |
+             TPMA_NV_NO_DA));
+        AssertIntEQ(pub->authPolicy.size, 0);
+        AssertIntEQ(pub->dataSize, 32);
+        AssertIntEQ(readOut.nvName.size, nvHandle.name.size);
+        AssertIntEQ(XMEMCMP(readOut.nvName.name, nvHandle.name.name,
+            nvHandle.name.size), 0);
+        AssertIntEQ(read1Out.nvName.size, nvHandle.name.size);
+        AssertIntEQ(XMEMCMP(read1Out.nvName.name, nvHandle.name.name,
+            nvHandle.name.size), 0);
+
+        if (i == 1) {
+            wolfTPM2_SetAuthSession(&dev, 1, NULL, 0);
+            wolfTPM2_UnloadHandle(&dev, &encSess.handle);
+        }
+        wolfTPM2_SetAuthPassword(&dev, 0, NULL);
+        AssertIntEQ(TPM2_NV_UndefineSpace(&undefIn), TPM_RC_SUCCESS);
+        AssertIntNE(TPM2_NV_ReadPublic2(&readPubIn, &readOut), TPM_RC_SUCCESS);
+        pub = &defineIn.publicInfo.nvPublic.publicArea.nvIndex;
+    }
+
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM2: %-47s Passed\n", "NV_DefineSpace2/NV_ReadPublic2:");
+#else
+    printf("Test TPM2: %-47s Skipped\n", "NV_DefineSpace2/NV_ReadPublic2:");
+#endif
+}
+
 static void test_wolfTPM2_GetRandom(void)
 {
     int rc;
@@ -15285,6 +15551,8 @@ int unit_tests(int argc, char *argv[])
     test_TPM2_ECC_EncryptDecrypt();
     test_TPM2_PolicyCapability();
     test_TPM2_PolicyParameters();
+    test_TPM2_Packet_NvPublic2();
+    test_TPM2_NV_DefineSpace2_ReadPublic2();
     #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY) && \
         defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     /* Run non-TPM-dependent tests first */

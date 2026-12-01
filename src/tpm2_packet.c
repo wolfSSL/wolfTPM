@@ -975,6 +975,113 @@ void TPM2_Packet_ParsePoint(TPM2_Packet* packet, TPM2B_ECC_POINT* point)
     }
 }
 
+#ifdef WOLFTPM_NV_PUBLIC_2
+/* The two public area forms differ only in the width of the attributes */
+void TPM2_Packet_AppendNvPublic2(TPM2_Packet* packet,
+    TPM2B_NV_PUBLIC_2* nvPublic)
+{
+    int tmpSz = 0;
+    TPMS_NV_PUBLIC* pub = &nvPublic->nvPublic.publicArea.nvIndex;
+    TPMS_NV_PUBLIC_EXP_ATTR* ext = &nvPublic->nvPublic.publicArea.externalNV;
+    TPM2B_DIGEST* authPolicy = &pub->authPolicy;
+    UINT16 dataSize = pub->dataSize;
+    TPM_HT handleType = nvPublic->nvPublic.handleType;
+
+    TPM2_Packet_MarkU16(packet, &tmpSz);
+    TPM2_Packet_AppendU8(packet, handleType);
+    if (handleType == TPM_HT_NV_INDEX || handleType == TPM_HT_PERMANENT_NV ||
+            handleType == TPM_HT_EXTERNAL_NV) {
+        /* nvIndex and nameAlg are at the same place in both forms */
+        TPM2_Packet_AppendU32(packet, pub->nvIndex);
+        TPM2_Packet_AppendU16(packet, pub->nameAlg);
+        if (handleType == TPM_HT_EXTERNAL_NV) {
+            TPM2_Packet_AppendU64(packet, ext->attributes);
+            authPolicy = &ext->authPolicy;
+            dataSize = ext->dataSize;
+        }
+        else {
+            TPM2_Packet_AppendU32(packet, pub->attributes);
+        }
+        if (authPolicy->size > sizeof(authPolicy->buffer))
+            authPolicy->size = sizeof(authPolicy->buffer);
+        TPM2_Packet_AppendU16(packet, authPolicy->size);
+        TPM2_Packet_AppendBytes(packet, authPolicy->buffer, authPolicy->size);
+        TPM2_Packet_AppendU16(packet, dataSize);
+    }
+    nvPublic->size = (UINT16)TPM2_Packet_PlaceU16(packet, tmpSz);
+}
+/* Fails with TPM_RC_SIZE unless the public area fills its declared size */
+int TPM2_Packet_ParseNvPublic2(TPM2_Packet* packet,
+    TPM2B_NV_PUBLIC_2* nvPublic)
+{
+    int rc = TPM_RC_SUCCESS;
+    int endPos;
+    int packetSz;
+    TPMS_NV_PUBLIC* pub;
+    TPMS_NV_PUBLIC_EXP_ATTR* ext;
+    TPM2B_DIGEST* authPolicy;
+    UINT16* dataSize;
+    TPM_HT handleType = 0;
+
+    if (packet == NULL || nvPublic == NULL)
+        return BAD_FUNC_ARG;
+
+    pub = &nvPublic->nvPublic.publicArea.nvIndex;
+    ext = &nvPublic->nvPublic.publicArea.externalNV;
+    authPolicy = &pub->authPolicy;
+    dataSize = &pub->dataSize;
+
+    nvPublic->size = 0;
+    XMEMSET(&nvPublic->nvPublic, 0, sizeof(nvPublic->nvPublic));
+    TPM2_Packet_ParseU16(packet, &nvPublic->size);
+    if (packet->overflow ||
+            (int)nvPublic->size > packet->size - packet->pos) {
+        packet->overflow = 1;
+        nvPublic->size = 0;
+        return TPM_RC_SIZE;
+    }
+    endPos = packet->pos + nvPublic->size;
+    /* the fields are read from the declared size only */
+    packetSz = packet->size;
+    packet->size = endPos;
+
+    if (nvPublic->size > 0) {
+        TPM2_Packet_ParseU8(packet, &handleType);
+        nvPublic->nvPublic.handleType = handleType;
+    }
+    if (handleType == TPM_HT_NV_INDEX || handleType == TPM_HT_PERMANENT_NV ||
+            handleType == TPM_HT_EXTERNAL_NV) {
+        TPM2_Packet_ParseU32(packet, &pub->nvIndex);
+        TPM2_Packet_ParseU16(packet, &pub->nameAlg);
+        if (handleType == TPM_HT_EXTERNAL_NV) {
+            TPM2_Packet_ParseU64(packet, &ext->attributes);
+            authPolicy = &ext->authPolicy;
+            dataSize = &ext->dataSize;
+        }
+        else {
+            TPM2_Packet_ParseU32(packet, &pub->attributes);
+        }
+        rc = TPM2_Packet_ParseU16BufStrict(packet, &authPolicy->size,
+            authPolicy->buffer, (UINT16)sizeof(authPolicy->buffer));
+        TPM2_Packet_ParseU16(packet, dataSize);
+        if (rc == TPM_RC_SUCCESS &&
+                (packet->overflow || packet->pos != endPos)) {
+            rc = TPM_RC_SIZE;
+        }
+    }
+
+    /* the Name follows the declared size, whatever the selector was */
+    packet->size = packetSz;
+    packet->pos = endPos;
+    if (rc != TPM_RC_SUCCESS) {
+        packet->overflow = 1;
+        nvPublic->size = 0;
+        XMEMSET(&nvPublic->nvPublic, 0, sizeof(nvPublic->nvPublic));
+    }
+    return rc;
+}
+#endif /* WOLFTPM_NV_PUBLIC_2 */
+
 void TPM2_Packet_AppendSensitive(TPM2_Packet* packet, TPM2B_SENSITIVE* sensitive)
 {
     int tmpSz = 0;

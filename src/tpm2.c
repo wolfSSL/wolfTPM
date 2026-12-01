@@ -3058,7 +3058,7 @@ TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out)
 }
 
 #if defined(WOLFTPM_MLKEM_ENCAP) || defined(WOLFTPM_MLKEM_DECAP) || \
-    defined(WOLFTPM_ECC_ENCRYPT)
+    defined(WOLFTPM_ECC_ENCRYPT) || defined(WOLFTPM_NV_PUBLIC_2)
 /* Limit parsing to the declared response parameter area, so the
  * authorization area cannot satisfy a parameter length. */
 static TPM_RC TPM2_LimitToParamArea(TPM2_Packet* packet)
@@ -3073,7 +3073,8 @@ static TPM_RC TPM2_LimitToParamArea(TPM2_Packet* packet)
     packet->size = packet->pos + (int)paramSz;
     return TPM_RC_SUCCESS;
 }
-#endif /* WOLFTPM_MLKEM_ENCAP || WOLFTPM_MLKEM_DECAP || WOLFTPM_ECC_ENCRYPT */
+#endif /* WOLFTPM_MLKEM_ENCAP || WOLFTPM_MLKEM_DECAP || WOLFTPM_ECC_ENCRYPT ||
+        * WOLFTPM_NV_PUBLIC_2 */
 
 #ifdef WOLFTPM_ECC_ENCRYPT
 TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
@@ -6690,6 +6691,103 @@ TPM_RC TPM2_NV_ReadPublic(NV_ReadPublic_In* in, NV_ReadPublic_Out* out)
     }
     return rc;
 }
+
+#ifdef WOLFTPM_NV_PUBLIC_2
+TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2B_DIGEST* authPolicy = NULL;
+
+    if (ctx == NULL || in == NULL || ctx->session == NULL)
+        return BAD_FUNC_ARG;
+    if (in->publicInfo.nvPublic.handleType == TPM_HT_EXTERNAL_NV) {
+        authPolicy = &in->publicInfo.nvPublic.publicArea.externalNV.authPolicy;
+    }
+    else if (in->publicInfo.nvPublic.handleType == TPM_HT_NV_INDEX ||
+            in->publicInfo.nvPublic.handleType == TPM_HT_PERMANENT_NV) {
+        authPolicy = &in->publicInfo.nvPublic.publicArea.nvIndex.authPolicy;
+    }
+    if (in->auth.size > sizeof(in->auth.buffer) || (authPolicy != NULL &&
+            authPolicy->size > sizeof(authPolicy->buffer)))
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
+
+        TPM2_Packet_Init(ctx, &packet);
+
+        TPM2_Packet_AppendU32(&packet, in->authHandle);
+        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+
+        TPM2_Packet_AppendU16(&packet, in->auth.size);
+        TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
+        TPM2_Packet_AppendNvPublic2(&packet, &in->publicInfo);
+
+        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+            TPM_CC_NV_DefineSpace2);
+
+        /* send command */
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+
+TPM_RC TPM2_NV_ReadPublic2(NV_ReadPublic2_In* in, NV_ReadPublic2_Out* out)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM_ST st;
+
+    if (ctx == NULL || in == NULL || out == NULL)
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = CMD_FLAG_NONE;
+
+        TPM2_Packet_Init(ctx, &packet);
+
+        TPM2_Packet_AppendU32(&packet, in->nvIndex);
+        st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
+
+        TPM2_Packet_Finalize(&packet, st, TPM_CC_NV_ReadPublic2);
+
+        /* send command */
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        if (rc == TPM_RC_SUCCESS) {
+            if (st == TPM_ST_SESSIONS) {
+                rc = TPM2_LimitToParamArea(&packet);
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseNvPublic2(&packet, &out->nvPublic);
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseU16BufStrict(&packet, &out->nvName.size,
+                    out->nvName.name, (UINT16)sizeof(out->nvName.name));
+            }
+            if (rc == TPM_RC_SUCCESS && packet.pos != packet.size) {
+                rc = TPM_RC_SIZE;
+            }
+            if (rc != TPM_RC_SUCCESS) {
+                XMEMSET(out, 0, sizeof(*out));
+            }
+        }
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+#endif /* WOLFTPM_NV_PUBLIC_2 */
 
 TPM_RC TPM2_NV_Write(NV_Write_In* in)
 {

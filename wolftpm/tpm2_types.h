@@ -96,6 +96,11 @@
     !defined(WOLFTPM_POLICY_CAP_PARAMS)
     #define WOLFTPM_POLICY_CAP_PARAMS
 #endif
+/* TPM2_NV_DefineSpace2 and TPM2_NV_ReadPublic2 */
+#if defined(WOLFTPM_V185) && !defined(WOLFTPM_NO_NV_PUBLIC_2) && \
+    !defined(WOLFTPM_NV_PUBLIC_2)
+    #define WOLFTPM_NV_PUBLIC_2
+#endif
 /* Tier 2: PQC algorithm families. */
 #ifdef WOLFTPM_PQC
     #if !defined(WOLFTPM_NO_MLDSA) && !defined(WOLFTPM_MLDSA)
