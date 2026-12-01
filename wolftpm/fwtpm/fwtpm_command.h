@@ -83,9 +83,25 @@ WOLFTPM_API void FWTPM_SetCommandClient(FWTPM_CTX* ctx, UINT32 clientId);
 */
 WOLFTPM_API void FWTPM_FlushCommandClient(FWTPM_CTX* ctx, UINT32 clientId);
 
+/* Handle types of the handle area that are checked ahead of dispatch, as
+ * the reference unmarshals them (Part 2 Sec.9): */
+#define FW_HK_ANY          0 /* left to the handler */
+#define FW_HK_OBJECT       1 /* TPMI_DH_OBJECT */
+#define FW_HK_OBJECT_NULL  2 /* TPMI_DH_OBJECT+ */
+#define FW_HK_ENTITY       3 /* TPMI_DH_ENTITY */
+#define FW_HK_ENTITY_NULL  4 /* TPMI_DH_ENTITY+ */
+#define FW_HK_CONTEXT      5 /* TPMI_DH_CONTEXT */
+#define FW_HK_POLICY       6 /* TPMI_SH_POLICY */
+#define FW_HK_NV_AUTH      7 /* TPMI_RH_NV_AUTH */
+#define FW_HK_NV_INDEX     8 /* TPMI_RH_NV_INDEX */
+#define FW_HK_PROVISION    9 /* TPMI_RH_PROVISION */
+#define FW_HK_ENDORSEMENT 10 /* TPMI_RH_ENDORSEMENT */
+#define FW_HK_PCR_NULL    11 /* TPMI_DH_PCR+ */
+
 /* Internal helpers exposed only to the fwTPM unit-test build. */
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
     #define WOLFTPM_TEST_VIS
+    int FwCmdHandleKind(TPM_CC cc, int idx);
     int FwHashOneShot(TPMI_ALG_HASH hashAlg,
         const byte* d1, word32 d1Sz, const byte* d2, word32 d2Sz,
         byte* digestOut);

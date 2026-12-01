@@ -72,6 +72,7 @@ examples/tls/tls_client_notpm
 tests/unit.test
 tests/unit.log
 tests/fwtpm_unit.log
+tests/fwtpm_da_retry.sh.log
 tests/fwtpm_unit.test
 tests/fwtpm_hal_unit.test
 tests/fwtpm_hal_unit.log
