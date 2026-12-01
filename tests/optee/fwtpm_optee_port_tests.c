@@ -157,7 +157,7 @@ static int NvStart(void)
 
 static int NvKey(byte* key)
 {
-    word32 sz = 0;
+    word32 sz = WC_SHA256_DIGEST_SIZE;
     int rc = stubHal.get_integrity_key(stubHal.ctx, key, &sz);
 
     return (rc == TPM_RC_SUCCESS && sz == WC_SHA256_DIGEST_SIZE) ? 0 : -1;
@@ -174,6 +174,7 @@ static void test_nv_key_selection(void)
     byte k2[WC_SHA256_DIGEST_SIZE];
     byte derived[WC_SHA256_DIGEST_SIZE];
     byte zero[WC_SHA256_DIGEST_SIZE];
+    word32 sz;
     int rc;
 
     printf("NV integrity key selection\n");
@@ -188,6 +189,10 @@ static void test_nv_key_selection(void)
         XMEMCMP(k1, derived, sizeof(k1)) == 0,
         "first start uses the derived key");
     CHECK(!KeyObjectExists(), "no fallback key object with the PTA present");
+    sz = WC_SHA256_DIGEST_SIZE - 1;
+    CHECK(stubHal.get_integrity_key(stubHal.ctx, k2, &sz) != TPM_RC_SUCCESS &&
+        XMEMCMP(k2, zero, sizeof(k2)) == 0,
+        "a buffer smaller than the key is refused and left alone");
     CHECK(stubHal.write(stubHal.ctx, 0, journalBytes,
         sizeof(journalBytes)) == TPM_RC_SUCCESS, "journal written");
     FWTPM_OPTEE_NV_Close(&nv);

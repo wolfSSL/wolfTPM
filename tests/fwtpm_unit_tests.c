@@ -16143,6 +16143,44 @@ static void test_fwtpm_nv_integrity_key_too_long(void)
     fwtpm_pass("NV integrity key too long:", 0);
 }
 
+static word32 gTnvKeyCap;
+static word32 gTnvKeyNeed;
+static int TnvKeyCapped(void* c, byte* key, word32* keySz)
+{
+    (void)c;
+    gTnvKeyCap = *keySz;
+    if (*keySz < gTnvKeyNeed) {
+        return TPM_RC_FAILURE;
+    }
+    memset(key, 0x5A, gTnvKeyNeed);
+    *keySz = gTnvKeyNeed;
+    return 0;
+}
+
+/* The key callback is told the size of the buffer it fills, so one that
+ * holds a longer key can refuse instead of writing past the end. */
+static void test_fwtpm_nv_integrity_key_capacity(void)
+{
+    FWTPM_CTX ctx;
+
+    memset(gTnvBuf, 0, sizeof(gTnvBuf));
+    gTnvKeyCap = 0;
+    gTnvKeyNeed = 32;
+    TnvSetHal(&ctx);
+    ctx.nvHal.get_integrity_key = TnvKeyCapped;
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(gTnvKeyCap, 32);
+    FWTPM_Cleanup(&ctx);
+
+    gTnvKeyCap = 0;
+    gTnvKeyNeed = 48;
+    TnvSetHal(&ctx);
+    ctx.nvHal.get_integrity_key = TnvKeyCapped;
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(gTnvKeyCap, 32);
+    fwtpm_pass("NV integrity key capacity:", 0);
+}
+
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
 static int TnvFileLoad(const char* path, byte* buf, size_t maxSz)
 {
@@ -40089,6 +40127,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_read_error_keeps_journal();
     test_fwtpm_nv_integrity_key_failure();
     test_fwtpm_nv_integrity_key_too_long();
+    test_fwtpm_nv_integrity_key_capacity();
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
     test_fwtpm_nv_key_file_unusable();
 #endif

@@ -301,10 +301,8 @@ static int FwOpteeNvIntegrityKey(void* ctx, byte* key, word32* keySz)
 {
     FWTPM_OPTEE_NV* nv = (FWTPM_OPTEE_NV*)ctx;
 
-    /* keySz is output only: the journal zeroes it before the call, so it
-     * carries no capacity to check against. The buffer is FWTPM_NV_KEY_SIZE
-     * bytes, which is WC_SHA256_DIGEST_SIZE. */
-    if (nv == NULL || key == NULL || keySz == NULL) {
+    if (nv == NULL || key == NULL || keySz == NULL ||
+            *keySz < (word32)sizeof(nv->integrityKey)) {
         return TPM_RC_FAILURE;
     }
 
