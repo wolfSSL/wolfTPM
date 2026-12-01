@@ -150,6 +150,10 @@ These are not configure options. Set them with `CFLAGS`, for example `./configur
 | Macro | Effect |
 | --- | --- |
 | `WOLFTPM_USE_SYMMETRIC` | Enables symmetric AES, hashing and HMAC support for the TLS examples. |
+| `WOLFTPM_NO_READONLY` | Leaves out `TPM2_ReadOnlyControl`. The four command groups in these rows are built with `WOLFTPM_V185` only; to build one without it, define `WOLFTPM_READONLY`, `WOLFTPM_ECC_ENCRYPT`, `WOLFTPM_POLICY_CAP_PARAMS` or `WOLFTPM_NV_PUBLIC_2`. |
+| `WOLFTPM_NO_ECC_ENCRYPT` | Leaves out `TPM2_ECC_Encrypt` and `TPM2_ECC_Decrypt`. |
+| `WOLFTPM_NO_POLICY_CAP_PARAMS` | Leaves out `TPM2_PolicyCapability` and `TPM2_PolicyParameters`. |
+| `WOLFTPM_NO_NV_PUBLIC_2` | Leaves out `TPM2_NV_DefineSpace2`, `TPM2_NV_ReadPublic2` and the `TPM2B_NV_PUBLIC_2` structures. |
 | `WOLFTPM2_USE_SW_ECDHE` | Stops the TLS examples from using the TPM for ECC ephemeral key generation and the shared secret. |
 | `TLS_BENCH_MODE` | Enables TLS benchmarking mode. |
 | `NO_TPM_BENCH` | Disables the TPM benchmarking example. |

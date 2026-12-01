@@ -17,6 +17,12 @@
     `Startup(CLEAR)` per TPM 2.0 Part 3 22.5, accepting a selection that would
     leave it with no PCR banks, ignoring the `pcrSelect` bitmap, and reporting
     no allocated banks after a restart against an existing NV file.
+* Added native API functions for TPM 2.0 Library v1.83 and v1.84 commands:
+  `TPM2_ReadOnlyControl`, `TPM2_ECC_Encrypt`, `TPM2_ECC_Decrypt`,
+  `TPM2_PolicyCapability`, `TPM2_PolicyParameters`, `TPM2_NV_DefineSpace2` and
+  `TPM2_NV_ReadPublic2`, with the `TPM2B_NV_PUBLIC_2` structures. They are
+  built with `WOLFTPM_V185` (`--enable-v185`), each group with its own
+  `WOLFTPM_NO_*` opt-out; see the build options.
 
 ## wolfTPM Release 4.2.0 (Sep 14, 2026)
 
