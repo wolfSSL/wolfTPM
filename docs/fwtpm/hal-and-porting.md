@@ -183,7 +183,7 @@ The two fsyncs of an atomic commit are the new file and the directory. Copying t
 
 ## Clock HAL
 
-The clock HAL is optional. It supplies `get_ms()`, which returns milliseconds since boot. Register it with `FWTPM_Clock_SetHAL()` before `FWTPM_Init()`. With a clock HAL registered, dictionary attack protection self-heals over time (see [Overview](overview.md)). Without a clock HAL the TPM clock does not advance, so `TPMS_CLOCK_INFO.safe` is reported as NO in `TPM2_ReadClock`, the attestation commands and `TPM2_PolicyCounterTimer`.
+The clock HAL is optional. It supplies `get_ms()`, which returns milliseconds since boot. Register it with `FWTPM_Clock_SetHAL()` before `FWTPM_Init()`. With a clock HAL registered, dictionary attack protection self-heals over time (see [Overview](overview.md)). Without a clock HAL the TPM clock does not advance, so `TPMS_CLOCK_INFO.safe` is reported as NO and `TPMS_CLOCK_INFO.clock` as zero in `TPM2_ReadClock`, the attestation commands and `TPM2_PolicyCounterTimer`. `TPM2_ClockSet` still stores its value, which is reported once a clock HAL is registered.
 
 ## Porting Example
 

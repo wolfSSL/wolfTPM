@@ -36968,9 +36968,12 @@ static void test_fwtpm_gettime_privacy_admin_handle(void)
 #if !defined(FWTPM_NO_CLOCK) && !defined(FWTPM_NO_POLICY)
 /* clockInfo.safe as ReadClock, GetTime and PolicyCounterTimer report it:
  * each has to be expect. GetTime carries it twice, in the clockInfo of the
- * attestation and in the time that is attested. */
-static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect)
+ * attestation and in the time that is attested. clockInfo.clock is zero in
+ * all of them when zero is set and is not when it is clear. */
+static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect,
+    int zero)
 {
+    static const byte none[8] = { 0 };
     UINT32 sessH;
     int pos, rspSize = 0;
 
@@ -36979,6 +36982,7 @@ static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect)
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 24], expect);
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 8, none, 8) == 0, zero);
 
     AssertIntEQ(SendGetTime(ctx, TPM_RH_ENDORSEMENT, signH), TPM_RC_SUCCESS);
     /* paramSize(4) | attest size(2) | magic(4) | type(2) | qualifiedSigner
@@ -36987,14 +36991,23 @@ static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect)
     pos += 2 + GetU16BE(gRsp + pos);
     pos += 2 + GetU16BE(gRsp + pos);
     AssertIntEQ(gRsp[pos + 16], expect);
+    AssertIntEQ(memcmp(gRsp + pos, none, 8) == 0, zero);
     pos += 17 + 8 + 8;
     AssertIntEQ(gRsp[pos + 16], expect);
+    AssertIntEQ(memcmp(gRsp + pos, none, 8) == 0, zero);
 
     /* safe is the last octet of TPMS_TIME_INFO and the operand is NO */
     sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
     AssertIntNE(sessH, 0);
     AssertIntEQ(SendPolicyCounterTimer(ctx, sessH, 1, 24),
         (expect == NO) ? TPM_RC_SUCCESS : TPM_RC_POLICY);
+    FlushHandle(ctx, sessH);
+
+    /* clock follows time in TPMS_TIME_INFO and the operand is zero */
+    sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
+    AssertIntNE(sessH, 0);
+    AssertIntEQ(SendPolicyCounterTimer(ctx, sessH, 8, 8),
+        zero ? TPM_RC_SUCCESS : TPM_RC_POLICY);
     FlushHandle(ctx, sessH);
 }
 
@@ -37016,15 +37029,14 @@ static TPM_RC SendOwnerClockCmd(FWTPM_CTX* ctx, UINT32 cc, UINT32 authHandle,
 }
 
 /* With no clock HAL registered Clock does not advance, so clockInfo.safe is
- * reported NO whatever the TPM holds for it, also after ClockSet, which
- * still stores its value, and after Clear. With a clock HAL the stored
- * state is what is reported. */
+ * reported NO and clockInfo.clock zero whatever the TPM holds for them,
+ * also after ClockSet, which still stores its value, and after Clear. With
+ * a clock HAL the stored state is what is reported. */
 static void test_fwtpm_clock_safe_needs_hal(void)
 {
     FWTPM_CTX ctx;
     UINT32 signH;
     const UINT64 newTime = 0x100000;
-    int pos, rspSize = 0;
 
     (void)remove(FWTPM_NV_FILE);
     memset(&ctx, 0, sizeof(ctx));
@@ -37035,17 +37047,12 @@ static void test_fwtpm_clock_safe_needs_hal(void)
     signH = CreateEccSignPrimaryScheme(&ctx, 0x00050472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(ctx.clockSafe, 1);
-    CheckClockSafe(&ctx, signH, NO);
+    CheckClockSafe(&ctx, signH, NO, 1);
 
     AssertIntEQ(SendOwnerClockCmd(&ctx, TPM_CC_ClockSet, TPM_RH_OWNER,
         newTime), TPM_RC_SUCCESS);
-    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, TPM2_HEADER_SIZE,
-        TPM_CC_ReadClock);
-    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
-    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 8), 0);
-    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 12), (UINT32)newTime);
-    CheckClockSafe(&ctx, signH, NO);
+    AssertIntEQ(FWTPM_Clock_GetMs(&ctx) == newTime, 1);
+    CheckClockSafe(&ctx, signH, NO, 1);
 
     FlushHandle(&ctx, signH);
     AssertIntEQ(SendOwnerClockCmd(&ctx, TPM_CC_Clear, TPM_RH_PLATFORM, 0),
@@ -37053,7 +37060,7 @@ static void test_fwtpm_clock_safe_needs_hal(void)
     signH = CreateEccSignPrimaryScheme(&ctx, 0x00050472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(ctx.clockSafe, 1);
-    CheckClockSafe(&ctx, signH, NO);
+    CheckClockSafe(&ctx, signH, NO, 1);
     FlushHandle(&ctx, signH);
     FWTPM_Cleanup(&ctx);
 
@@ -37066,13 +37073,13 @@ static void test_fwtpm_clock_safe_needs_hal(void)
     signH = CreateEccSignPrimaryScheme(&ctx, 0x00050472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(ctx.clockSafe, 1);
-    CheckClockSafe(&ctx, signH, YES);
+    CheckClockSafe(&ctx, signH, YES, 0);
     ctx.clockSafe = 0;
-    CheckClockSafe(&ctx, signH, NO);
+    CheckClockSafe(&ctx, signH, NO, 0);
     ctx.clockSafe = 1;
     AssertIntEQ(SendOwnerClockCmd(&ctx, TPM_CC_ClockSet, TPM_RH_OWNER,
         newTime), TPM_RC_SUCCESS);
-    CheckClockSafe(&ctx, signH, YES);
+    CheckClockSafe(&ctx, signH, YES, 0);
     FlushHandle(&ctx, signH);
     FWTPM_Cleanup(&ctx);
 
