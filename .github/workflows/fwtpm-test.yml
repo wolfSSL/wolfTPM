@@ -75,6 +75,19 @@ jobs:
             build_only: false
             extra_cflags: -DWOLFTPM_MFG_IDENTITY
 
+          # The v1.83 and v1.84 client command groups enabled by their own
+          # macros in a build without v1.85. The wolfSSL options are the ones
+          # the fwTPM needs for ECC_Encrypt/ECC_Decrypt. extra_cflags also
+          # reach the wolfSSL build, which uses only the last macro.
+          - name: fwtpm-cmd-groups-no-v185
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --disable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-x963kdf
+            build_only: false
+            extra_cflags: -DWOLFTPM_READONLY -DWOLFTPM_ECC_ENCRYPT -DWOLFTPM_POLICY_CAP_PARAMS -DWOLFTPM_NV_PUBLIC_2 -DWOLFSSL_PUBLIC_ECC_ADD_DBL
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_undefined: WOLFTPM_V185
+
           # v1.85 PQC: full make check + pqc_mssim_e2e.sh + tpm2-tools
           # Highest-leverage entry — exercises wrapper unit tests
           # (tests/unit_tests.c v1.85 cases) + handler unit tests
@@ -86,6 +99,19 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-v185
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-dilithium --enable-mlkem --enable-experimental --enable-harden
             build_only: false
+            expect_passed: 'ReadOnlyControl:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+
+          # v1.85 with ECC_Encrypt/ECC_Decrypt in the fwTPM, which needs the
+          # X9.63 KDF and the public ECC point functions of wolfCrypt. The
+          # other entries leave both out, so the fwTPM answers
+          # TPM_RC_COMMAND_CODE there and the client test skips.
+          - name: fwtpm-v185-ecc-encrypt
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-dilithium --enable-mlkem --enable-experimental --enable-harden --enable-x963kdf
+            build_only: false
+            extra_cflags: -DWOLFSSL_PUBLIC_ECC_ADD_DBL
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
 
           # v1.85 PQC: build-only safety net with DEBUG_WOLFTPM so any
           # printf-format-string drift in v1.85-guarded debug paths breaks
@@ -443,6 +469,50 @@ jobs:
           else
             make check
           fi
+
+      # make check keeps the test output in tests/*.log, so show which unit
+      # tests ran and which were skipped.
+      - name: Print unit test results
+        if: ${{ !matrix.build_only }}
+        run: |
+          for f in tests/*.log; do
+            [ -f "$f" ] || continue
+            grep -qE '^Test .*(Passed|Skipped)$' "$f" || continue
+            echo "=== $f ==="
+            grep -E '^Test .*(Passed|Skipped)$' "$f"
+          done
+
+      # A test that is compiled out or skipped still lets make check pass, so
+      # an entry that exists to run a test names it here.
+      - name: Require the expected unit tests to pass
+        if: ${{ matrix.expect_passed }}
+        env:
+          EXPECT_PASSED: ${{ matrix.expect_passed }}
+        run: |
+          set -euo pipefail
+          rc=0
+          IFS=';' read -ra names <<< "$EXPECT_PASSED"
+          for name in "${names[@]}"; do
+            if grep -hF -- "$name" tests/*.log | grep -qE ' Passed$'; then
+              echo "ran: $name"
+            else
+              echo "::error::unit test '$name' did not report Passed"
+              rc=1
+            fi
+          done
+          exit $rc
+
+      - name: Require a macro to be left undefined
+        if: ${{ matrix.expect_undefined }}
+        env:
+          EXPECT_UNDEFINED: ${{ matrix.expect_undefined }}
+        run: |
+          set -euo pipefail
+          if grep -w -- "$EXPECT_UNDEFINED" wolftpm/options.h Makefile; then
+            echo "::error::$EXPECT_UNDEFINED is defined in this build"
+            exit 1
+          fi
+          echo "$EXPECT_UNDEFINED is not defined in this build"
 
       - name: Run no-SHA-1 PQC examples and benchmark
         if: matrix.name == 'fwtpm-no-sha1'
