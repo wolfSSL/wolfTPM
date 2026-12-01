@@ -216,6 +216,32 @@ static int test_vendor_dispatch(void)
     return 0;
 }
 
+#ifdef WOLFSPDM_NATIONS
+static int test_nations_identity_key(void)
+{
+    GetCapability_Out out;
+    TPM2B_MAX_BUFFER* vendor = &out.capabilityData.data.vendor;
+
+    XMEMSET(&out, 0, sizeof(out));
+    out.capabilityData.capability = TPM_CAP_VENDOR_PROPERTY;
+    vendor->size = 4;
+    if (ctrl_nations_identity_key(&out) != 0) return 1;
+    vendor->buffer[3] = 1;
+    if (ctrl_nations_identity_key(&out) != 1) return 1;
+    vendor->buffer[3] = 0; vendor->buffer[0] = 0x80;
+    if (ctrl_nations_identity_key(&out) != 1) return 1;
+    vendor->size = 3;
+    if (ctrl_nations_identity_key(&out) != -1) return 1;
+    /* a response of another capability holds no vendor value, whatever
+     * bytes of the union the caller left there */
+    vendor->size = 4;
+    out.capabilityData.capability = TPM_CAP_TPM_PROPERTIES;
+    if (ctrl_nations_identity_key(&out) != -1) return 1;
+    puts("PASS: Nations identity key flag is read from a vendor property only");
+    return 0;
+}
+#endif
+
 static int test_rc_string(void)
 {
     if (XSTRCMP(ctrl_rc_string(WOLFSPDM_E_PEER_ERROR),
@@ -318,6 +344,9 @@ int main(void)
     if (rc == 0) rc = test_rc_string();
 #if defined(WOLFSPDM_NUVOTON) || defined(WOLFSPDM_NATIONS)
     if (rc == 0) rc = test_pubkey_point();
+#endif
+#ifdef WOLFSPDM_NATIONS
+    if (rc == 0) rc = test_nations_identity_key();
 #endif
     if (rc == 0) rc = test_vendor_dispatch();
     if (rc != 0) puts("FAIL: SPDM control regression");
