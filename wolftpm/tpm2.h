@@ -837,6 +837,8 @@ typedef enum {
     TPM_HT_LOADED_SESSION   = 0x02,
     TPM_HT_POLICY_SESSION   = 0x03,
     TPM_HT_ACTIVE_SESSION   = 0x03,
+    TPM_HT_EXTERNAL_NV      = 0x11,
+    TPM_HT_PERMANENT_NV     = 0x12,
     TPM_HT_PERMANENT        = 0x40,
     TPM_HT_TRANSIENT        = 0x80,
     TPM_HT_PERSISTENT       = 0x81,
@@ -2021,6 +2023,40 @@ typedef struct TPM2B_NV_PUBLIC {
     TPMS_NV_PUBLIC nvPublic;
 } TPM2B_NV_PUBLIC;
 
+#ifdef WOLFTPM_NV_PUBLIC_2
+/* TPMA_NV in the low 32 bits */
+typedef UINT64 TPMA_NV_EXP;
+#define TPMA_EXTERNAL_NV_ENCRYPTION   ((TPMA_NV_EXP)1 << 32)
+#define TPMA_EXTERNAL_NV_INTEGRITY    ((TPMA_NV_EXP)1 << 33)
+#define TPMA_EXTERNAL_NV_ANTIROLLBACK ((TPMA_NV_EXP)1 << 34)
+
+typedef TPM_HANDLE TPMI_RH_NV_EXP_INDEX;
+
+typedef struct TPMS_NV_PUBLIC_EXP_ATTR {
+    TPMI_RH_NV_EXP_INDEX nvIndex;
+    TPMI_ALG_HASH nameAlg;
+    TPMA_NV_EXP attributes;
+    TPM2B_DIGEST authPolicy;
+    UINT16 dataSize;
+} TPMS_NV_PUBLIC_EXP_ATTR;
+
+typedef union TPMU_NV_PUBLIC_2 {
+    TPMS_NV_PUBLIC nvIndex;             /* TPM_HT_NV_INDEX */
+    TPMS_NV_PUBLIC_EXP_ATTR externalNV; /* TPM_HT_EXTERNAL_NV */
+    TPMS_NV_PUBLIC permanentNV;         /* TPM_HT_PERMANENT_NV */
+} TPMU_NV_PUBLIC_2;
+
+typedef struct TPMT_NV_PUBLIC_2 {
+    TPM_HT handleType;
+    TPMU_NV_PUBLIC_2 publicArea;
+} TPMT_NV_PUBLIC_2;
+
+typedef struct TPM2B_NV_PUBLIC_2 {
+    UINT16 size;
+    TPMT_NV_PUBLIC_2 nvPublic;
+} TPM2B_NV_PUBLIC_2;
+#endif /* WOLFTPM_NV_PUBLIC_2 */
+
 
 /* Context Data */
 
@@ -2436,6 +2472,17 @@ typedef struct {
 } SetCapability_In;
 WOLFTPM_API TPM_RC TPM2_SetCapability(SetCapability_In* in);
 
+#ifdef WOLFTPM_READONLY
+/* TPM2_ReadOnlyControl (TPM 2.0 Library v1.84). Enters or leaves Read-Only
+ * mode, reported as TPMA_STARTUP_CLEAR_readOnly. Requires Platform
+ * authorization. */
+typedef struct {
+    TPMI_RH_PLATFORM authHandle; /* TPM_RH_PLATFORM */
+    TPMI_YES_NO state;           /* YES to enable Read-Only mode */
+} ReadOnlyControl_In;
+WOLFTPM_API TPM_RC TPM2_ReadOnlyControl(ReadOnlyControl_In* in);
+#endif
+
 typedef struct {
     TPMI_YES_NO fullTest;
 } SelfTest_In;
@@ -2725,6 +2772,35 @@ typedef struct {
     TPM2B_ECC_POINT outPoint;
 } ECDH_ZGen_Out;
 WOLFTPM_API TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out);
+
+#ifdef WOLFTPM_ECC_ENCRYPT
+/* TPM2_ECC_Encrypt and TPM2_ECC_Decrypt (TPM 2.0 Library v1.83). inScheme
+ * names the KDF when the key has none, and is TPM_ALG_NULL otherwise.
+ * Decryption needs the authorization of the key. */
+typedef struct {
+    TPMI_DH_OBJECT keyHandle;
+    TPM2B_MAX_BUFFER plainText;
+    TPMT_KDF_SCHEME inScheme;
+} ECC_Encrypt_In;
+typedef struct {
+    TPM2B_ECC_POINT C1;  /* ephemeral public key */
+    TPM2B_MAX_BUFFER C2; /* masked plainText */
+    TPM2B_DIGEST C3;     /* integrity value */
+} ECC_Encrypt_Out;
+WOLFTPM_API TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out);
+
+typedef struct {
+    TPMI_DH_OBJECT keyHandle;
+    TPM2B_ECC_POINT C1;
+    TPM2B_MAX_BUFFER C2;
+    TPM2B_DIGEST C3;
+    TPMT_KDF_SCHEME inScheme;
+} ECC_Decrypt_In;
+typedef struct {
+    TPM2B_MAX_BUFFER plainText;
+} ECC_Decrypt_Out;
+WOLFTPM_API TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out);
+#endif
 
 typedef struct {
     TPMI_ECC_CURVE curveID;
@@ -3259,6 +3335,29 @@ typedef struct {
 } PolicyCpHash_In;
 WOLFTPM_API TPM_RC TPM2_PolicyCpHash(PolicyCpHash_In* in);
 
+#ifdef WOLFTPM_POLICY_CAP_PARAMS
+/* TPM2_PolicyCapability (TPM 2.0 Library v1.83). Compares operandB with the
+ * capability data of one property, starting at offset. */
+typedef struct {
+    TPMI_SH_POLICY policySession;
+    TPM2B_OPERAND operandB;
+    UINT16 offset;
+    TPM_EO operation;
+    TPM_CAP capability;
+    UINT32 property;
+} PolicyCapability_In;
+WOLFTPM_API TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in);
+
+/* TPM2_PolicyParameters (TPM 2.0 Library v1.83). Binds the policy to pHash,
+ * the digest of the command code and parameters of the authorized command
+ * without its handle Names. */
+typedef struct {
+    TPMI_SH_POLICY policySession;
+    TPM2B_DIGEST pHash;
+} PolicyParameters_In;
+WOLFTPM_API TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in);
+#endif
+
 typedef struct {
     TPMI_SH_POLICY policySession;
     TPM2B_DIGEST nameHash;
@@ -3499,6 +3598,27 @@ typedef struct {
     TPM2B_NAME nvName;
 } NV_ReadPublic_Out;
 WOLFTPM_API TPM_RC TPM2_NV_ReadPublic(NV_ReadPublic_In* in, NV_ReadPublic_Out* out);
+
+#ifdef WOLFTPM_NV_PUBLIC_2
+/* TPM2_NV_DefineSpace2 and TPM2_NV_ReadPublic2 (TPM 2.0 Library v1.83). The
+ * public area is a TPM2B_NV_PUBLIC_2, whose handleType selects the form. */
+typedef struct {
+    TPMI_RH_PROVISION authHandle;
+    TPM2B_AUTH auth;
+    TPM2B_NV_PUBLIC_2 publicInfo;
+} NV_DefineSpace2_In;
+WOLFTPM_API TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in);
+
+typedef struct {
+    TPMI_RH_NV_INDEX nvIndex;
+} NV_ReadPublic2_In;
+typedef struct {
+    TPM2B_NV_PUBLIC_2 nvPublic;
+    TPM2B_NAME nvName;
+} NV_ReadPublic2_Out;
+WOLFTPM_API TPM_RC TPM2_NV_ReadPublic2(NV_ReadPublic2_In* in,
+    NV_ReadPublic2_Out* out);
+#endif
 
 typedef struct {
     TPMI_RH_NV_AUTH authHandle;
