@@ -2237,6 +2237,148 @@ static void test_TPM2_ReadOnlyControl(void)
 #endif
 }
 
+/* ECC_Encrypt then ECC_Decrypt returns the plaintext, with and without a
+ * parameter encryption session. */
+static void test_TPM2_ECC_EncryptDecrypt(void)
+{
+#if defined(WOLFTPM_SWTPM) && !defined(WOLFTPM2_NO_WOLFCRYPT) && \
+    defined(HAVE_ECC) && !defined(NO_SHA256) && MAX_SESSION_NUM > 1 && \
+    defined(WOLFTPM_ECC_ENCRYPT)
+    int rc;
+    int i;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_SESSION encSess;
+    TPMT_PUBLIC publicTemplate;
+    TPM2B_NONCE nonceTPM;
+    ECC_Encrypt_In encIn;
+    ECC_Encrypt_Out encOut;
+    ECC_Decrypt_In decIn;
+    ECC_Decrypt_Out decOut;
+    const byte msg[] = "ecc encrypt round trip";
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&encSess, 0, sizeof(encSess));
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM2: %-47s Skipped\n", "ECC_Encrypt/ECC_Decrypt:");
+        return;
+    }
+
+    AssertIntEQ(TPM2_ECC_Encrypt(NULL, &encOut), BAD_FUNC_ARG);
+    AssertIntEQ(TPM2_ECC_Encrypt(&encIn, NULL), BAD_FUNC_ARG);
+    AssertIntEQ(TPM2_ECC_Decrypt(NULL, &decOut), BAD_FUNC_ARG);
+    AssertIntEQ(TPM2_ECC_Decrypt(&decIn, NULL), BAD_FUNC_ARG);
+
+    /* a size past its buffer is refused before anything is sent */
+    XMEMSET(&encIn, 0, sizeof(encIn));
+    encIn.plainText.size = (UINT16)sizeof(encIn.plainText.buffer) + 1;
+    AssertIntEQ(TPM2_ECC_Encrypt(&encIn, &encOut), BAD_FUNC_ARG);
+    XMEMSET(&decIn, 0, sizeof(decIn));
+    decIn.C1.point.x.size = (UINT16)sizeof(decIn.C1.point.x.buffer) + 1;
+    AssertIntEQ(TPM2_ECC_Decrypt(&decIn, &decOut), BAD_FUNC_ARG);
+    decIn.C1.point.x.size = 0;
+    decIn.C1.point.y.size = (UINT16)sizeof(decIn.C1.point.y.buffer) + 1;
+    AssertIntEQ(TPM2_ECC_Decrypt(&decIn, &decOut), BAD_FUNC_ARG);
+    decIn.C1.point.y.size = 0;
+    decIn.C2.size = (UINT16)sizeof(decIn.C2.buffer) + 1;
+    AssertIntEQ(TPM2_ECC_Decrypt(&decIn, &decOut), BAD_FUNC_ARG);
+    decIn.C2.size = 0;
+    decIn.C3.size = (UINT16)sizeof(decIn.C3.buffer) + 1;
+    AssertIntEQ(TPM2_ECC_Decrypt(&decIn, &decOut), BAD_FUNC_ARG);
+
+    rc = wolfTPM2_GetKeyTemplate_ECC(&publicTemplate,
+        TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent |
+        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_decrypt | TPMA_OBJECT_noDA,
+        TPM_ECC_NIST_P256, TPM_ALG_ECDH);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    rc = wolfTPM2_CreatePrimaryKey(&dev, &key, TPM_RH_OWNER, &publicTemplate,
+        NULL, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    rc = wolfTPM2_SetAuthHandle(&dev, 0, &key.handle);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+
+    /* the key has no KDF, so the command has to name one */
+    XMEMSET(&encIn, 0, sizeof(encIn));
+    encIn.keyHandle = key.handle.hndl;
+    encIn.plainText.size = (UINT16)sizeof(msg);
+    XMEMCPY(encIn.plainText.buffer, msg, sizeof(msg));
+    encIn.inScheme.scheme = TPM_ALG_NULL;
+    XMEMSET(&encOut, 0, sizeof(encOut));
+    rc = TPM2_ECC_Encrypt(&encIn, &encOut);
+    if (WOLFTPM_IS_COMMAND_UNAVAILABLE(rc)) {
+        wolfTPM2_UnloadHandle(&dev, &key.handle);
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM2: %-47s Skipped\n", "ECC_Encrypt/ECC_Decrypt:");
+        return;
+    }
+    AssertIntEQ(rc & ~(0xF00 | TPM_RC_P), TPM_RC_SCHEME);
+
+    encIn.inScheme.scheme = TPM_ALG_KDF2;
+    encIn.inScheme.details.kdf2.hashAlg = TPM_ALG_SHA256;
+    for (i = 0; i < 2; i++) {
+        if (i == 1) {
+            rc = wolfTPM2_StartSession(&dev, &encSess, NULL, NULL,
+                TPM_SE_HMAC, TPM_ALG_CFB);
+            AssertIntEQ(rc, TPM_RC_SUCCESS);
+            rc = wolfTPM2_SetAuthSession(&dev, 1, &encSess,
+                (TPMA_SESSION_decrypt | TPMA_SESSION_encrypt |
+                 TPMA_SESSION_continueSession));
+            AssertIntEQ(rc, TPM_RC_SUCCESS);
+            /* starting the session cleared the key Name in slot 0 */
+            rc = wolfTPM2_SetAuthHandle(&dev, 0, &key.handle);
+            AssertIntEQ(rc, TPM_RC_SUCCESS);
+        }
+
+        XMEMCPY(&nonceTPM, &dev.session[1].nonceTPM, sizeof(nonceTPM));
+        XMEMSET(&encOut, 0, sizeof(encOut));
+        rc = TPM2_ECC_Encrypt(&encIn, &encOut);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(encOut.C1.point.x.size, 32);
+        AssertIntEQ(encOut.C1.point.y.size, 32);
+        AssertIntEQ(encOut.C2.size, (int)sizeof(msg));
+        AssertIntNE(XMEMCMP(encOut.C2.buffer, msg, sizeof(msg)), 0);
+        AssertIntEQ(encOut.C3.size, TPM_SHA256_DIGEST_SIZE);
+        if (i == 1) {
+            AssertIntNE(XMEMCMP(&nonceTPM, &dev.session[1].nonceTPM,
+                sizeof(nonceTPM)), 0);
+        }
+
+        XMEMSET(&decIn, 0, sizeof(decIn));
+        decIn.keyHandle = key.handle.hndl;
+        XMEMCPY(&decIn.C1, &encOut.C1, sizeof(decIn.C1));
+        XMEMCPY(&decIn.C2, &encOut.C2, sizeof(decIn.C2));
+        XMEMCPY(&decIn.C3, &encOut.C3, sizeof(decIn.C3));
+        decIn.inScheme = encIn.inScheme;
+        XMEMCPY(&nonceTPM, &dev.session[1].nonceTPM, sizeof(nonceTPM));
+        XMEMSET(&decOut, 0, sizeof(decOut));
+        rc = TPM2_ECC_Decrypt(&decIn, &decOut);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(decOut.plainText.size, (int)sizeof(msg));
+        AssertIntEQ(XMEMCMP(decOut.plainText.buffer, msg, sizeof(msg)), 0);
+        if (i == 1) {
+            AssertIntNE(XMEMCMP(&nonceTPM, &dev.session[1].nonceTPM,
+                sizeof(nonceTPM)), 0);
+        }
+
+        /* the integrity value covers the plaintext */
+        decIn.C3.buffer[0] ^= 0x01;
+        rc = TPM2_ECC_Decrypt(&decIn, &decOut);
+        AssertIntNE(rc, TPM_RC_SUCCESS);
+    }
+
+    wolfTPM2_SetAuthSession(&dev, 1, NULL, 0);
+    wolfTPM2_UnloadHandle(&dev, &encSess.handle);
+    wolfTPM2_UnloadHandle(&dev, &key.handle);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM2: %-47s Passed\n", "ECC_Encrypt/ECC_Decrypt:");
+#else
+    printf("Test TPM2: %-47s Skipped\n", "ECC_Encrypt/ECC_Decrypt:");
+#endif
+}
+
 static void test_wolfTPM2_GetRandom(void)
 {
     int rc;
@@ -14899,6 +15041,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_PolicyOR_success();
     test_TPM2_PolicyTicket();
     test_TPM2_ReadOnlyControl();
+    test_TPM2_ECC_EncryptDecrypt();
     #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY) && \
         defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     /* Run non-TPM-dependent tests first */

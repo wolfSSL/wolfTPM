@@ -86,6 +86,11 @@
     !defined(WOLFTPM_READONLY)
     #define WOLFTPM_READONLY
 #endif
+/* TPM2_ECC_Encrypt and TPM2_ECC_Decrypt */
+#if defined(WOLFTPM_V185) && !defined(WOLFTPM_NO_ECC_ENCRYPT) && \
+    !defined(WOLFTPM_ECC_ENCRYPT)
+    #define WOLFTPM_ECC_ENCRYPT
+#endif
 /* Tier 2: PQC algorithm families. */
 #ifdef WOLFTPM_PQC
     #if !defined(WOLFTPM_NO_MLDSA) && !defined(WOLFTPM_MLDSA)

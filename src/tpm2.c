@@ -3057,6 +3057,159 @@ TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out)
     return rc;
 }
 
+#if defined(WOLFTPM_MLKEM_ENCAP) || defined(WOLFTPM_MLKEM_DECAP) || \
+    defined(WOLFTPM_ECC_ENCRYPT)
+/* Limit parsing to the declared response parameter area, so the
+ * authorization area cannot satisfy a parameter length. */
+static TPM_RC TPM2_LimitToParamArea(TPM2_Packet* packet)
+{
+    UINT32 paramSz = 0;
+
+    TPM2_Packet_ParseU32(packet, &paramSz);
+    if (packet->overflow ||
+            paramSz > (UINT32)(packet->size - packet->pos)) {
+        return TPM_RC_SIZE;
+    }
+    packet->size = packet->pos + (int)paramSz;
+    return TPM_RC_SUCCESS;
+}
+#endif /* WOLFTPM_MLKEM_ENCAP || WOLFTPM_MLKEM_DECAP || WOLFTPM_ECC_ENCRYPT */
+
+#ifdef WOLFTPM_ECC_ENCRYPT
+TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM_ST st;
+
+    if (ctx == NULL || in == NULL || out == NULL)
+        return BAD_FUNC_ARG;
+    if (in->plainText.size > sizeof(in->plainText.buffer))
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2);
+
+        TPM2_Packet_Init(ctx, &packet);
+        TPM2_Packet_AppendU32(&packet, in->keyHandle);
+
+        st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
+
+        TPM2_Packet_AppendU16(&packet, in->plainText.size);
+        TPM2_Packet_AppendBytes(&packet, in->plainText.buffer,
+            in->plainText.size);
+        TPM2_Packet_AppendKdfScheme(&packet, &in->inScheme);
+
+        TPM2_Packet_Finalize(&packet, st, TPM_CC_ECC_Encrypt);
+
+        /* send command */
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        if (rc == TPM_RC_SUCCESS) {
+            int pointPos;
+
+            if (st == TPM_ST_SESSIONS) {
+                rc = TPM2_LimitToParamArea(&packet);
+            }
+            TPM2_Packet_ParseU16(&packet, &out->C1.size);
+            pointPos = packet.pos;
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseU16BufStrict(&packet,
+                    &out->C1.point.x.size, out->C1.point.x.buffer,
+                    (UINT16)sizeof(out->C1.point.x.buffer));
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseU16BufStrict(&packet,
+                    &out->C1.point.y.size, out->C1.point.y.buffer,
+                    (UINT16)sizeof(out->C1.point.y.buffer));
+            }
+            if (rc == TPM_RC_SUCCESS &&
+                    packet.pos != pointPos + out->C1.size) {
+                rc = TPM_RC_SIZE;
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseU16BufStrict(&packet, &out->C2.size,
+                    out->C2.buffer, (UINT16)sizeof(out->C2.buffer));
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseU16BufStrict(&packet, &out->C3.size,
+                    out->C3.buffer, (UINT16)sizeof(out->C3.buffer));
+            }
+            if (rc == TPM_RC_SUCCESS && packet.pos != packet.size) {
+                rc = TPM_RC_SIZE;
+            }
+            if (rc != TPM_RC_SUCCESS) {
+                XMEMSET(out, 0, sizeof(*out));
+            }
+        }
+
+        TPM2_ForceZero(ctx->cmdBuf, sizeof(ctx->cmdBuf));
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+
+TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+
+    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
+        return BAD_FUNC_ARG;
+    if (in->C1.point.x.size > sizeof(in->C1.point.x.buffer) ||
+            in->C1.point.y.size > sizeof(in->C1.point.y.buffer) ||
+            in->C2.size > sizeof(in->C2.buffer) ||
+            in->C3.size > sizeof(in->C3.buffer))
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
+
+        TPM2_Packet_Init(ctx, &packet);
+        TPM2_Packet_AppendU32(&packet, in->keyHandle);
+
+        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+
+        TPM2_Packet_AppendPoint(&packet, &in->C1);
+        TPM2_Packet_AppendU16(&packet, in->C2.size);
+        TPM2_Packet_AppendBytes(&packet, in->C2.buffer, in->C2.size);
+        TPM2_Packet_AppendU16(&packet, in->C3.size);
+        TPM2_Packet_AppendBytes(&packet, in->C3.buffer, in->C3.size);
+        TPM2_Packet_AppendKdfScheme(&packet, &in->inScheme);
+
+        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ECC_Decrypt);
+
+        /* send command */
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        if (rc == TPM_RC_SUCCESS) {
+            rc = TPM2_LimitToParamArea(&packet);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_Packet_ParseU16BufStrict(&packet,
+                    &out->plainText.size, out->plainText.buffer,
+                    (UINT16)sizeof(out->plainText.buffer));
+            }
+            if (rc == TPM_RC_SUCCESS && packet.pos != packet.size) {
+                rc = TPM_RC_SIZE;
+            }
+            if (rc != TPM_RC_SUCCESS) {
+                TPM2_ForceZero(out, sizeof(*out));
+            }
+        }
+
+        TPM2_ForceZero(ctx->cmdBuf, sizeof(ctx->cmdBuf));
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+#endif /* WOLFTPM_ECC_ENCRYPT */
+
 TPM_RC TPM2_ECC_Parameters(ECC_Parameters_In* in,
     ECC_Parameters_Out* out)
 {
@@ -4466,23 +4619,6 @@ TPM_RC TPM2_VerifyDigestSignature(VerifyDigestSignature_In* in,
     return rc;
 }
 #endif /* WOLFTPM_MLDSA_VERIFY */
-
-#if defined(WOLFTPM_MLKEM_ENCAP) || defined(WOLFTPM_MLKEM_DECAP)
-/* Limit parsing to the declared response parameter area, so the
- * authorization area cannot satisfy a parameter length. */
-static TPM_RC TPM2_LimitToParamArea(TPM2_Packet* packet)
-{
-    UINT32 paramSz = 0;
-
-    TPM2_Packet_ParseU32(packet, &paramSz);
-    if (packet->overflow ||
-            paramSz > (UINT32)(packet->size - packet->pos)) {
-        return TPM_RC_SIZE;
-    }
-    packet->size = packet->pos + (int)paramSz;
-    return TPM_RC_SUCCESS;
-}
-#endif /* WOLFTPM_MLKEM_ENCAP || WOLFTPM_MLKEM_DECAP */
 
 #ifdef WOLFTPM_MLKEM_ENCAP
 TPM_RC TPM2_Encapsulate(Encapsulate_In* in, Encapsulate_Out* out)

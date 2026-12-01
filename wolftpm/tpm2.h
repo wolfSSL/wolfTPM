@@ -2737,6 +2737,35 @@ typedef struct {
 } ECDH_ZGen_Out;
 WOLFTPM_API TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out);
 
+#ifdef WOLFTPM_ECC_ENCRYPT
+/* TPM2_ECC_Encrypt and TPM2_ECC_Decrypt (TPM 2.0 Library v1.83). inScheme
+ * names the KDF when the key has none, and is TPM_ALG_NULL otherwise.
+ * Decryption needs the authorization of the key. */
+typedef struct {
+    TPMI_DH_OBJECT keyHandle;
+    TPM2B_MAX_BUFFER plainText;
+    TPMT_KDF_SCHEME inScheme;
+} ECC_Encrypt_In;
+typedef struct {
+    TPM2B_ECC_POINT C1;  /* ephemeral public key */
+    TPM2B_MAX_BUFFER C2; /* masked plainText */
+    TPM2B_DIGEST C3;     /* integrity value */
+} ECC_Encrypt_Out;
+WOLFTPM_API TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out);
+
+typedef struct {
+    TPMI_DH_OBJECT keyHandle;
+    TPM2B_ECC_POINT C1;
+    TPM2B_MAX_BUFFER C2;
+    TPM2B_DIGEST C3;
+    TPMT_KDF_SCHEME inScheme;
+} ECC_Decrypt_In;
+typedef struct {
+    TPM2B_MAX_BUFFER plainText;
+} ECC_Decrypt_Out;
+WOLFTPM_API TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out);
+#endif
+
 typedef struct {
     TPMI_ECC_CURVE curveID;
 } ECC_Parameters_In;
