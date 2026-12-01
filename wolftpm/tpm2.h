@@ -2436,6 +2436,17 @@ typedef struct {
 } SetCapability_In;
 WOLFTPM_API TPM_RC TPM2_SetCapability(SetCapability_In* in);
 
+#ifdef WOLFTPM_READONLY
+/* TPM2_ReadOnlyControl (TPM 2.0 Library v1.84). Enters or leaves Read-Only
+ * mode, reported as TPMA_STARTUP_CLEAR_readOnly. Requires Platform
+ * authorization. */
+typedef struct {
+    TPMI_RH_PLATFORM authHandle; /* TPM_RH_PLATFORM */
+    TPMI_YES_NO state;           /* YES to enable Read-Only mode */
+} ReadOnlyControl_In;
+WOLFTPM_API TPM_RC TPM2_ReadOnlyControl(ReadOnlyControl_In* in);
+#endif
+
 typedef struct {
     TPMI_YES_NO fullTest;
 } SelfTest_In;

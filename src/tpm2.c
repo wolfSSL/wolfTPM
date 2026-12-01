@@ -1928,6 +1928,37 @@ TPM_RC TPM2_SetCapability(SetCapability_In* in)
     return rc;
 }
 
+#ifdef WOLFTPM_READONLY
+TPM_RC TPM2_ReadOnlyControl(ReadOnlyControl_In* in)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+
+    if (in == NULL || ctx == NULL || ctx->session == NULL)
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet packet;
+        CmdInfo_t info = {0,0,0,0};
+        info.inHandleCnt = 1;
+        info.flags = CMD_FLAG_AUTH_USER1;
+
+        TPM2_Packet_Init(ctx, &packet);
+        TPM2_Packet_AppendU32(&packet, in->authHandle);
+        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        TPM2_Packet_AppendU8(&packet, in->state);
+        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+            TPM_CC_ReadOnlyControl);
+
+        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+
+        TPM2_ReleaseLock(ctx);
+    }
+    return rc;
+}
+#endif /* WOLFTPM_READONLY */
+
 TPM_RC TPM2_GetRandom(GetRandom_In* in, GetRandom_Out* out)
 {
     TPM_RC rc;

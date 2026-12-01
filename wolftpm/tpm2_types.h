@@ -79,6 +79,13 @@
         #define WOLFTPM_PQC
     #endif
 #endif
+/* Commands added by v1.83 and v1.84 that few applications use. Each is on with
+ * WOLFTPM_V185 unless its WOLFTPM_NO_* is set, and can be defined alone. */
+/* TPM2_ReadOnlyControl */
+#if defined(WOLFTPM_V185) && !defined(WOLFTPM_NO_READONLY) && \
+    !defined(WOLFTPM_READONLY)
+    #define WOLFTPM_READONLY
+#endif
 /* Tier 2: PQC algorithm families. */
 #ifdef WOLFTPM_PQC
     #if !defined(WOLFTPM_NO_MLDSA) && !defined(WOLFTPM_MLDSA)

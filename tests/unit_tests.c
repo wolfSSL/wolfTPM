@@ -2154,6 +2154,89 @@ static void test_TPM2_PolicyTicket(void)
 #endif /* WOLFTPM_SWTPM */
 }
 
+/* Read-Only mode is reported in TPMA_STARTUP_CLEAR and refuses
+ * TPM2_ClockRateAdjust. Later tests share the TPM, so the mode is turned off
+ * again before anything about it is asserted. */
+static void test_TPM2_ReadOnlyControl(void)
+{
+#if defined(WOLFTPM_SWTPM) && defined(WOLFTPM_READONLY)
+    int rc;
+    int rcOn, rcDenied, rcOff;
+    WOLFTPM2_DEV dev;
+    ReadOnlyControl_In in;
+    ClockRateAdjust_In clockIn;
+    GetCapability_In capIn;
+    GetCapability_Out capOut;
+    UINT32 startupOn = 0;
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM2: %-47s Skipped\n", "ReadOnlyControl:");
+        return;
+    }
+    wolfTPM2_SetAuthPassword(&dev, 0, NULL);
+
+    AssertIntEQ(TPM2_ReadOnlyControl(NULL), BAD_FUNC_ARG);
+
+    /* not a TPMI_YES_NO */
+    XMEMSET(&in, 0, sizeof(in));
+    in.authHandle = TPM_RH_PLATFORM;
+    in.state = 2;
+    rc = TPM2_ReadOnlyControl(&in);
+    if (WOLFTPM_IS_COMMAND_UNAVAILABLE(rc)) {
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM2: %-47s Skipped\n", "ReadOnlyControl:");
+        return;
+    }
+    AssertIntEQ(rc & ~(0xF00 | TPM_RC_P), TPM_RC_VALUE);
+
+    /* only the platform hierarchy may change the mode */
+    in.authHandle = TPM_RH_OWNER;
+    in.state = NO;
+    AssertIntNE(TPM2_ReadOnlyControl(&in), TPM_RC_SUCCESS);
+
+    XMEMSET(&capIn, 0, sizeof(capIn));
+    capIn.capability = TPM_CAP_TPM_PROPERTIES;
+    capIn.property = TPM_PT_STARTUP_CLEAR;
+    capIn.propertyCount = 1;
+    XMEMSET(&clockIn, 0, sizeof(clockIn));
+    clockIn.auth = TPM_RH_PLATFORM;
+    clockIn.rateAdjust = TPM_CLOCK_NO_CHANGE;
+
+    in.authHandle = TPM_RH_PLATFORM;
+    in.state = YES;
+    rcOn = TPM2_ReadOnlyControl(&in);
+    XMEMSET(&capOut, 0, sizeof(capOut));
+    rc = TPM2_GetCapability(&capIn, &capOut);
+    if (rc == TPM_RC_SUCCESS) {
+        startupOn =
+            capOut.capabilityData.data.tpmProperties.tpmProperty[0].value;
+    }
+    rcDenied = TPM2_ClockRateAdjust(&clockIn);
+    in.state = NO;
+    rcOff = TPM2_ReadOnlyControl(&in);
+
+    AssertIntEQ(rcOn, TPM_RC_SUCCESS);
+    AssertIntEQ(rcOff, TPM_RC_SUCCESS);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(startupOn & TPMA_STARTUP_CLEAR_readOnly,
+        TPMA_STARTUP_CLEAR_readOnly);
+    AssertIntEQ(rcDenied, TPM_RC_READ_ONLY);
+
+    XMEMSET(&capOut, 0, sizeof(capOut));
+    AssertIntEQ(TPM2_GetCapability(&capIn, &capOut), TPM_RC_SUCCESS);
+    AssertIntEQ(capOut.capabilityData.data.tpmProperties.tpmProperty[0].value &
+        TPMA_STARTUP_CLEAR_readOnly, 0);
+    AssertIntEQ(TPM2_ClockRateAdjust(&clockIn), TPM_RC_SUCCESS);
+
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM2: %-47s Passed\n", "ReadOnlyControl:");
+#else
+    printf("Test TPM2: %-47s Skipped\n", "ReadOnlyControl:");
+#endif
+}
+
 static void test_wolfTPM2_GetRandom(void)
 {
     int rc;
@@ -14815,6 +14898,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_AllocatePCRBanks();
     test_wolfTPM2_PolicyOR_success();
     test_TPM2_PolicyTicket();
+    test_TPM2_ReadOnlyControl();
     #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY) && \
         defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     /* Run non-TPM-dependent tests first */
