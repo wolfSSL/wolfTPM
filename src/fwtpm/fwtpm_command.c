@@ -23358,12 +23358,14 @@ typedef TPM_RC (*FwCmdHandler)(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
 /* Command dispatch table entry with metadata for auth area parsing */
 typedef struct {
-    TPM_CC cc;
     FwCmdHandler handler;
-    UINT8 inHandleCnt;      /* Number of input handles after header */
-    UINT8 authHandleCnt;    /* Number of handles requiring authorization */
-    UINT8 outHandleCnt;     /* Number of output handles in response */
-    UINT16 encDecFlags;     /* Bit 0: first cmd param is TPM2B (can decrypt) */
+    unsigned int cc : 16;           /* Command index, see FwCmdEntryCc */
+    unsigned int vendor : 1;        /* Command code has CC_VEND */
+    unsigned int inHandleCnt : 2;   /* Input handles after header */
+    unsigned int authHandleCnt : 2; /* Handles requiring authorization */
+    unsigned int outHandleCnt : 1;  /* Output handles in response */
+    unsigned int encDecFlags : 10;
+                            /* Bit 0: first cmd param is TPM2B (can decrypt) */
                             /* Bit 1: first rsp param is TPM2B (can encrypt) */
                             /* Bit 2: first auth handle has DUP role */
                             /* Bit 3: command flushes its handle (TPMA_CC.F) */
@@ -23412,218 +23414,221 @@ typedef struct {
 #define FW_CMD_RO_NV_COND       0
 #endif
 
+#define FW_CMD(cc, handler, inH, authH, outH, flags) \
+    { handler, (cc) & 0xFFFFu, ((cc) & CC_VEND) != 0, inH, authH, outH, flags }
+
 /*                                                    inH aH oH flags */
 static const FWTPM_CMD_ENTRY fwCmdTable[] = {
     /* --- Basic (always enabled) --- */
-    { TPM_CC_Startup,            FwCmd_Startup,            0, 0, 0, FW_CMD_MOD_NV | FW_CMD_FLAG_NO_SESSIONS },
-    { TPM_CC_Shutdown,           FwCmd_Shutdown,            0, 0, 0, FW_CMD_MOD_NV },
-    { TPM_CC_SelfTest,           FwCmd_SelfTest,            0, 0, 0, FW_CMD_MOD_NV },
-    { TPM_CC_IncrementalSelfTest, FwCmd_IncrementalSelfTest, 0, 0, 0, FW_CMD_MOD_NV },
-    { TPM_CC_GetTestResult,      FwCmd_GetTestResult,       0, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_GetRandom,          FwCmd_GetRandom,           0, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_StirRandom,         FwCmd_StirRandom,          0, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV },
-    { TPM_CC_GetCapability,      FwCmd_GetCapability,       0, 0, 0, 0 },
-    { TPM_CC_TestParms,          FwCmd_TestParms,            0, 0, 0, 0 },
-    { TPM_CC_PCR_Read,           FwCmd_PCR_Read,            0, 0, 0, 0 },
-    { TPM_CC_PCR_Extend,         FwCmd_PCR_Extend,          1, 1, 0, FW_CMD_MOD_NV },
-    { TPM_CC_PCR_Reset,          FwCmd_PCR_Reset,           1, 1, 0, FW_CMD_MOD_NV },
-    { TPM_CC_PCR_Event,          FwCmd_PCR_Event,            1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV },
-    { TPM_CC_PCR_Allocate,       FwCmd_PCR_Allocate,         1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_PCR_SetAuthPolicy,  FwCmd_PCR_SetAuthPolicy,    1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_PCR_SetAuthValue,   FwCmd_PCR_SetAuthValue,     1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_Startup,            FwCmd_Startup,            0, 0, 0, FW_CMD_MOD_NV | FW_CMD_FLAG_NO_SESSIONS),
+    FW_CMD(TPM_CC_Shutdown,           FwCmd_Shutdown,            0, 0, 0, FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_SelfTest,           FwCmd_SelfTest,            0, 0, 0, FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_IncrementalSelfTest, FwCmd_IncrementalSelfTest, 0, 0, 0, FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_GetTestResult,      FwCmd_GetTestResult,       0, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_GetRandom,          FwCmd_GetRandom,           0, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_StirRandom,         FwCmd_StirRandom,          0, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_GetCapability,      FwCmd_GetCapability,       0, 0, 0, 0),
+    FW_CMD(TPM_CC_TestParms,          FwCmd_TestParms,            0, 0, 0, 0),
+    FW_CMD(TPM_CC_PCR_Read,           FwCmd_PCR_Read,            0, 0, 0, 0),
+    FW_CMD(TPM_CC_PCR_Extend,         FwCmd_PCR_Extend,          1, 1, 0, FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_PCR_Reset,          FwCmd_PCR_Reset,           1, 1, 0, FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_PCR_Event,          FwCmd_PCR_Event,            1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_PCR_Allocate,       FwCmd_PCR_Allocate,         1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_PCR_SetAuthPolicy,  FwCmd_PCR_SetAuthPolicy,    1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_PCR_SetAuthValue,   FwCmd_PCR_SetAuthValue,     1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_RO_DENY),
 #ifndef FWTPM_NO_CLOCK
-    { TPM_CC_ReadClock,          FwCmd_ReadClock,            0, 0, 0, 0 },
-    { TPM_CC_ClockSet,           FwCmd_ClockSet,             1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_ClockRateAdjust,    FwCmd_ClockRateAdjust,      1, 1, 0, FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_ReadClock,          FwCmd_ReadClock,            0, 0, 0, 0),
+    FW_CMD(TPM_CC_ClockSet,           FwCmd_ClockSet,             1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_ClockRateAdjust,    FwCmd_ClockRateAdjust,      1, 1, 0, FW_CMD_RO_DENY),
 #endif /* !FWTPM_NO_CLOCK */
     /* --- Key management (always enabled, algorithm checks inside) --- */
-    { TPM_CC_CreatePrimary,      FwCmd_CreatePrimary,       1, 1, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_CreatePrimary,      FwCmd_CreatePrimary,       1, 1, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_RO_DENY),
     /* flushHandle is a parameter, not a handle-area handle (Part 3): zero
      * command handles so the dispatcher locates the auth area correctly. */
-    { TPM_CC_FlushContext,       FwCmd_FlushContext,         0, 0, 0, FW_CMD_FLAG_NO_SESSIONS },
+    FW_CMD(TPM_CC_FlushContext,       FwCmd_FlushContext,         0, 0, 0, FW_CMD_FLAG_NO_SESSIONS),
 #ifndef FWTPM_NO_CONTEXT
-    { TPM_CC_ContextSave,        FwCmd_ContextSave,          1, 0, 0, FW_CMD_FLAG_NO_SESSIONS },
-    { TPM_CC_ContextLoad,        FwCmd_ContextLoad,          0, 0, 1, FW_CMD_FLAG_NO_SESSIONS },
+    FW_CMD(TPM_CC_ContextSave,        FwCmd_ContextSave,          1, 0, 0, FW_CMD_FLAG_NO_SESSIONS),
+    FW_CMD(TPM_CC_ContextLoad,        FwCmd_ContextLoad,          0, 0, 1, FW_CMD_FLAG_NO_SESSIONS),
 #endif /* !FWTPM_NO_CONTEXT */
-    { TPM_CC_ReadPublic,         FwCmd_ReadPublic,           1, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_Clear,              FwCmd_Clear,                1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY },
-    { TPM_CC_ClearControl,       FwCmd_ClearControl,         1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_ChangeEPS,          FwCmd_ChangeEPS,            1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY },
-    { TPM_CC_ChangePPS,          FwCmd_ChangePPS,            1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY },
-    { TPM_CC_HierarchyControl,   FwCmd_HierarchyControl,     1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY },
-    { TPM_CC_HierarchyChangeAuth, FwCmd_HierarchyChangeAuth, 1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_SetPrimaryPolicy,   FwCmd_SetPrimaryPolicy,     1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_EvictControl,       FwCmd_EvictControl,         2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_ReadPublic,         FwCmd_ReadPublic,           1, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_Clear,              FwCmd_Clear,                1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_ClearControl,       FwCmd_ClearControl,         1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_ChangeEPS,          FwCmd_ChangeEPS,            1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_ChangePPS,          FwCmd_ChangePPS,            1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_HierarchyControl,   FwCmd_HierarchyControl,     1, 1, 0, FW_CMD_MOD_NV | FW_CMD_MOD_EXTENSIVE | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_HierarchyChangeAuth, FwCmd_HierarchyChangeAuth, 1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_SetPrimaryPolicy,   FwCmd_SetPrimaryPolicy,     1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_EvictControl,       FwCmd_EvictControl,         2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
 #ifndef FWTPM_NO_READONLY
     /* Permitted in Read-Only mode, so no FW_CMD_RO_DENY: it is the only way
      * back out of the mode (Part 3 Table 190). */
-    { TPM_CC_ReadOnlyControl,    FwCmd_ReadOnlyControl,      1, 1, 0, 0 },
+    FW_CMD(TPM_CC_ReadOnlyControl,    FwCmd_ReadOnlyControl,      1, 1, 0, 0),
 #endif
 #ifndef FWTPM_NO_NV
-    { TPM_CC_SetCapability,      FwCmd_SetCapability,        1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_SetCapability,      FwCmd_SetCapability,        1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
 #endif
-    { TPM_CC_Create,             FwCmd_Create,               1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_RO_DENY },
-    { TPM_CC_ObjectChangeAuth,   FwCmd_ObjectChangeAuth,     2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_ADMIN | FW_CMD_RO_DENY },
-    { TPM_CC_Load,               FwCmd_Load,                 1, 1, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_Sign,               FwCmd_Sign,                 1, 1, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_VerifySignature,    FwCmd_VerifySignature,      1, 0, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_Create,             FwCmd_Create,               1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_ObjectChangeAuth,   FwCmd_ObjectChangeAuth,     2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_ADMIN | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_Load,               FwCmd_Load,                 1, 1, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_Sign,               FwCmd_Sign,                 1, 1, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_VerifySignature,    FwCmd_VerifySignature,      1, 0, 0, FW_CMD_FLAG_ENC),
 #ifndef NO_RSA
-    { TPM_CC_RSA_Encrypt,        FwCmd_RSA_Encrypt,          1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_RSA_Decrypt,        FwCmd_RSA_Decrypt,          1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_RSA_Encrypt,        FwCmd_RSA_Encrypt,          1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_RSA_Decrypt,        FwCmd_RSA_Decrypt,          1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif
     /* --- Hash/HMAC --- */
 #ifndef FWTPM_NO_HASH_CMDS
-    { TPM_CC_Hash,               FwCmd_Hash,                 0, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_HMAC,               FwCmd_HMAC,                 1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_HMAC_Start,         FwCmd_HMAC_Start,           1, 1, 1, FW_CMD_FLAG_ENC },
-    { TPM_CC_HashSequenceStart,  FwCmd_HashSequenceStart,    0, 0, 1, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_Hash,               FwCmd_Hash,                 0, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_HMAC,               FwCmd_HMAC,                 1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_HMAC_Start,         FwCmd_HMAC_Start,           1, 1, 1, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_HashSequenceStart,  FwCmd_HashSequenceStart,    0, 0, 1, FW_CMD_FLAG_ENC),
 #endif /* !FWTPM_NO_HASH_CMDS */
     /* SequenceUpdate is shared with the MLDSA sign/verify sequences - keep it
      * whenever MLDSA is built, even if the hash commands are gated. */
 #if !defined(FWTPM_NO_HASH_CMDS) || defined(WOLFTPM_MLDSA)
-    { TPM_CC_SequenceUpdate,     FwCmd_SequenceUpdate,       1, 1, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_SequenceUpdate,     FwCmd_SequenceUpdate,       1, 1, 0, FW_CMD_FLAG_ENC),
 #endif
     /* SequenceComplete only finalizes hash/HMAC sequences; MLDSA sequences use
      * SignSequenceComplete / VerifySequenceComplete, so it is never advertised
      * once the hash commands (and their sequence producers) are gated out. */
 #ifndef FWTPM_NO_HASH_CMDS
-    { TPM_CC_SequenceComplete,   FwCmd_SequenceComplete,     1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_MOD_FLUSHED },
-    { TPM_CC_EventSequenceComplete, FwCmd_EventSequenceComplete, 2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_FLUSHED | FW_CMD_MOD_NV },
+    FW_CMD(TPM_CC_SequenceComplete,   FwCmd_SequenceComplete,     1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_MOD_FLUSHED),
+    FW_CMD(TPM_CC_EventSequenceComplete, FwCmd_EventSequenceComplete, 2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_FLUSHED | FW_CMD_MOD_NV),
 #endif /* !FWTPM_NO_HASH_CMDS */
     /* --- ECC --- */
 #ifdef HAVE_ECC
 #ifndef FWTPM_NO_ECDH
-    { TPM_CC_ECDH_KeyGen,        FwCmd_ECDH_KeyGen,          1, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_ECDH_ZGen,          FwCmd_ECDH_ZGen,            1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_ECDH_KeyGen,        FwCmd_ECDH_KeyGen,          1, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_ECDH_ZGen,          FwCmd_ECDH_ZGen,            1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #ifndef FWTPM_NO_ZGEN_2PHASE
-    { TPM_CC_EC_Ephemeral,       FwCmd_EC_Ephemeral,         0, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_ZGen_2Phase,        FwCmd_ZGen_2Phase,          1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_EC_Ephemeral,       FwCmd_EC_Ephemeral,         0, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_ZGen_2Phase,        FwCmd_ZGen_2Phase,          1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif /* !FWTPM_NO_ZGEN_2PHASE */
 #endif /* !FWTPM_NO_ECDH */
     /* GB/T 32918.4 encryption is not an ECDH command, so it stays available
      * when ECDH is gated out. */
 #ifndef FWTPM_NO_ECC_ENCRYPT
-    { TPM_CC_ECC_Encrypt,        FwCmd_ECC_Encrypt,          1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_ECC_Decrypt,        FwCmd_ECC_Decrypt,          1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_ECC_Encrypt,        FwCmd_ECC_Encrypt,          1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_ECC_Decrypt,        FwCmd_ECC_Decrypt,          1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif
 #endif
     /* --- Sessions --- */
-    { TPM_CC_StartAuthSession,   FwCmd_StartAuthSession,     2, 0, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_Unseal,             FwCmd_Unseal,               1, 1, 0, FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_StartAuthSession,   FwCmd_StartAuthSession,     2, 0, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_Unseal,             FwCmd_Unseal,               1, 1, 0, FW_CMD_FLAG_DEC),
     /* --- Policy --- */
 #ifndef FWTPM_NO_POLICY
-    { TPM_CC_PolicyGetDigest,    FwCmd_PolicyGetDigest,      1, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_PolicyRestart,      FwCmd_PolicyRestart,        1, 0, 0, 0 },
-    { TPM_CC_PolicyPCR,          FwCmd_PolicyPCR,            1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyPassword,     FwCmd_PolicyPassword,       1, 0, 0, 0 },
-    { TPM_CC_PolicyAuthValue,    FwCmd_PolicyAuthValue,      1, 0, 0, 0 },
-    { TPM_CC_PolicyCommandCode,  FwCmd_PolicyCommandCode,    1, 0, 0, 0 },
-    { TPM_CC_PolicyOR,           FwCmd_PolicyOR,             1, 0, 0, 0 },
-    { TPM_CC_PolicySecret,       FwCmd_PolicySecret,         2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_PolicyAuthorize,    FwCmd_PolicyAuthorize,      1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyLocality,     FwCmd_PolicyLocality,       1, 0, 0, 0 },
+    FW_CMD(TPM_CC_PolicyGetDigest,    FwCmd_PolicyGetDigest,      1, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_PolicyRestart,      FwCmd_PolicyRestart,        1, 0, 0, 0),
+    FW_CMD(TPM_CC_PolicyPCR,          FwCmd_PolicyPCR,            1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyPassword,     FwCmd_PolicyPassword,       1, 0, 0, 0),
+    FW_CMD(TPM_CC_PolicyAuthValue,    FwCmd_PolicyAuthValue,      1, 0, 0, 0),
+    FW_CMD(TPM_CC_PolicyCommandCode,  FwCmd_PolicyCommandCode,    1, 0, 0, 0),
+    FW_CMD(TPM_CC_PolicyOR,           FwCmd_PolicyOR,             1, 0, 0, 0),
+    FW_CMD(TPM_CC_PolicySecret,       FwCmd_PolicySecret,         2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_PolicyAuthorize,    FwCmd_PolicyAuthorize,      1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyLocality,     FwCmd_PolicyLocality,       1, 0, 0, 0),
 #ifdef WOLFTPM_SPDM
-    { TPM_CC_PolicyTransportSPDM, FwCmd_PolicyTransportSPDM, 1, 0, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_PolicyTransportSPDM, FwCmd_PolicyTransportSPDM, 1, 0, 0, FW_CMD_FLAG_ENC),
 #endif
-    { TPM_CC_PolicySigned,       FwCmd_PolicySigned,         2, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_PolicySigned,       FwCmd_PolicySigned,         2, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #ifndef FWTPM_NO_NV
-    { TPM_CC_PolicyNV,           FwCmd_PolicyNV,             3, 1, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_PolicyNV,           FwCmd_PolicyNV,             3, 1, 0, FW_CMD_FLAG_ENC),
 #endif
 #ifndef FWTPM_NO_PP
-    { TPM_CC_PolicyPhysicalPresence, FwCmd_PolicyPhysicalPresence, 1, 0, 0, 0 },
+    FW_CMD(TPM_CC_PolicyPhysicalPresence, FwCmd_PolicyPhysicalPresence, 1, 0, 0, 0),
 #endif
-    { TPM_CC_PolicyCpHash,       FwCmd_PolicyCpHash,         1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyParameters,   FwCmd_PolicyParameters,     1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyCapability,   FwCmd_PolicyCapability,     1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyNameHash,     FwCmd_PolicyNameHash,       1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyDuplicationSelect, FwCmd_PolicyDuplicationSelect, 1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyNvWritten,    FwCmd_PolicyNvWritten,      1, 0, 0, 0 },
-    { TPM_CC_PolicyTemplate,     FwCmd_PolicyTemplate,       1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyCounterTimer, FwCmd_PolicyCounterTimer,   1, 0, 0, FW_CMD_FLAG_ENC },
-    { TPM_CC_PolicyTicket,       FwCmd_PolicyTicket,         1, 0, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_PolicyCpHash,       FwCmd_PolicyCpHash,         1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyParameters,   FwCmd_PolicyParameters,     1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyCapability,   FwCmd_PolicyCapability,     1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyNameHash,     FwCmd_PolicyNameHash,       1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyDuplicationSelect, FwCmd_PolicyDuplicationSelect, 1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyNvWritten,    FwCmd_PolicyNvWritten,      1, 0, 0, 0),
+    FW_CMD(TPM_CC_PolicyTemplate,     FwCmd_PolicyTemplate,       1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyCounterTimer, FwCmd_PolicyCounterTimer,   1, 0, 0, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_PolicyTicket,       FwCmd_PolicyTicket,         1, 0, 0, FW_CMD_FLAG_ENC),
 #ifndef FWTPM_NO_NV
-    { TPM_CC_PolicyAuthorizeNV,  FwCmd_PolicyAuthorizeNV,    3, 1, 0, 0 },
+    FW_CMD(TPM_CC_PolicyAuthorizeNV,  FwCmd_PolicyAuthorizeNV,    3, 1, 0, 0),
 #endif
 #endif /* !FWTPM_NO_POLICY */
     /* --- Key import/export --- */
-    { TPM_CC_LoadExternal,       FwCmd_LoadExternal,         0, 0, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_LoadExternal,       FwCmd_LoadExternal,         0, 0, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #ifndef FWTPM_NO_KEY_MIGRATION
-    { TPM_CC_Import,             FwCmd_Import,               1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_Duplicate,          FwCmd_Duplicate,            2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_DUP },
-    { TPM_CC_Rewrap,             FwCmd_Rewrap,               2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_Import,             FwCmd_Import,               1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_Duplicate,          FwCmd_Duplicate,            2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_DUP),
+    FW_CMD(TPM_CC_Rewrap,             FwCmd_Rewrap,               2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif /* !FWTPM_NO_KEY_MIGRATION */
-    { TPM_CC_CreateLoaded,       FwCmd_CreateLoaded,         1, 1, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_CreateLoaded,       FwCmd_CreateLoaded,         1, 1, 1, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_RO_DENY),
     /* --- Symmetric --- */
 #ifndef NO_AES
 #ifndef FWTPM_NO_SYM_ENCRYPT
-    { TPM_CC_EncryptDecrypt,     FwCmd_EncryptDecrypt,        1, 1, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_EncryptDecrypt2,    FwCmd_EncryptDecrypt2,       1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_EncryptDecrypt,     FwCmd_EncryptDecrypt,        1, 1, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_EncryptDecrypt2,    FwCmd_EncryptDecrypt2,       1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif /* !FWTPM_NO_SYM_ENCRYPT */
 #endif
     /* --- NV RAM --- */
 #ifndef FWTPM_NO_NV
-    { TPM_CC_NV_DefineSpace,     FwCmd_NV_DefineSpace,       1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_NV_DefineSpace2,    FwCmd_NV_DefineSpace2,      1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_NV_UndefineSpace,   FwCmd_NV_UndefineSpace,     2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_NV_UndefineSpaceSpecial, FwCmd_NV_UndefineSpaceSpecial, 2, 2, 0, FW_CMD_FLAG_AUTH_ADMIN | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_NV_ReadPublic,      FwCmd_NV_ReadPublic,        1, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_NV_ReadPublic2,     FwCmd_NV_ReadPublic2,       1, 0, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_NV_Write,           FwCmd_NV_Write,             2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_NV_COND },
-    { TPM_CC_NV_Read,            FwCmd_NV_Read,              2, 1, 0, FW_CMD_FLAG_DEC },
-    { TPM_CC_NV_Extend,          FwCmd_NV_Extend,            2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_NV_COND },
-    { TPM_CC_NV_Increment,       FwCmd_NV_Increment,         2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_NV_WriteLock,       FwCmd_NV_WriteLock,         2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_NV_COND },
-    { TPM_CC_NV_ReadLock,        FwCmd_NV_ReadLock,          2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_NV_COND },
-    { TPM_CC_NV_SetBits,         FwCmd_NV_SetBits,           2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_NV_COND },
-    { TPM_CC_NV_ChangeAuth,      FwCmd_NV_ChangeAuth,        1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_AUTH_ADMIN | FW_CMD_MOD_NV | FW_CMD_RO_DENY },
-    { TPM_CC_NV_GlobalWriteLock, FwCmd_NV_GlobalWriteLock,   1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_NV_DefineSpace,     FwCmd_NV_DefineSpace,       1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_NV_DefineSpace2,    FwCmd_NV_DefineSpace2,      1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_NV_UndefineSpace,   FwCmd_NV_UndefineSpace,     2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_NV_UndefineSpaceSpecial, FwCmd_NV_UndefineSpaceSpecial, 2, 2, 0, FW_CMD_FLAG_AUTH_ADMIN | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_NV_ReadPublic,      FwCmd_NV_ReadPublic,        1, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_NV_ReadPublic2,     FwCmd_NV_ReadPublic2,       1, 0, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_NV_Write,           FwCmd_NV_Write,             2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_NV_COND),
+    FW_CMD(TPM_CC_NV_Read,            FwCmd_NV_Read,              2, 1, 0, FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_NV_Extend,          FwCmd_NV_Extend,            2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_NV | FW_CMD_RO_NV_COND),
+    FW_CMD(TPM_CC_NV_Increment,       FwCmd_NV_Increment,         2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_NV_WriteLock,       FwCmd_NV_WriteLock,         2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_NV_COND),
+    FW_CMD(TPM_CC_NV_ReadLock,        FwCmd_NV_ReadLock,          2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_NV_COND),
+    FW_CMD(TPM_CC_NV_SetBits,         FwCmd_NV_SetBits,           2, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_NV_COND),
+    FW_CMD(TPM_CC_NV_ChangeAuth,      FwCmd_NV_ChangeAuth,        1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_AUTH_ADMIN | FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+    FW_CMD(TPM_CC_NV_GlobalWriteLock, FwCmd_NV_GlobalWriteLock,   1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
 #endif /* !FWTPM_NO_NV */
     /* --- ECC Parameters --- */
 #ifdef HAVE_ECC
 #ifndef FWTPM_NO_ECDH
-    { TPM_CC_ECC_Parameters,     FwCmd_ECC_Parameters,       0, 0, 0, 0 },
+    FW_CMD(TPM_CC_ECC_Parameters,     FwCmd_ECC_Parameters,       0, 0, 0, 0),
 #endif /* !FWTPM_NO_ECDH */
 #endif
     /* --- Attestation --- */
 #ifndef FWTPM_NO_ATTESTATION
-    { TPM_CC_Quote,              FwCmd_Quote,                1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_Certify,            FwCmd_Certify,              2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_ADMIN },
-    { TPM_CC_CertifyCreation,   FwCmd_CertifyCreation,      2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_GetTime,            FwCmd_GetTime,              2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_Quote,              FwCmd_Quote,                1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_Certify,            FwCmd_Certify,              2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_ADMIN),
+    FW_CMD(TPM_CC_CertifyCreation,   FwCmd_CertifyCreation,      2, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_GetTime,            FwCmd_GetTime,              2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #ifndef FWTPM_NO_NV
-    { TPM_CC_NV_Certify,         FwCmd_NV_Certify,           3, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_NV_Certify,         FwCmd_NV_Certify,           3, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif
 #endif /* !FWTPM_NO_ATTESTATION */
     /* --- Credentials --- */
 #ifndef FWTPM_NO_CREDENTIAL
-    { TPM_CC_MakeCredential,     FwCmd_MakeCredential,       1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
-    { TPM_CC_ActivateCredential, FwCmd_ActivateCredential,   2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_ADMIN },
+    FW_CMD(TPM_CC_MakeCredential,     FwCmd_MakeCredential,       1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_ActivateCredential, FwCmd_ActivateCredential,   2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC | FW_CMD_FLAG_AUTH_ADMIN),
 #endif /* !FWTPM_NO_CREDENTIAL */
     /* --- Dictionary Attack --- */
 #ifndef FWTPM_NO_DA
-    { TPM_CC_DictionaryAttackLockReset, FwCmd_DictionaryAttackLockReset, 1, 1, 0, FW_CMD_MOD_NV },
-    { TPM_CC_DictionaryAttackParameters, FwCmd_DictionaryAttackParameters, 1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY },
+    FW_CMD(TPM_CC_DictionaryAttackLockReset, FwCmd_DictionaryAttackLockReset, 1, 1, 0, FW_CMD_MOD_NV),
+    FW_CMD(TPM_CC_DictionaryAttackParameters, FwCmd_DictionaryAttackParameters, 1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
 #endif
     /* --- Vendor (optional; off by default, see WOLFTPM_FWTPM_TCG_TEST) --- */
 #ifdef WOLFTPM_FWTPM_TCG_TEST
-    { TPM_CC_Vendor_TCG_Test,    FwCmd_Vendor_TCG_Test,      0, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_Vendor_TCG_Test,    FwCmd_Vendor_TCG_Test,      0, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif
     /* --- v1.85 PQC handlers --- */
 #ifdef WOLFTPM_MLKEM_ENCAP
-    { TPM_CC_Encapsulate,            FwCmd_Encapsulate,            1, 0, 0, FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_Encapsulate,            FwCmd_Encapsulate,            1, 0, 0, FW_CMD_FLAG_DEC),
 #endif
 #ifdef WOLFTPM_MLKEM_DECAP
-    { TPM_CC_Decapsulate,            FwCmd_Decapsulate,            1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC },
+    FW_CMD(TPM_CC_Decapsulate,            FwCmd_Decapsulate,            1, 1, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif
 #ifdef WOLFTPM_MLDSA_SIGN
-    { TPM_CC_SignSequenceStart,      FwCmd_SignSequenceStart,      1, 0, 1, FW_CMD_FLAG_ENC },
-    { TPM_CC_SignSequenceComplete,   FwCmd_SignSequenceComplete,   2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_FLUSHED },
-    { TPM_CC_SignDigest,             FwCmd_SignDigest,             1, 1, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_SignSequenceStart,      FwCmd_SignSequenceStart,      1, 0, 1, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_SignSequenceComplete,   FwCmd_SignSequenceComplete,   2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_MOD_FLUSHED),
+    FW_CMD(TPM_CC_SignDigest,             FwCmd_SignDigest,             1, 1, 0, FW_CMD_FLAG_ENC),
 #endif
 #ifdef WOLFTPM_MLDSA_VERIFY
-    { TPM_CC_VerifySequenceStart,    FwCmd_VerifySequenceStart,    1, 0, 1, FW_CMD_FLAG_ENC },
-    { TPM_CC_VerifySequenceComplete, FwCmd_VerifySequenceComplete, 2, 1, 0, FW_CMD_MOD_FLUSHED },
-    { TPM_CC_VerifyDigestSignature,  FwCmd_VerifyDigestSignature,  1, 0, 0, FW_CMD_FLAG_ENC },
+    FW_CMD(TPM_CC_VerifySequenceStart,    FwCmd_VerifySequenceStart,    1, 0, 1, FW_CMD_FLAG_ENC),
+    FW_CMD(TPM_CC_VerifySequenceComplete, FwCmd_VerifySequenceComplete, 2, 1, 0, FW_CMD_MOD_FLUSHED),
+    FW_CMD(TPM_CC_VerifyDigestSignature,  FwCmd_VerifyDigestSignature,  1, 0, 0, FW_CMD_FLAG_ENC),
 #endif
 };
 
@@ -23635,11 +23640,16 @@ static int FwGetCmdCount(void)
     return FWTPM_CMD_TABLE_SIZE;
 }
 
+static TPM_CC FwCmdEntryCc(const FWTPM_CMD_ENTRY* e)
+{
+    return (TPM_CC)(e->cc | (e->vendor ? (UINT32)CC_VEND : 0u));
+}
+
 static TPM_CC FwGetCmdCcAt(int idx)
 {
     if (idx < 0 || idx >= FWTPM_CMD_TABLE_SIZE)
         return 0;
-    return fwCmdTable[idx].cc;
+    return FwCmdEntryCc(&fwCmdTable[idx]);
 }
 
 /* TPMA_CC for the command at table index idx. Used for TPM_CAP_COMMANDS. */
@@ -23651,7 +23661,7 @@ static UINT32 FwGetCmdAttrsAt(int idx)
     if (idx < 0 || idx >= FWTPM_CMD_TABLE_SIZE)
         return 0;
     e = &fwCmdTable[idx];
-    attrs = (UINT32)(e->cc & 0xFFFFu);              /* commandIndex */
+    attrs = (UINT32)e->cc;                          /* commandIndex */
     attrs |= ((UINT32)(e->inHandleCnt) & 0x7u) << 25; /* cHandles */
     if (e->outHandleCnt > 0)
         attrs |= ((UINT32)1 << 28);                 /* rHandle */
@@ -23661,7 +23671,7 @@ static UINT32 FwGetCmdAttrsAt(int idx)
         attrs |= TPMA_CC_nv;
     if (e->encDecFlags & FW_CMD_MOD_EXTENSIVE)
         attrs |= TPMA_CC_extensive;
-    if ((UINT32)e->cc & (UINT32)CC_VEND)
+    if (e->vendor)
         attrs |= (UINT32)CC_VEND;                   /* V */
     return attrs;
 }
@@ -23670,7 +23680,7 @@ static const FWTPM_CMD_ENTRY* FwFindCmdEntry(TPM_CC cc)
 {
     int i;
     for (i = 0; i < FWTPM_CMD_TABLE_SIZE; i++) {
-        if (fwCmdTable[i].cc == cc) {
+        if (FwCmdEntryCc(&fwCmdTable[i]) == cc) {
             return &fwCmdTable[i];
         }
     }
