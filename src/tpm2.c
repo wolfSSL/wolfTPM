@@ -7175,6 +7175,24 @@ void TPM2_SetupPCRSelArray(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg,
 }
 
 
+#ifdef WOLFTPM_NO_STRINGS
+const char* TPM2_GetRCString(int rc)
+{
+    return (rc == TPM_RC_SUCCESS) ? "Success" : "Error";
+}
+
+const char* TPM2_GetAlgName(TPM_ALG_ID alg)
+{
+    (void)alg;
+    return "Unknown";
+}
+
+TPM_ALG_ID TPM2_GetAlgId(const char* name)
+{
+    (void)name;
+    return TPM_ALG_ERROR;
+}
+#else
 #define TPM_RC_STRINGIFY(rc) #rc
 #ifdef DEBUG_WOLFTPM
     #define TPM_RC_STR(rc, desc) case rc: return TPM_RC_STRINGIFY(rc) ": " desc
@@ -7562,6 +7580,7 @@ TPM_ALG_ID TPM2_GetAlgId(const char* name)
 
     return TPM_ALG_ERROR;
 }
+#endif /* WOLFTPM_NO_STRINGS */
 
 #ifdef DEBUG_WOLFTPM
 const char* TPM2_GetHierarchyDesc(TPMI_RH_HIERARCHY_AUTH authHandle)

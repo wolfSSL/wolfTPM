@@ -10435,6 +10435,13 @@ static void test_SealAndKeyedHash_Boundaries(void)
 
 static void test_GetAlgId(void)
 {
+#ifdef WOLFTPM_NO_STRINGS
+    AssertIntEQ(TPM2_GetAlgId("SHA256"), TPM_ALG_ERROR);
+    AssertStrEQ(TPM2_GetAlgName(TPM_ALG_SHA256), "Unknown");
+    AssertStrEQ(TPM2_GetRCString(TPM_RC_SUCCESS), "Success");
+    AssertStrEQ(TPM2_GetRCString(TPM_RC_FAILURE), "Error");
+    AssertStrEQ(TPM2_GetRCString(BAD_FUNC_ARG), "Error");
+#else
     AssertIntEQ(TPM2_GetAlgId("SHA256"), TPM_ALG_SHA256);
     AssertIntEQ(TPM2_GetAlgId("SHA3_256"), TPM_ALG_SHA3_256);
     AssertIntEQ(TPM2_GetAlgId("SHA3_384"), TPM_ALG_SHA3_384);
@@ -10445,6 +10452,7 @@ static void test_GetAlgId(void)
     AssertIntEQ(TPM2_GetAlgId("HashML-DSA"), TPM_ALG_HASH_MLDSA);
 #endif
     AssertIntEQ(TPM2_GetAlgId("not_a_real_alg"), TPM_ALG_ERROR);
+#endif
 }
 
 static void test_wolfTPM2_CSR(void)
