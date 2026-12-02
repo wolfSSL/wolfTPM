@@ -30628,6 +30628,7 @@ static void test_fwtpm_nv_format5_layout(void)
 #ifndef FWTPM_NV_FORMAT4
     static byte before[RN_SIZE];
     FWTPM_CTX* ctx = &gPlRun;
+    byte seed[FWTPM_SEED_SIZE];
     word32 first, seal, end, end2 = 0;
 
     memset(&gRn, 0, sizeof(gRn));
@@ -30661,12 +30662,38 @@ static void test_fwtpm_nv_format5_layout(void)
     AssertIntEQ(NvImgSeal(gRn.img, RN_SIZE, 1, &end2), end + 4 +
         FwLoadU16LE(gRn.img + end + 2));
     AssertIntEQ(end2, ctx->nvWritePos);
+    memcpy(seed, ctx->ownerSeed, sizeof(seed));
     RnDrop(ctx);
 
-    /* The same HAL kept on format 4 */
-    FWTPM_NV_TestFormat4(1);
-    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    /* Damage in a later commit costs that commit and what follows it; the
+     * next append is written over them */
+    memcpy(before, gRn.img, sizeof(before));
+    gRn.img[end + 4] ^= 0x01;
     AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    AssertIntEQ(ctx->disableClear, 0);
+    AssertIntEQ(ctx->nvWritePos, end);
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    RnDrop(ctx);
+    AssertIntEQ(memcmp(before, gRn.img, sizeof(before)), 0);
+    /* Damage in the header or in the first commit leaves no journal */
+    gRn.img[first + 4] ^= 0x01;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    RnDrop(ctx);
+    memcpy(gRn.img, before, sizeof(before));
+    gRn.img[9] ^= 0x01;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    RnDrop(ctx);
+
+    /* The same HAL kept on format 4, which is also what an earlier release
+     * does: it does not read a format 5 journal */
+    FWTPM_NV_TestFormat4(1);
+    memcpy(gRn.img, before, sizeof(before));
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
     AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV_MAGIC);
     AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV_VERSION);
     RnDrop(ctx);
