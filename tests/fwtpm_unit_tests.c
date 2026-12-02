@@ -14695,6 +14695,81 @@ static void test_fwtpm_policy_cphash_enforced(void)
 }
 #endif /* !FWTPM_NO_NV */
 
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && MAX_RSA_KEY_BITS >= 4096
+/* Offset of TPMS_RSA_PARMS.keyBits in a BuildCreatePrimaryCmd RSA command */
+#define FW_TEST_RSA_KEYBITS_POS 53
+
+/* A build that stores RSA 4096 keys creates one as a primary key and as an
+ * ordinary key, and loads the ordinary one. */
+static void test_fwtpm_rsa_4096_create(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 primaryH, childH;
+    static byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
+    int cmdSz, pos, blobSz, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    AssertIntEQ(GetU16BE(gCmd + FW_TEST_RSA_KEYBITS_POS), 2048);
+    PutU16BE(gCmd + FW_TEST_RSA_KEYBITS_POS, 4096);
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    primaryH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* sensitiveDataOrigin|userWithAuth|noDA|decrypt|sign, no scheme */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Create);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 4); pos += 2; /* inSensitive */
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU16BE(gCmd + pos, 22 + 512); pos += 2; /* inPublic */
+    PutU16BE(gCmd + pos, TPM_ALG_RSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, 0x00060460); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* symmetric */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* scheme */
+    PutU16BE(gCmd + pos, 4096); pos += 2; /* keyBits */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* exponent */
+    /* unique: a modulus of zeros, as the client library sends it */
+    PutU16BE(gCmd + pos, 512); pos += 2;
+    memset(gCmd + pos, 0, 512); pos += 512;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* outsideInfo */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* creationPCR */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE + 4;
+    blobSz = 2 + GetU16BE(gRsp + pos); /* outPrivate */
+    /* outPublic: a 4096-bit modulus */
+    AssertIntGT(GetU16BE(gRsp + pos + blobSz), 512);
+    blobSz += 2 + GetU16BE(gRsp + pos + blobSz);
+    AssertIntLE(blobSz, (int)sizeof(blobs));
+    memcpy(blobs, gRsp + pos, (size_t)blobSz);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Load);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, blobs, (size_t)blobSz); pos += blobSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    childH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    FlushHandle(&ctx, childH);
+    FlushHandle(&ctx, primaryH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA 4096 key creation:", 0);
+}
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN && MAX_RSA_KEY_BITS >= 4096 */
+
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* Create a child under parent; copy its outPrivate and raw outPublic. */
 static void CreateChildBlobs(FWTPM_CTX* ctx, UINT32 parent,
@@ -41933,6 +42008,13 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
+#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && \
+    defined(WOLFSSL_KEY_GEN) && MAX_RSA_KEY_BITS >= 4096
+    if (argc == 2 && XSTRCMP(argv[1], "rsa-4096") == 0) {
+        test_fwtpm_rsa_4096_create();
+        return 0;
+    }
+#endif
     if (argc == 2 && XSTRCMP(argv[1], "mssim-hash-data") == 0) {
         test_fwtpm_mssim_hash_data_framing();
         return 0;
@@ -42622,6 +42704,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policy_pcr_change_invalidates();
 #endif
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+#if MAX_RSA_KEY_BITS >= 4096
+    test_fwtpm_rsa_4096_create();
+#endif
     test_fwtpm_wrap_private_unique_iv();
     test_fwtpm_load_private_bound_to_public();
     test_fwtpm_clear_revokes_endorsement_child();
