@@ -45,6 +45,21 @@ static void FwClockRestoreSafe(FWTPM_CTX* ctx)
         ctx->clockNvValue + FWTPM_CLOCK_UPDATE_MS;
 }
 
+#ifdef WOLFTPM_SMALL_STACK
+void* FwTmpAlloc(word32 sz, int zero)
+{
+    void* p = NULL;
+
+    if (!FWTPM_TEST_ALLOC_FAIL()) {
+        p = XMALLOC(sz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    if (p != NULL && zero) {
+        XMEMSET(p, 0, sz);
+    }
+    return p;
+}
+#endif
+
 typedef byte** (*FwPoolRefCb)(FWTPM_CTX* ctx, int idx, word32* sz);
 
 /* The slot that owns block idx of the private key pool, NULL past the last */
