@@ -355,13 +355,16 @@ jobs:
             build_only: true
             extra_cflags: -DFWTPM_NO_NV
 
-          # Build-only: WOLFTPM_SMALL_STACK (heap-allocated crypto objects)
+          # WOLFTPM_SMALL_STACK (heap-allocated crypto objects and large
+          # handler parameters): make check runs fwtpm_unit.test, whose
+          # allocation failure tests exist only in this configuration.
           - name: fwtpm-small-stack
             os: ubuntu-latest
             wolftpm_config: --enable-fwtpm --enable-swtpm
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
-            build_only: true
+            build_only: false
             extra_cflags: -DWOLFTPM_SMALL_STACK
+            expect_passed: 'Handler allocation failure:;NV journal load allocation failure:'
 
           # Build-only: pedantic warnings with -Werror (GCC)
           - name: fwtpm-pedantic-gcc

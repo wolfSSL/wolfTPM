@@ -169,6 +169,7 @@ All tests below run in GitHub Actions CI. Run them manually before PR submission
 | fwtpm-tis | `--enable-fwtpm --disable-swtpm --enable-debug` | | TIS/SHM transport |
 | fwtpm-v185 | `--enable-fwtpm --enable-v185` | | PQC: wrapper and handler unit tests |
 | fwtpm-macos-socket | `--enable-fwtpm --enable-swtpm --enable-debug` | | macOS runner |
+| fwtpm-small-stack | `--enable-fwtpm --enable-swtpm` | `-DWOLFTPM_SMALL_STACK` | Heap for large locals; allocation failure unit tests |
 
 **Runtime tests, gated builds (`fwtpm-gated-runtime` job):**
 
@@ -206,7 +207,6 @@ These configurations remove commands, so `make check` (which drives the examples
 | fwtpm-reduced-pcr | `--enable-fwtpm --enable-swtpm` | | `-DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8` |
 | fwtpm-no-rsa-no-policy | `--enable-fwtpm --enable-swtpm` | `--disable-rsa` | `-DFWTPM_NO_POLICY` |
 | fwtpm-no-ecc-no-nv | `--enable-fwtpm --enable-swtpm` | `--disable-ecc` | `-DFWTPM_NO_NV` |
-| fwtpm-small-stack | `--enable-fwtpm --enable-swtpm` | | `-DWOLFTPM_SMALL_STACK` |
 
 **Pedantic builds (build-only, -Werror):**
 
