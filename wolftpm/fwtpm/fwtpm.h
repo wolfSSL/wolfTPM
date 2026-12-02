@@ -1111,6 +1111,16 @@ typedef struct FWTPM_CTX {
     int nvCompacting;   /* Guard flag to prevent cyclic recursion during NV compaction */
     UINT32 nvDeleteHandle; /* Item a pending deletion omits from compaction */
 
+#ifndef FWTPM_NV_FORMAT4
+    /* Format 5 journal: the image in use, the end of its last commit record
+     * and the MAC chain value there */
+    word32 nvBase;
+    word32 nvCommitEnd;
+    word32 nvSeq;
+    byte nvChain[TPM_SHA256_DIGEST_SIZE];
+    byte nvFmt5;        /* the journal in use is format 5 */
+#endif
+
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     /* Append-only pending program granule (word-backed for alignment; element
      * count rounded up so an odd FWTPM_NV_MAX_WRITE_ALIGN override still fits). */

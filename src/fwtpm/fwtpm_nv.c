@@ -65,6 +65,8 @@
 /* A structurally valid record whose contents are no longer accepted is
  * ignored for compatibility with journals written by older versions. */
 #define FWTPM_NV_SKIP_ENTRY  -1
+/* FWTPM_NV_Init has the state from a format 5 journal */
+#define FWTPM_NV_LOADED      -2
 
 /* Append-only is active only when both the HAL opts in and the feature is
  * built. Reading the field through this macro keeps the byte-addressable MAC
@@ -1727,6 +1729,355 @@ static int FwNvTagIsDelete(UINT16 tag)
            tag == FWTPM_NV_TAG_PRIMARY_CACHE_DEL;
 }
 
+#ifndef FWTPM_NV_FORMAT4
+/* ========================================================================= */
+/* Format 5 journal                                                          */
+/* ========================================================================= */
+
+/* The image starts with a 32-byte header that is written once:
+ *   magic(4) version(4) seq(4) size(4) writeAlign(2) flags(2) base(4) 0(8)
+ * padded with 0xFF to the write granule, then a retire slot of one granule
+ * (4 bytes on byte-writable media) that stays erased while the image is in
+ * use, then the entries. A commit is the entries of one change followed by a
+ * commit record, whose MAC is chained:
+ *   C0 = HMAC(key, "fwTPM-NV5" || header)
+ *   Cn = HMAC(key, Cn-1 || bytes since the record before || tag and length)
+ * so nothing that is committed is written again. */
+static const byte fwNv5Label[9] = {
+    'f', 'w', 'T', 'P', 'M', '-', 'N', 'V', '5'
+};
+/* Without an integrity key the chain only detects accidental damage */
+static const byte fwNv5NoKey[FWTPM_NV_KEY_SIZE] = { 0 };
+
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+static int fwNvTestFormat4;
+
+void FWTPM_NV_TestFormat4(int on)
+{
+    fwNvTestFormat4 = on;
+}
+#endif
+
+/* Every HAL but the file backend, which commits by replacing its file */
+static int FwNvWantFormat5(const FWTPM_NV_HAL* hal)
+{
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+    if (fwNvTestFormat4) {
+        return 0;
+    }
+#endif
+#ifndef NO_FILESYSTEM
+    if (hal->read == FwNvFileRead) {
+        return 0;
+    }
+#endif
+    (void)hal;
+    return 1;
+}
+
+static word32 FwNvAlign(const FWTPM_NV_HAL* hal)
+{
+    if (FW_NV_APPEND_ONLY(hal) && hal->writeAlign > 1) {
+        return hal->writeAlign;
+    }
+    return 1;
+}
+
+static word32 FwNvRoundUp(word32 val, word32 align)
+{
+    word32 rem = val % align;
+
+    return (rem == 0) ? val : val + (align - rem);
+}
+
+static word32 FwNv5DataStart(word32 align)
+{
+    return FwNvRoundUp(FWTPM_NV5_HDR_SIZE, align) + FwNvRoundUp(4, align);
+}
+
+/* Where the image in use ends */
+static word32 FwNv5Limit(const FWTPM_CTX* ctx)
+{
+    return ctx->nvHal.maxSize;
+}
+
+/* HMAC-SHA256 over chain || pre || journal[from .. to) || post */
+static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    const byte* chain, const byte* pre, word32 preSz, word32 from, word32 to,
+    const byte* post, word32 postSz, byte* macOut)
+{
+    FWTPM_DECLARE_VAR(hmac, Hmac);
+    byte chunk[64];
+    word32 n;
+    int rc = 0;
+
+    FWTPM_ALLOC_VAR(hmac, Hmac);
+
+    if (keySz == 0) {
+        key = fwNv5NoKey;
+        keySz = (word32)sizeof(fwNv5NoKey);
+    }
+    if (rc == 0) {
+        rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
+    }
+    if (rc == 0) {
+        rc = wc_HmacSetKey(hmac, WC_SHA256, key, keySz);
+    }
+    if (rc == 0 && chain != NULL) {
+        rc = wc_HmacUpdate(hmac, chain, FWTPM_NV_MAC_SIZE);
+    }
+    if (rc == 0 && preSz > 0) {
+        rc = wc_HmacUpdate(hmac, pre, preSz);
+    }
+    while (rc == 0 && from < to) {
+        n = to - from;
+        if (n > sizeof(chunk)) {
+            n = sizeof(chunk);
+        }
+        rc = FwNvHalRead(ctx, from, chunk, n);
+        if (rc == 0) {
+            rc = wc_HmacUpdate(hmac, chunk, n);
+        }
+        from += n;
+    }
+    if (rc == 0 && postSz > 0) {
+        rc = wc_HmacUpdate(hmac, post, postSz);
+    }
+    if (rc == 0) {
+        rc = wc_HmacFinal(hmac, macOut);
+    }
+    wc_ForceZero(chunk, sizeof(chunk));
+    wc_HmacFree(hmac);
+    FWTPM_FREE_VAR(hmac);
+    if (rc != 0 && rc != TPM_RC_MEMORY) {
+        rc = TPM_RC_FAILURE;
+    }
+    return rc;
+}
+
+static int FwNv5WritePad(FWTPM_CTX* ctx, word32 offset, word32 len)
+{
+    byte ff[64];
+    word32 n;
+    int rc = TPM_RC_SUCCESS;
+
+    XMEMSET(ff, 0xFF, sizeof(ff));
+    while (rc == TPM_RC_SUCCESS && len > 0) {
+        n = (len > sizeof(ff)) ? (word32)sizeof(ff) : len;
+        rc = FwNvHalWrite(ctx, offset, ff, n);
+        offset += n;
+        len -= n;
+    }
+    return rc;
+}
+
+/* Start an image at base and make it the one the context writes to */
+static int FwNv5WriteHeader(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    word32 base, word32 limit, word32 seq, UINT16 flags)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte hdr[FWTPM_NV5_HDR_SIZE];
+    word32 align = FwNvAlign(hal);
+    word32 span = FwNvRoundUp(FWTPM_NV5_HDR_SIZE, align);
+    int rc;
+
+    if (seq == 0 || seq == 0xFFFFFFFFUL) {
+        return TPM_RC_NV_UNAVAILABLE;
+    }
+    if (FW_NV_APPEND_ONLY(hal)) {
+        flags |= FWTPM_NV5_FLAG_APPEND_ONLY;
+    }
+    XMEMSET(hdr, 0, sizeof(hdr));
+    FwStoreU32LE(hdr + 0, FWTPM_NV5_MAGIC);
+    FwStoreU32LE(hdr + 4, FWTPM_NV5_VERSION);
+    FwStoreU32LE(hdr + 8, seq);
+    FwStoreU32LE(hdr + 12, limit - base);
+    FwStoreU16LE(hdr + 16, (UINT16)align);
+    FwStoreU16LE(hdr + 18, flags);
+    FwStoreU32LE(hdr + 20, base);
+
+    ctx->nvFmt5 = 1;
+    ctx->nvBase = base;
+    ctx->nvSeq = seq;
+    ctx->nvWritePos = base + FwNv5DataStart(align);
+    ctx->nvCommitEnd = ctx->nvWritePos;
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    ctx->nvGranuleBase = base;
+    ctx->nvGranuleFill = 0;
+#endif
+
+    rc = FwNvHalWrite(ctx, base, hdr, sizeof(hdr));
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5WritePad(ctx, base + (word32)sizeof(hdr),
+            span - (word32)sizeof(hdr));
+    }
+    /* Erased cells are left alone; byte-writable media may hold old bytes */
+    if (rc == TPM_RC_SUCCESS && !FW_NV_APPEND_ONLY(hal)) {
+        rc = FwNv5WritePad(ctx, base + span, 4);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5Mac(ctx, key, keySz, NULL, fwNv5Label,
+            (word32)sizeof(fwNv5Label), 0, 0, hdr, (word32)sizeof(hdr),
+            ctx->nvChain);
+    }
+    return rc;
+}
+
+/* Size of a commit record written at pos: it ends on a write granule */
+static word32 FwNv5CommitSize(const FWTPM_NV_HAL* hal, word32 pos)
+{
+    return FwNvRoundUp(pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
+        FwNvAlign(hal)) - pos;
+}
+
+/* Commit everything written since the last commit record */
+static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
+{
+    byte tlvHdr[TLV_HDR_SIZE];
+    byte mac[FWTPM_NV_MAC_SIZE];
+    word32 pos = ctx->nvWritePos;
+    word32 padLen;
+    int rc;
+
+    padLen = FwNv5CommitSize(&ctx->nvHal, pos) - TLV_HDR_SIZE -
+        FWTPM_NV_MAC_SIZE;
+    if (FWTPM_NV_MAC_SIZE + padLen > 0xFFFF) {
+        return TPM_RC_FAILURE;
+    }
+    if (pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE + padLen > FwNv5Limit(ctx)) {
+        return TPM_RC_NV_SPACE;
+    }
+    FwStoreU16LE(tlvHdr, FWTPM_NV_TAG_COMMIT);
+    FwStoreU16LE(tlvHdr + 2, (UINT16)(FWTPM_NV_MAC_SIZE + padLen));
+
+    rc = FwNv5Mac(ctx, key, keySz, ctx->nvChain, NULL, 0, ctx->nvCommitEnd,
+        pos, tlvHdr, TLV_HDR_SIZE, mac);
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNvHalWrite(ctx, pos, tlvHdr, TLV_HDR_SIZE);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNvHalWrite(ctx, pos + TLV_HDR_SIZE, mac, sizeof(mac));
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5WritePad(ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
+            padLen);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        ctx->nvWritePos = pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE + padLen;
+        ctx->nvCommitEnd = ctx->nvWritePos;
+        XMEMCPY(ctx->nvChain, mac, sizeof(mac));
+    }
+    return rc;
+}
+
+/* Append one entry and its commit record. During a full save only the entry
+ * is written: the save commits all of them at once. */
+static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
+    UINT16 valueLen, int* compacted)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    word32 entrySize = TLV_HDR_SIZE + valueLen;
+    word32 reserve = FwNv5CommitSize(hal, ctx->nvWritePos + entrySize);
+    byte tlvHdr[TLV_HDR_SIZE];
+    byte key[FWTPM_NV_KEY_SIZE];
+    byte savedChain[FWTPM_NV_MAC_SIZE];
+    word32 keySz = 0;
+    word32 savedWritePos;
+    int inCommit = 0;
+    int rc;
+
+    if (ctx->nvWritePos + entrySize + reserve > FwNv5Limit(ctx)) {
+        if (ctx->nvCompacting) {
+            return TPM_RC_NV_SPACE;
+        }
+        rc = FWTPM_NV_Save(ctx);
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
+        }
+        if (!FwNvTagIsDelete(tag) || ctx->nvDeleteHandle != 0) {
+            if (compacted != NULL) {
+                *compacted = 1;
+            }
+            return TPM_RC_SUCCESS;
+        }
+        reserve = FwNv5CommitSize(hal, ctx->nvWritePos + entrySize);
+        if (ctx->nvWritePos + entrySize + reserve > FwNv5Limit(ctx)) {
+            return TPM_RC_NV_SPACE;
+        }
+    }
+
+    FwStoreU16LE(tlvHdr, tag);
+    FwStoreU16LE(tlvHdr + 2, valueLen);
+
+    if (ctx->nvCompacting) {
+        rc = FwNvHalWrite(ctx, ctx->nvWritePos, tlvHdr, TLV_HDR_SIZE);
+        if (rc == TPM_RC_SUCCESS && valueLen > 0) {
+            rc = FwNvHalWrite(ctx, ctx->nvWritePos + TLV_HDR_SIZE, value,
+                valueLen);
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            ctx->nvWritePos += entrySize;
+        }
+        return rc;
+    }
+
+    if (FwNvGetIntegrityKey(ctx, key, &keySz) < 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (FwNvHalHasCommit(hal)) {
+        if (hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+            TPM2_ForceZero(key, sizeof(key));
+            return TPM_RC_FAILURE;
+        }
+        inCommit = 1;
+    }
+
+    savedWritePos = ctx->nvWritePos;
+    XMEMCPY(savedChain, ctx->nvChain, sizeof(savedChain));
+    rc = FwNvHalWrite(ctx, ctx->nvWritePos, tlvHdr, TLV_HDR_SIZE);
+    if (rc == TPM_RC_SUCCESS && valueLen > 0) {
+        rc = FwNvHalWrite(ctx, ctx->nvWritePos + TLV_HDR_SIZE, value,
+            valueLen);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        ctx->nvWritePos += entrySize;
+        rc = FwNv5WriteCommit(ctx, key, keySz);
+    }
+    if (rc == TPM_RC_SUCCESS && inCommit) {
+        inCommit = 0;
+        rc = hal->commit(hal->ctx, 0);
+    }
+    TPM2_ForceZero(key, sizeof(key));
+    if (rc != TPM_RC_SUCCESS) {
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+        /* Write-once media keep what was written: no more appends until a
+         * restart has set the torn tail aside. */
+        if (FW_NV_APPEND_ONLY(hal)) {
+            ctx->nvRebuild = 1;
+            return rc;
+        }
+#endif
+        /* The next append goes over the entry. Until then a restart must
+         * not find it, should its commit record have reached the media. */
+        ctx->nvWritePos = savedWritePos;
+        ctx->nvCommitEnd = savedWritePos;
+        XMEMCPY(ctx->nvChain, savedChain, sizeof(savedChain));
+        if (inCommit) {
+            (void)hal->commit(hal->ctx, 1);
+        }
+        else if (!FwNvHalHasCommit(hal)) {
+            (void)FwNv5WritePad(ctx, savedWritePos, TLV_HDR_SIZE);
+        }
+    }
+    return rc;
+}
+#elif defined(WOLFTPM_FWTPM_UNIT_TEST)
+void FWTPM_NV_TestFormat4(int on)
+{
+    (void)on;
+}
+#endif /* !FWTPM_NV_FORMAT4 */
+
 /* Append a single TLV entry to the journal */
 /* compacted (optional) is set when the entry was committed by a compaction
  * of the live context instead of being appended. */
@@ -1767,6 +2118,12 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
      * so refuse further mutations; the loader compacts the tail on restart. */
     if (FW_NV_APPEND_ONLY(hal) && ctx->nvRebuild && !ctx->nvCompacting) {
         return TPM_RC_NV_UNAVAILABLE;
+    }
+#endif
+
+#ifndef FWTPM_NV_FORMAT4
+    if (ctx->nvFmt5) {
+        return FwNv5AppendEntry(ctx, tag, value, valueLen, compacted);
     }
 #endif
 
@@ -2994,9 +3351,308 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
 }
 #endif /* WOLFTPM_FWTPM_NV_APPEND_ONLY */
 
-int FWTPM_NV_Init(FWTPM_CTX* ctx)
+#ifndef FWTPM_NV_FORMAT4
+/* What is found where a format 5 image may start */
+#define FW_NV5_BLANK       0 /* erased */
+#define FW_NV5_LIVE        1 /* its first commit record verifies */
+#define FW_NV5_RETIRED     2 /* replaced by a later image */
+#define FW_NV5_INCOMPLETE  3 /* header, but no first commit */
+#define FW_NV5_OTHER       4
+
+typedef struct FwNv5Image {
+    word32 base;
+    word32 limit;
+    word32 seq;
+    word32 align;       /* the granule it was written with */
+    word32 end;         /* end of the last commit record that verifies */
+    int state;
+    int commits;
+    byte chain[FWTPM_NV_MAC_SIZE]; /* C0, then the chain value at end */
+} FwNv5Image;
+
+/* Returns 1 when [from .. to) reads as erased, 0 when not, negative on a
+ * read error. */
+static int FwNv5IsErased(FWTPM_CTX* ctx, word32 from, word32 to)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte chunk[64];
+    word32 n, i;
+
+    while (from < to) {
+        n = to - from;
+        if (n > sizeof(chunk)) {
+            n = sizeof(chunk);
+        }
+        if (hal->read(hal->ctx, from, chunk, n) != TPM_RC_SUCCESS) {
+            return -1;
+        }
+        for (i = 0; i < n; i++) {
+            if (chunk[i] != 0xFF) {
+                wc_ForceZero(chunk, sizeof(chunk));
+                return 0;
+            }
+        }
+        from += n;
+    }
+    return 1;
+}
+
+/* Replay the entries of one commit */
+static int FwNv5Replay(FWTPM_CTX* ctx, word32 pos, word32 end,
+    byte** valueBufP, word32* valueBufSzP)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte tlvHdr[TLV_HDR_SIZE];
+    byte* newBuf;
+    UINT16 tag, len;
+    int rc = TPM_RC_SUCCESS;
+
+    while (rc == TPM_RC_SUCCESS && pos + TLV_HDR_SIZE <= end) {
+        if (hal->read(hal->ctx, pos, tlvHdr, TLV_HDR_SIZE)
+                != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        tag = FwLoadU16LE(tlvHdr);
+        len = FwLoadU16LE(tlvHdr + 2);
+        if (len > *valueBufSzP) {
+            newBuf = (byte*)XMALLOC(len, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            if (newBuf == NULL) {
+                return TPM_RC_MEMORY;
+            }
+            TPM2_ForceZero(*valueBufP, *valueBufSzP);
+            XFREE(*valueBufP, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            *valueBufP = newBuf;
+            *valueBufSzP = len;
+        }
+        if (len > 0 && hal->read(hal->ctx, pos + TLV_HDR_SIZE, *valueBufP,
+                len) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        rc = FwNvProcessEntry(ctx, tag, *valueBufP, len);
+        if (rc == FWTPM_NV_SKIP_ENTRY) {
+            rc = TPM_RC_SUCCESS;
+        }
+        pos += TLV_HDR_SIZE + len;
+    }
+    return rc;
+}
+
+/* Follow the commit records of an image from its header on. Each one that
+ * verifies moves img->end past it and, with a value buffer, has its entries
+ * replayed. Without one the walk stops after the first. The first commit is
+ * a full save, so it holds the three seeds. Whatever follows the last commit
+ * record that verifies is not part of the journal. */
+static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    FwNv5Image* img, byte** valueBufP, word32* valueBufSzP)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte tlvHdr[TLV_HDR_SIZE];
+    byte mac[FWTPM_NV_MAC_SIZE];
+    byte stored[FWTPM_NV_MAC_SIZE];
+    word32 start = img->base + FwNv5DataStart(img->align);
+    word32 pos;
+    UINT16 tag = FWTPM_NV_TAG_FREE;
+    UINT16 len = 0;
+    int seeds;
+    int found;
+    int rc = TPM_RC_SUCCESS;
+
+    img->end = start;
+    img->commits = 0;
+    while (rc == TPM_RC_SUCCESS) {
+        pos = start;
+        seeds = 0;
+        found = 0;
+        while (pos + TLV_HDR_SIZE <= img->limit) {
+            if (hal->read(hal->ctx, pos, tlvHdr, TLV_HDR_SIZE)
+                    != TPM_RC_SUCCESS) {
+                return TPM_RC_FAILURE;
+            }
+            tag = FwLoadU16LE(tlvHdr);
+            len = FwLoadU16LE(tlvHdr + 2);
+            if (tag == FWTPM_NV_TAG_FREE ||
+                    pos + TLV_HDR_SIZE + len > img->limit) {
+                break;
+            }
+            if (tag == FWTPM_NV_TAG_COMMIT) {
+                found = (len >= FWTPM_NV_MAC_SIZE);
+                break;
+            }
+            if (len == FWTPM_SEED_SIZE) {
+                if (tag == FWTPM_NV_TAG_OWNER_SEED) {
+                    seeds |= 1;
+                }
+                else if (tag == FWTPM_NV_TAG_ENDORSEMENT_SEED) {
+                    seeds |= 2;
+                }
+                else if (tag == FWTPM_NV_TAG_PLATFORM_SEED) {
+                    seeds |= 4;
+                }
+            }
+            pos += TLV_HDR_SIZE + len;
+        }
+        if (!found || (img->commits == 0 && seeds != 7)) {
+            break;
+        }
+        rc = FwNv5Mac(ctx, key, keySz, img->chain, NULL, 0, start, pos,
+            tlvHdr, TLV_HDR_SIZE, mac);
+        if (rc != TPM_RC_SUCCESS) {
+            break;
+        }
+        if (hal->read(hal->ctx, pos + TLV_HDR_SIZE, stored, sizeof(stored))
+                != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        if (TPM2_ConstantCompare(stored, mac, sizeof(mac)) != 0) {
+            break;
+        }
+        if (valueBufP != NULL) {
+            rc = FwNv5Replay(ctx, start, pos, valueBufP, valueBufSzP);
+        }
+        XMEMCPY(img->chain, mac, sizeof(mac));
+        start = pos + TLV_HDR_SIZE + len;
+        img->end = start;
+        img->commits++;
+        if (valueBufP == NULL) {
+            break;
+        }
+    }
+    return rc;
+}
+
+/* Look at what starts at base. flags are the header flags an image there
+ * has to have. */
+static int FwNv5Probe(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    word32 base, word32 limit, UINT16 flags, FwNv5Image* img)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte hdr[FWTPM_NV5_HDR_SIZE];
+    byte first[FWTPM_NV_MAC_SIZE];
+    byte slot[4];
+    word32 align;
+    int erased;
+    int rc;
+
+    XMEMSET(img, 0, sizeof(*img));
+    img->base = base;
+    img->limit = limit;
+    img->state = FW_NV5_OTHER;
+    if (limit < base || limit - base < sizeof(hdr) ||
+            hal->read(hal->ctx, base, hdr, sizeof(hdr)) != TPM_RC_SUCCESS) {
+        return TPM_RC_FAILURE;
+    }
+    align = FwLoadU16LE(hdr + 16);
+    img->seq = FwLoadU32LE(hdr + 8);
+    if (FwLoadU32LE(hdr + 0) != FWTPM_NV5_MAGIC ||
+            FwLoadU32LE(hdr + 4) != FWTPM_NV5_VERSION ||
+            img->seq == 0 || img->seq == 0xFFFFFFFFUL ||
+            align == 0 || FwNv5DataStart(align) >= limit - base ||
+            (FwLoadU16LE(hdr + 18) & (UINT16)~FWTPM_NV5_FLAG_APPEND_ONLY)
+                != flags ||
+            FwLoadU32LE(hdr + 20) != base) {
+        erased = FwNv5IsErased(ctx, base, limit);
+        if (erased < 0) {
+            return TPM_RC_FAILURE;
+        }
+        if (erased) {
+            img->state = FW_NV5_BLANK;
+        }
+        return TPM_RC_SUCCESS;
+    }
+    img->align = align;
+
+    if (hal->read(hal->ctx, base + FwNvRoundUp((word32)sizeof(hdr), align),
+            slot, sizeof(slot)) != TPM_RC_SUCCESS) {
+        return TPM_RC_FAILURE;
+    }
+    if ((slot[0] & slot[1] & slot[2] & slot[3]) != 0xFF) {
+        img->state = FW_NV5_RETIRED;
+        return TPM_RC_SUCCESS;
+    }
+
+    rc = FwNv5Mac(ctx, key, keySz, NULL, fwNv5Label,
+        (word32)sizeof(fwNv5Label), 0, 0, hdr, (word32)sizeof(hdr),
+        img->chain);
+    if (rc == TPM_RC_SUCCESS) {
+        XMEMCPY(first, img->chain, sizeof(first));
+        rc = FwNv5Walk(ctx, key, keySz, img, NULL, NULL);
+        /* back to C0 for the replay */
+        XMEMCPY(img->chain, first, sizeof(first));
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        img->state = (img->commits > 0) ? FW_NV5_LIVE : FW_NV5_INCOMPLETE;
+    }
+    return rc;
+}
+
+/* Replay a live image and make it the one the context appends to */
+static int FwNv5Load(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    FwNv5Image* img, byte** valueBufP, word32* valueBufSzP)
 {
     int rc;
+
+    rc = FwNv5Walk(ctx, key, keySz, img, valueBufP, valueBufSzP);
+    if (rc == TPM_RC_SUCCESS && img->commits == 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        ctx->nvFmt5 = 1;
+        ctx->nvBase = img->base;
+        ctx->nvSeq = img->seq;
+        ctx->nvWritePos = img->end;
+        ctx->nvCommitEnd = img->end;
+        XMEMCPY(ctx->nvChain, img->chain, sizeof(ctx->nvChain));
+    }
+    return rc;
+}
+
+/* Load a format 5 journal. Returns FWTPM_NV_LOADED when there is one,
+ * TPM_RC_SUCCESS when the media hold something else, and an error code. */
+static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    FwNv5Image img;
+    byte key[FWTPM_NV_KEY_SIZE];
+    word32 keySz = 0;
+    int erased;
+    int rc;
+
+    ctx->nvFmt5 = 0;
+    if (hal->maxSize <= FWTPM_NV5_HDR_SIZE) {
+        return TPM_RC_SUCCESS;
+    }
+    if (FwNvGetIntegrityKey(ctx, key, &keySz) < 0) {
+        return TPM_RC_FAILURE;
+    }
+    rc = FwNv5Probe(ctx, key, keySz, 0, hal->maxSize, 0, &img);
+    if (rc == TPM_RC_SUCCESS && img.state == FW_NV5_LIVE) {
+        rc = FwNv5Load(ctx, key, keySz, &img, valueBufP, valueBufSzP);
+        /* A granule the HAL no longer writes, and on write-once media a
+         * torn tail, are dropped by a full save */
+        if (rc == TPM_RC_SUCCESS && img.align != FwNvAlign(hal)) {
+            rc = FWTPM_NV_Save(ctx);
+        }
+        else if (rc == TPM_RC_SUCCESS && FW_NV_APPEND_ONLY(hal)) {
+            erased = FwNv5IsErased(ctx, img.end, img.limit);
+            if (erased < 0) {
+                rc = TPM_RC_FAILURE;
+            }
+            else if (!erased) {
+                rc = FWTPM_NV_Save(ctx);
+            }
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            rc = FWTPM_NV_LOADED;
+        }
+    }
+    TPM2_ForceZero(key, sizeof(key));
+    return rc;
+}
+#endif /* !FWTPM_NV_FORMAT4 */
+
+int FWTPM_NV_Init(FWTPM_CTX* ctx)
+{
+    int rc = TPM_RC_SUCCESS;
     FWTPM_NV_HEADER hdr;
     byte hdrBuf[sizeof(FWTPM_NV_HEADER)];
     FWTPM_NV_HAL* hal;
@@ -3073,15 +3729,19 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         return TPM_RC_MEMORY;
     }
 
+#ifndef FWTPM_NV_FORMAT4
+    if (FwNvWantFormat5(hal)) {
+        rc = FwNv5Init(ctx, &valueBuf, &valueBufSz);
+    }
+#endif
+
     /* Try to read existing NV header */
     XMEMSET(hdrBuf, 0, sizeof(hdrBuf));
     /* A read error is not an empty journal: fail rather than regenerate, so
      * a transient storage fault cannot replace the seeds. */
-    if (hal->read(hal->ctx, 0, hdrBuf, sizeof(hdrBuf)) != TPM_RC_SUCCESS) {
+    if (rc == TPM_RC_SUCCESS &&
+            hal->read(hal->ctx, 0, hdrBuf, sizeof(hdrBuf)) != TPM_RC_SUCCESS) {
         rc = TPM_RC_FAILURE;
-    }
-    else {
-        rc = TPM_RC_SUCCESS;
     }
     if (rc == TPM_RC_SUCCESS) {
         hdr.magic    = FwLoadU32LE(hdrBuf + 0);
@@ -3265,6 +3925,9 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         }
         rc = FwNvGenFreshState(ctx);
     }
+    if (rc == FWTPM_NV_LOADED) {
+        rc = TPM_RC_SUCCESS;
+    }
 
 #ifndef FWTPM_NO_NV
     /* An image saved with the global write lock flag set has no lock record
@@ -3298,6 +3961,7 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     word32 keySz = 0;
     int haveKey;
     int erased = 0;
+    int fmt5 = 0;
     int hasCommit;
     int commitRc;
     UINT64 clockValue = 0;
@@ -3338,6 +4002,9 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     }
 
     ctx->nvCompacting = 1;
+#ifndef FWTPM_NV_FORMAT4
+    fmt5 = FwNvWantFormat5(hal);
+#endif
 
     /* Erase NV storage */
     if (hal->erase != NULL) {
@@ -3360,7 +4027,7 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     /* An append-only journal is committed by its checkpoint. A byte-
      * addressable one has no valid header until every entry is written, so
      * that an interrupted rewrite never loads as the complete state. */
-    if (rc == 0) {
+    if (rc == 0 && !fmt5) {
         erased = 1;
         if (FW_NV_APPEND_ONLY(hal)) {
             rc = FwNvWriteHeader(ctx, key, keySz);
@@ -3370,6 +4037,14 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
             rc = FwNvHalWrite(ctx, 0, blank, sizeof(blank));
         }
     }
+#ifndef FWTPM_NV_FORMAT4
+    /* A format 5 image is not loaded before its first commit record */
+    if (rc == 0 && fmt5) {
+        erased = 1;
+        rc = FwNv5WriteHeader(ctx, key, keySz, 0, hal->maxSize,
+            ctx->nvFmt5 ? ctx->nvSeq + 1 : 1, 0);
+    }
+#endif
 
     /* --- Seeds --- */
     if (rc == 0) {
@@ -3713,13 +4388,18 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     /* The commit comes after every entry is written: a checkpoint for an
      * append-only journal, the header and MAC for a byte-addressable one. */
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
-    if (rc == 0 && FW_NV_APPEND_ONLY(hal)) {
+    if (rc == 0 && FW_NV_APPEND_ONLY(hal) && !fmt5) {
         rc = FwNvAppendCheckpoint(ctx);
     }
 #endif
-    if (rc == 0 && !FW_NV_APPEND_ONLY(hal)) {
+    if (rc == 0 && !FW_NV_APPEND_ONLY(hal) && !fmt5) {
         rc = FwNvWriteHeader(ctx, key, keySz);
     }
+#ifndef FWTPM_NV_FORMAT4
+    if (rc == 0 && fmt5) {
+        rc = FwNv5WriteCommit(ctx, key, keySz);
+    }
+#endif
     if (hasCommit) {
         commitRc = hal->commit(hal->ctx, rc != 0);
         if (rc == 0) {

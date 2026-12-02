@@ -15996,6 +15996,68 @@ static void TnvSetHal(FWTPM_CTX* ctx)
     ctx->nvHal.get_integrity_key = TnvKey;
 }
 
+/* Where things are in a journal image, whichever format it has. A format 5
+ * image is walked up to its last commit record. */
+static int NvImgIsFormat5(const byte* img)
+{
+    return FwLoadU32LE(img) == FWTPM_NV5_MAGIC;
+}
+
+static word32 NvImgFirstEntry(const byte* img)
+{
+    word32 align;
+
+    if (!NvImgIsFormat5(img)) {
+        return (word32)sizeof(FWTPM_NV_HEADER);
+    }
+    align = FwLoadU16LE(img + 16);
+    return ((32 + align - 1) / align) * align + ((4 + align - 1) / align) *
+        align;
+}
+
+/* The record that seals a full save, or with last the latest commit: its
+ * offset, and where it ends. A HAL without an erase callback leaves older
+ * records behind a full save, so last is for media that were erased. */
+static word32 NvImgSeal(const byte* img, word32 size, int last, word32* end)
+{
+    word32 pos = NvImgFirstEntry(img);
+    word32 seal = 0;
+    word32 len;
+
+    if (!NvImgIsFormat5(img)) {
+        seal = FwLoadU32LE(img + 8);
+        if (end != NULL) {
+            *end = seal + WC_SHA256_DIGEST_SIZE;
+        }
+        return seal;
+    }
+    while (pos + 4 <= size && FwLoadU16LE(img + pos) != FWTPM_NV_TAG_FREE) {
+        len = FwLoadU16LE(img + pos + 2);
+        if (pos + 4 + len > size) {
+            break;
+        }
+        if (FwLoadU16LE(img + pos) == FWTPM_NV_TAG_COMMIT) {
+            seal = pos;
+            if (end != NULL) {
+                *end = pos + 4 + len;
+            }
+            if (!last) {
+                break;
+            }
+        }
+        pos += 4 + len;
+    }
+    return seal;
+}
+
+/* The MAC of the journal */
+static word32 NvImgMac(const byte* img, word32 size, int last)
+{
+    word32 seal = NvImgSeal(img, size, last, NULL);
+
+    return NvImgIsFormat5(img) ? seal + 4 : seal;
+}
+
 /* A storage read error at start-up must fail FWTPM_Init and leave the journal
  * untouched, not be taken for an empty journal and regenerated. */
 static word32 gTnvFailOff;
@@ -16028,8 +16090,7 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
     memcpy(snap, gTnvBuf, sizeof(snap));
 
     failOffs[0] = 0; /* header */
-    failOffs[1] = (word32)gTnvBuf[8] | ((word32)gTnvBuf[9] << 8) |
-        ((word32)gTnvBuf[10] << 16) | ((word32)gTnvBuf[11] << 24); /* MAC */
+    failOffs[1] = NvImgMac(gTnvBuf, sizeof(gTnvBuf), 0);
     for (i = 0; i < 2; i++) {
         TnvSetHal(&ctx);
         ctx.nvHal.read = TnvReadFail;
@@ -26489,13 +26550,14 @@ static int mock_nv_key(void* c, byte* key, word32* keySz)
     return 0;
 }
 
-/* Fail only the trailing journal header write (offset 0). This models an
- * entry whose bytes landed but whose commit did not, exercising the
- * append-atomicity rollback. */
+/* Fail only the write that commits: the journal header at offset 0, or the
+ * commit record of a format 5 journal. This models an entry whose bytes
+ * landed but whose commit did not, exercising the append-atomicity
+ * rollback. */
 static int mock_nv_write_failhdr(void* c, word32 off, const byte* buf,
     word32 sz)
 {
-    if (off == 0) {
+    if (off == 0 || (sz == 4 && FwLoadU16LE(buf) == FWTPM_NV_TAG_COMMIT)) {
         if (gMockNvFailHeader ||
                 (gMockNvCompactSeen && gMockNvCtx != NULL &&
                  !gMockNvCtx->nvCompacting)) {
@@ -27397,6 +27459,7 @@ static void test_fwtpm_nv_seed_records_required(void)
     int mode, rspSize, cmdSz;
     UINT16 tag;
 
+    FWTPM_NV_TestFormat4(1);
     memset(zero, 0, sizeof(zero));
     gMockNvFailHeader = 0;
     gMockNvFailAfterCompact = 0;
@@ -27440,6 +27503,7 @@ static void test_fwtpm_nv_seed_records_required(void)
     }
     TPM2_ForceZero(seed, sizeof(seed));
     TPM2_ForceZero(store, sizeof(store));
+    FWTPM_NV_TestFormat4(0);
     fwtpm_pass("NV seed records required:", 0);
 }
 
@@ -30470,19 +30534,28 @@ static void RnMakeBase(int flags, word32 align)
 }
 
 /* What a restart may find after a cut. A HAL with commit boundaries keeps
- * the state before the commit or the one after it. Without them a cut in
- * any commit can lose the journal, and an append-only journal that is
- * rewritten to drop a torn tail gets a new Clock checkpoint. */
+ * the state before the commit or the one after it. Without them a cut in an
+ * append costs that append at most, and a cut in a full save, which erases
+ * the one region there is, can lose the journal. An append-only journal that
+ * is rewritten to drop a torn tail gets a new Clock checkpoint, and a cut in
+ * that rewrite loses it. A format 4 journal is lost by a cut in any commit. */
 static int RnAllowed(const RnSeq* seq)
 {
-    (void)seq;
+    int allowed = PL_BEFORE | PL_AFTER;
+
     if (gRn.flags & RN_F_HOOKS) {
-        return PL_BEFORE | PL_AFTER;
+        return allowed;
+    }
+#ifdef FWTPM_NV_FORMAT4
+    allowed |= PL_FRESH;
+#endif
+    if (seq->fullSave) {
+        allowed |= PL_FRESH;
     }
     if (gRn.flags & RN_F_APPEND) {
-        return PL_BEFORE | PL_AFTER | PL_FRESH | PL_OTHER;
+        allowed |= PL_FRESH | PL_OTHER;
     }
-    return PL_BEFORE | PL_AFTER | PL_FRESH;
+    return allowed;
 }
 
 static void RnRunAll(const char* what, int flags, word32 align, int tears)
@@ -30504,6 +30577,64 @@ static void RnRunAll(const char* what, int flags, word32 align, int tears)
         gRnSecondCuts);
 #else
     (void)what;
+#endif
+}
+
+/* A custom HAL gets a format 5 journal: a header that is written once, the
+ * entries of the full save and its commit record. An append adds an entry
+ * and a commit record behind that and changes no byte before them. */
+static void test_fwtpm_nv_format5_layout(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    static byte before[RN_SIZE];
+    FWTPM_CTX* ctx = &gPlRun;
+    word32 first, seal, end, end2 = 0;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV5_VERSION);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 8), 2); /* the second full save */
+    AssertIntEQ(FwLoadU32LE(gRn.img + 12), RN_SIZE);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 16), 1);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 20), 0);
+    first = NvImgFirstEntry(gRn.img);
+    AssertIntEQ(first, 36);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 32), 0xFFFFFFFFUL); /* retire slot */
+    AssertIntEQ(FwLoadU16LE(gRn.img + first), FWTPM_NV_TAG_OWNER_SEED);
+    seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
+    AssertIntGT(seal, first);
+    AssertIntEQ(end, seal + 4 + WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(end, ctx->nvWritePos);
+    AssertIntEQ(FwLoadU16LE(gRn.img + end), FWTPM_NV_TAG_FREE);
+
+    memcpy(before, gRn.img, sizeof(before));
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(memcmp(before, gRn.img, end), 0);
+    AssertIntEQ(FwLoadU16LE(gRn.img + end), FWTPM_NV_TAG_FLAGS);
+    AssertIntEQ(NvImgSeal(gRn.img, RN_SIZE, 1, &end2), end + 4 +
+        FwLoadU16LE(gRn.img + end + 2));
+    AssertIntEQ(end2, ctx->nvWritePos);
+    RnDrop(ctx);
+
+    /* The same HAL kept on format 4 */
+    FWTPM_NV_TestFormat4(1);
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV_VERSION);
+    RnDrop(ctx);
+    FWTPM_NV_TestFormat4(0);
+    fwtpm_pass("NV format 5 journal layout:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV format 5 journal layout:");
 #endif
 }
 
@@ -30685,6 +30816,7 @@ static void test_fwtpm_nv_flash_append_only(void)
     int progBase;
     int i;
     int allZero;
+    int isFmt5;
     /* TLV header (tag + length) is 4 bytes on the wire. */
     const word32 tlvHdrSize = 4;
 
@@ -30741,9 +30873,9 @@ static void test_fwtpm_nv_flash_append_only(void)
     AssertIntGT(gFlashEraseCnt, eraseBase);   /* recovery compaction erased */
     FWTPM_Cleanup(&ctx);
 
-    /* Tamper: flip a committed byte after the header. The checkpoint MAC must
-     * fail, so the journal is discarded and fresh seeds generated. */
-    gFlashNv[sizeof(FWTPM_NV_HEADER) + 1] ^= 0xFF;
+    /* Tamper: flip a byte of the full save. Its MAC must fail, so there is
+     * no commit to go back to and fresh seeds are generated. */
+    gFlashNv[NvImgFirstEntry(gFlashNv) + 5] ^= 0xFF;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
     AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
@@ -30802,10 +30934,10 @@ static void test_fwtpm_nv_flash_append_only(void)
     AssertIntEQ((int)ctx.disableClear, 1);    /* last write was i=1999 -> 1 */
     FWTPM_Cleanup(&ctx);
 
-    /* Anti-rollback: two committed checkpoints, then tamper a byte covered by
-     * the later checkpoint (but after the first). The loader must reject and
-     * regenerate fresh state rather than silently rolling back to the first
-     * checkpoint. */
+    /* Two commits, then tamper a byte covered by the later one (but after
+     * the first). A format 5 journal cannot tell this from a commit that a
+     * power cut tore, and rolls back to the first commit. A format 4 journal
+     * is rejected and fresh state generated. */
     XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
     gFlashEraseCnt = 0; gFlashProgCnt = 0;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
@@ -30822,9 +30954,16 @@ static void test_fwtpm_nv_flash_append_only(void)
     /* Flip a byte in the second FLAGS entry value: covered by checkpoint 2,
      * not by checkpoint 1, so checkpoint 1 stays valid. */
     gFlashNv[p1 + tlvHdrSize] ^= 0xFF;
+    isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
-    AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+    if (isFmt5) {
+        AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+        AssertIntEQ((int)ctx.disableClear, 1);
+    }
+    else {
+        AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+    }
     FWTPM_Cleanup(&ctx);
 
     /* Partial-header torn write at the append offset: tag programmed but length
@@ -38296,6 +38435,7 @@ static void test_fwtpm_nv_persistent_without_public_only_flag(void)
     word32 recPos;
     int i, slot = -1, pos, rspSize = 0;
 
+    FWTPM_NV_TestFormat4(1);
     memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
     gMockNvFailHeader = 0;
     gMockNvFailAfterCompact = 0;
@@ -38355,6 +38495,7 @@ static void test_fwtpm_nv_persistent_without_public_only_flag(void)
     AssertIntEQ(ctx.persistent[slot].publicOnly, 1);
 
     FWTPM_Cleanup(&ctx);
+    FWTPM_NV_TestFormat4(0);
     fwtpm_pass("NV persistent object without flag:", 0);
 }
 #endif /* !FWTPM_NO_NV */
@@ -40843,7 +40984,11 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_data_pool_journal();
         return 0;
     }
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32) && \
+    !defined(FWTPM_NO_NV)
     if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
+        test_fwtpm_nv_format5_layout();
         test_fwtpm_nv_hal_power_cut();
         return 0;
     }
@@ -41801,6 +41946,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_privkey_pool_journal();
     test_fwtpm_nv_data_pool();
     test_fwtpm_nv_data_pool_journal();
+    test_fwtpm_nv_format5_layout();
     test_fwtpm_nv_hal_power_cut();
 #endif
     test_fwtpm_nv_stclear_startup();
