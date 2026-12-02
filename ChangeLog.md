@@ -18,6 +18,7 @@
     structures, so applications and language bindings of such a build must be
     rebuilt. `MAX_RSA_PUB_KEY_BITS` 2048 gives the smallest structures.
   - The TPM wire format and the fwTPM NV format are unchanged.
+* Fixed `--enable-smallstack` in a build that stores RSA keys above 2048 bits or PQC keys: the packet buffers stay at their full size there, since the 1350 byte response limit made creating an RSA 4096 key fail with `TPM_RC_FAILURE`. The limits are now applied in `wolftpm/tpm2_types.h` through `WOLFTPM_SMALL_BUFFERS`.
 * Added firmware update support for the Infineon SLB9670, SLI9670 and SLM9670 (`--enable-infineon=slb9670`).
   - `wolfTPM2_FirmwareUpgrade` sends the signed policy parameter block with
     `TPM2_FieldUpgradeStartVendor`, then the firmware with the TPM 1.2 framed

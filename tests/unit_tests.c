@@ -14354,11 +14354,12 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
 #define TEST_RSA_MAX_HANDLE 0x81000230
 
 /* An RSA key of the largest size the build supports is created, loaded,
- * signs, encrypts, is imported and persists. */
+ * signs, encrypts, is imported and persists. The fwTPM response to creating
+ * an RSA key does not fit the reduced small stack response buffer. */
 static void test_wolfTPM2_RsaMaxKeyBits(void)
 {
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_RSA) && \
-    !(defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD))
+    !(defined(WOLFTPM_FWTPM_BUILD) && MAX_RESPONSE_SIZE < 4096)
     int rc;
     WOLFTPM2_DEV dev;
     WOLFTPM2_KEY srk;

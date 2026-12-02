@@ -186,6 +186,14 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: false
 
+          # RSA 4096 with the small stack packet buffers, which must stay
+          # large enough for an RSA 4096 Create response.
+          - name: fwtpm-rsa4096-smallstack
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-infineon=slb9672 --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
+
           # Build-only: the same chip macros with RSA disabled, so the RSA
           # sizing branches must not fire and the buffers stay at their
           # classical sizes.

@@ -20,6 +20,7 @@ This page tracks recent wolfTPM releases. It reproduces the Unreleased section a
     structures, so applications and language bindings of such a build must be
     rebuilt. `MAX_RSA_PUB_KEY_BITS` 2048 gives the smallest structures.
   - The TPM wire format and the fwTPM NV format are unchanged.
+* Fixed `--enable-smallstack` in a build that stores RSA keys above 2048 bits or PQC keys: the packet buffers stay at their full size there, since the 1350 byte response limit made creating an RSA 4096 key fail with `TPM_RC_FAILURE`. The limits are now applied in `wolftpm/tpm2_types.h` through `WOLFTPM_SMALL_BUFFERS`.
 * Added `wolfTPM2_AllocatePCRBanks` for changing which PCR banks a TPM allocates.
   - Added `examples/pcr/allocate` to report and re-provision the banks.
   - Fixed the fwTPM applying the allocation immediately instead of at the next
