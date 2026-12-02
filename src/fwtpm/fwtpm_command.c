@@ -9068,6 +9068,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 parentHandle = 0;
     FWTPM_DECLARE_VAR(inPrivate, TPM2B_PRIVATE);
     FWTPM_DECLARE_VAR(inPublic, TPM2B_PUBLIC);
+#ifndef NO_RSA
+    FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+#endif
     FWTPM_Object* parent = NULL;
     FWTPM_Object* obj = NULL;
     TPM_HANDLE objHandle = 0;
@@ -9184,6 +9187,26 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
+#ifndef NO_RSA
+    /* An RSA blob keeps the prime p alone, or the whole key when it comes
+     * from a build that wrote that */
+    if (rc == 0 && sensitiveType == TPM_ALG_RSA && obj->privKeySize <=
+            (int)inPublic->publicArea.unique.rsa.size) {
+        int primeSz = obj->privKeySize;
+
+        FWTPM_ALLOC_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+        if (rc == 0 && primeSz > MAX_RSA_KEY_BYTES / 2) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            XMEMCPY(prime, obj->privKey, (size_t)primeSz);
+            rc = FwRsaKeyFromPrime(&inPublic->publicArea, prime,
+                (word32)primeSz, 1, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
+                &obj->privKeySize, &ctx->rng);
+        }
+    }
+#endif
+
     /* --- Build response --- */
     if (rc == 0) {
         /* objectHandle */
@@ -9202,6 +9225,10 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc != 0 && obj != NULL) {
         FwFreeObject(obj);
     }
+#ifndef NO_RSA
+    TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    FWTPM_FREE_BUF(prime);
+#endif
     FWTPM_FREE_VAR(inPublic);
     FWTPM_FREE_VAR(inPrivate);
     return rc;

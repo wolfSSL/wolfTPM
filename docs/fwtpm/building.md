@@ -201,7 +201,7 @@ Measured for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` from `-fstack-usag
 
 | Build | Largest frame | Deepest chain of a command handler | Command dispatcher |
 |-------|--------------:|-----------------------------------:|-------------------:|
-| Default | 14,232 (`TPM2_Import`) | 25,408 (`TPM2_Import`) | 1,056 |
+| Default | 14,232 (`TPM2_Import`) | 32,256 (`TPM2_Import`) | 1,056 |
 | `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 880 |
 
 The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns.

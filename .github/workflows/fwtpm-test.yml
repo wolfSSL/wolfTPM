@@ -366,6 +366,14 @@ jobs:
             extra_cflags: -DWOLFTPM_SMALL_STACK
             expect_passed: 'Handler allocation failure:;NV journal load allocation failure:'
 
+          # --enable-smallstack also gives the client its 1,350-byte response
+          # buffer: make check runs the examples, RSA keys included, in it.
+          - name: fwtpm-small-stack-client
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
+
           # Build-only: pedantic warnings with -Werror (GCC)
           - name: fwtpm-pedantic-gcc
             os: ubuntu-latest

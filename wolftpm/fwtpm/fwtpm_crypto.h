@@ -343,6 +343,12 @@ int FwImportRsaPubFromPublic(const TPMT_PUBLIC* pub, RsaKey* key);
 int FwImportRsaKey(const FWTPM_Object* obj, RsaKey* key);
 int FwRsaComputeCRT(RsaKey* rsaKey, WC_RNG* rng);
 int FwRsaPrimeFromModulus(RsaKey* rsaKey);
+TPM_RC FwRsaKeyFromPrime(const TPMT_PUBLIC* pub,
+    const byte* prime, word32 primeSz, int primeIsP,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng);
+int FwRsaDerToPrime(const byte* der, int derSz, WC_RNG* rng,
+    byte* prime, int* primeSz);
 int FwGetRsaPadding(UINT16 scheme);
 int FwGetRsaHashOid(UINT16 hashAlg);
 #endif /* !NO_RSA */

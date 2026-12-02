@@ -569,6 +569,10 @@ TPM_RC FwGenerateRsaKey(WC_RNG* rng,
         rsaInit = 1;
         rc = wc_MakeRsaKey(rsaKey, keyBits, (long)exponent, rng);
     }
+    /* d as it is derived again from the one prime a private blob keeps */
+    if (rc == 0) {
+        rc = FwRsaComputeCRT(rsaKey, rng);
+    }
 
     /* Extract public modulus */
     if (rc == 0) {
@@ -2413,6 +2417,100 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
     return pos;
 }
 
+#ifndef NO_RSA
+/* Complete an RSA key that has n, e and one prime in q, and encode it. The
+ * prime becomes p of the key if primeIsP is set and stays q otherwise. */
+static int FwRsaDerFromPrime(RsaKey* key, int primeIsP, WC_RNG* rng,
+    byte* der, int derBufSz, int* derSz)
+{
+    int rc = FwRsaPrimeFromModulus(key);
+
+    if (rc == 0 && primeIsP) {
+        /* dP is free until FwRsaComputeCRT sets it */
+        rc = mp_copy(&key->p, &key->dP);
+        if (rc == 0) {
+            rc = mp_copy(&key->q, &key->p);
+        }
+        if (rc == 0) {
+            rc = mp_copy(&key->dP, &key->q);
+        }
+    }
+    if (rc == 0) {
+        rc = FwRsaComputeCRT(key, rng);
+    }
+    if (rc == 0) {
+        key->type = RSA_PRIVATE;
+        *derSz = wc_RsaKeyToDer(key, der, (word32)derBufSz);
+        if (*derSz < 0) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    return rc;
+}
+
+/* The prime p of an RSA private key, when the key is exactly the one
+ * FwRsaKeyFromPrime makes of that prime and the public key. primeSz is 0 for
+ * any other key, which a private blob then keeps whole. */
+int FwRsaDerToPrime(const byte* der, int derSz, WC_RNG* rng,
+    byte* prime, int* primeSz)
+{
+    int rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keyInit = 0;
+    int sz = 0;
+    int chkSz = 0;
+    word32 idx = 0;
+    FWTPM_DECLARE_VAR(key, RsaKey);
+    FWTPM_DECLARE_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    *primeSz = 0;
+    FWTPM_ALLOC_VAR(key, RsaKey);
+    FWTPM_ALLOC_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    if (rc == 0) {
+        wcRc = wc_InitRsaKey(key, NULL);
+        if (wcRc == 0) {
+            keyInit = 1;
+            wcRc = wc_RsaPrivateKeyDecode(der, &idx, key, (word32)derSz);
+        }
+        if (wcRc == 0) {
+            sz = mp_unsigned_bin_size(&key->p);
+            if (sz <= 0 || sz > (int)(MAX_RSA_KEY_BYTES / 2)) {
+                wcRc = BUFFER_E;
+            }
+        }
+        if (wcRc == 0) {
+            wcRc = mp_to_unsigned_bin(&key->p, prime);
+        }
+        if (wcRc == 0) {
+            wcRc = mp_copy(&key->p, &key->q);
+        }
+        if (wcRc == 0) {
+            wcRc = FwRsaDerFromPrime(key, 1, rng, chk,
+                (int)FWTPM_MAX_PRIVKEY_DER, &chkSz);
+        }
+        if (wcRc == (int)TPM_RC_MEMORY || wcRc == MEMORY_E) {
+            rc = TPM_RC_MEMORY;
+        }
+        else if (wcRc == 0 && chkSz == derSz &&
+                XMEMCMP(chk, der, (size_t)derSz) == 0) {
+            *primeSz = sz;
+        }
+    }
+
+    if (keyInit) {
+        wc_FreeRsaKey(key);
+    }
+    if (*primeSz == 0) {
+        TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    }
+    FWTPM_FREE_VAR(key);
+    TPM2_ForceZero(chk, FWTPM_MAX_PRIVKEY_DER);
+    FWTPM_FREE_BUF(chk);
+    return rc;
+}
+#endif /* !NO_RSA */
+
 /* Wrap sensitive into TPM2B_PRIVATE using parent's key. A fresh random IV
  * per blob keeps every child on its own AES-CFB keystream.
  * Format: integritySize(2) + integrity(32) + iv(16) + encSensSize(2) +
@@ -2430,6 +2528,10 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     byte macKey[WC_SHA256_DIGEST_SIZE];
     FWTPM_DECLARE_BUF(sensBuf, FWTPM_MAX_SENSITIVE_SIZE);
     byte hmacDigest[WC_SHA256_DIGEST_SIZE];
+#ifndef NO_RSA
+    FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+    int primeSz = 0;
+#endif
     FWTPM_DECLARE_VAR(aes, Aes);
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int sensSz = 0;
@@ -2440,6 +2542,19 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     FWTPM_ALLOC_BUF(sensBuf, FWTPM_MAX_SENSITIVE_SIZE);
     FWTPM_ALLOC_VAR(aes, Aes);
     FWTPM_ALLOC_VAR(hmac, Hmac);
+#ifndef NO_RSA
+    FWTPM_ALLOC_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+#endif
+
+#ifndef NO_RSA
+    if (rc == 0 && sensitiveType == TPM_ALG_RSA) {
+        rc = FwRsaDerToPrime(privKeyDer, privKeyDerSz, rng, prime, &primeSz);
+        if (rc == 0 && primeSz > 0) {
+            privKeyDer = prime;
+            privKeyDerSz = primeSz;
+        }
+    }
+#endif
 
     /* Marshal inner sensitive */
     if (rc == 0) {
@@ -2531,6 +2646,10 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     TPM2_ForceZero(hmacDigest, sizeof(hmacDigest));
     TPM2_ForceZero(sensBuf, FWTPM_MAX_SENSITIVE_SIZE);
     FWTPM_FREE_BUF(sensBuf);
+#ifndef NO_RSA
+    TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    FWTPM_FREE_BUF(prime);
+#endif
     FWTPM_FREE_VAR(aes);
     FWTPM_FREE_VAR(hmac);
     return rc;
@@ -3570,6 +3689,56 @@ TPM_RC FwImportParseSensitive(
     return rc;
 }
 
+#ifndef NO_RSA
+/* The RSA private key of a public area and one prime. The prime becomes p of
+ * the key if primeIsP is set and q otherwise. */
+TPM_RC FwRsaKeyFromPrime(const TPMT_PUBLIC* pub,
+    const byte* prime, word32 primeSz, int primeIsP,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng)
+{
+    int rc = 0;
+    int rsaKeyInit = 0;
+    UINT32 exponent = pub->parameters.rsaDetail.exponent;
+    FWTPM_DECLARE_VAR(rsaKey, RsaKey);
+
+    FWTPM_ALLOC_VAR(rsaKey, RsaKey);
+
+    if (exponent == 0) {
+        exponent = WC_RSA_EXPONENT;
+    }
+    if (rc == 0) {
+        rc = wc_InitRsaKey(rsaKey, NULL);
+    }
+    if (rc == 0) {
+        rsaKeyInit = 1;
+        rc = mp_read_unsigned_bin(&rsaKey->n, pub->unique.rsa.buffer,
+            (word32)pub->unique.rsa.size);
+    }
+    if (rc == 0) {
+        rc = mp_set_int(&rsaKey->e, (unsigned long)exponent);
+    }
+    if (rc == 0) {
+        rc = mp_read_unsigned_bin(&rsaKey->q, prime, primeSz);
+    }
+    if (rc == 0) {
+        rc = FwRsaDerFromPrime(rsaKey, primeIsP, rng, privKeyDer,
+            privKeyDerBufSz, privKeyDerSzOut);
+    }
+    if (rsaKeyInit) {
+        wc_FreeRsaKey(rsaKey);
+    }
+    FWTPM_FREE_VAR(rsaKey);
+    if (rc == MEMORY_E) {
+        rc = TPM_RC_MEMORY;
+    }
+    else if (rc != 0 && rc != TPM_RC_MEMORY && rc != TPM_RC_BINDING) {
+        rc = TPM_RC_FAILURE;
+    }
+    return (TPM_RC)rc;
+}
+#endif /* !NO_RSA */
+
 /* --- Import helper: reconstruct ECC/RSA private key from sensitive data --- */
 TPM_RC FwImportReconstructKey(
     const TPM2B_PUBLIC* objectPublic, UINT16 sensType,
@@ -3634,54 +3803,8 @@ TPM_RC FwImportReconstructKey(
 #endif /* HAVE_ECC */
 #ifndef NO_RSA
     if (sensType == TPM_ALG_RSA && primeSz > 0) {
-        FWTPM_DECLARE_VAR(rsaKey, RsaKey);
-        int rsaKeyInit = 0;
-        UINT32 exponent;
-
-        FWTPM_ALLOC_VAR(rsaKey, RsaKey);
-
-        exponent = objectPublic->publicArea.parameters.rsaDetail.exponent;
-        if (exponent == 0) {
-            exponent = WC_RSA_EXPONENT;
-        }
-
-        rc = wc_InitRsaKey(rsaKey, NULL);
-        if (rc == 0) {
-            rsaKeyInit = 1;
-        }
-        else {
-            rc = TPM_RC_FAILURE;
-        }
-        if (rc == 0) {
-            rc = mp_read_unsigned_bin(&rsaKey->n,
-                objectPublic->publicArea.unique.rsa.buffer,
-                (word32)objectPublic->publicArea.unique.rsa.size);
-        }
-        if (rc == 0) {
-            rc = mp_set_int(&rsaKey->e, (unsigned long)exponent);
-        }
-        if (rc == 0) {
-            rc = mp_read_unsigned_bin(&rsaKey->q,
-                primeBuf, (word32)primeSz);
-        }
-        if (rc == 0) {
-            rc = FwRsaPrimeFromModulus(rsaKey);
-        }
-        if (rc == 0) {
-            rc = FwRsaComputeCRT(rsaKey, rng);
-        }
-        if (rc == 0) {
-            rsaKey->type = RSA_PRIVATE;
-            *privKeyDerSzOut = wc_RsaKeyToDer(rsaKey, privKeyDer,
-                privKeyDerBufSz);
-            if (*privKeyDerSzOut < 0) {
-                rc = TPM_RC_FAILURE;
-            }
-        }
-        if (rsaKeyInit) {
-            wc_FreeRsaKey(rsaKey);
-        }
-        FWTPM_FREE_VAR(rsaKey);
+        rc = FwRsaKeyFromPrime(&objectPublic->publicArea, primeBuf, primeSz,
+            0, privKeyDer, privKeyDerBufSz, privKeyDerSzOut, rng);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
