@@ -1280,8 +1280,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         if (startupType == TPM_SU_CLEAR) {
             /* Flush the primary cache and reset PCRs. */
             for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
-                XMEMSET(&ctx->primaryCache[i], 0,
-                    sizeof(ctx->primaryCache[i]));
+                FwPrimaryCacheFree(&ctx->primaryCache[i]);
             }
             XMEMSET(ctx->pcrDigest, 0, sizeof(ctx->pcrDigest));
             /* A staged TPM2_PCR_Allocate takes effect here, and only here */
@@ -2274,7 +2273,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 { TPM_PT_INPUT_BUFFER,      FWTPM_MAX_COMMAND_SIZE },
                 { TPM_PT_HR_TRANSIENT_MIN,  FWTPM_MAX_OBJECTS },
             #ifndef FWTPM_NO_NV
-                { TPM_PT_HR_PERSISTENT_MIN, FWTPM_MAX_PERSISTENT },
+                { TPM_PT_HR_PERSISTENT_MIN, FWTPM_PERSISTENT_MIN },
             #else
                 { TPM_PT_HR_PERSISTENT_MIN, 0 },
             #endif
@@ -2540,8 +2539,12 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     val = FWTPM_MAX_OBJECTS - transientCount;
                 else if (prop == TPM_PT_HR_PERSISTENT)
                     val = persistentCount;
-                else if (prop == TPM_PT_HR_PERSISTENT_AVAIL)
+                else if (prop == TPM_PT_HR_PERSISTENT_AVAIL) {
+                    /* Objects of any type that still fit */
                     val = persistentMax - persistentCount;
+                    if (val > FwPrivKeyPoolAvail(ctx) / FWTPM_MAX_PRIVKEY_DER)
+                        val = FwPrivKeyPoolAvail(ctx) / FWTPM_MAX_PRIVKEY_DER;
+                }
                 else if (prop == TPM_PT_NV_COUNTERS)
                     val = nvCounterCount;
                 else if (prop == TPM_PT_NV_COUNTERS_AVAIL)
@@ -4560,6 +4563,7 @@ static FWTPM_Object* FwAllocObject(FWTPM_CTX* ctx, TPM_HANDLE* outHandle)
     for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
         if (!ctx->objects[i].used) {
             XMEMSET(&ctx->objects[i], 0, sizeof(FWTPM_Object));
+            ctx->objects[i].privKey = ctx->objectPrivKey[i];
             ctx->objects[i].used = 1;
             ctx->objects[i].clientId = ctx->clientId;
             ctx->objects[i].handle = TRANSIENT_FIRST + (TPM_HANDLE)i;
@@ -4659,6 +4663,13 @@ static TPM_RC FwComputeQualifiedName(const FWTPM_Object* obj,
 static void FwFreeObject(FWTPM_Object* obj)
 {
     if (obj != NULL) {
+        if ((obj->handle & 0xFF000000UL) == PERSISTENT_FIRST) {
+            FwPersistentFree(obj);
+            return;
+        }
+        if (obj->privKey != NULL) {
+            TPM2_ForceZero(obj->privKey, FWTPM_MAX_PRIVKEY_DER);
+        }
         TPM2_ForceZero(obj, sizeof(FWTPM_Object));
     }
 }
@@ -5510,15 +5521,19 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cached == NULL) {
         for (cacheIdx = 0; cacheIdx < FWTPM_MAX_PRIMARY_CACHE; cacheIdx++) {
             if (!ctx->primaryCache[cacheIdx].used) {
+                /* A key the pool has no room for is derived again next
+                 * time */
+                if (FwPrivKeyStore(ctx, &ctx->primaryCache[cacheIdx].privKey,
+                        &ctx->primaryCache[cacheIdx].privKeySize,
+                        obj->privKey, obj->privKeySize) != 0) {
+                    break;
+                }
                 ctx->primaryCache[cacheIdx].used = 1;
                 ctx->primaryCache[cacheIdx].hierarchy = primaryHandle;
                 XMEMCPY(ctx->primaryCache[cacheIdx].templateHash, templateHash,
                     WC_SHA256_DIGEST_SIZE);
                 XMEMCPY(&ctx->primaryCache[cacheIdx].pub, &obj->pub,
                     sizeof(TPMT_PUBLIC));
-                XMEMCPY(ctx->primaryCache[cacheIdx].privKey, obj->privKey,
-                    obj->privKeySize);
-                ctx->primaryCache[cacheIdx].privKeySize = obj->privKeySize;
                 /* Persist cache entry to NV journal */
                 FWTPM_NV_SavePrimaryCache(ctx, cacheIdx);
                 break;
@@ -6651,7 +6666,7 @@ static TPM_RC FwSerializeObjectContext(FWTPM_CTX* ctx, FWTPM_Object* obj,
     if (obj->authValue.size > sizeof(obj->authValue.buffer) ||
             obj->seedValue.size > sizeof(obj->seedValue.buffer) ||
             obj->privKeySize < 0 ||
-            obj->privKeySize > (int)sizeof(obj->privKey)) {
+            obj->privKeySize > FWTPM_MAX_PRIVKEY_DER) {
         return TPM_RC_FAILURE;
     }
     rc = FwObjectContextProof(ctx, obj->hierarchy, proof, sizeof(proof));
@@ -6824,7 +6839,7 @@ static TPM_RC FwRestoreObjectContext(FWTPM_CTX* ctx, byte* plain,
             ((plain[flagPos] & 0x02) != 0);
         rc = FwComputePublicName(&obj->pub, &obj->name);
         if (rc != 0) {
-            wc_ForceZero(obj, sizeof(*obj));
+            FwFreeObject(obj);
         }
     }
     FWTPM_FREE_VAR(pub);
@@ -7418,8 +7433,7 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 if (ctx->primaryCache[ci].used &&
                     (ctx->primaryCache[ci].hierarchy == TPM_RH_OWNER ||
                      ctx->primaryCache[ci].hierarchy == TPM_RH_ENDORSEMENT)) {
-                    XMEMSET(&ctx->primaryCache[ci], 0,
-                        sizeof(ctx->primaryCache[ci]));
+                    FwPrimaryCacheFree(&ctx->primaryCache[ci]);
                 }
             }
 
@@ -7433,8 +7447,7 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                         (ctx->persistent[ci].hierarchy == TPM_RH_PLATFORM) ||
                         (h >= PLATFORM_PERSISTENT);
                     if (!isPlatform) {
-                        TPM2_ForceZero(&ctx->persistent[ci],
-                            sizeof(ctx->persistent[ci]));
+                        FwPersistentFree(&ctx->persistent[ci]);
                     }
                 }
             }
@@ -7585,8 +7598,7 @@ static TPM_RC FwCmd_ChangeEPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
                 if (ctx->primaryCache[i].used &&
                     ctx->primaryCache[i].hierarchy == TPM_RH_ENDORSEMENT) {
-                    XMEMSET(&ctx->primaryCache[i], 0,
-                        sizeof(ctx->primaryCache[i]));
+                    FwPrimaryCacheFree(&ctx->primaryCache[i]);
                 }
             }
 
@@ -7596,8 +7608,7 @@ static TPM_RC FwCmd_ChangeEPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
                 if (ctx->persistent[i].used &&
                     ctx->persistent[i].hierarchy == TPM_RH_ENDORSEMENT) {
-                    TPM2_ForceZero(&ctx->persistent[i],
-                        sizeof(ctx->persistent[i]));
+                    FwPersistentFree(&ctx->persistent[i]);
                 }
             }
 
@@ -7656,8 +7667,7 @@ static TPM_RC FwCmd_ChangePPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
                 if (ctx->primaryCache[i].used &&
                     ctx->primaryCache[i].hierarchy == TPM_RH_PLATFORM) {
-                    XMEMSET(&ctx->primaryCache[i], 0,
-                        sizeof(ctx->primaryCache[i]));
+                    FwPrimaryCacheFree(&ctx->primaryCache[i]);
                 }
             }
 
@@ -7676,8 +7686,7 @@ static TPM_RC FwCmd_ChangePPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
                 if (ctx->persistent[i].used &&
                     ctx->persistent[i].hierarchy == TPM_RH_PLATFORM) {
-                    TPM2_ForceZero(&ctx->persistent[i],
-                        sizeof(ctx->persistent[i]));
+                    FwPersistentFree(&ctx->persistent[i]);
                 }
             }
 
@@ -8406,7 +8415,13 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 if (!ctx->persistent[i].used) {
                     XMEMCPY(&ctx->persistent[i], obj, sizeof(FWTPM_Object));
                     ctx->persistent[i].handle = persistentHandle;
-                    found = 1;
+                    found = (FwPrivKeyStore(ctx, &ctx->persistent[i].privKey,
+                        &ctx->persistent[i].privKeySize, obj->privKey,
+                        obj->privKeySize) == 0);
+                    if (!found) {
+                        TPM2_ForceZero(&ctx->persistent[i],
+                            sizeof(FWTPM_Object));
+                    }
                     break;
                 }
             }
@@ -8423,7 +8438,7 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
              * slot only once the delete has committed. */
             rc = FWTPM_NV_DeletePersistent(ctx, persistentHandle);
             if (rc == 0) {
-                TPM2_ForceZero(&ctx->persistent[i], sizeof(FWTPM_Object));
+                FwPersistentFree(&ctx->persistent[i]);
             }
         }
         else {
@@ -8431,7 +8446,7 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
              * the write fails so RAM does not outlive the NV record. */
             rc = FWTPM_NV_SavePersistent(ctx, i);
             if (rc != 0) {
-                TPM2_ForceZero(&ctx->persistent[i], sizeof(FWTPM_Object));
+                FwPersistentFree(&ctx->persistent[i]);
             }
         }
         if (rc == 0) {

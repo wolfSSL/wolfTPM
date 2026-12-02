@@ -1185,11 +1185,14 @@ static int FwNvUnmarshalObject(const byte* buf, word32* pos, word32 maxSz,
             rc = TPM_RC_FAILURE;
         }
     }
+    if (rc == 0 && *pos + privSz > maxSz) {
+        rc = TPM_RC_FAILURE;
+    }
     if (rc == 0) {
+        /* The key stays in the record: the caller copies it to the pool */
         obj->privKeySize = (int)privSz;
-        if (privSz > 0) {
-            rc = FwNvUnmarshalBytes(buf, pos, maxSz, obj->privKey, privSz);
-        }
+        obj->privKey = (byte*)buf + *pos;
+        *pos += privSz;
     }
     if (rc == 0) {
         rc = FwNvUnmarshalName(buf, pos, maxSz, &obj->name);
@@ -1300,11 +1303,13 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
             rc = TPM_RC_FAILURE;
         }
     }
+    if (rc == 0 && *pos + privSz > maxSz) {
+        rc = TPM_RC_FAILURE;
+    }
     if (rc == 0) {
         cache->privKeySize = (int)privSz;
-        if (privSz > 0) {
-            rc = FwNvUnmarshalBytes(buf, pos, maxSz, cache->privKey, privSz);
-        }
+        cache->privKey = (byte*)buf + *pos;
+        *pos += privSz;
     }
     if (rc == 0) {
         if (skipEntry) {
@@ -2487,8 +2492,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
                         if (ctx->persistent[i].used &&
                                 ctx->persistent[i].handle == obj.handle) {
-                            TPM2_ForceZero(&ctx->persistent[i],
-                                sizeof(FWTPM_Object));
+                            FwPersistentFree(&ctx->persistent[i]);
                             break;
                         }
                     }
@@ -2497,8 +2501,16 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             if (rc == TPM_RC_SUCCESS) {
                 slot = FwNvFindOrAllocPersSlot(ctx, obj.handle);
                 if (slot >= 0) {
+                    FwPersistentFree(&ctx->persistent[slot]);
                     XMEMCPY(&ctx->persistent[slot], &obj,
                         sizeof(FWTPM_Object));
+                    if (FwPrivKeyStore(ctx, &ctx->persistent[slot].privKey,
+                            &ctx->persistent[slot].privKeySize, obj.privKey,
+                            obj.privKeySize) != 0) {
+                        TPM2_ForceZero(&ctx->persistent[slot],
+                            sizeof(FWTPM_Object));
+                        rc = TPM_RC_NV_SPACE;
+                    }
                 }
             }
             wc_ForceZero(&obj, sizeof(obj));
@@ -2517,7 +2529,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
                     if (ctx->persistent[i].used &&
                         ctx->persistent[i].handle == handle) {
-                        XMEMSET(&ctx->persistent[i], 0, sizeof(FWTPM_Object));
+                        FwPersistentFree(&ctx->persistent[i]);
                         break;
                     }
                 }
@@ -2540,8 +2552,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                         ctx->primaryCache[i].hierarchy == cache.hierarchy &&
                         XMEMCMP(ctx->primaryCache[i].templateHash,
                             cache.templateHash, WC_SHA256_DIGEST_SIZE) == 0) {
-                        TPM2_ForceZero(&ctx->primaryCache[i],
-                            sizeof(FWTPM_PrimaryCache));
+                        FwPrimaryCacheFree(&ctx->primaryCache[i]);
                         break;
                     }
                 }
@@ -2550,8 +2561,16 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 slot = FwNvFindOrAllocCacheSlot(ctx, cache.hierarchy,
                     cache.templateHash);
                 if (slot >= 0) {
+                    FwPrimaryCacheFree(&ctx->primaryCache[slot]);
                     XMEMCPY(&ctx->primaryCache[slot], &cache,
                         sizeof(FWTPM_PrimaryCache));
+                    if (FwPrivKeyStore(ctx, &ctx->primaryCache[slot].privKey,
+                            &ctx->primaryCache[slot].privKeySize,
+                            cache.privKey, cache.privKeySize) != 0) {
+                        TPM2_ForceZero(&ctx->primaryCache[slot],
+                            sizeof(FWTPM_PrimaryCache));
+                        rc = TPM_RC_NV_SPACE;
+                    }
                 }
             }
             wc_ForceZero(&cache, sizeof(cache));
@@ -2576,8 +2595,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                         ctx->primaryCache[i].hierarchy == hierarchy &&
                         XMEMCMP(ctx->primaryCache[i].templateHash, tmplHash,
                             WC_SHA256_DIGEST_SIZE) == 0) {
-                        XMEMSET(&ctx->primaryCache[i], 0,
-                            sizeof(FWTPM_PrimaryCache));
+                        FwPrimaryCacheFree(&ctx->primaryCache[i]);
                         break;
                     }
                 }

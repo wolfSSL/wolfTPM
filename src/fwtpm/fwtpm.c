@@ -45,6 +45,143 @@ static void FwClockRestoreSafe(FWTPM_CTX* ctx)
         ctx->clockNvValue + FWTPM_CLOCK_UPDATE_MS;
 }
 
+typedef byte** (*FwPoolRefCb)(FWTPM_CTX* ctx, int idx, word32* sz);
+
+/* The slot that owns block idx of the private key pool, NULL past the last */
+static byte** FwPrivKeyPoolRef(FWTPM_CTX* ctx, int idx, word32* sz)
+{
+    byte** ref = NULL;
+    int keySz = 0;
+
+    if (idx < FWTPM_MAX_PERSISTENT) {
+        ref = &ctx->persistent[idx].privKey;
+        keySz = ctx->persistent[idx].privKeySize;
+    }
+    else if (idx < FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) {
+        idx -= FWTPM_MAX_PERSISTENT;
+        ref = &ctx->primaryCache[idx].privKey;
+        keySz = ctx->primaryCache[idx].privKeySize;
+    }
+    *sz = (keySz > 0) ? (word32)keySz : 0;
+    return ref;
+}
+
+/* Offset of a block in a pool, or poolSz when the slot has none */
+static word32 FwPoolOffset(const byte* pool, word32 poolSz, const byte* blk,
+    word32 sz)
+{
+    uintptr_t off;
+
+    if (blk == NULL || sz == 0) {
+        return poolSz;
+    }
+    off = (uintptr_t)blk - (uintptr_t)pool;
+    if (off >= poolSz) {
+        return poolSz;
+    }
+    return (word32)off;
+}
+
+/* Move the blocks of a pool together at its start, in the order they are in,
+ * and zeroize what is behind them. Returns the bytes in use. */
+static word32 FwPoolPack(FWTPM_CTX* ctx, byte* pool, word32 poolSz,
+    FwPoolRefCb getRef)
+{
+    word32 used = 0;
+    word32 sz;
+    word32 off;
+    word32 low;
+    word32 lowSz;
+    byte** ref;
+    byte** lowRef;
+    int i;
+
+    do {
+        lowRef = NULL;
+        low = poolSz;
+        lowSz = 0;
+        for (i = 0; (ref = getRef(ctx, i, &sz)) != NULL; i++) {
+            off = FwPoolOffset(pool, poolSz, *ref, sz);
+            if (off >= used && off < low) {
+                low = off;
+                lowSz = sz;
+                lowRef = ref;
+            }
+        }
+        if (lowRef != NULL) {
+            if (low != used) {
+                XMEMMOVE(pool + used, pool + low, lowSz);
+                *lowRef = pool + used;
+            }
+            used += lowSz;
+        }
+    } while (lowRef != NULL);
+    TPM2_ForceZero(pool + used, poolSz - used);
+    return used;
+}
+
+word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx)
+{
+    word32 used = 0;
+    word32 sz;
+    int i;
+    byte** ref;
+
+    for (i = 0; (ref = FwPrivKeyPoolRef(ctx, i, &sz)) != NULL; i++) {
+        if (FwPoolOffset(ctx->privKeyPool, sizeof(ctx->privKeyPool), *ref,
+                sz) < sizeof(ctx->privKeyPool)) {
+            used += sz;
+        }
+    }
+    return (word32)sizeof(ctx->privKeyPool) - used;
+}
+
+int FwPrivKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
+    const byte* src, int sz)
+{
+    word32 used;
+
+    *privKey = NULL;
+    *privKeySize = 0;
+    if (sz <= 0) {
+        return TPM_RC_SUCCESS;
+    }
+    if (FwPoolOffset(ctx->privKeyPool, sizeof(ctx->privKeyPool), src, 1) <
+            sizeof(ctx->privKeyPool)) {
+        return BAD_FUNC_ARG;
+    }
+    used = FwPoolPack(ctx, ctx->privKeyPool, sizeof(ctx->privKeyPool),
+        FwPrivKeyPoolRef);
+    if ((word32)sz > (word32)sizeof(ctx->privKeyPool) - used) {
+        return TPM_RC_OBJECT_MEMORY;
+    }
+    XMEMCPY(ctx->privKeyPool + used, src, (size_t)sz);
+    *privKey = ctx->privKeyPool + used;
+    *privKeySize = sz;
+    return TPM_RC_SUCCESS;
+}
+
+void FwPrivKeyFree(byte** privKey, int* privKeySize)
+{
+    if (*privKey != NULL && *privKeySize > 0) {
+        TPM2_ForceZero(*privKey, (word32)*privKeySize);
+    }
+    *privKey = NULL;
+    *privKeySize = 0;
+}
+
+void FwPersistentFree(FWTPM_Object* obj)
+{
+    FwPrivKeyFree(&obj->privKey, &obj->privKeySize);
+    TPM2_ForceZero(obj, sizeof(FWTPM_Object));
+}
+
+void FwPrimaryCacheFree(FWTPM_PrimaryCache* cache)
+{
+    FwPrivKeyFree(&cache->privKey, &cache->privKeySize);
+    TPM2_ForceZero(cache, sizeof(FWTPM_PrimaryCache));
+}
+
 int FWTPM_Init(FWTPM_CTX* ctx)
 {
     int rc;

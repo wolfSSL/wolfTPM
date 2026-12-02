@@ -687,6 +687,7 @@ static void test_fwtpm_crypto_alloc_failure(void)
     int rc;
     FWTPM_CTX ctx;
     FWTPM_Object parent;
+    byte parentKey[1];
     TPM2B_NAME name;
     TPM2B_AUTH auth;
     TPM2B_DIGEST seedValue;
@@ -755,6 +756,8 @@ static void test_fwtpm_crypto_alloc_failure(void)
     memset(&seedValue, 0, sizeof(seedValue));
     memset(&privateBlob, 0, sizeof(privateBlob));
     parent.hierarchy = TPM_RH_OWNER;
+    parentKey[0] = 0;
+    parent.privKey = parentKey;
     parent.privKeySize = 1;
     name.size = 1;
     fwtpm_test_fail_next_alloc();
@@ -23564,6 +23567,7 @@ static void test_fwtpm_param_enc_entity_auth(void)
         TPM_ALG_SHA256;
     obj->authValue.size = 4;
     XMEMCPY(obj->authValue.buffer, "pass", 4);
+    obj->privKey = ctx.objectPrivKey[0];
     obj->privKeySize = 3;
     XMEMCPY(obj->privKey, "key", 3);
     AssertIntEQ(FwComputePublicName(&obj->pub, &obj->name), 0);
@@ -25578,6 +25582,7 @@ static void test_fwtpm_context_object_roundtrip(void)
     UINT32 keyH, loadedH;
     byte savedObj[MAX_CONTEXT_SIZE];
     FWTPM_Object original;
+    byte originalKey[FWTPM_MAX_PRIVKEY_DER];
     int slot;
 
     memset(&ctx, 0, sizeof(ctx));
@@ -25598,6 +25603,7 @@ static void test_fwtpm_context_object_roundtrip(void)
     memcpy(savedObj, gRsp + TPM2_HEADER_SIZE, ctxSz);
 
     original = *TransientObj(&ctx, keyH);
+    XMEMCPY(originalKey, original.privKey, (size_t)original.privKeySize);
     FlushHandle(&ctx, keyH);
     /* Occupy the original slot: loading must restore the saved object into
      * another slot, rather than alias this replacement object. */
@@ -25616,7 +25622,7 @@ static void test_fwtpm_context_object_roundtrip(void)
     slot = (int)(TransientObj(&ctx, loadedH) - ctx.objects);
     AssertIntLE(slot, FWTPM_MAX_OBJECTS - 1);
     AssertIntEQ(ctx.objects[slot].privKeySize, original.privKeySize);
-    AssertIntEQ(XMEMCMP(ctx.objects[slot].privKey, original.privKey,
+    AssertIntEQ(XMEMCMP(ctx.objects[slot].privKey, originalKey,
         original.privKeySize), 0);
     AssertIntEQ(ctx.objects[slot].name.size, original.name.size);
     AssertIntEQ(XMEMCMP(ctx.objects[slot].name.name, original.name.name,
@@ -25814,6 +25820,7 @@ static void test_fwtpm_context_rsa_max(void)
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
     obj = &ctx.objects[0];
     obj->used = 1;
+    obj->privKey = ctx.objectPrivKey[0];
     obj->handle = TRANSIENT_FIRST;
     obj->hierarchy = TPM_RH_OWNER;
     obj->pub.type = TPM_ALG_RSA;
@@ -25826,7 +25833,7 @@ static void test_fwtpm_context_rsa_max(void)
     obj->authValue.size = 4;
     XMEMCPY(obj->authValue.buffer, "pass", 4);
     AssertIntEQ(FwGenerateRsaKey(&ctx.rng, MAX_RSA_KEY_BITS, WC_RSA_EXPONENT,
-        &obj->pub.unique.rsa, obj->privKey, sizeof(obj->privKey),
+        &obj->pub.unique.rsa, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
         &obj->privKeySize), 0);
     AssertIntEQ(FwComputePublicName(&obj->pub, &obj->name), 0);
     AssertIntEQ(FwImportRsaKey(obj, &key), 0);
@@ -27507,6 +27514,7 @@ typedef struct PlState {
     TPM2B_DIGEST ownerPolicy;
     byte flags[3];
     byte cacheHash[WC_SHA256_DIGEST_SIZE];
+    byte persistentKey[32];
 } PlState;
 
 typedef struct PlField {
@@ -27522,7 +27530,7 @@ static const PlField gPlFields[] = {
     PL_FIELD(lockoutAuth), PL_FIELD(nvIndex), PL_FIELD(persistent),
     PL_FIELD(clock), PL_FIELD(pcrDigest), PL_FIELD(pcrUpdateCounter),
     PL_FIELD(pcrAuth), PL_FIELD(pcrBanks), PL_FIELD(ownerPolicy),
-    PL_FIELD(flags), PL_FIELD(cacheHash)
+    PL_FIELD(flags), PL_FIELD(cacheHash), PL_FIELD(persistentKey)
 };
 #define PL_FIELD_COUNT ((int)(sizeof(gPlFields) / sizeof(gPlFields[0])))
 
@@ -27680,6 +27688,12 @@ static void PlCapture(FWTPM_CTX* ctx, PlState* st)
     i = PlPersSlot(ctx);
     if (i >= 0) {
         memcpy(&st->persistent, &ctx->persistent[i], sizeof(st->persistent));
+        /* The key is somewhere in the pool: compare what it is */
+        st->persistent.privKey = NULL;
+        AssertTrue(st->persistent.privKeySize <=
+            (int)sizeof(st->persistentKey));
+        memcpy(st->persistentKey, ctx->persistent[i].privKey,
+            (size_t)st->persistent.privKeySize);
     }
     st->clock = ctx->clockNvValue;
     memcpy(st->pcrDigest, ctx->pcrDigest, sizeof(st->pcrDigest));
@@ -28116,15 +28130,17 @@ static int PlOpPrimaryCache(FWTPM_CTX* ctx)
 {
     int slot = PlPersSlot(ctx);
     FWTPM_PrimaryCache* cache = &ctx->primaryCache[0];
+    byte key[16];
 
     AssertIntNE(slot, -1);
-    memset(cache, 0, sizeof(*cache));
+    FwPrimaryCacheFree(cache);
     cache->used = 1;
     cache->hierarchy = TPM_RH_OWNER;
     memset(cache->templateHash, 0x91, sizeof(cache->templateHash));
     memcpy(&cache->pub, &ctx->persistent[slot].pub, sizeof(cache->pub));
-    cache->privKeySize = 16;
-    memset(cache->privKey, 0x92, 16);
+    memset(key, 0x92, sizeof(key));
+    AssertIntEQ(FwPrivKeyStore(ctx, &cache->privKey, &cache->privKeySize,
+        key, (int)sizeof(key)), 0);
     return FWTPM_NV_SavePrimaryCache(ctx, 0);
 }
 
@@ -28194,6 +28210,7 @@ static void PlMakeBase(void)
     FWTPM_CTX* ctx = &gPlRun;
     FWTPM_NvIndex* nv;
     FWTPM_Object* obj;
+    byte key[32];
 
     PlDirEmpty(&none);
     PlDirStore(&none);
@@ -28221,7 +28238,7 @@ static void PlMakeBase(void)
     memset(nv->data, 0x22, 8);
 
     obj = &ctx->persistent[0];
-    memset(obj, 0, sizeof(*obj));
+    FwPersistentFree(obj);
     obj->used = 1;
     obj->handle = PL_PERSISTENT;
     obj->hierarchy = TPM_RH_OWNER;
@@ -28234,8 +28251,9 @@ static void PlMakeBase(void)
     memset(obj->pub.unique.keyedHash.buffer, 0x31, TPM_SHA256_DIGEST_SIZE);
     obj->authValue.size = 2;
     memset(obj->authValue.buffer, 0x32, 2);
-    obj->privKeySize = 32;
-    memset(obj->privKey, 0x33, 32);
+    memset(key, 0x33, sizeof(key));
+    AssertIntEQ(FwPrivKeyStore(ctx, &obj->privKey, &obj->privKeySize, key,
+        (int)sizeof(key)), 0);
     obj->name.size = 2 + TPM_SHA256_DIGEST_SIZE;
     obj->name.name[1] = TPM_ALG_SHA256;
     memset(obj->name.name + 2, 0x34, TPM_SHA256_DIGEST_SIZE);
@@ -29351,7 +29369,7 @@ static void test_fwtpm_nv_layout_compat(void)
     int skip = (IMPLEMENTATION_PCR != 24 || FWTPM_PCR_BANKS != 3 ||
         FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 600 ||
         FWTPM_MAX_PERSISTENT < 2 || FWTPM_MAX_PRIMARY_CACHE < 2 ||
-        FWTPM_MAX_PRIVKEY_DER < 1217);
+        FWTPM_MAX_PRIVKEY_DER < 1217 || FWTPM_PRIVKEY_POOL_SIZE < 2482);
 
 #if defined(FWTPM_NO_DA) || defined(NO_RSA)
     /* The flags record of the fixture has the DA fields and one of its
@@ -29452,6 +29470,211 @@ static void test_fwtpm_nv_layout_compat(void)
 
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV journal of earlier storage layout:", 0);
+}
+
+static UINT32 resource_property(FWTPM_CTX* ctx, UINT32 property);
+
+static int PlEvict(FWTPM_CTX* ctx, UINT32 object, UINT32 persistent)
+{
+    int rspSize = 0;
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_EvictControl);
+
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + pos, object); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + pos, persistent); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return (int)GetRspRC(gRsp);
+}
+
+/* Private keys of persistent objects and of the primary cache share one
+ * pool: a key takes the bytes it has, a freed key gives them back, and a key
+ * the pool has no room for is refused without a change to the others. */
+static void test_fwtpm_privkey_pool(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_Object* a;
+    FWTPM_Object* b;
+    FWTPM_Object* c;
+    static byte key[FWTPM_PRIVKEY_POOL_SIZE];
+    byte* stray;
+    int straySz;
+    int rest;
+    int i;
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
+    UINT32 object;
+    byte saved[FWTPM_MAX_PRIVKEY_DER];
+    int savedSz;
+#endif
+
+    if (FWTPM_MAX_PERSISTENT < 3 || FWTPM_PRIVKEY_POOL_SIZE < 450) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "", "Private key pool:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), FWTPM_PRIVKEY_POOL_SIZE);
+
+    a = &ctx->persistent[0];
+    b = &ctx->persistent[1];
+    c = &ctx->persistent[2];
+    memset(key, 0xA1, 100);
+    AssertIntEQ(FwPrivKeyStore(ctx, &a->privKey, &a->privKeySize, key, 100),
+        0);
+    memset(key, 0xB2, 300);
+    AssertIntEQ(FwPrivKeyStore(ctx, &b->privKey, &b->privKeySize, key, 300),
+        0);
+    memset(key, 0xC3, 50);
+    AssertIntEQ(FwPrivKeyStore(ctx, &c->privKey, &c->privKeySize, key, 50),
+        0);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), FWTPM_PRIVKEY_POOL_SIZE - 450);
+    AssertTrue(a->privKey == ctx->privKeyPool);
+    AssertTrue(c->privKey == ctx->privKeyPool + 400);
+
+    /* A key that is in the pool is not a source: storing moves it */
+    AssertIntNE(FwPrivKeyStore(ctx, &stray, &straySz, a->privKey, 100), 0);
+    AssertTrue(stray == NULL);
+
+    /* The bytes of a freed key are zeroized and used again: the key behind
+     * it moves up, and one that takes all that is left fits */
+    FwPersistentFree(b);
+    AssertTrue(b->privKey == NULL);
+    for (i = 0; i < 300; i++) {
+        AssertIntEQ(ctx->privKeyPool[100 + i], 0);
+    }
+    rest = FWTPM_PRIVKEY_POOL_SIZE - 150;
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), rest);
+    memset(key, 0xD4, sizeof(key));
+    AssertIntEQ(FwPrivKeyStore(ctx, &b->privKey, &b->privKeySize, key, rest),
+        0);
+    AssertTrue(c->privKey == ctx->privKeyPool + 100);
+    AssertTrue(b->privKey == ctx->privKeyPool + 150);
+    AssertIntEQ(b->privKeySize, rest);
+    for (i = 0; i < 100; i++) {
+        AssertIntEQ(a->privKey[i], 0xA1);
+    }
+    for (i = 0; i < 50; i++) {
+        AssertIntEQ(c->privKey[i], 0xC3);
+    }
+    AssertIntEQ(b->privKey[0], 0xD4);
+    AssertIntEQ(b->privKey[rest - 1], 0xD4);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), 0);
+
+    /* One byte more does not fit, and nothing else changes */
+    AssertIntEQ(FwPrivKeyStore(ctx, &stray, &straySz, key, 1),
+        TPM_RC_OBJECT_MEMORY);
+    AssertTrue(stray == NULL);
+    AssertIntEQ(straySz, 0);
+    AssertIntEQ(a->privKey[99], 0xA1);
+    AssertIntEQ(c->privKey[49], 0xC3);
+
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
+    /* With the pool full a primary key is made but not cached, and it cannot
+     * be made persistent */
+    a->used = 1;
+    a->handle = PERSISTENT_FIRST + 0x10;
+    c->used = 1;
+    c->handle = PERSISTENT_FIRST + 0x11;
+    b->used = 1;
+    b->handle = PERSISTENT_FIRST + 0x12;
+#ifdef HAVE_ECC
+    object = CreatePrimaryHelper(ctx, TPM_ALG_ECC);
+#else
+    object = CreatePrimaryHelper(ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(object, 0);
+    for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+        AssertIntEQ(ctx->primaryCache[i].used, 0);
+    }
+    AssertIntEQ(resource_property(ctx, TPM_PT_HR_PERSISTENT_AVAIL), 0);
+    AssertIntEQ(PlEvict(ctx, object, PERSISTENT_FIRST), TPM_RC_NV_SPACE);
+    for (i = 3; i < FWTPM_MAX_PERSISTENT; i++) {
+        AssertIntEQ(ctx->persistent[i].used, 0);
+    }
+    AssertIntEQ(b->privKey[rest - 1], 0xD4);
+
+    /* With the large key gone it is, and it is there after a restart */
+    FwPersistentFree(b);
+    AssertIntGT(resource_property(ctx, TPM_PT_HR_PERSISTENT_AVAIL), 0);
+    AssertIntEQ(PlEvict(ctx, object, PERSISTENT_FIRST), TPM_RC_SUCCESS);
+    savedSz = TransientObj(ctx, object)->privKeySize;
+    AssertIntGT(savedSz, 0);
+    memcpy(saved, TransientObj(ctx, object)->privKey, (size_t)savedSz);
+    AssertIntEQ(b->privKeySize, savedSz);
+    AssertTrue(b->privKey == ctx->privKeyPool + 150);
+    AssertIntEQ(memcmp(b->privKey, saved, (size_t)savedSz), 0);
+    FwPersistentFree(a);
+    FwPersistentFree(c);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertTrue(a->used && a->handle == PERSISTENT_FIRST);
+    AssertIntEQ(a->privKeySize, savedSz);
+    AssertTrue(a->privKey == ctx->privKeyPool);
+    AssertIntEQ(memcmp(a->privKey, saved, (size_t)savedSz), 0);
+#endif
+    PlDrop(ctx);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("Private key pool:", 0);
+}
+
+/* A journal whose keys do not fit the pool of this build is not loaded in
+ * part: the start fails and the journal stays as it is. */
+static void test_fwtpm_privkey_pool_journal(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_Object* obj;
+    static byte key[FWTPM_MAX_PRIVKEY_DER];
+    int count = FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER + 1;
+    int i;
+
+    if (count > FWTPM_MAX_PERSISTENT) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Private key pool smaller than a journal:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    /* Keys from outside the pool, as a build with a larger one has them */
+    memset(key, 0x77, sizeof(key));
+    for (i = 0; i < count; i++) {
+        obj = &ctx->persistent[i];
+        obj->used = 1;
+        obj->handle = PERSISTENT_FIRST + (UINT32)i;
+        obj->hierarchy = TPM_RH_OWNER;
+        obj->pub.type = TPM_ALG_KEYEDHASH;
+        obj->pub.nameAlg = TPM_ALG_SHA256;
+        obj->pub.parameters.keyedHashDetail.scheme.scheme = TPM_ALG_NULL;
+        obj->privKey = key;
+        obj->privKeySize = (int)sizeof(key);
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    for (i = 0; i < count; i++) {
+        memset(&ctx->persistent[i], 0, sizeof(ctx->persistent[i]));
+    }
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    PlJournalCheck(&gPlBase);
+
+    AssertIntNE(PlStart(ctx, 0), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlNow, &gPlBase));
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("Private key pool smaller than a journal:", 0);
 }
 #endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
@@ -30537,6 +30760,7 @@ static void test_fwtpm_ecdsa_signature_padding(void)
     };
     FWTPM_CTX ctx;
     FWTPM_Object obj;
+    byte privKey[FWTPM_MAX_PRIVKEY_DER];
     TPM2_Packet packet;
     TPMT_SIGNATURE sig;
     byte digest[TPM_SHA256_DIGEST_SIZE];
@@ -30552,8 +30776,9 @@ static void test_fwtpm_ecdsa_signature_padding(void)
         XMEMSET(&obj, 0, sizeof(obj));
         obj.pub.type = TPM_ALG_ECC;
         obj.pub.parameters.eccDetail.curveID = curves[i];
+        obj.privKey = privKey;
         AssertIntEQ(FwGenerateEccKey(&ctx.rng, curves[i], &obj.pub.unique.ecc,
-            obj.privKey, sizeof(obj.privKey), &obj.privKeySize), 0);
+            obj.privKey, sizeof(privKey), &obj.privKeySize), 0);
         for (j = 0; j < 64; j++) {
             XMEMSET(digest, j + 1, sizeof(digest));
             XMEMSET(&packet, 0, sizeof(packet));
@@ -30571,6 +30796,7 @@ static void test_fwtpm_ecdsa_signature_padding(void)
                 &sig), TPM_RC_SUCCESS);
         }
     }
+    wc_ForceZero(privKey, sizeof(privKey));
     wc_ForceZero(&obj, sizeof(obj));
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ECDSA fixed-width verified signatures:", 0);
@@ -30678,6 +30904,7 @@ static void test_fwtpm_rsa_hash_interop(UINT16 hashAlg,
     AssertIntEQ(fwtpm_test_startup(&ctx), TPM_RC_SUCCESS);
     obj = &ctx.objects[0];
     obj->used = 1;
+    obj->privKey = ctx.objectPrivKey[0];
     obj->handle = TRANSIENT_FIRST;
     obj->hierarchy = TPM_RH_OWNER;
     obj->pub.type = TPM_ALG_RSA;
@@ -30688,7 +30915,7 @@ static void test_fwtpm_rsa_hash_interop(UINT16 hashAlg,
     obj->pub.parameters.rsaDetail.symmetric.algorithm = TPM_ALG_NULL;
     obj->pub.parameters.rsaDetail.scheme.scheme = TPM_ALG_NULL;
     AssertIntEQ(FwGenerateRsaKey(&ctx.rng, 2048, WC_RSA_EXPONENT,
-        &obj->pub.unique.rsa, obj->privKey, sizeof(obj->privKey),
+        &obj->pub.unique.rsa, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
         &obj->privKeySize), TPM_RC_SUCCESS);
     AssertIntEQ(FwComputePublicName(&obj->pub, &obj->name), TPM_RC_SUCCESS);
     AssertIntEQ(FwImportRsaKey(obj, &key), TPM_RC_SUCCESS);
@@ -31664,8 +31891,11 @@ static void test_fwtpm_resource_properties(void)
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(resource_property(&ctx, TPM_PT_HR_PERSISTENT), 1);
-    AssertIntEQ(resource_property(&ctx, TPM_PT_HR_PERSISTENT_AVAIL),
-        FWTPM_MAX_PERSISTENT - 1);
+    i = FWTPM_MAX_PERSISTENT - 1;
+    if (i > (int)(FwPrivKeyPoolAvail(&ctx) / FWTPM_MAX_PRIVKEY_DER)) {
+        i = (int)(FwPrivKeyPoolAvail(&ctx) / FWTPM_MAX_PRIVKEY_DER);
+    }
+    AssertIntEQ(resource_property(&ctx, TPM_PT_HR_PERSISTENT_AVAIL), i);
 #endif
     FlushHandle(&ctx, object);
     AssertIntEQ(resource_property(&ctx, TPM_PT_HR_TRANSIENT_AVAIL),
@@ -31788,7 +32018,7 @@ static void test_fwtpm_fixed_properties_complete(void)
         }
         else if (prop == TPM_PT_HR_PERSISTENT_MIN) {
         #ifndef FWTPM_NO_NV
-            AssertIntEQ(value, FWTPM_MAX_PERSISTENT);
+            AssertIntEQ(value, FWTPM_PERSISTENT_MIN);
         #else
             AssertIntEQ(value, 0);
         #endif
@@ -39759,6 +39989,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_file_damaged();
         test_fwtpm_nv_file_compat();
         test_fwtpm_nv_layout_compat();
+        test_fwtpm_privkey_pool();
+        test_fwtpm_privkey_pool_journal();
         return 0;
     }
 #endif
@@ -40711,6 +40943,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_file_damaged();
     test_fwtpm_nv_file_compat();
     test_fwtpm_nv_layout_compat();
+    test_fwtpm_privkey_pool();
+    test_fwtpm_privkey_pool_journal();
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */

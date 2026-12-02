@@ -232,6 +232,29 @@
     #endif
 #endif
 
+/* Private keys of the persistent objects and of the primary cache share one
+ * pool, each key taking the bytes it has. The default holds an ECC or
+ * symmetric key for every persistent object and cache entry plus three RSA
+ * keys of the largest size. FWTPM_PRIVKEY_POOL_MAX is a largest key for every
+ * one of them. */
+#define FWTPM_PRIVKEY_POOL_MAX \
+    ((FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * FWTPM_MAX_PRIVKEY_DER)
+#ifndef FWTPM_PRIVKEY_POOL_SIZE
+    #ifdef NO_RSA
+        #define FWTPM_PRIVKEY_POOL_SIZE  FWTPM_PRIVKEY_POOL_MAX
+    #else
+        #define FWTPM_PRIVKEY_POOL_SIZE \
+            ((FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * 256 + \
+             3 * FWTPM_MAX_PRIVKEY_DER)
+    #endif
+#endif
+
+/* TPM_PT_HR_PERSISTENT_MIN: persistent objects that fit whatever their keys */
+#define FWTPM_PERSISTENT_MIN \
+    (((FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER) < \
+        FWTPM_MAX_PERSISTENT) ? \
+     (FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER) : FWTPM_MAX_PERSISTENT)
+
 /* Maximum sensitive area buffer: private key DER + wire-format overhead
  * (size(2) + sensitiveType(2) + authValue(2+64) + seedValue(2+64) + size(2)
  * = 138) */
@@ -640,7 +663,9 @@ typedef struct FWTPM_Object {
                                      * lookup per Part 2 Sec.10.6.5 Eq (5) */
     TPMT_PUBLIC pub;                /* Public area */
     TPM2B_AUTH authValue;           /* Object auth */
-    byte privKey[FWTPM_MAX_PRIVKEY_DER]; /* DER-encoded private key */
+    byte* privKey;                  /* DER-encoded private key: in
+                                     * FWTPM_CTX.objectPrivKey for a transient
+                                     * object, in privKeyPool otherwise */
     int privKeySize;
     TPM2B_NAME name;                /* Object name = nameAlg || H(publicArea) */
     TPM2B_NAME qualifiedName;       /* nameAlg || H(parent QN || name) */
@@ -786,7 +811,7 @@ typedef struct FWTPM_PrimaryCache {
     TPM_HANDLE hierarchy;               /* Owner/Endorsement/Platform/Null */
     byte templateHash[WC_SHA256_DIGEST_SIZE]; /* SHA-256 of inPublic */
     TPMT_PUBLIC pub;                     /* Generated public area */
-    byte privKey[FWTPM_MAX_PRIVKEY_DER]; /* DER-encoded private key */
+    byte* privKey;                       /* DER private key in privKeyPool */
     int privKeySize;
 } FWTPM_PrimaryCache;
 
@@ -988,12 +1013,14 @@ typedef struct FWTPM_CTX {
     /* Owner recorded in the transient slots the current command allocates */
     UINT32 clientId;
     FWTPM_Object objects[FWTPM_MAX_OBJECTS];
+    byte objectPrivKey[FWTPM_MAX_OBJECTS][FWTPM_MAX_PRIVKEY_DER];
 
     /* Primary key cache: ensures CreatePrimary is deterministic per seed */
     FWTPM_PrimaryCache primaryCache[FWTPM_MAX_PRIMARY_CACHE];
 
     /* Persistent object slots (0x81xxxxxx handles via EvictControl) */
     FWTPM_Object persistent[FWTPM_MAX_PERSISTENT];
+    byte privKeyPool[FWTPM_PRIVKEY_POOL_SIZE];
 
     /* NV index slots (0x01xxxxxx handles). They are the dominant fixed RAM
      * cost of the NV command group, so omit them when that group is disabled. */
@@ -1134,6 +1161,19 @@ typedef struct FWTPM_CTX {
 #define FWTPM_SPDM_MODE_OFF   0x00
 #define FWTPM_SPDM_MODE_TCG   0x01
 #define FWTPM_SPDM_MODE_PSK   0x02
+
+/* Private key storage of a persistent object or a primary cache entry.
+ * FwPrivKeyStore copies a key into the pool and returns non-zero when the
+ * pool is full. src may not be in the pool: storing can move the keys that
+ * are there, so a key is always read through the slot that owns it.
+ * FwPrivKeyFree zeroizes the key and gives its bytes back. */
+int FwPrivKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
+    const byte* src, int sz);
+void FwPrivKeyFree(byte** privKey, int* privKeySize);
+void FwPersistentFree(FWTPM_Object* obj);
+void FwPrimaryCacheFree(FWTPM_PrimaryCache* cache);
+/* Bytes the pool has left for another key */
+word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx);
 
 /** @defgroup wolfTPM_fwTPM wolfTPM fwTPM (Firmware TPM)
  *
