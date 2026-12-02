@@ -27360,6 +27360,10 @@ static void MockNvStripTag(UINT16 strip)
             break;
         }
         sz = 4 + (word32)FwLoadU16LE(gMockNvStore + pos + 2);
+        AssertTrue(sz <= MOCK_NV_SIZE - pos);
+        if (sz > MOCK_NV_SIZE - pos) {
+            break;
+        }
         if (tag != strip) {
             memmove(gMockNvStore + out, gMockNvStore + pos, sz);
             out += sz;
@@ -28766,6 +28770,11 @@ static void PlJournalCheck(const PlDir* d)
     AssertTrue(FwLoadU32LE(d->nv + 4) == FWTPM_NV_VERSION);
     end = FwLoadU32LE(d->nv + 8);
     AssertTrue(end >= sizeof(FWTPM_NV_HEADER));
+    AssertTrue(end <= sizeof(d->nv) - sizeof(mac));
+    if (end < sizeof(FWTPM_NV_HEADER) ||
+            end > sizeof(d->nv) - sizeof(mac)) {
+        return;
+    }
     AssertIntEQ(d->nvSz, (int)(end + sizeof(mac)));
     PlJournalMac(d, end, mac);
     AssertIntEQ(memcmp(mac, d->nv + end, sizeof(mac)), 0);
@@ -28780,9 +28789,18 @@ static void PlStripSeeds(PlDir* d)
     word32 sz;
     UINT16 tag;
 
+    AssertTrue(end >= pos);
+    AssertTrue(end <= sizeof(d->nv) - WC_SHA256_DIGEST_SIZE);
+    if (end < pos || end > sizeof(d->nv) - WC_SHA256_DIGEST_SIZE) {
+        return;
+    }
     while (pos + 4 <= end) {
         tag = FwLoadU16LE(d->nv + pos);
         sz = 4 + (word32)FwLoadU16LE(d->nv + pos + 2);
+        AssertTrue(sz <= end - pos);
+        if (sz > end - pos) {
+            break;
+        }
         if (tag != FWTPM_NV_TAG_OWNER_SEED &&
                 tag != FWTPM_NV_TAG_ENDORSEMENT_SEED &&
                 tag != FWTPM_NV_TAG_PLATFORM_SEED) {
@@ -37425,7 +37443,10 @@ static void test_fwtpm_qualified_name_persistent(void)
         len = (UINT16)(hdr[2] | (hdr[3] << 8));
         off += (word32)sizeof(hdr);
         if (tag == FWTPM_NV_TAG_PERSISTENT) {
-            AssertIntLE(len, (int)sizeof(record));
+            AssertTrue(len <= sizeof(record));
+            if (len > sizeof(record)) {
+                break;
+            }
             AssertIntEQ(ctx.nvHal.read(ctx.nvHal.ctx, off, record, len), 0);
             recordSz = len;
         }
