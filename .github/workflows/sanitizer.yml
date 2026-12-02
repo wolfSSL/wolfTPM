@@ -67,6 +67,18 @@ jobs:
             cflags: "-fsanitize=address -fno-omit-frame-pointer -g -O1 -DWOLFTPM_USE_SYMMETRIC"
             ldflags: "-fsanitize=address"
             asan_options: "detect_leaks=0"
+            expect_passed: "CryptoDevCb HMAC free:"
+
+          # The same with wolfSSL reporting each copy and free of a hash or
+          # HMAC, which is what releases a TPM sequence freed without a Final,
+          # and with leak detection. The small stack cache makes a hash copy
+          # allocate, so the test can fail it.
+          - name: "ASan (symmetric, copy and free)"
+            cflags: "-fsanitize=address -fno-omit-frame-pointer -g -O1 -DWOLFTPM_USE_SYMMETRIC"
+            ldflags: "-fsanitize=address"
+            asan_options: "detect_leaks=1"
+            wolfssl_extra_config: "--enable-cryptocbutils=copy,free --enable-smallstackcache"
+            expect_passed: "CryptoDevCb free:;CryptoDevCb HMAC free:;CryptoDevCb copy fail:"
 
           # Same base sanitizers, but linked against the latest wolfSSL -stable
           # release instead of master.
@@ -164,6 +176,26 @@ jobs:
             ip link set lo up
             make check
           '
+
+      # A test that is compiled out or skipped still lets make check pass, so
+      # an entry that exists to run a test names it here.
+      - name: Require the expected unit tests to pass
+        if: ${{ matrix.expect_passed }}
+        env:
+          EXPECT_PASSED: ${{ matrix.expect_passed }}
+        run: |
+          set -euo pipefail
+          rc=0
+          IFS=';' read -ra names <<< "$EXPECT_PASSED"
+          for name in "${names[@]}"; do
+            if grep -hF -- "$name" tests/*.log | grep -qE ' Passed$'; then
+              echo "ran: $name"
+            else
+              echo "::error::unit test '$name' did not report Passed"
+              rc=1
+            fi
+          done
+          exit $rc
 
       - name: Upload failure logs
         if: failure()

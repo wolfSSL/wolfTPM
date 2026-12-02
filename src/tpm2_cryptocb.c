@@ -35,6 +35,7 @@
 typedef struct WOLFTPM2_HASHCTX {
     TPM_HANDLE handle;
 #ifdef WOLFTPM_USE_SYMMETRIC
+    int    refCount;   /* hash objects sharing this context */
     byte*  cacheBuf;   /* buffer */
     word32 cacheBufSz; /* buffer size */
     word32 cacheSz;    /* filled size */
@@ -49,6 +50,71 @@ typedef struct WOLFTPM2_HASHCTX {
 /* Forward declaration */
 static int wolfTPM2_HashUpdateCache(WOLFTPM2_HASHCTX* hashCtx,
     const byte* in, word32 inSz);
+
+#ifndef NO_HMAC
+typedef struct WOLFTPM2_HMACCTX {
+    WOLFTPM2_HMAC hmac; /* must be first */
+    int refCount;       /* Hmac objects sharing this context */
+} WOLFTPM2_HMACCTX;
+#endif
+
+/* A TPM sequence cannot be duplicated, so a wc_*Copy shares the context of its
+ * source. Counting the objects needs wolfCrypt to report each copy and each
+ * free; without both the context is released at Final only. */
+#if defined(WOLF_CRYPTO_CB_COPY) && defined(WOLF_CRYPTO_CB_FREE)
+#define WOLFTPM_CRYPTOCB_REFCOUNT
+
+#if !defined(NO_SHA) || !defined(NO_SHA256)
+/* Drops one reference and releases the context with the last one */
+static void wolfTPM2_HashCtxRelease(WOLFTPM2_DEV* dev,
+    WOLFTPM2_HASHCTX* hashCtx)
+{
+    WOLFTPM2_HANDLE handle;
+
+    if (--hashCtx->refCount > 0) {
+        return;
+    }
+    XMEMSET(&handle, 0, sizeof(handle));
+    handle.hndl = hashCtx->handle;
+    wolfTPM2_UnloadHandle(dev, &handle);
+    if (hashCtx->cacheBuf) {
+        TPM2_ForceZero(hashCtx->cacheBuf, hashCtx->cacheBufSz);
+        XFREE(hashCtx->cacheBuf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    XFREE(hashCtx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+}
+
+/* Gives the caller a context of its own holding a copy of the cached data, so
+ * that an Update does not reach the objects sharing *hashCtx */
+static int wolfTPM2_HashCtxUnshare(WOLFTPM2_HASHCTX** hashCtx)
+{
+    WOLFTPM2_HASHCTX* src = *hashCtx;
+    WOLFTPM2_HASHCTX* dst;
+
+    dst = (WOLFTPM2_HASHCTX*)XMALLOC(sizeof(*dst), NULL,
+        DYNAMIC_TYPE_TMP_BUFFER);
+    if (dst == NULL) {
+        return MEMORY_E;
+    }
+    XMEMSET(dst, 0, sizeof(*dst));
+    dst->refCount = 1;
+    if (src->cacheBuf != NULL) {
+        dst->cacheBuf = (byte*)XMALLOC(src->cacheBufSz, NULL,
+            DYNAMIC_TYPE_TMP_BUFFER);
+        if (dst->cacheBuf == NULL) {
+            XFREE(dst, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            return MEMORY_E;
+        }
+        XMEMCPY(dst->cacheBuf, src->cacheBuf, src->cacheSz);
+        dst->cacheBufSz = src->cacheBufSz;
+        dst->cacheSz = src->cacheSz;
+    }
+    src->refCount--;
+    *hashCtx = dst;
+    return 0;
+}
+#endif /* !NO_SHA || !NO_SHA256 */
+#endif /* WOLF_CRYPTO_CB_COPY && WOLF_CRYPTO_CB_FREE */
 #endif /* WOLFTPM_USE_SYMMETRIC */
 
 #if defined(WOLF_PRIVATE_KEY_ID) && (!defined(NO_RSA) || defined(HAVE_ECC) || \
@@ -1018,7 +1084,14 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             hash.handle.hndl = hashCtx->handle;
 
         rc = 0; /* initialize return code */
-        if (info->hash.in != NULL) { /* Update */
+    #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
+        /* an object sharing this context has completed the TPM sequence */
+        if (hashCtx != NULL && hashCtx->handle == 0 &&
+                (hashFlags & WC_HASH_FLAG_WILLCOPY) == 0) {
+            rc = BAD_STATE_E;
+        }
+    #endif
+        if (rc == 0 && info->hash.in != NULL) { /* Update */
             /* If not single shot (update and final) then allocate context */
             if (hashCtx == NULL && info->hash.digest == NULL) {
                 hashCtx = (WOLFTPM2_HASHCTX*)XMALLOC(sizeof(*hashCtx), NULL,
@@ -1027,7 +1100,14 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     return MEMORY_E;
                 }
                 XMEMSET(hashCtx, 0, sizeof(*hashCtx));
+                hashCtx->refCount = 1;
             }
+        #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
+            else if (hashCtx != NULL && hashCtx->refCount > 1 &&
+                    (hashFlags & WC_HASH_FLAG_WILLCOPY)) {
+                rc = wolfTPM2_HashCtxUnshare(&hashCtx);
+            }
+        #endif
             if (rc == 0) {
                 if (hashCtx && (hashFlags & WC_HASH_FLAG_WILLCOPY)) {
                     rc = wolfTPM2_HashUpdateCache(hashCtx,
@@ -1083,6 +1163,9 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
         if (info->hash.digest != NULL || rc != 0) {
             if (hashCtx) {
                 hashCtx->handle = 0; /* clear hash handle */
+            #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
+                wolfTPM2_HashCtxRelease(tlsCtx->dev, hashCtx);
+            #else
                 if ((hashFlags & WC_HASH_FLAG_ISCOPY) == 0) {
                     if (hashCtx->cacheBuf) {
                         TPM2_ForceZero(hashCtx->cacheBuf,
@@ -1092,6 +1175,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     }
                     XFREE(hashCtx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                 }
+            #endif
                 hashCtx = NULL;
             }
             /* Make sure hash if free'd in case of failure */
@@ -1150,6 +1234,13 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
         #ifdef DEBUG_WOLFTPM
             printf("Error: HMAC context invalid!\n");
         #endif
+        #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
+            /* an object sharing this context has completed the sequence */
+            if (--((WOLFTPM2_HMACCTX*)hmacCtx)->refCount == 0) {
+                XFREE(hmacCtx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            }
+            info->hmac.hmac->devCtx = NULL;
+        #endif
             return BAD_FUNC_ARG;
         }
 
@@ -1159,12 +1250,13 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 const byte* keyBuf = info->hmac.hmac->keyRaw;
                 word32 keySz = info->hmac.hmac->keyLen;
 
-                hmacCtx = (WOLFTPM2_HMAC*)XMALLOC(sizeof(*hmacCtx), NULL,
-                    DYNAMIC_TYPE_TMP_BUFFER);
+                hmacCtx = (WOLFTPM2_HMAC*)XMALLOC(sizeof(WOLFTPM2_HMACCTX),
+                    NULL, DYNAMIC_TYPE_TMP_BUFFER);
                 if (hmacCtx == NULL) {
                     return MEMORY_E;
                 }
-                XMEMSET(hmacCtx, 0, sizeof(*hmacCtx));
+                XMEMSET(hmacCtx, 0, sizeof(WOLFTPM2_HMACCTX));
+                ((WOLFTPM2_HMACCTX*)hmacCtx)->refCount = 1;
 
                 rc = wolfTPM2_HmacStart(tlsCtx->dev, hmacCtx,
                     tlsCtx->storageKey ? &tlsCtx->storageKey->handle : NULL,
@@ -1188,7 +1280,10 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             if (hmacCtx != NULL) {
                 wolfTPM2_UnloadHandle(tlsCtx->dev, &hmacCtx->hash.handle);
                 wolfTPM2_UnloadHandle(tlsCtx->dev, &hmacCtx->key.handle);
-                XFREE(hmacCtx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+                hmacCtx->hash.handle.hndl = 0;
+                if (--((WOLFTPM2_HMACCTX*)hmacCtx)->refCount == 0) {
+                    XFREE(hmacCtx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+                }
                 hmacCtx = NULL;
             }
         }
@@ -1196,6 +1291,119 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
     #endif /* WOLFTPM_USE_SYMMETRIC */
     }
 #endif /* !NO_HMAC */
+#if defined(WOLFTPM_USE_SYMMETRIC) && defined(WOLFTPM_CRYPTOCB_REFCOUNT)
+    else if (info->algo_type == WC_ALGO_TYPE_COPY) {
+        /* wolfCrypt copies devCtx with the object when this is not handled */
+        if (info->copy.src == NULL || info->copy.dst == NULL) {
+            return CRYPTOCB_UNAVAILABLE;
+        }
+        if (info->copy.src == info->copy.dst) {
+            return 0;
+        }
+
+    #if !defined(NO_SHA) || !defined(NO_SHA256)
+        /* wolfCrypt can fail its copy after asking here, which would leave a
+         * reference nobody drops. Copy with the context detached, which the
+         * nested call leaves to wolfCrypt, and count the copy that worked. */
+        if (info->copy.algo == WC_ALGO_TYPE_HASH) {
+            WOLFTPM2_HASHCTX* hashCtx;
+        #ifndef NO_SHA
+            if (info->copy.type == WC_HASH_TYPE_SHA) {
+                wc_Sha* src = (wc_Sha*)info->copy.src;
+                wc_Sha* dst = (wc_Sha*)info->copy.dst;
+                hashCtx = (WOLFTPM2_HASHCTX*)src->devCtx;
+                if (hashCtx != NULL) {
+                    src->devCtx = NULL;
+                    rc = wc_ShaCopy(src, dst);
+                    src->devCtx = hashCtx;
+                    if (rc == 0) {
+                        dst->devCtx = hashCtx;
+                        hashCtx->refCount++;
+                    }
+                    return rc;
+                }
+            }
+        #endif
+        #ifndef NO_SHA256
+            if (info->copy.type == WC_HASH_TYPE_SHA256) {
+                wc_Sha256* src = (wc_Sha256*)info->copy.src;
+                wc_Sha256* dst = (wc_Sha256*)info->copy.dst;
+                hashCtx = (WOLFTPM2_HASHCTX*)src->devCtx;
+                if (hashCtx != NULL) {
+                    src->devCtx = NULL;
+                    rc = wc_Sha256Copy(src, dst);
+                    src->devCtx = hashCtx;
+                    if (rc == 0) {
+                        dst->devCtx = hashCtx;
+                        hashCtx->refCount++;
+                    }
+                    return rc;
+                }
+            }
+        #endif
+        }
+    #endif
+    #ifndef NO_HMAC
+        if (info->copy.algo == WC_ALGO_TYPE_HMAC) {
+            WOLFTPM2_HMACCTX* hmacCtx =
+                (WOLFTPM2_HMACCTX*)((Hmac*)info->copy.src)->devCtx;
+            if (hmacCtx != NULL) {
+                hmacCtx->refCount++;
+            }
+        }
+    #endif
+        return CRYPTOCB_UNAVAILABLE;
+    }
+    else if (info->algo_type == WC_ALGO_TYPE_FREE) {
+    #if !defined(NO_SHA) || !defined(NO_SHA256)
+        WOLFTPM2_HASHCTX* hashCtx = NULL;
+    #endif
+    #ifndef NO_HMAC
+        WOLFTPM2_HMAC* hmacCtx;
+    #endif
+
+        /* wolfCrypt finishes its own free when this is not handled */
+        if (info->free.obj == NULL) {
+            return CRYPTOCB_UNAVAILABLE;
+        }
+
+    #ifndef NO_SHA
+        if (info->free.algo == WC_ALGO_TYPE_HASH &&
+                info->free.type == WC_HASH_TYPE_SHA) {
+            wc_Sha* sha1 = (wc_Sha*)info->free.obj;
+            hashCtx = (WOLFTPM2_HASHCTX*)sha1->devCtx;
+            sha1->devCtx = NULL;
+        }
+    #endif
+    #ifndef NO_SHA256
+        if (info->free.algo == WC_ALGO_TYPE_HASH &&
+                info->free.type == WC_HASH_TYPE_SHA256) {
+            wc_Sha256* sha256 = (wc_Sha256*)info->free.obj;
+            hashCtx = (WOLFTPM2_HASHCTX*)sha256->devCtx;
+            sha256->devCtx = NULL;
+        }
+    #endif
+    #if !defined(NO_SHA) || !defined(NO_SHA256)
+        if (hashCtx != NULL) {
+            wolfTPM2_HashCtxRelease(tlsCtx->dev, hashCtx);
+        }
+    #endif
+    #ifndef NO_HMAC
+        if (info->free.algo == WC_ALGO_TYPE_HMAC) {
+            Hmac* hmac = (Hmac*)info->free.obj;
+            hmacCtx = (WOLFTPM2_HMAC*)hmac->devCtx;
+            hmac->devCtx = NULL;
+            if (hmacCtx != NULL &&
+                    --((WOLFTPM2_HMACCTX*)hmacCtx)->refCount == 0) {
+                wolfTPM2_UnloadHandle(tlsCtx->dev, &hmacCtx->hash.handle);
+                wolfTPM2_UnloadHandle(tlsCtx->dev, &hmacCtx->key.handle);
+                XFREE(hmacCtx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            }
+        }
+    #endif
+        return CRYPTOCB_UNAVAILABLE;
+    }
+#endif /* WOLFTPM_USE_SYMMETRIC && WOLFTPM_CRYPTOCB_REFCOUNT */
 
     /* need to return negative here for error */
     if (rc != TPM_RC_SUCCESS && rc != exit_rc) {

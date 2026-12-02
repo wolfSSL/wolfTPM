@@ -4809,6 +4809,17 @@ typedef struct TpmCryptoDevCtx {
     handle to the key id; the caller unloads it with wolfTPM2_UnloadHandle. Key generation
     fails for any other key id, for a wolfCrypt key that already holds a key and for a
     curve shorter than its hash (P-192, P-224).
+    \note With WOLFTPM_USE_SYMMETRIC a copy of a SHA-1 or SHA-256 hash or of an HMAC shares
+    the TPM sequence and cached data of its source, and the first Final ends the sequence
+    for every object sharing it. For a hash, when wolfSSL is built with both
+    WOLF_CRYPTO_CB_COPY and WOLF_CRYPTO_CB_FREE they are released through this callback
+    when the last object sharing them is freed, in any order. Without both they are
+    released only by the Final of the object that is not a copy: one that is updated and
+    then freed without a Final keeps them, and a copy must not be used after that Final.
+    For an HMAC, wc_HmacFree runs a Final through this callback when there was none, which
+    releases the sequence and the loaded key in every build. wolfSSL reports the copy and
+    the free of an HMAC from v5.9.4; with that and both macros a copy can outlive its
+    source, and in any other build an HMAC that has been updated must not be copied.
 
     \return TPM_RC_SUCCESS: successful
     \return CRYPTOCB_UNAVAILABLE: Do not use TPM hardware, fall-back to default software crypto.

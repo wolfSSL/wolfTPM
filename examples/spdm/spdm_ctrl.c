@@ -662,6 +662,22 @@ static int hex2bin(const char* hex, byte* bin, word32* binSz)
         * WOLFSPDM_INFINEON */
 
 #ifdef WOLFSPDM_NATIONS
+/* Returns 1 when the identity key is provisioned, 0 when it is not and -1
+ * when the response does not hold the vendor property value */
+static int ctrl_nations_identity_key(const GetCapability_Out* capOut)
+{
+    const TPM2B_MAX_BUFFER* vendor = &capOut->capabilityData.data.vendor;
+
+    /* union - confirm the capability asked for */
+    if (capOut->capabilityData.capability != TPM_CAP_VENDOR_PROPERTY ||
+            vendor->size < 4) {
+        return -1;
+    }
+    /* the property value is a big-endian UINT32 */
+    return (vendor->buffer[0] | vendor->buffer[1] | vendor->buffer[2] |
+        vendor->buffer[3]) != 0;
+}
+
 static int ctrl_nations_status(WOLFTPM2_DEV* dev)
 {
     int rc;
@@ -682,10 +698,14 @@ static int ctrl_nations_status(WOLFTPM2_DEV* dev)
     XMEMSET(&capOut, 0, sizeof(capOut));
     rc = TPM2_GetCapability(&capIn, &capOut);
     if (rc == 0) {
-        byte* raw = (byte*)&capOut.capabilityData.data.tpmProperties;
-        int identityKey = (raw[3] != 0); /* value at prop 12 */
-        printf("  Identity Key: %s\n",
-            identityKey ? "provisioned" : "not provisioned");
+        int identityKey = ctrl_nations_identity_key(&capOut);
+        if (identityKey >= 0) {
+            printf("  Identity Key: %s\n",
+                identityKey ? "provisioned" : "not provisioned");
+        }
+        else {
+            printf("  Identity Key: unknown (unexpected response)\n");
+        }
     } else {
         printf("  Identity Key: unknown (GetCap failed: 0x%x)\n", rc);
     }
@@ -874,13 +894,18 @@ static int ctrl_nations_caps184(WOLFTPM2_DEV* dev)
     capIn.propertyCount = 2; /* Read props 11 and 12 */
     XMEMSET(&capOut, 0, sizeof(capOut));
     rc = TPM2_GetCapability(&capIn, &capOut);
-    if (rc == 0) {
+    if (rc == 0 &&
+            capOut.capabilityData.capability != TPM_CAP_VENDOR_PROPERTY) {
+        printf("    Unexpected capability 0x%x in the response\n",
+            (unsigned int)capOut.capabilityData.capability);
+    }
+    else if (rc == 0) {
         /* Vendor props are raw UINT32 values, not tagged pairs.
          * With count=2 starting at prop 11, we get props 11 and 12 */
-        byte* raw = (byte*)&capOut.capabilityData.data.tpmProperties;
+        TPM2B_MAX_BUFFER* vendor = &capOut.capabilityData.data.vendor;
         printf("    Raw response: ");
-        for (i = 0; i < 16 && i < sizeof(capOut.capabilityData); i++)
-            printf("%02x", raw[i]);
+        for (i = 0; i < 16 && i < vendor->size; i++)
+            printf("%02x", vendor->buffer[i]);
         printf("\n");
     } else {
         printf("    Failed: 0x%x: %s\n", rc, ctrl_rc_string(rc));

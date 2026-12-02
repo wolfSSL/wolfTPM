@@ -100,7 +100,7 @@ The TLS examples use TPM based ECDHE (ECC ephemeral key) support. Compile-time t
 | Define | Effect |
 |--------|--------|
 | `WOLFTPM2_USE_SW_ECDHE` | Disables use of the TPM for ECC ephemeral key generation and the shared secret. Set with `CFLAGS="-DWOLFTPM2_USE_SW_ECDHE"` or a `#define`. |
-| `WOLFTPM_USE_SYMMETRIC` | Enables symmetric AES, hashing and HMAC support through the TPM for the TLS examples. |
+| `WOLFTPM_USE_SYMMETRIC` | Enables symmetric AES, hashing and HMAC support through the TPM for the TLS examples. A copy of a hash or HMAC shares the TPM sequence and cached data of its source, and a TPM sequence has a single transcript: the first Final ends it for every object sharing it. Hash: when wolfSSL is built with both `WOLF_CRYPTO_CB_COPY` and `WOLF_CRYPTO_CB_FREE` (`--enable-cryptocbutils=copy,free`, wolfSSL v5.8.4 or later) the sequence and the cache are released when the last object sharing them is freed, with or without a Final, and a source and its copies can be freed in any order. Without both they are released only by the Final of the object that is not a copy, so one freed without a Final keeps them and a copy must not be used after that Final. HMAC: `wc_HmacFree` runs a Final through the callback for an HMAC that was not finalized, so the sequence and the loaded key are released in every build. wolfSSL reports the copy and the free of an HMAC from v5.9.4; with that and both macros a copy can outlive its source as a hash copy can, and in any other build an HMAC that has been updated must not be copied. |
 | `TLS_USE_ECC` | Forces ECC use with wolfSSL when RSA is also enabled. |
 
 !!! note

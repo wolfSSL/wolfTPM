@@ -12172,6 +12172,7 @@ static TPM_RC CreatePrimaryAsymData(FWTPM_CTX* ctx, const byte* data,
     if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
         /* objectHandle | parameterSize | outPublic */
         *pubSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 8);
+        AssertTrue(*pubSz >= 0 && *pubSz <= (int)sizeof(TPM2B_PUBLIC));
         memcpy(pub, gRsp + TPM2_HEADER_SIZE + 10, (size_t)*pubSz);
         FlushHandle(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
     }
@@ -37038,18 +37039,26 @@ static void ReadNames(FWTPM_CTX* ctx, UINT32 handle, TPM2B_NAME* name,
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ReadPublic);
     int rspSize = 0;
+    int pubSz;
 
     PutU32BE(gCmd + pos, handle); pos += 4;
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrue(rspSize <= (int)sizeof(gRsp));
     pos = TPM2_HEADER_SIZE;
-    pos += 2 + GetU16BE(gRsp + pos); /* outPublic */
+    AssertTrue(rspSize - pos >= 2);
+    pubSz = GetU16BE(gRsp + pos); pos += 2; /* outPublic */
+    AssertTrue(pubSz <= rspSize - pos);
+    pos += pubSz;
+    AssertTrue(rspSize - pos >= 2);
     name->size = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntLE(name->size, sizeof(name->name));
+    AssertTrue(name->size <= sizeof(name->name) &&
+        name->size <= rspSize - pos);
     memcpy(name->name, gRsp + pos, name->size); pos += name->size;
+    AssertTrue(rspSize - pos >= 2);
     qn->size = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntLE(qn->size, sizeof(qn->name));
+    AssertTrue(qn->size <= sizeof(qn->name) && qn->size <= rspSize - pos);
     memcpy(qn->name, gRsp + pos, qn->size); pos += qn->size;
     AssertIntEQ(pos, rspSize);
 }
@@ -37060,8 +37069,8 @@ static void CalcQualifiedName(const byte* parentQn, int parentQnSz,
 {
     byte data[2 * sizeof(name->name)];
 
-    AssertIntLE(parentQnSz, (int)sizeof(name->name));
-    AssertIntLE(name->size, sizeof(name->name));
+    AssertTrue(parentQnSz >= 0 && parentQnSz <= (int)sizeof(name->name));
+    AssertTrue(name->size <= sizeof(name->name));
     memcpy(data, parentQn, parentQnSz);
     memcpy(data + parentQnSz, name->name, name->size);
     PutU16BE(qn->name, TPM_ALG_SHA256);
@@ -37077,7 +37086,8 @@ static void CheckQualifiedName(FWTPM_CTX* ctx, UINT32 handle,
     TPM2B_NAME name, expect;
 
     ReadNames(ctx, handle, &name, qn);
-    AssertIntLE(name.size, sizeof(name.name));
+    AssertTrue(name.size <= sizeof(name.name) &&
+        qn->size <= sizeof(qn->name));
     CalcQualifiedName(parentQn, parentQnSz, &name, &expect);
     AssertIntEQ(qn->size, expect.size);
     AssertIntEQ(memcmp(qn->name, expect.name, expect.size), 0);
