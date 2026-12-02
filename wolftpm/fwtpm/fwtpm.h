@@ -224,9 +224,10 @@
 
 /* Maximum private key DER (ECC P384 ~167 bytes). An RSA private DER holds n,
  * d, p, q, dP, dQ and qInv: 1280 bytes at RSA 2048, 2560 at RSA 4096. */
+#define FWTPM_MAX_ECC_PRIVKEY_DER  256
 #ifndef FWTPM_MAX_PRIVKEY_DER
     #ifdef NO_RSA
-        #define FWTPM_MAX_PRIVKEY_DER  256
+        #define FWTPM_MAX_PRIVKEY_DER  FWTPM_MAX_ECC_PRIVKEY_DER
     #else
         #define FWTPM_MAX_PRIVKEY_DER  ((MAX_RSA_KEY_BITS / 8) * 5)
     #endif
@@ -1123,7 +1124,7 @@ typedef struct FWTPM_CTX {
     /* EC_Ephemeral commit counter and key storage (volatile). Only the ECDH
      * command group (EC_Ephemeral / ZGen_2Phase) uses this state. */
     UINT16 ecEphemeralCounter;
-    byte ecEphemeralKey[FWTPM_MAX_PRIVKEY_DER];
+    byte ecEphemeralKey[FWTPM_MAX_ECC_PRIVKEY_DER];
     int ecEphemeralKeySz;
     UINT16 ecEphemeralCurve;
 #endif
