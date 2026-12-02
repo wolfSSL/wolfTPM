@@ -50,6 +50,7 @@ The NV HAL abstracts persistent storage. The default implementation uses a local
 | `ctx` | `void*` | User context pointer |
 | `maxSize` | `word32` | Size of the NV region in bytes |
 | `appendOnly`, `writeAlign` | fields | Append-only mode and program granule size (see below) |
+| `twoRegions` | field | Keep the journal in two regions, so that a power loss during a full save keeps the state (see [Two regions](#two-regions)) |
 | `get_integrity_key` | callback | Supplies a device secret used to authenticate the journal |
 | `begin`, `commit` | `int (*)(void* ctx)`, `int (*)(void* ctx, int aborted)` | Optional commit boundaries (see [Power loss](#power-loss)) |
 
@@ -107,7 +108,7 @@ In append-only mode the journal buffers a pending program granule internally and
 A `get_integrity_key` callback is strongly recommended on flash, so the commit records authenticate the journal and a modified journal is not loaded. Without one the commit records are computed with a fixed key: they still detect a torn commit, but anyone who can write the media can forge them. The callback has the signature `int (*get_integrity_key)(void* ctx, byte* key, word32* keySz)`. `keySz` is in/out: on entry it holds the size of the `key` buffer, which is 32 bytes, and on success the callback returns 0 with it set to the key length. A callback whose key does not fit must return an error without writing it. When the callback returns an error, a zero-length key or a length above the size it was given, `FWTPM_Init()` and NV saves fail instead of running without the MAC. Setting `writeAlign <= 1` selects no buffering, so byte-writable NV (EEPROM or FRAM) works with a plain `write()`.
 
 !!! warning
-    A full save still erases the region before rewriting it, so a power loss during a full save remains a vulnerable window on a HAL without commit boundaries (see [Power loss](#power-loss)).
+    A full save erases the region before rewriting it, so a power loss during a full save is a vulnerable window on a HAL that has neither two regions nor commit boundaries (see [Two regions](#two-regions) and [Power loss](#power-loss)).
 
 #### Journal format 5
 
@@ -120,11 +121,11 @@ All integers are little-endian. `G` is the write granule: `writeAlign` on an app
 | 8 | 4 | Sequence number of the image, from 1; a full save writes the previous one plus 1 |
 | 12 | 4 | Size of the region the image was written for |
 | 16 | 2 | `G` |
-| 18 | 2 | Flags: `0x0002` append-only, `0x0004` written behind a format 4 journal (see [Format 4 journals](#format-4-journals)) |
+| 18 | 2 | Flags: `0x0001` one of two regions, `0x0002` append-only, `0x0004` written behind a format 4 journal (see [Format 4 journals](#format-4-journals)) |
 | 20 | 4 | Offset of the image in the HAL address space |
 | 24 | 8 | Zero |
 
-The header is padded with `0xFF` to a multiple of `G`. One granule (4 bytes when `G` is 1) follows it and stays erased. The entries start behind that, at offset 36 when `G` is 1. An entry is a 2-byte tag, a 2-byte length and the value, with the same tags and values as format 4.
+The header is padded with `0xFF` to a multiple of `G`. One granule (4 bytes when `G` is 1) follows it: the retire slot, which stays erased while the image is in use. The entries start behind that, at offset 36 when `G` is 1. An entry is a 2-byte tag, a 2-byte length and the value, with the same tags and values as format 4.
 
 A commit is the entries of one append, or of one full save, followed by a commit record: tag `0x00F1`, a 32-byte HMAC-SHA256, and `0xFF` padding to a multiple of `G`. The MACs form a chain. The first one covers a fixed label, the header, the entries of the full save and the tag and length of its commit record. Every later one covers the MAC before it, the bytes written since, and the tag and length of its own commit record. The key is the integrity key of the HAL.
 
@@ -133,9 +134,36 @@ The loader walks the commit records from the header. The journal is what lies be
 - A byte-writable HAL writes the next commit over it.
 - An append-only HAL cannot. The next start writes a void record (tag `0x00F2`: the offset of the tail, its own offset, an HMAC over the chain value and both offsets) at the first 16-byte and `G` aligned offset behind the last programmed byte, and the journal goes on behind it. No erase is needed. When there is no room for the record, a full save rewrites the journal.
 
+#### Two regions
+
+A HAL that sets `twoRegions` gives the journal two regions, `[0, maxSize/2)` and `[maxSize/2, maxSize)`, and the TPM state has to fit one of them. The HAL must have an `erase` callback that changes nothing outside the range it is given, and `maxSize/2` must be a multiple of the erase block, of `writeAlign` and of 16. `FWTPM_Init()` returns `BAD_FUNC_ARG` when the size does not divide or there is no `erase`.
+
+```c
+hal.maxSize = 2 * REGION_SIZE;   /* the state has to fit REGION_SIZE */
+hal.twoRegions = 1;
+```
+
+The journal is in one region at a time. A full save:
+
+1. erases the region that is not in use,
+2. writes the header with the next sequence number, the entries and the commit record there,
+3. retires the region it came from, by programming the first 4 bytes of its retire slot to zero.
+
+Up to the commit record of step 2 a start loads the region the save came from, and from then on the new one. A start that finds both regions complete loads the one with the higher sequence number and retires the other. A retired region is never loaded, so damage to the region in use cannot bring back the state of an earlier full save.
+
+At start each region is one of: blank (all `0xFF`), live (header, erased retire slot, a first commit record that verifies), retired, incomplete (header, erased retire slot, no first commit record that verifies) or anything else. With no live region:
+
+- When both regions are blank, or one is blank and the other holds an incomplete image with sequence number 1 or only a part of a header, this is the first start or a first start that was cut: the TPM starts with fresh seeds.
+- When region 0 starts with a format 4 journal or with a format 5 journal of a HAL that had one region, that journal is loaded and converted (below).
+- Anything else is a journal that no power loss leaves behind. `FWTPM_Init()` returns an error, writes a message to stderr and leaves both regions as they are. Erase both regions to start with a new state. A format 4 journal that does not load is handled the same way.
+
+A journal of a HAL that had one region is converted at the first start with `twoRegions`, when the journal ends in region 0 and a full save of its state fits a region: the state is written to region 1 as the first image of the two-region journal, then to region 0, which removes the journal it came from, and region 1 is retired. A cut at any point leaves a journal that loads with the same state. A journal that is longer than a region stays in use as it is, in one region, and is converted at the first start after a full save has made it short enough.
+
+`twoRegions` has no effect on the file backend or in a build with `FWTPM_NV_FORMAT4`.
+
 #### Format 4 journals
 
-A HAL that holds a format 4 journal from an earlier release is converted at its first start with format 5, and no state is lost:
+A HAL with one region that holds a format 4 journal from an earlier release is converted at its first start with format 5, and no state is lost:
 
 1. The format 4 journal is loaded.
 2. A format 5 image of the loaded state is written behind the end of the format 4 journal, at the first 16-byte and `G` aligned offset. No byte of the format 4 journal is written.
@@ -155,8 +183,9 @@ A power loss while the journal is being written has these effects on the next st
 | File (default), except on Windows and with `FWTPM_NV_FILE_NO_ATOMIC` | an append, a full save, the first start | State kept. The start loads the state before the commit or the state after it. |
 | Any HAL, format 5 | an append | State kept. The start loads the state before the append or the state after it. |
 | Any HAL, format 5 | the conversion of a format 4 journal | State kept (see [Format 4 journals](#format-4-journals)). |
+| HAL with `twoRegions`, format 5 | a full save, the conversion of a journal that had one region | State kept. The start loads the state before the full save or the state after it. |
 | HAL with commit boundaries | a full save | State kept, when the HAL makes a commit atomic. |
-| HAL without commit boundaries | a full save | The region is erased and rewritten. A partial rewrite is never loaded. The TPM starts with fresh seeds. |
+| HAL with one region and without commit boundaries | a full save | The region is erased and rewritten. A partial rewrite is never loaded. The TPM starts with fresh seeds. |
 | Format 4, append-only, `writeAlign` above 1 | an append | A commit whose last granule was not programmed is ignored and all previously committed state is kept. The loader then rewrites the journal to clear the torn tail, which is a full save. |
 | Format 4, append-only, `writeAlign` of 1 or less | an append | A torn commit cannot be told from a tampered one. The journal is rejected and the TPM starts with fresh seeds. |
 | Format 4, byte-addressable without commit boundaries, with an integrity key | an append | The trailing MAC is overwritten by the new entry before the new MAC is written, so the journal no longer verifies. The TPM starts with fresh seeds. |
@@ -171,7 +200,18 @@ A write that returns an error, as opposed to a power loss, does not lose state o
 
 Fresh seeds mean new primary keys, so every key and NV index created under the previous seeds is gone. A product that uses a backend where a power loss ends in fresh seeds, and must keep its TPM state, has to hold the supply up for the duration of every journal write, including the save at shutdown.
 
-A journal on any backend holds the three hierarchy seed records. One that lacks any of them is not loaded: the file backend treats it as damaged (see below), and the other backends start with fresh seeds.
+A journal on any backend holds the three hierarchy seed records. One that lacks any of them is not loaded: the file backend and a HAL with `twoRegions` treat it as damaged (see below and [Two regions](#two-regions)), and the other backends start with fresh seeds.
+
+What a power loss costs per backend, with format 5:
+
+| Backend | Append | Full save | Damage to the header or the first commit |
+|---|---|---|---|
+| File, atomic replace (format 4) | Nothing | Nothing | Kept, start fails |
+| HAL with `twoRegions` (raw flash, EEPROM, OP-TEE secure storage) | At most the append | Nothing | Kept, start fails |
+| HAL with commit boundaries, one region | Nothing, when the HAL makes a commit atomic | Nothing, when the HAL makes a commit atomic | Fresh seeds |
+| HAL with one region, no commit boundaries | At most the append | The whole state | Fresh seeds |
+
+On a HAL the journal is what lies before the last commit record that verifies, with or without `twoRegions`: damage behind the first commit loses the commits from there on, as a power loss in an append does.
 
 #### File backend: atomic replace
 
@@ -292,6 +332,8 @@ To add a new platform, implement these HAL callbacks:
 1. **NV Storage HAL** (`FWTPM_NV_HAL`): `read()`, `write()`, and `erase()` for persistent flash storage. Register it with `FWTPM_NV_SetHAL()` before `FWTPM_Init()`.
 
     The NV journal is log-structured and ends every commit with a commit record (see [Journal format 5](#journal-format-5)). On a byte-addressable HAL it writes at byte-granular offsets, behind the last commit. Internal flash and NOR are write-once and aligned to the program granularity. For those, build with `--enable-fwtpm-nv-appendonly` and set `hal.appendOnly = 1` and `hal.writeAlign = <program size>` (for example 16 on STM32H5) before `FWTPM_NV_SetHAL()`.
+
+    Set `hal.twoRegions = 1`, with `hal.maxSize` twice the size the state needs, when the part has room for it: a full save then never erases the journal in use (see [Two regions](#two-regions)).
 
     The journal then writes the header only in a full save, finds its end by walking the commit records on load, pads each commit record to the program granule, and buffers a pending program granule internally. It only ever calls `write()` with `writeAlign`-aligned, forward, into-erased bytes. Your `write()` is therefore a simple flash program with no buffering or read-modify-write in the port, `erase()` erases the region (sector loop), and `read()` reads raw bytes. A programmed cell is never rewritten and a whole sector is erased only by a full save, so the header sector is not worn on every append and a torn final commit is ignored on the next load. Provide a `get_integrity_key` on `FWTPM_NV_HAL` so the commit records authenticate the journal. Setting `writeAlign <= 1` disables buffering for byte-writable NV such as EEPROM or FRAM.
 
