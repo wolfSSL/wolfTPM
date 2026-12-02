@@ -700,6 +700,7 @@ static FWTPM_NV_HAL fwNvDefaultHal = {
     NULL, /* get_integrity_key: file backend uses a key file */
     0,    /* writeAlign: none */
     0,    /* appendOnly: 0 (byte-addressable) */
+    0,    /* twoRegions: a full save replaces the file */
 #ifdef FWTPM_NV_FILE_ATOMIC
     FwNvFileBegin,
     FwNvFileCommit
@@ -1798,6 +1799,9 @@ static word32 FwNv5DataStart(word32 align)
 /* Where the image in use ends */
 static word32 FwNv5Limit(const FWTPM_CTX* ctx)
 {
+    if (ctx->nvTwo) {
+        return ctx->nvBase + ctx->nvHal.maxSize / 2;
+    }
     return ctx->nvHal.maxSize;
 }
 
@@ -1897,6 +1901,7 @@ static int FwNv5WriteHeader(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     FwStoreU32LE(hdr + 20, base);
 
     ctx->nvFmt5 = 1;
+    ctx->nvOldAlign = 0;
     ctx->nvBase = base;
     ctx->nvSeq = seq;
     ctx->nvWritePos = base + FwNv5DataStart(align);
@@ -1977,9 +1982,13 @@ typedef struct FwNv5Saved {
     word32 base;
     word32 commitEnd;
     word32 seq;
+    word32 target;      /* where the image of this save starts */
     byte chain[FWTPM_NV_MAC_SIZE];
     byte fmt5;
     byte staged;
+    byte two;
+    byte oldAlign;
+    byte mode;
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     word32 granuleBase;
     word32 granuleFill;
@@ -1987,9 +1996,22 @@ typedef struct FwNv5Saved {
 #endif
 } FwNv5Saved;
 
+/* Where a full save writes its image */
+#define FW_NV5_SAVE_INPLACE 0 /* at offset 0, after erasing everything */
+#define FW_NV5_SAVE_STAGED  1 /* behind a format 4 journal */
+#define FW_NV5_SAVE_REGION  2 /* in the region that is not in use */
+
 /* Returns 1 when the save leaves the journal in use as it is */
 static int FwNv5SaveEnter(FWTPM_CTX* ctx, FwNv5Saved* sv)
 {
+    sv->two = ctx->nvTwo;
+    sv->oldAlign = ctx->nvOldAlign;
+    sv->mode = ctx->nvSaveMode;
+    sv->target = ctx->nvSaveBase;
+    if (sv->mode == FW_NV5_SAVE_INPLACE && ctx->nvTwo && ctx->nvFmt5) {
+        sv->mode = FW_NV5_SAVE_REGION;
+        sv->target = (ctx->nvBase == 0) ? ctx->nvHal.maxSize / 2 : 0;
+    }
     sv->writePos = ctx->nvWritePos;
     sv->base = ctx->nvBase;
     sv->commitEnd = ctx->nvCommitEnd;
@@ -2002,7 +2024,7 @@ static int FwNv5SaveEnter(FWTPM_CTX* ctx, FwNv5Saved* sv)
     sv->granuleFill = ctx->nvGranuleFill;
     sv->rebuild = ctx->nvRebuild;
 #endif
-    return ctx->nvSaveMode != 0;
+    return sv->mode != FW_NV5_SAVE_INPLACE;
 }
 
 static void FwNv5SaveRestore(FWTPM_CTX* ctx, const FwNv5Saved* sv)
@@ -2014,6 +2036,8 @@ static void FwNv5SaveRestore(FWTPM_CTX* ctx, const FwNv5Saved* sv)
     XMEMCPY(ctx->nvChain, sv->chain, sizeof(sv->chain));
     ctx->nvFmt5 = sv->fmt5;
     ctx->nvStaged = sv->staged;
+    ctx->nvTwo = sv->two;
+    ctx->nvOldAlign = sv->oldAlign;
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     ctx->nvGranuleBase = sv->granuleBase;
     ctx->nvGranuleFill = sv->granuleFill;
@@ -2025,12 +2049,78 @@ static void FwNv5SaveRestore(FWTPM_CTX* ctx, const FwNv5Saved* sv)
 static int FwNv5SaveBegin(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     const FwNv5Saved* sv)
 {
-    if (ctx->nvSaveMode != 0) {
-        return FwNv5WriteHeader(ctx, key, keySz, ctx->nvSaveBase,
-            ctx->nvHal.maxSize, 1, FWTPM_NV5_FLAG_STAGED);
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    word32 half = hal->maxSize / 2;
+    word32 seq = sv->fmt5 ? sv->seq + 1 : 1;
+    int rc;
+
+    if (sv->mode == FW_NV5_SAVE_STAGED) {
+        return FwNv5WriteHeader(ctx, key, keySz, sv->target, hal->maxSize, 1,
+            FWTPM_NV5_FLAG_STAGED);
     }
-    return FwNv5WriteHeader(ctx, key, keySz, 0, ctx->nvHal.maxSize,
-        sv->fmt5 ? sv->seq + 1 : 1, 0);
+    if (sv->mode == FW_NV5_SAVE_REGION) {
+        rc = TPM_RC_FAILURE;
+        if (hal->erase != NULL) {
+            rc = hal->erase(hal->ctx, sv->target, half);
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            ctx->nvTwo = 1;
+            rc = FwNv5WriteHeader(ctx, key, keySz, sv->target,
+                sv->target + half, seq, FWTPM_NV5_FLAG_TWO_REGIONS);
+        }
+        return rc;
+    }
+    if (ctx->nvTwo) {
+        return FwNv5WriteHeader(ctx, key, keySz, 0, half, seq,
+            FWTPM_NV5_FLAG_TWO_REGIONS);
+    }
+    return FwNv5WriteHeader(ctx, key, keySz, 0, hal->maxSize, seq, 0);
+}
+
+/* Mark the two-region image at base as replaced by a later one: its retire
+ * slot is programmed, which write-once media allow because the slot is a
+ * granule of its own. An image with another granule is erased instead. */
+static int FwNv5Retire(FWTPM_CTX* ctx, word32 base, int sameAlign)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    static const byte zero[4] = { 0, 0, 0, 0 };
+    word32 align = FwNvAlign(hal);
+    word32 slot = base + FwNvRoundUp(FWTPM_NV5_HDR_SIZE, align);
+    int rc;
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    word32 granuleBase = ctx->nvGranuleBase;
+    word32 granuleFill = ctx->nvGranuleFill;
+#endif
+
+    if (!sameAlign) {
+        return hal->erase(hal->ctx, base, hal->maxSize / 2);
+    }
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    if (granuleFill != 0) {
+        return TPM_RC_FAILURE;
+    }
+#endif
+    rc = FwNvHalWrite(ctx, slot, zero, sizeof(zero));
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5WritePad(ctx, slot + (word32)sizeof(zero),
+            FwNvRoundUp((word32)sizeof(zero), align) - (word32)sizeof(zero));
+    }
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    ctx->nvGranuleBase = granuleBase;
+    ctx->nvGranuleFill = 0;
+#endif
+    return rc;
+}
+
+/* The image of a full save has its commit record */
+static void FwNv5SaveEnd(FWTPM_CTX* ctx, const FwNv5Saved* sv)
+{
+    ctx->nvStaged = (sv->mode == FW_NV5_SAVE_STAGED);
+    /* The image it replaces is retired again at the next start, when this
+     * fails */
+    if (sv->mode == FW_NV5_SAVE_REGION && sv->fmt5 && sv->two) {
+        (void)FwNv5Retire(ctx, sv->base, !sv->oldAlign);
+    }
 }
 
 /* Void records are looked for at multiples of this */
@@ -3757,6 +3847,16 @@ static int FwNv5Probe(FWTPM_CTX* ctx, const byte* key, word32 keySz,
                 != flags ||
             FwLoadU32LE(hdr + 20) != base) {
         erased = FwNv5IsErased(ctx, base, limit);
+        if (erased == 0 && (flags & FWTPM_NV5_FLAG_TWO_REGIONS)) {
+            /* a header that was cut, with nothing behind it */
+            erased = FwNv5IsErased(ctx, base + FwNvRoundUp(
+                (word32)sizeof(hdr), FwNvAlign(hal)), limit);
+            if (erased > 0) {
+                img->state = FW_NV5_INCOMPLETE;
+                img->seq = 1;
+                return TPM_RC_SUCCESS;
+            }
+        }
         if (erased < 0) {
             return TPM_RC_FAILURE;
         }
@@ -3803,6 +3903,7 @@ static int FwNv5Load(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     }
     if (rc == TPM_RC_SUCCESS) {
         ctx->nvFmt5 = 1;
+        ctx->nvOldAlign = (img->align != FwNvAlign(&ctx->nvHal));
         ctx->nvBase = img->base;
         ctx->nvSeq = img->seq;
         ctx->nvWritePos = img->end;
@@ -3882,14 +3983,55 @@ static int FwNv5Measure(FWTPM_CTX* ctx, word32* need)
     ctx->nvHal.begin = NULL;
     ctx->nvHal.commit = NULL;
     ctx->nvHal.maxSize = 0x7FFFFFFFUL;
-    ctx->nvSaveMode = 1;
+    ctx->nvSaveMode = FW_NV5_SAVE_STAGED;
     ctx->nvSaveBase = 0;
     rc = FWTPM_NV_Save(ctx);
     *need = ctx->nvWritePos;
-    ctx->nvSaveMode = 0;
+    ctx->nvSaveMode = FW_NV5_SAVE_INPLACE;
     XMEMCPY(&ctx->nvHal, &hal, sizeof(hal));
     ctx->clockNvValue = clockNvValue;
     ctx->clockSafe = clockSafe;
+    return rc;
+}
+
+/* Region 0 holds the journal of a HAL that had one region, and it ends at
+ * end. When it and a full save both fit a region, write the state to region
+ * 1 as the first image of a two-region journal, and then to region 0 so
+ * that nothing of the journal before is left. A cut before the commit
+ * record in region 1 leaves that journal, and one behind it finds region 1
+ * live. */
+static int FwNv5ToRegions(FWTPM_CTX* ctx, word32 end, word32 need,
+    int* done)
+{
+    word32 half = ctx->nvHal.maxSize / 2;
+    int rc;
+
+    *done = 0;
+    if (!ctx->nvHal.twoRegions || end > half || need > half) {
+        return TPM_RC_SUCCESS;
+    }
+    *done = 1;
+    ctx->nvSaveMode = FW_NV5_SAVE_REGION;
+    ctx->nvSaveBase = half;
+    rc = FWTPM_NV_Save(ctx);
+    ctx->nvSaveMode = FW_NV5_SAVE_INPLACE;
+    if (rc == TPM_RC_SUCCESS) {
+        /* the next start does this when it fails here */
+        (void)FWTPM_NV_Save(ctx);
+    }
+    /* The journal before is intact and stays in use when the image could
+     * not be written */
+    return TPM_RC_SUCCESS;
+}
+
+static int FwNv5MeasureKeep(FWTPM_CTX* ctx, word32* need)
+{
+    FwNv5Saved sv;
+    int rc;
+
+    (void)FwNv5SaveEnter(ctx, &sv);
+    rc = FwNv5Measure(ctx, need);
+    FwNv5SaveRestore(ctx, &sv);
     return rc;
 }
 
@@ -3897,11 +4039,11 @@ static int FwNv5Measure(FWTPM_CTX* ctx, word32* need)
 static int FwNv5Migrate(FWTPM_CTX* ctx)
 {
     FWTPM_NV_HAL* hal = &ctx->nvHal;
-    FwNv5Saved sv;
     word32 end = ctx->nvWritePos + FWTPM_NV_MAC_SIZE;
     word32 need = 0;
     word32 at;
     int dirty = 0;
+    int done = 0;
     int rc = TPM_RC_SUCCESS;
 
     /* A torn tail of an append-only journal is still there */
@@ -3910,20 +4052,20 @@ static int FwNv5Migrate(FWTPM_CTX* ctx)
         dirty = (end > ctx->nvWritePos);
     }
     if (rc == TPM_RC_SUCCESS) {
-        /* the measuring save goes back to the format 4 journal */
-        (void)FwNv5SaveEnter(ctx, &sv);
-        rc = FwNv5Measure(ctx, &need);
-        FwNv5SaveRestore(ctx, &sv);
+        rc = FwNv5MeasureKeep(ctx, &need);
     }
-    if (rc != TPM_RC_SUCCESS) {
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5ToRegions(ctx, end, need, &done);
+    }
+    if (rc != TPM_RC_SUCCESS || done) {
         return rc;
     }
     at = FwNvRoundUp(end, FwNv5VoidStep(FwNvAlign(hal)));
     if (at < hal->maxSize && need <= hal->maxSize - at) {
-        ctx->nvSaveMode = 1;
+        ctx->nvSaveMode = FW_NV5_SAVE_STAGED;
         ctx->nvSaveBase = at;
         rc = FWTPM_NV_Save(ctx);
-        ctx->nvSaveMode = 0;
+        ctx->nvSaveMode = FW_NV5_SAVE_INPLACE;
         if (rc != TPM_RC_SUCCESS) {
             /* The format 4 journal is intact and stays in use. Write-once
              * media may hold a part of the image where it would append. */
@@ -3946,61 +4088,192 @@ static int FwNv5Migrate(FWTPM_CTX* ctx)
     return rc;
 }
 
+/* A two-region journal that no power loss leaves behind is kept as it is */
+static int FwNv5Damaged(void)
+{
+    static const char msg[] = "fwTPM NV journal is damaged and is kept as it "
+        "is. Erase both regions to start with a new state.\n";
+
+#ifdef WOLFSSL_OPTEE
+    printf("%s", msg);
+#else
+    fprintf(stderr, "%s", msg);
+#endif
+    return TPM_RC_FAILURE;
+}
+
+/* Returns 1 when region 0 starts with the header of a journal that is not a
+ * two-region one, 0 when not, negative on a read error. */
+static int FwNv5IsOneRegion(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte hdr[20];
+
+    if (hal->read(hal->ctx, 0, hdr, sizeof(hdr)) != TPM_RC_SUCCESS) {
+        return -1;
+    }
+    if (FwLoadU32LE(hdr) == FWTPM_NV_MAGIC) {
+        return FwLoadU32LE(hdr + 4) == FWTPM_NV_VERSION;
+    }
+    return FwLoadU32LE(hdr) == FWTPM_NV5_MAGIC &&
+        FwLoadU32LE(hdr + 4) == FWTPM_NV5_VERSION &&
+        (FwLoadU16LE(hdr + 18) & FWTPM_NV5_FLAG_TWO_REGIONS) == 0;
+}
+
+/* The HAL has two regions and img is loaded. Bring a journal that had one
+ * region to two, when it fits. *saved is set when a full save was made. */
+static int FwNv5TwoUp(FWTPM_CTX* ctx, const FwNv5Image* img,
+    const FwNv5Image* other, int* saved)
+{
+    word32 need = 0;
+    int old = 0;
+    int rc = TPM_RC_SUCCESS;
+
+    ctx->nvMigrate = 1; /* these saves keep the Clock value that was loaded */
+    if (!ctx->nvTwo) {
+        if (!ctx->nvStaged) {
+            rc = FwNv5MeasureKeep(ctx, &need);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = FwNv5ToRegions(ctx, img->end, need, saved);
+            }
+        }
+    }
+    /* Region 0 still has the journal that the image in region 1 replaced */
+    else if (img->base != 0 && other->state == FW_NV5_OTHER) {
+        old = FwNv5IsOneRegion(ctx);
+        if (old < 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else if (old) {
+            *saved = 1;
+            rc = FWTPM_NV_Save(ctx);
+        }
+    }
+    ctx->nvMigrate = 0;
+    return rc;
+}
+
 /* Load a format 5 journal. Returns FWTPM_NV_LOADED when there is one,
  * TPM_RC_SUCCESS when the media hold something else, and an error code. */
 static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
 {
     FWTPM_NV_HAL* hal = &ctx->nvHal;
     FwNv5Image img;
+    FwNv5Image alt;
+    FwNv5Image* win = &img;
+    FwNv5Image* lose = &alt;
     byte key[FWTPM_NV_KEY_SIZE];
     byte hdr[8];
     word32 keySz = 0;
+    word32 half = hal->maxSize / 2;
     word32 used;
-    int isLive;
+    int isLive = 0;
+    int freshOk = 0;
+    int saved = 0;
     int rc;
 
     ctx->nvFmt5 = 0;
     ctx->nvStaged = 0;
-    ctx->nvSaveMode = 0;
+    ctx->nvSaveMode = FW_NV5_SAVE_INPLACE;
     ctx->nvMigrate = 0;
+    ctx->nvTwo = 0;
+    ctx->nvOldAlign = 0;
+    if (hal->twoRegions && ((hal->maxSize & 1) != 0 || hal->erase == NULL ||
+            (half % FwNv5VoidStep(FwNvAlign(hal))) != 0 ||
+            half <= FwNv5DataStart(FwNvAlign(hal)))) {
+        return BAD_FUNC_ARG;
+    }
     if (hal->maxSize <= FWTPM_NV5_HDR_SIZE) {
         return TPM_RC_SUCCESS;
     }
     if (FwNvGetIntegrityKey(ctx, key, &keySz) < 0) {
         return TPM_RC_FAILURE;
     }
-    rc = FwNv5Probe(ctx, key, keySz, 0, hal->maxSize, 0, &img);
-    isLive = (rc == TPM_RC_SUCCESS && img.state == FW_NV5_LIVE);
-    if (rc == TPM_RC_SUCCESS && !isLive) {
-        /* A format 4 journal is converted, unless that was done already */
-        if (hal->read(hal->ctx, 0, hdr, sizeof(hdr)) != TPM_RC_SUCCESS) {
-            rc = TPM_RC_FAILURE;
+    XMEMSET(&alt, 0, sizeof(alt));
+    rc = TPM_RC_SUCCESS;
+    if (hal->twoRegions) {
+        rc = FwNv5Probe(ctx, key, keySz, 0, half,
+            FWTPM_NV5_FLAG_TWO_REGIONS, &img);
+        if (rc == TPM_RC_SUCCESS) {
+            rc = FwNv5Probe(ctx, key, keySz, half, hal->maxSize,
+                FWTPM_NV5_FLAG_TWO_REGIONS, &alt);
         }
-        else if (FwLoadU32LE(hdr) == FWTPM_NV_MAGIC &&
-                FwLoadU32LE(hdr + 4) == FWTPM_NV_VERSION) {
-            rc = FwNv5FindStaged(ctx, key, keySz, &img, &isLive);
-            if (rc == TPM_RC_SUCCESS && !isLive) {
-                ctx->nvMigrate = 1;
+        if (rc == TPM_RC_SUCCESS) {
+            /* The later of two live images; the other is the one before
+             * it, whose retirement was cut. */
+            if (alt.state == FW_NV5_LIVE && (img.state != FW_NV5_LIVE ||
+                    alt.seq > img.seq)) {
+                win = &alt;
+                lose = &img;
+            }
+            isLive = (win->state == FW_NV5_LIVE);
+            if (isLive && lose->state == FW_NV5_LIVE &&
+                    lose->seq == win->seq) {
+                rc = FwNv5Damaged();
+            }
+            ctx->nvTwo = (byte)isLive;
+            /* First use, or a cut in the very first full save */
+            freshOk = (img.state == FW_NV5_BLANK &&
+                    (alt.state == FW_NV5_BLANK ||
+                     (alt.state == FW_NV5_INCOMPLETE && alt.seq == 1))) ||
+                (alt.state == FW_NV5_BLANK &&
+                    img.state == FW_NV5_INCOMPLETE && img.seq == 1);
+        }
+    }
+    if (rc == TPM_RC_SUCCESS && !isLive) {
+        win = &img;
+        lose = &alt;
+        rc = FwNv5Probe(ctx, key, keySz, 0, hal->maxSize, 0, &img);
+        isLive = (rc == TPM_RC_SUCCESS && img.state == FW_NV5_LIVE);
+        if (rc == TPM_RC_SUCCESS && !isLive) {
+            /* A format 4 journal is converted, unless that was done
+             * already */
+            if (hal->read(hal->ctx, 0, hdr, sizeof(hdr)) != TPM_RC_SUCCESS) {
+                rc = TPM_RC_FAILURE;
+            }
+            else if (FwLoadU32LE(hdr) == FWTPM_NV_MAGIC &&
+                    FwLoadU32LE(hdr + 4) == FWTPM_NV_VERSION) {
+                rc = FwNv5FindStaged(ctx, key, keySz, &img, &isLive);
+                if (rc == TPM_RC_SUCCESS && !isLive) {
+                    ctx->nvMigrate = 1;
+                }
+            }
+        }
+        if (rc == TPM_RC_SUCCESS && hal->twoRegions && !isLive &&
+                !ctx->nvMigrate) {
+            if (freshOk) {
+                ctx->nvTwo = 1;
+            }
+            else {
+                rc = FwNv5Damaged();
             }
         }
     }
     if (rc == TPM_RC_SUCCESS && isLive) {
-        rc = FwNv5Load(ctx, key, keySz, &img, valueBufP, valueBufSzP);
+        rc = FwNv5Load(ctx, key, keySz, win, valueBufP, valueBufSzP);
         if (rc == TPM_RC_SUCCESS) {
-            ctx->nvStaged = (img.base != 0);
+            ctx->nvStaged = (!ctx->nvTwo && win->base != 0);
+        }
+        if (rc == TPM_RC_SUCCESS && ctx->nvTwo &&
+                lose->state == FW_NV5_LIVE) {
+            rc = FwNv5Retire(ctx, lose->base,
+                lose->align == FwNvAlign(hal));
+        }
+        if (rc == TPM_RC_SUCCESS && hal->twoRegions) {
+            rc = FwNv5TwoUp(ctx, win, lose, &saved);
         }
         /* A granule the HAL no longer writes is dropped by a full save */
-        if (rc == TPM_RC_SUCCESS && img.align != FwNvAlign(hal)) {
+        if (rc == TPM_RC_SUCCESS && !saved && ctx->nvOldAlign) {
             rc = FWTPM_NV_Save(ctx);
         }
         /* Byte-writable media take the next commit over a torn tail.
          * Write-once media need a void record behind it, or a full save
          * when there is no room for one. */
-        else if (rc == TPM_RC_SUCCESS && FW_NV_APPEND_ONLY(hal)) {
-            rc = FwNv5LastUsed(ctx, img.end, img.limit, &used);
-            if (rc == TPM_RC_SUCCESS && used > img.end) {
+        else if (rc == TPM_RC_SUCCESS && !saved && FW_NV_APPEND_ONLY(hal)) {
+            rc = FwNv5LastUsed(ctx, win->end, win->limit, &used);
+            if (rc == TPM_RC_SUCCESS && used > win->end) {
                 rc = FwNv5WriteVoid(ctx, key, keySz,
-                    FwNvRoundUp(used, FwNv5VoidStep(img.align)));
+                    FwNvRoundUp(used, FwNv5VoidStep(win->align)));
                 if (rc == TPM_RC_NV_SPACE) {
                     rc = FWTPM_NV_Save(ctx);
                 }
@@ -4193,6 +4466,12 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         hdr.version == FWTPM_NV_VERSION) {
         rc = FwNvInitAppendOnly(ctx, &valueBuf, &valueBufSz);
         if (rc == TPM_RC_NV_UNINITIALIZED) {
+    #ifndef FWTPM_NV_FORMAT4
+            if (ctx->nvMigrate && hal->twoRegions) {
+                rc = FwNv5Damaged();
+            }
+            else
+    #endif
             rc = FwNvGenFreshState(ctx); /* no authenticated journal */
         }
     }
@@ -4289,6 +4568,12 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
                 (int)hdr.version, (int)FWTPM_NV_VERSION);
         #endif
         }
+    #ifndef FWTPM_NV_FORMAT4
+        if (ctx->nvMigrate && hal->twoRegions) {
+            rc = FwNv5Damaged();
+        }
+        else
+    #endif
         rc = FwNvGenFreshState(ctx);
     }
 #ifndef FWTPM_NV_FORMAT4
@@ -4785,7 +5070,7 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     if (rc == 0 && fmt5) {
         rc = FwNv5WriteCommit(ctx, key, keySz);
         if (rc == 0) {
-            ctx->nvStaged = (byte)keep;
+            FwNv5SaveEnd(ctx, &sv);
         }
     }
 #endif

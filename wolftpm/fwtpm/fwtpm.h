@@ -901,6 +901,12 @@ struct FWTPM_NV_HAL_S {
     /* Append-only (write-once flash) mode; needs WOLFTPM_FWTPM_NV_APPEND_ONLY.
      * Remaining bits reserved. */
     unsigned int appendOnly : 1;
+    /* Keep the journal in two regions, [0, maxSize/2) and [maxSize/2,
+     * maxSize), and write every full save to the one that is not in use, so
+     * that a power loss during a full save keeps the state. maxSize/2 must
+     * be a multiple of the erase block and of writeAlign, and erase must
+     * change nothing outside the range it is given. */
+    unsigned int twoRegions : 1;
     /* Optional commit boundaries, used when both are set and the journal is
      * not append-only. begin is called before the reads, writes and erase of
      * one journal commit (one appended entry, or one full save) and commit
@@ -1123,6 +1129,8 @@ typedef struct FWTPM_CTX {
     byte nvStaged;      /* ... and lies behind the format 4 one it replaces */
     byte nvSaveMode;    /* the next full save writes a staged image */
     byte nvMigrate;     /* a format 4 journal is loaded to be converted */
+    byte nvTwo;         /* the journal alternates between two regions */
+    byte nvOldAlign;    /* the image in use has another write granule */
 #endif
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY

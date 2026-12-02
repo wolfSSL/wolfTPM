@@ -30001,6 +30001,8 @@ static void test_fwtpm_nv_data_pool_journal(void)
 #define RN_F_APPEND   0x04 /* write-once, append-only */
 #define RN_F_NOERASE  0x08
 #define RN_F_FIXKEY   0x10 /* the key of the journal fixture */
+#define RN_F_TWO      0x20 /* two regions */
+#define RN_F_FLIP     0x40 /* the base image is in the other region */
 
 typedef struct RnHal {
     byte img[RN_SIZE];
@@ -30193,6 +30195,7 @@ static void RnSetHal(FWTPM_CTX* ctx)
     hal.maxSize = RN_SIZE;
     hal.writeAlign = gRn.align;
     hal.appendOnly = (gRn.flags & RN_F_APPEND) ? 1 : 0;
+    hal.twoRegions = (gRn.flags & RN_F_TWO) ? 1 : 0;
     AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
     AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
 }
@@ -30545,6 +30548,9 @@ static void RnMakeBase(int flags, word32 align)
     AssertIntEQ(RnStart(ctx, 1), 0);
     PlFillBase(ctx);
     AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    if (flags & RN_F_FLIP) {
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    }
     RnDrop(ctx);
     memcpy(gRnBase, gRn.img, sizeof(gRnBase));
 
@@ -30560,7 +30566,8 @@ static void RnMakeBase(int flags, word32 align)
  * append costs that append at most, and a cut in a full save, which erases
  * the one region there is, can lose the journal. A format 4 journal is lost
  * by a cut in any commit, and an append-only one that is rewritten to drop a
- * torn tail gets a new Clock checkpoint. */
+ * torn tail gets a new Clock checkpoint. With two regions a full save keeps
+ * the state as well; only the first start has none to keep. */
 static int RnAllowed(const RnSeq* seq)
 {
     int allowed = PL_BEFORE | PL_AFTER;
@@ -30570,6 +30577,10 @@ static int RnAllowed(const RnSeq* seq)
     }
 #ifdef FWTPM_NV_FORMAT4
     allowed |= PL_FRESH;
+#else
+    if (gRn.flags & RN_F_TWO) {
+        return (seq->flags & PL_F_FIRST) ? (allowed | PL_FRESH) : allowed;
+    }
 #endif
     if (seq->fullSave) {
         allowed |= PL_FRESH;
@@ -30593,6 +30604,11 @@ static void RnRunAll(const char* what, int flags, word32 align, int tears)
         }
         gRn.tear = t;
         for (i = 0; i < RN_SEQ_COUNT; i++) {
+            /* these make the journal full by moving the end of the HAL */
+            if ((flags & RN_F_TWO) && (gRnSeqs[i].op == PlOpFull ||
+                    gRnSeqs[i].op == PlOpFullDelete)) {
+                continue;
+            }
             RnRunCuts(&gRnSeqs[i], RnAllowed(&gRnSeqs[i]));
         }
     }
@@ -30879,7 +30895,241 @@ static void RnMigrateNoRoom(int flags, word32 align)
     AssertIntEQ(gPlGot.nvIndex.inUse, 1);
     AssertIntEQ(gPlGot.persistent.used, 1);
 }
+
+/* A two-region journal whose region is full: the append makes a full save
+ * to the other region first. */
+static void RnRunRegionFull(int flags, word32 align, int tears)
+{
+    static const RnSeq full = { "region full", PlOpFlags, 0, 0, 1 };
+    FWTPM_CTX* ctx = &gPlRun;
+    word32 limit, step, base;
+    int t;
+
+    RnMakeBase(flags, align);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    base = ctx->nvBase;
+    limit = base + RN_SIZE / 2;
+    step = ctx->nvWritePos;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    step = ctx->nvWritePos - step;
+    while (limit - ctx->nvWritePos >= step) {
+        AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    }
+    AssertIntEQ(ctx->nvBase, base);
+    RnDrop(ctx);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(PlOpFlags(ctx), 0);
+    AssertIntNE(ctx->nvBase, base);
+    RnDrop(ctx);
+
+    for (t = 0; t < RN_TEAR_COUNT; t++) {
+        if (tears & (1 << t)) {
+            gRn.tear = t;
+            RnRunCuts(&full, PL_BEFORE | PL_AFTER);
+        }
+    }
+    gRn.tear = RN_TEAR_NONE;
+}
+
+/* A format 4 journal that fits a region is converted by an image in region
+ * 1, and a full save to region 0 then removes it. */
+static void RnMigrateTwo(int flags, word32 align, int tears)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    const word32 half = RN_SIZE / 2;
+
+    RnMakeBase4(flags | RN_F_TWO, align, 0);
+    RnMigrateCuts(tears);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntGT(gRn.ops, 0);
+    AssertIntEQ(ctx->nvFmt5, 1);
+    AssertIntEQ(ctx->nvTwo, 1);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(ctx->nvSeq, 2);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18) & FWTPM_NV5_FLAG_TWO_REGIONS,
+        FWTPM_NV5_FLAG_TWO_REGIONS);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 8), 1);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gRn.ops, 0);
+    RnAssertSame(&gPlGot, &gPlBefore);
+}
+
+/* A format 5 journal of a HAL that had one region goes to two regions the
+ * same way. */
+static void RnOneToTwo(int flags, word32 align, int tears)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    RnMakeBase(flags, align);
+    AssertIntEQ(RnRestart(&gPlBefore), 0);
+    AssertIntEQ(FwLoadU16LE(gRnBase + 18) & FWTPM_NV5_FLAG_TWO_REGIONS, 0);
+    gRn.flags |= RN_F_TWO;
+    RnMigrateCuts(tears);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntGT(gRn.ops, 0);
+    AssertIntEQ(ctx->nvTwo, 1);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18) & FWTPM_NV5_FLAG_TWO_REGIONS,
+        FWTPM_NV5_FLAG_TWO_REGIONS);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gRn.ops, 0);
+    RnAssertSame(&gPlGot, &gPlBefore);
+}
 #endif /* !FWTPM_NV_FORMAT4 */
+
+/* A HAL with two regions: a full save writes the region that is not in use
+ * and then retires the other, so a power loss in it keeps the state. A
+ * journal that no power loss leaves behind is not replaced. */
+static void test_fwtpm_nv_two_regions(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    static byte keep[RN_SIZE];
+    FWTPM_CTX* ctx = &gPlRun;
+    const word32 half = RN_SIZE / 2;
+    byte seed[FWTPM_SEED_SIZE];
+
+    gRnCuts = 0;
+    gRnSecondCuts = 0;
+    RnRunAll("two regions, byte", RN_F_KEY | RN_F_TWO, 0, 0x7);
+    RnRunAll("two regions, byte, region 0", RN_F_KEY | RN_F_TWO | RN_F_FLIP,
+        0, 0x1);
+    RnRunAll("two regions, byte, no key", RN_F_TWO, 1, 0x1);
+    RnRunAll("two regions, byte, commit hooks",
+        RN_F_KEY | RN_F_TWO | RN_F_HOOKS, 0, 0x1);
+    RnRunRegionFull(RN_F_KEY | RN_F_TWO, 0, 0x7);
+    RnMigrateTwo(RN_F_KEY, 0, 0x7);
+    RnMigrateTwo(0, 0, 0x1);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_TWO, 0);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_TWO | RN_F_HOOKS, 0);
+    RnOneToTwo(RN_F_KEY, 0, 0x7);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnRunAll("two regions, append-only 1",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND, 1, 0x7);
+    RnRunAll("two regions, append-only 16",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16, 0x7);
+    RnRunAll("two regions, append-only 16, region 0",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND | RN_F_FLIP, 16, 0x1);
+    RnRunAll("two regions, append-only 64",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND, 64, 0x7);
+    RnRunAll("two regions, append-only 16, no key",
+        RN_F_TWO | RN_F_APPEND, 16, 0x1);
+    RnRunRegionFull(RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16, 0x7);
+    RnMigrateTwo(RN_F_KEY | RN_F_APPEND, 16, 0x7);
+    RnMigrateTwo(RN_F_KEY | RN_F_APPEND, 64, 0x1);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16);
+    RnOneToTwo(RN_F_KEY | RN_F_APPEND, 16, 0x7);
+#endif
+    AssertIntGT(gRnCuts, 0);
+
+    /* The first image is in region 0, the next in region 1 */
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY | RN_F_TWO;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(ctx->nvTwo, 1);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 8), 1);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 12), half);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18), FWTPM_NV5_FLAG_TWO_REGIONS);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 20), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half), 0xFFFFFFFFUL);
+    memcpy(seed, ctx->ownerSeed, sizeof(seed));
+
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvBase, half);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 8), 2);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 12), half);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 20), half);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 32), 0xFFFFFFFFUL);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 32), 0); /* region 0 is retired */
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntGT(ctx->nvWritePos, half);
+
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 8), 3);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 32), 0xFFFFFFFFUL);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 32), 0);
+
+    /* Region 1 gets the next one. With its retirement undone region 0 is a
+     * complete earlier image: the later one is loaded, and region 0 is
+     * retired again. */
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvBase, half);
+    RnDrop(ctx);
+    memcpy(keep, gRn.img, sizeof(keep));
+    memset(gRn.img + 32, 0xFF, 4);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.flags[0], 0);
+    AssertIntEQ(memcmp(gPlGot.ownerSeed, seed, sizeof(seed)), 0);
+    AssertIntEQ(memcmp(gRn.img, keep, sizeof(keep)), 0);
+
+    /* Damage to the image in use is not answered with the retired one, or
+     * with a new state */
+    gRn.img[half + 9] ^= 0x01;
+    AssertIntNE(RnStart(ctx, 0), 0);
+    gRn.img[half + 9] ^= 0x01;
+    gRn.img[half + 40] ^= 0x10;
+    memcpy(keep, gRn.img, sizeof(keep));
+    AssertIntNE(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(gRn.img, keep, sizeof(keep)), 0);
+    /* It would be with one that is not retired, which is what the retire
+     * slot is for */
+    memset(gRn.img + 32, 0xFF, 4);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.flags[0], 1);
+
+    /* Neither blank nor a journal */
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    memset(gRn.img + 100, 0x5A, 10);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    memset(gRn.img + half + 100, 0x5A, 10);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    /* A header that was cut, on media that are blank otherwise, is the
+     * first start */
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    memset(gRn.img, 0x5A, 10);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, seed, sizeof(seed)), 0);
+
+    /* A format 4 journal that does not load */
+    RnMakeBase4(RN_F_KEY | RN_F_TWO, 0, 0);
+    gRn.img[NvImgFirstEntry(gRn.img) + 5] ^= 0x01;
+    memcpy(keep, gRn.img, sizeof(keep));
+    AssertIntNE(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(gRn.img, keep, sizeof(keep)), 0);
+    gRn.flags &= ~RN_F_TWO;
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        sizeof(seed)), 0);
+
+    /* The regions need an erase callback and a size that divides */
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRn.flags = RN_F_KEY | RN_F_TWO | RN_F_NOERASE;
+    AssertIntEQ(RnStart(ctx, 0), BAD_FUNC_ARG);
+    fwtpm_pass("NV two regions:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV two regions:");
+#endif
+}
 
 /* The format 4 journal of a custom HAL is converted to format 5 by its first
  * start, with no state lost wherever that start is cut. */
@@ -41338,6 +41588,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_format5_layout();
         test_fwtpm_nv_hal_power_cut();
         test_fwtpm_nv_format4_migration();
+        test_fwtpm_nv_two_regions();
         return 0;
     }
 #endif
@@ -42299,6 +42550,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_format5_layout();
     test_fwtpm_nv_hal_power_cut();
     test_fwtpm_nv_format4_migration();
+    test_fwtpm_nv_two_regions();
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */
