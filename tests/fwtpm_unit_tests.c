@@ -27443,8 +27443,7 @@ static void test_fwtpm_nv_seed_records_required(void)
     fwtpm_pass("NV seed records required:", 0);
 }
 
-#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
-    !defined(_WIN32)
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
 /* Power cut tests for the file backend. They run in a directory of their own.
  * The fault hook stops the backend before a chosen step, the context is
  * dropped with the backend still stopped, and a new context is started on the
@@ -27485,6 +27484,7 @@ static void test_fwtpm_nv_seed_records_required(void)
     #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER | PL_FRESH | PL_NOSTART)
 #endif
 
+#ifndef NO_FILESYSTEM
 typedef struct PlDir {
     int nvSz; /* -1 when the file is not there */
     int keySz;
@@ -27495,6 +27495,7 @@ typedef struct PlDir {
     byte key[PL_KEY_MAX];
     byte keyNew[PL_KEY_MAX];
 } PlDir;
+#endif /* !NO_FILESYSTEM */
 
 typedef struct PlState {
     byte ownerSeed[FWTPM_SEED_SIZE];
@@ -27540,21 +27541,27 @@ typedef int (*PlOp)(FWTPM_CTX* ctx);
 
 static FWTPM_CTX gPlRun;
 static FWTPM_CTX gPlLoad;
+#ifndef NO_FILESYSTEM
 static PlDir gPlBase;
 static PlDir gPlCut;
 static PlDir gPlNow;
+#endif /* !NO_FILESYSTEM */
 static PlState gPlBefore;
 static PlState gPlAfter;
 static PlState gPlWant;
 static PlState gPlGot;
 static UINT64 gPlClockMs;
 static int gPlArg;
+#ifndef NO_FILESYSTEM
 static int gPlCutAt;
 static int gPlSteps;
 static int gPlCutStep;
+#endif /* !NO_FILESYSTEM */
 static FWTPM_CTX* gPlLive;
 static byte gPlLiveSeeds[3][FWTPM_SEED_SIZE];
+#ifndef NO_FILESYSTEM
 static byte gPlTrace[256];
+#endif /* !NO_FILESYSTEM */
 
 static UINT64 PlClock(void* c)
 {
@@ -27562,6 +27569,7 @@ static UINT64 PlClock(void* c)
     return gPlClockMs;
 }
 
+#ifndef NO_FILESYSTEM
 static int PlFileLoad(const char* path, byte* buf, int maxSz)
 {
     int fd = open(path, O_RDONLY);
@@ -27642,6 +27650,7 @@ static int PlDirBlank(const PlDir* d)
     }
     return 1;
 }
+#endif /* !NO_FILESYSTEM */
 
 static int PlNvSlot(FWTPM_CTX* ctx)
 {
@@ -27729,6 +27738,7 @@ static void PlLiveSeeds(FWTPM_CTX* ctx)
     memcpy(gPlLiveSeeds[2], ctx->platformSeed, FWTPM_SEED_SIZE);
 }
 
+#ifndef NO_FILESYSTEM
 static int PlHook(int step)
 {
     if (gPlSteps < (int)sizeof(gPlTrace)) {
@@ -27785,8 +27795,10 @@ static void PlDrop(FWTPM_CTX* ctx)
     (void)FWTPM_Cleanup(ctx);
     FWTPM_NV_TestFileHook(NULL, 0);
 }
+#endif /* !NO_FILESYSTEM */
 
 #ifdef FWTPM_TEST_NV_CUT_REPORT
+#ifndef NO_FILESYSTEM
 static const char* PlStepName(int step)
 {
     switch (step) {
@@ -27807,6 +27819,7 @@ static const char* PlStepName(int step)
     }
     return "?";
 }
+#endif /* !NO_FILESYSTEM */
 
 static const char* PlResultName(int res)
 {
@@ -27822,6 +27835,7 @@ static const char* PlResultName(int res)
 }
 #endif
 
+#ifndef NO_FILESYSTEM
 /* Start a new context on the files as they are and say what it loaded */
 static int PlRestart(PlState* got)
 {
@@ -27834,6 +27848,7 @@ static int PlRestart(PlState* got)
     PlDrop(&gPlLoad);
     return 0;
 }
+#endif /* !NO_FILESYSTEM */
 
 static int PlClassify(const PlState* got, const PlState* before,
     const PlState* after)
@@ -27866,6 +27881,7 @@ static int PlClassify(const PlState* got, const PlState* before,
     return isPart ? PL_PART : PL_OTHER;
 }
 
+#ifndef NO_FILESYSTEM
 /* Restart after a cut. A sequence that generates seeds is committed with the
  * ones the cut context was writing. */
 static int PlCutResult(int flags)
@@ -28031,6 +28047,7 @@ static void PlRunCuts(const char* name, PlOp op, int flags, int allowed)
     printf("  %-22s %d cut points\n", name, total);
 #endif
 }
+#endif /* !NO_FILESYSTEM */
 
 static int PlOpSeeds(FWTPM_CTX* ctx)
 {
@@ -28204,25 +28221,19 @@ static int PlOpPcrAllocate(FWTPM_CTX* ctx)
     return (rc != 0) ? rc : (int)GetRspRC(gRsp);
 }
 
+#ifndef NO_FILESYSTEM
 static int PlOpFirstStart(FWTPM_CTX* ctx)
 {
     return FWTPM_Init(ctx);
 }
+#endif /* !NO_FILESYSTEM */
 
-/* Give the context a state with every kind of record and save it as the base
- * files of the sequences */
-static void PlMakeBase(void)
+/* Give the context a state with every kind of record */
+static void PlFillBase(FWTPM_CTX* ctx)
 {
-    static PlDir none;
-    FWTPM_CTX* ctx = &gPlRun;
     FWTPM_NvIndex* nv;
     FWTPM_Object* obj;
     byte key[32];
-
-    PlDirEmpty(&none);
-    PlDirStore(&none);
-    gPlClockMs = 1000;
-    AssertIntEQ(PlStart(ctx, 1), 0);
 
     ctx->ownerAuth.size = 4;
     memset(ctx->ownerAuth.buffer, 0x11, 4);
@@ -28266,6 +28277,20 @@ static void PlMakeBase(void)
     obj->name.name[1] = TPM_ALG_SHA256;
     memset(obj->name.name + 2, 0x34, TPM_SHA256_DIGEST_SIZE);
     memcpy(&obj->qualifiedName, &obj->name, sizeof(obj->name));
+}
+
+#ifndef NO_FILESYSTEM
+/* ... and save it as the base files of the sequences */
+static void PlMakeBase(void)
+{
+    static PlDir none;
+    FWTPM_CTX* ctx = &gPlRun;
+
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    gPlClockMs = 1000;
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    PlFillBase(ctx);
 
     AssertIntEQ(FWTPM_NV_Save(ctx), 0);
     PlDrop(ctx);
@@ -28980,6 +29005,7 @@ static void test_fwtpm_nv_file_damaged(void)
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV file damaged journal:", 0);
 }
+#endif /* !NO_FILESYSTEM */
 
 /* Journal and key file written by the release before the atomic replace
  * (upstream edf1a1cf, default configure): a full save of a known state and
@@ -29040,6 +29066,7 @@ static const byte gPlFixtureKey[] = {
     0x24, 0x05, 0xA5, 0xF7, 0x80, 0x8C, 0xB2, 0xBB
 };
 
+#ifndef NO_FILESYSTEM
 /* A journal of the earlier release loads, takes an append and a full save,
  * and stays in the format that release reads. */
 static void test_fwtpm_nv_file_compat(void)
@@ -29480,6 +29507,7 @@ static void test_fwtpm_nv_layout_compat(void)
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV journal of earlier storage layout:", 0);
 }
+#endif /* !NO_FILESYSTEM */
 
 static UINT32 resource_property(FWTPM_CTX* ctx, UINT32 property);
 
@@ -29497,6 +29525,7 @@ static int PlEvict(FWTPM_CTX* ctx, UINT32 object, UINT32 persistent)
     return (int)GetRspRC(gRsp);
 }
 
+#ifndef NO_FILESYSTEM
 /* Private keys of persistent objects and of the primary cache share one
  * pool: a key takes the bytes it has, a freed key gives them back, and a key
  * the pool has no room for is refused without a change to the others. */
@@ -29685,7 +29714,9 @@ static void test_fwtpm_privkey_pool_journal(void)
     PlLeaveDir(cwd, dir);
     fwtpm_pass("Private key pool smaller than a journal:", 0);
 }
+#endif /* !NO_FILESYSTEM */
 
+#if !defined(NO_FILESYSTEM) || defined(FWTPM_FULL_POOLS)
 static FWTPM_NvIndex* PlNvFind(FWTPM_CTX* ctx, UINT32 nvIndex)
 {
     int i;
@@ -29708,7 +29739,9 @@ static int PlNvDefine(FWTPM_CTX* ctx, UINT32 nvIndex, UINT16 size)
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return (int)GetRspRC(gRsp);
 }
+#endif
 
+#ifndef NO_FILESYSTEM
 /* The data of the NV indices share one pool: an index takes its dataSize,
  * an undefined index gives it back, and an index the pool has no room for
  * is refused without a change to the others. */
@@ -29874,6 +29907,622 @@ static void test_fwtpm_nv_data_pool_journal(void)
 
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV index data pool smaller than a journal:", 0);
+}
+#endif /* !NO_FILESYSTEM */
+
+/* Power cut tests for a custom NV HAL. The HAL keeps the journal in a RAM
+ * image and counts its writes and erases. It stops at a chosen one, as the
+ * file hook does: that operation and every later one do not reach the image.
+ * The context is dropped with the HAL stopped and a new one is started on
+ * the image as the cut left it. */
+#define RN_SIZE    (32 * 1024)
+#define RN_SECTOR  1024
+
+/* What the operation that is cut leaves behind */
+#define RN_TEAR_NONE    0 /* nothing */
+#define RN_TEAR_PREFIX  1 /* the first half of it */
+#define RN_TEAR_BITS    2 /* some of its bits */
+#define RN_TEAR_COUNT   3
+
+/* Cuts of one restart in an append-only build, see RnCutStride */
+#ifndef RN_CUT_SAMPLES
+#define RN_CUT_SAMPLES  8
+#endif
+
+/* The HAL of a run */
+#define RN_F_KEY      0x01
+#define RN_F_HOOKS    0x02 /* begin and commit */
+#define RN_F_APPEND   0x04 /* write-once, append-only */
+#define RN_F_NOERASE  0x08
+
+typedef struct RnHal {
+    byte img[RN_SIZE];
+    byte atBegin[RN_SIZE];
+    int flags;
+    word32 align;
+    int tear;
+    int ops;
+    int cutAt;
+    int fired;
+    int dead;
+    int inCommit;
+    int badProgram;
+    word32 rnd;
+} RnHal;
+
+typedef struct RnSeq {
+    const char* name;
+    PlOp op;
+    int flags;
+    int arg;
+    int fullSave;
+} RnSeq;
+
+static RnHal gRn;
+static byte gRnBase[RN_SIZE];
+static byte gRnCut[RN_SIZE];
+static int gRnCuts;
+static int gRnSecondCuts;
+
+static int RnRead(void* c, word32 off, byte* buf, word32 sz)
+{
+    (void)c;
+    if ((size_t)off + sz > RN_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    memcpy(buf, gRn.img + off, sz);
+    return TPM_RC_SUCCESS;
+}
+
+static byte RnRand(void)
+{
+    gRn.rnd = gRn.rnd * 1103515245U + 12345U;
+    return (byte)(gRn.rnd >> 16);
+}
+
+/* Count one operation. Returns 1 when this is the one that is cut. */
+static int RnStep(void)
+{
+    gRn.ops++;
+    if (gRn.cutAt == 0 || gRn.ops != gRn.cutAt) {
+        return 0;
+    }
+    gRn.dead = 1;
+    gRn.fired = 1;
+    if (gPlLive != NULL) {
+        PlLiveSeeds(gPlLive);
+    }
+    /* A commit that was not finished did not happen */
+    if (gRn.inCommit) {
+        memcpy(gRn.img, gRn.atBegin, sizeof(gRn.img));
+    }
+    return 1;
+}
+
+static int RnWrite(void* c, word32 off, const byte* buf, word32 sz)
+{
+    word32 i;
+    word32 n = sz;
+    int cut;
+    byte v, r;
+
+    (void)c;
+    if (gRn.dead || (size_t)off + sz > RN_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    cut = RnStep();
+    if (cut) {
+        if (gRn.inCommit || gRn.tear == RN_TEAR_NONE) {
+            return TPM_RC_FAILURE;
+        }
+        if (gRn.tear == RN_TEAR_PREFIX) {
+            n = sz / 2;
+        }
+    }
+    if ((gRn.flags & RN_F_APPEND) && gRn.align > 1 &&
+            ((off % gRn.align) != 0 || (sz % gRn.align) != 0)) {
+        gRn.badProgram++;
+    }
+    for (i = 0; i < n; i++) {
+        v = buf[i];
+        if (gRn.flags & RN_F_APPEND) {
+            /* a program only clears bits */
+            if ((gRn.img[off + i] & v) != v) {
+                gRn.badProgram++;
+            }
+            v &= gRn.img[off + i];
+        }
+        if (cut && gRn.tear == RN_TEAR_BITS) {
+            r = RnRand();
+            v = (byte)((gRn.img[off + i] & ~r) | (v & r));
+        }
+        gRn.img[off + i] = v;
+    }
+    return cut ? TPM_RC_FAILURE : TPM_RC_SUCCESS;
+}
+
+static int RnErase(void* c, word32 off, word32 sz)
+{
+    word32 i;
+    word32 n = sz;
+    int cut;
+
+    (void)c;
+    if (gRn.dead || (size_t)off + sz > RN_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    if ((off % RN_SECTOR) != 0) {
+        gRn.badProgram++;
+    }
+    cut = RnStep();
+    if (cut) {
+        if (gRn.inCommit || gRn.tear == RN_TEAR_NONE) {
+            return TPM_RC_FAILURE;
+        }
+        /* some of the sectors, and one of them only in part */
+        n = (sz / 2 / RN_SECTOR) * RN_SECTOR;
+        if (gRn.tear == RN_TEAR_BITS) {
+            for (i = n; i < n + RN_SECTOR && i < sz; i++) {
+                gRn.img[off + i] |= RnRand();
+            }
+        }
+    }
+    memset(gRn.img + off, 0xFF, n);
+    return cut ? TPM_RC_FAILURE : TPM_RC_SUCCESS;
+}
+
+static int RnKey(void* c, byte* key, word32* keySz)
+{
+    (void)c;
+    memset(key, 0x5A, 32);
+    *keySz = 32;
+    return 0;
+}
+
+static int RnBegin(void* c)
+{
+    (void)c;
+    if (gRn.dead || gRn.inCommit) {
+        return TPM_RC_FAILURE;
+    }
+    memcpy(gRn.atBegin, gRn.img, sizeof(gRn.atBegin));
+    gRn.inCommit = 1;
+    return TPM_RC_SUCCESS;
+}
+
+static int RnCommit(void* c, int aborted)
+{
+    (void)c;
+    if (gRn.dead || !gRn.inCommit) {
+        return TPM_RC_FAILURE;
+    }
+    gRn.inCommit = 0;
+    if (aborted) {
+        memcpy(gRn.img, gRn.atBegin, sizeof(gRn.img));
+    }
+    return TPM_RC_SUCCESS;
+}
+
+static void RnSetHal(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_HAL hal;
+
+    memset(&hal, 0, sizeof(hal));
+    hal.read = RnRead;
+    hal.write = RnWrite;
+    if (!(gRn.flags & RN_F_NOERASE)) {
+        hal.erase = RnErase;
+    }
+    if (gRn.flags & RN_F_KEY) {
+        hal.get_integrity_key = RnKey;
+    }
+    if (gRn.flags & RN_F_HOOKS) {
+        hal.begin = RnBegin;
+        hal.commit = RnCommit;
+    }
+    hal.maxSize = RN_SIZE;
+    hal.writeAlign = gRn.align;
+    hal.appendOnly = (gRn.flags & RN_F_APPEND) ? 1 : 0;
+    AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+    AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+}
+
+/* Cut before operation cutAt, counted from here */
+static void RnArm(FWTPM_CTX* live, int cutAt)
+{
+    gPlLive = live;
+    gRn.ops = 0;
+    gRn.cutAt = cutAt;
+    gRn.fired = 0;
+    gRn.dead = 0;
+    gRn.inCommit = 0;
+}
+
+static int RnStart(FWTPM_CTX* ctx, int startup)
+{
+    int rc;
+    int rspSize = 0;
+    int cmdSz;
+
+    memset(ctx, 0, sizeof(*ctx));
+    RnSetHal(ctx);
+    rc = FWTPM_Init(ctx);
+    if (rc == 0 && startup) {
+        cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Startup);
+        PutU16BE(gCmd + cmdSz, TPM_SU_CLEAR);
+        cmdSz += 2;
+        rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        if (rc == 0) {
+            rc = (int)GetRspRC(gRsp);
+        }
+    }
+    return rc;
+}
+
+/* Drop a context with the HAL stopped */
+static void RnDrop(FWTPM_CTX* ctx)
+{
+    gRn.dead = 1;
+    (void)FWTPM_Cleanup(ctx);
+    gRn.dead = 0;
+    gRn.cutAt = 0;
+    gRn.inCommit = 0;
+}
+
+static int RnRestart(PlState* got)
+{
+    int rc;
+
+    RnArm(NULL, 0);
+    rc = RnStart(&gPlLoad, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    PlCapture(&gPlLoad, got);
+    RnDrop(&gPlLoad);
+    AssertIntEQ(gRn.badProgram, 0);
+    return 0;
+}
+
+static int RnOpFirstStart(FWTPM_CTX* ctx)
+{
+    RnSetHal(ctx);
+    return FWTPM_Init(ctx);
+}
+
+/* The state is the one a first start leaves, whichever seeds it has. The
+ * three seeds come first. */
+static int RnIsFirstState(const PlState* got)
+{
+    int i;
+
+    for (i = 3; i < PL_FIELD_COUNT; i++) {
+        if (memcmp((const byte*)got + gPlFields[i].off,
+                (const byte*)&gPlAfter + gPlFields[i].off,
+                gPlFields[i].sz) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Restart on the image as the cut left it */
+static int RnCutResult(int flags)
+{
+    int res;
+
+    memcpy(gRnCut, gRn.img, sizeof(gRnCut));
+    if (RnRestart(&gPlGot) != 0) {
+        return PL_NOSTART;
+    }
+    memcpy(&gPlWant, &gPlAfter, sizeof(gPlWant));
+    if (flags & PL_F_SEED_O) {
+        memcpy(gPlWant.ownerSeed, gPlLiveSeeds[0], FWTPM_SEED_SIZE);
+    }
+    if (flags & PL_F_SEED_E) {
+        memcpy(gPlWant.endorsementSeed, gPlLiveSeeds[1], FWTPM_SEED_SIZE);
+    }
+    if (flags & PL_F_SEED_P) {
+        memcpy(gPlWant.platformSeed, gPlLiveSeeds[2], FWTPM_SEED_SIZE);
+    }
+    res = PlClassify(&gPlGot, (flags & PL_F_FIRST) ? NULL : &gPlBefore,
+        &gPlWant);
+    /* There was no state before a first start: a restart that does not have
+     * the state after it has started for the first time itself */
+    if ((flags & PL_F_FIRST) && res != PL_AFTER) {
+        res = RnIsFirstState(&gPlGot) ? PL_BEFORE : PL_OTHER;
+    }
+    return res;
+}
+
+/* Run a sequence on the base image, cut before operation cutAt (0 for no
+ * cut). The HAL is left stopped. */
+static int RnRunOp(PlOp op, int flags, int cutAt, int* isLive)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    int rc;
+
+    gPlClockMs = 1000;
+    if (flags & PL_F_FIRST) {
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        memset(ctx, 0, sizeof(*ctx));
+        RnArm(ctx, cutAt);
+        rc = op(ctx);
+        *isLive = (rc == 0);
+    }
+    else {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        AssertIntEQ(RnStart(ctx, flags & PL_F_STARTUP), 0);
+        RnArm(ctx, cutAt);
+        rc = op(ctx);
+        *isLive = 1;
+    }
+    if (cutAt == 0) {
+        PlLiveSeeds(ctx);
+    }
+    gRn.dead = 1;
+    return rc;
+}
+
+static void RnRunDrop(int isLive)
+{
+    if (isLive) {
+        RnDrop(&gPlRun);
+    }
+    gRn.dead = 0;
+    gRn.cutAt = 0;
+    gRn.inCommit = 0;
+}
+
+static void RnCheck(const RnSeq* seq, int n, int total, int m, int res,
+    int allowed)
+{
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    int i;
+
+    (void)allowed;
+    if (res == PL_OTHER) {
+        for (i = 0; i < PL_FIELD_COUNT; i++) {
+            if (memcmp((const byte*)&gPlGot + gPlFields[i].off,
+                    (const byte*)&gPlBefore + gPlFields[i].off,
+                    gPlFields[i].sz) != 0 &&
+                memcmp((const byte*)&gPlGot + gPlFields[i].off,
+                    (const byte*)&gPlWant + gPlFields[i].off,
+                    gPlFields[i].sz) != 0) {
+                printf("    other: %s\n", gPlFields[i].name);
+            }
+        }
+    }
+    if (m == 0) {
+        printf("  %-22s tear %d cut %2d/%-2d -> %s\n", seq->name, gRn.tear,
+            n, total, PlResultName(res));
+    }
+    else {
+        printf("  %-22s tear %d cut %2d/%-2d, restart cut %d -> %s\n",
+            seq->name, gRn.tear, n, total, m, PlResultName(res));
+    }
+#else
+    (void)seq;
+    (void)n;
+    (void)total;
+    (void)m;
+    AssertIntNE(res & allowed, 0);
+#endif
+}
+
+/* How far apart the cuts of a restart that has total operations are: 1, for
+ * every one of them. An append-only build restarts with many more, so it
+ * takes the first, the last and about RN_CUT_SAMPLES between them, a prime
+ * apart so that they are not at the same write of each record.
+ * FWTPM_TEST_NV_CUT_ALL has it take every one as well. */
+static int RnCutStride(int total)
+{
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_TEST_NV_CUT_ALL)
+    int p = total / RN_CUT_SAMPLES;
+    int d;
+
+    if (p < 2) {
+        return 1;
+    }
+    for (p |= 1; ; p += 2) {
+        for (d = 3; d * d <= p && p % d != 0; d += 2) {
+        }
+        if (d * d > p) {
+            return p;
+        }
+    }
+#else
+    (void)total;
+    return 1;
+#endif
+}
+
+/* The cut after m, in the restart of the image that cut n left. The second
+ * one moves with n so that the images are not all cut at the same writes. */
+static int RnNextCut(int m, int stride, int total, int n)
+{
+    int next = (m == 1) ? 2 + n % stride : m + stride;
+
+    return (m < total && next > total) ? total : next;
+}
+
+/* Cut a sequence before each of its writes and erases and restart. Then cut
+ * that restart before each of its own and restart again. */
+static void RnRunCuts(const RnSeq* seq, int allowed)
+{
+    static byte afterCut[RN_SIZE];
+    int flags = seq->flags;
+    int n, m, mTotal, mStep, total, isLive, rc, fired, res;
+
+    gPlArg = seq->arg;
+    if (flags & PL_F_MULTI) {
+        allowed |= PL_PART;
+    }
+    if (!(flags & PL_F_FIRST)) {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        AssertIntEQ(RnStart(&gPlRun, flags & PL_F_STARTUP), 0);
+        RnDrop(&gPlRun);
+        AssertIntEQ(RnRestart(&gPlBefore), 0);
+    }
+
+    AssertIntEQ(RnRunOp(seq->op, flags, 0, &isLive), 0);
+    total = gRn.ops;
+    RnRunDrop(isLive);
+    AssertIntGT(total, 0);
+    AssertIntEQ(RnRestart(&gPlAfter), 0);
+    if (!(flags & PL_F_FIRST)) {
+        AssertIntNE(memcmp(&gPlBefore, &gPlAfter, sizeof(gPlAfter)), 0);
+    }
+
+    for (n = 1; n <= total; n++) {
+        (void)RnRunOp(seq->op, flags, n, &isLive);
+        AssertIntEQ(gRn.fired, 1);
+        RnRunDrop(isLive);
+        res = RnCutResult(flags);
+        RnCheck(seq, n, total, 0, res, allowed);
+        gRnCuts++;
+        memcpy(afterCut, gRnCut, sizeof(afterCut));
+        mTotal = gRn.ops;
+        mStep = RnCutStride(mTotal);
+
+        for (m = 1; m < RN_SIZE; m = RnNextCut(m, mStep, mTotal, n)) {
+            memcpy(gRn.img, afterCut, sizeof(gRn.img));
+            gPlClockMs = 1000;
+            memset(&gPlRun, 0, sizeof(gPlRun));
+            RnArm((flags & PL_F_FIRST) ? &gPlRun : NULL, m);
+            RnSetHal(&gPlRun);
+            rc = FWTPM_Init(&gPlRun);
+            fired = gRn.fired;
+            gRn.dead = 1;
+            RnRunDrop(rc == 0);
+            if (!fired) {
+                break;
+            }
+            res = RnCutResult(flags);
+            RnCheck(seq, n, total, m, res, allowed);
+            gRnSecondCuts++;
+        }
+        AssertIntLE(m, RN_SIZE - 1);
+    }
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  %-22s tear %d: %d cut points\n", seq->name, gRn.tear, total);
+#endif
+}
+
+static const RnSeq gRnSeqs[] = {
+    { "seeds", PlOpSeeds, PL_F_MULTI, 0, 0 },
+    { "owner auth", PlOpAuth, 0, (int)TPM_RH_OWNER, 0 },
+    { "endorsement auth", PlOpAuth, 0, (int)TPM_RH_ENDORSEMENT, 0 },
+    { "platform auth", PlOpAuth, 0, (int)TPM_RH_PLATFORM, 0 },
+    { "lockout auth", PlOpAuth, 0, (int)TPM_RH_LOCKOUT, 0 },
+    { "PCR state", PlOpPcrState, 0, 0, 0 },
+    { "PCR auth", PlOpPcrAuth, 0, 0, 0 },
+    { "flags", PlOpFlags, 0, 0, 0 },
+    { "configs", PlOpConfigs, 0, 0, 0 },
+    { "clock", PlOpClock, 0, 0, 0 },
+    { "hierarchy policy", PlOpPolicy, 0, 0, 0 },
+    { "NV index", PlOpNvIndex, 0, 0, 0 },
+    { "NV index delete", PlOpNvDelete, 0, 0, 0 },
+    { "NV global lock", PlOpNvGlobalLock, 0, 0, 0 },
+    { "persistent", PlOpPersistent, 0, 0, 0 },
+    { "persistent delete", PlOpPersistentDelete, 0, 0, 0 },
+    { "primary cache", PlOpPrimaryCache, 0, 0, 0 },
+    { "full save", PlOpSave, 0, 0, 1 },
+    { "journal full", PlOpFull, 0, 0, 1 },
+    { "journal full, delete", PlOpFullDelete, 0, 0, 1 },
+    { "Shutdown", PlOpShutdown, PL_F_STARTUP, 0, 1 },
+    { "Clear", PlOpPlatformCmd, PL_F_STARTUP | PL_F_MULTI | PL_F_SEED_O,
+        (int)TPM_CC_Clear, 1 },
+    { "ChangeEPS", PlOpPlatformCmd, PL_F_STARTUP | PL_F_SEED_E,
+        (int)TPM_CC_ChangeEPS, 1 },
+    { "ChangePPS", PlOpPlatformCmd, PL_F_STARTUP | PL_F_SEED_P,
+        (int)TPM_CC_ChangePPS, 1 },
+    { "PCR_Allocate", PlOpPcrAllocate, PL_F_STARTUP, 0, 1 },
+    { "first start", RnOpFirstStart,
+        PL_F_FIRST | PL_F_SEED_O | PL_F_SEED_E | PL_F_SEED_P, 0, 1 }
+};
+#define RN_SEQ_COUNT ((int)(sizeof(gRnSeqs) / sizeof(gRnSeqs[0])))
+
+/* Select the HAL of the runs that follow and give it the base image */
+static void RnMakeBase(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = flags;
+    gRn.align = align;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    RnDrop(ctx);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, 4);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+    AssertIntEQ((int)gPlGot.clock, 1000);
+}
+
+/* What a restart may find after a cut. A HAL with commit boundaries keeps
+ * the state before the commit or the one after it. Without them a cut in
+ * any commit can lose the journal, and an append-only journal that is
+ * rewritten to drop a torn tail gets a new Clock checkpoint. */
+static int RnAllowed(const RnSeq* seq)
+{
+    (void)seq;
+    if (gRn.flags & RN_F_HOOKS) {
+        return PL_BEFORE | PL_AFTER;
+    }
+    if (gRn.flags & RN_F_APPEND) {
+        return PL_BEFORE | PL_AFTER | PL_FRESH | PL_OTHER;
+    }
+    return PL_BEFORE | PL_AFTER | PL_FRESH;
+}
+
+static void RnRunAll(const char* what, int flags, word32 align, int tears)
+{
+    int i, t;
+
+    RnMakeBase(flags, align);
+    for (t = 0; t < RN_TEAR_COUNT; t++) {
+        if (!(tears & (1 << t))) {
+            continue;
+        }
+        gRn.tear = t;
+        for (i = 0; i < RN_SEQ_COUNT; i++) {
+            RnRunCuts(&gRnSeqs[i], RnAllowed(&gRnSeqs[i]));
+        }
+    }
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  == %s: %d cuts, %d second cuts so far\n", what, gRnCuts,
+        gRnSecondCuts);
+#else
+    (void)what;
+#endif
+}
+
+static void test_fwtpm_nv_hal_power_cut(void)
+{
+    gRnCuts = 0;
+    gRnSecondCuts = 0;
+    RnRunAll("byte, keyed", RN_F_KEY, 0, 0x7);
+    RnRunAll("byte, no key", 0, 1, 0x1);
+    RnRunAll("byte, no erase", RN_F_KEY | RN_F_NOERASE, 0, 0x1);
+    RnRunAll("byte, commit hooks", RN_F_KEY | RN_F_HOOKS, 0, 0x1);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnRunAll("append-only 1", RN_F_KEY | RN_F_APPEND, 1, 0x7);
+    RnRunAll("append-only 16", RN_F_KEY | RN_F_APPEND, 16, 0x7);
+    RnRunAll("append-only 64", RN_F_KEY | RN_F_APPEND, 64, 0x7);
+    RnRunAll("append-only 16, no key", RN_F_APPEND, 16, 0x1);
+#endif
+    AssertIntGT(gRnCuts, 0);
+    fwtpm_pass("NV HAL power cut:", 0);
 }
 #endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
@@ -40194,6 +40843,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_data_pool_journal();
         return 0;
     }
+    if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
+        test_fwtpm_nv_hal_power_cut();
+        return 0;
+    }
 #endif
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
@@ -41148,6 +41801,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_privkey_pool_journal();
     test_fwtpm_nv_data_pool();
     test_fwtpm_nv_data_pool_journal();
+    test_fwtpm_nv_hal_power_cut();
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */
