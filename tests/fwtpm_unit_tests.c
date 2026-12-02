@@ -31247,6 +31247,63 @@ static void test_fwtpm_nv_hal_power_cut(void)
     AssertIntGT(gRnCuts, 0);
     fwtpm_pass("NV HAL power cut:", 0);
 }
+
+/* A journal on a custom HAL whose keys do not fit the pool of this build is
+ * not loaded in part and is not set aside as a torn one: the start fails
+ * and the image stays as it is, with one region and with two. */
+static void test_fwtpm_privkey_pool_journal_hal(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_Object* obj;
+    static byte key[FWTPM_MAX_PRIVKEY_DER];
+    int count = FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER + 1;
+    int i, two, ran = 0;
+
+    memset(key, 0x77, sizeof(key));
+    for (two = 0; two < 2 && count <= FWTPM_MAX_PERSISTENT; two++) {
+        /* room for the keys, their public areas and the rest of the state */
+        if ((word32)count * (sizeof(key) + 128) + 6144 >
+                (word32)(two ? RN_SIZE / 2 : RN_SIZE)) {
+            continue;
+        }
+        memset(&gRn, 0, sizeof(gRn));
+        gRn.flags = RN_F_KEY | (two ? RN_F_TWO : 0);
+        gRn.rnd = 1;
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        gPlClockMs = 1000;
+        AssertIntEQ(RnStart(ctx, 1), 0);
+        /* Keys from outside the pool, as a build with a larger one has */
+        for (i = 0; i < count; i++) {
+            obj = &ctx->persistent[i];
+            obj->used = 1;
+            obj->handle = PERSISTENT_FIRST + (UINT32)i;
+            obj->hierarchy = TPM_RH_OWNER;
+            obj->pub.type = TPM_ALG_KEYEDHASH;
+            obj->pub.nameAlg = TPM_ALG_SHA256;
+            obj->pub.parameters.keyedHashDetail.scheme.scheme = TPM_ALG_NULL;
+            obj->privKey = key;
+            obj->privKeySize = (int)sizeof(key);
+        }
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+        for (i = 0; i < count; i++) {
+            memset(&ctx->persistent[i], 0, sizeof(ctx->persistent[i]));
+        }
+        RnDrop(ctx);
+        memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+
+        RnArm(NULL, 0);
+        AssertIntNE(RnStart(&gPlLoad, 0), 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+        AssertIntEQ(gRn.ops, 0);
+        ran++;
+    }
+    if (ran == 0) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Private key pool and a custom HAL journal:");
+        return;
+    }
+    fwtpm_pass("Private key pool and a custom HAL journal:", 0);
+}
 #endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
 
@@ -41616,6 +41673,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_hal_power_cut();
         test_fwtpm_nv_format4_migration();
         test_fwtpm_nv_two_regions();
+        test_fwtpm_privkey_pool_journal_hal();
         return 0;
     }
 #endif
@@ -42578,6 +42636,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_hal_power_cut();
     test_fwtpm_nv_format4_migration();
     test_fwtpm_nv_two_regions();
+    test_fwtpm_privkey_pool_journal_hal();
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */
