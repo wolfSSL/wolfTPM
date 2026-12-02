@@ -27515,6 +27515,7 @@ typedef struct PlState {
     byte flags[3];
     byte cacheHash[WC_SHA256_DIGEST_SIZE];
     byte persistentKey[32];
+    byte nvData[8];
 } PlState;
 
 typedef struct PlField {
@@ -27530,7 +27531,8 @@ static const PlField gPlFields[] = {
     PL_FIELD(lockoutAuth), PL_FIELD(nvIndex), PL_FIELD(persistent),
     PL_FIELD(clock), PL_FIELD(pcrDigest), PL_FIELD(pcrUpdateCounter),
     PL_FIELD(pcrAuth), PL_FIELD(pcrBanks), PL_FIELD(ownerPolicy),
-    PL_FIELD(flags), PL_FIELD(cacheHash), PL_FIELD(persistentKey)
+    PL_FIELD(flags), PL_FIELD(cacheHash), PL_FIELD(persistentKey),
+    PL_FIELD(nvData)
 };
 #define PL_FIELD_COUNT ((int)(sizeof(gPlFields) / sizeof(gPlFields[0])))
 
@@ -27684,6 +27686,11 @@ static void PlCapture(FWTPM_CTX* ctx, PlState* st)
     i = PlNvSlot(ctx);
     if (i >= 0) {
         memcpy(&st->nvIndex, &ctx->nvIndices[i], sizeof(st->nvIndex));
+        /* The data are somewhere in the pool: compare what they are */
+        st->nvIndex.data = NULL;
+        AssertTrue(st->nvIndex.nvPublic.dataSize <= sizeof(st->nvData));
+        memcpy(st->nvData, ctx->nvIndices[i].data,
+            st->nvIndex.nvPublic.dataSize);
     }
     i = PlPersSlot(ctx);
     if (i >= 0) {
@@ -28225,7 +28232,7 @@ static void PlMakeBase(void)
     memset(ctx->lockoutAuth.buffer, 0x13, 6);
 
     nv = &ctx->nvIndices[0];
-    memset(nv, 0, sizeof(*nv));
+    FwNvIndexFree(nv);
     nv->inUse = 1;
     nv->nvPublic.nvIndex = PL_NV_INDEX;
     nv->nvPublic.nameAlg = TPM_ALG_SHA256;
@@ -28235,6 +28242,7 @@ static void PlMakeBase(void)
     nv->authValue.size = 3;
     memset(nv->authValue.buffer, 0x21, 3);
     nv->written = 1;
+    AssertIntEQ(FwNvDataAlloc(ctx, nv), 0);
     memset(nv->data, 0x22, 8);
 
     obj = &ctx->persistent[0];
@@ -29369,7 +29377,8 @@ static void test_fwtpm_nv_layout_compat(void)
     int skip = (IMPLEMENTATION_PCR != 24 || FWTPM_PCR_BANKS != 3 ||
         FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 600 ||
         FWTPM_MAX_PERSISTENT < 2 || FWTPM_MAX_PRIMARY_CACHE < 2 ||
-        FWTPM_MAX_PRIVKEY_DER < 1217 || FWTPM_PRIVKEY_POOL_SIZE < 2482);
+        FWTPM_MAX_PRIVKEY_DER < 1217 || FWTPM_PRIVKEY_POOL_SIZE < 2482 ||
+        FWTPM_NV_DATA_POOL_SIZE < 640);
 
 #if defined(FWTPM_NO_DA) || defined(NO_RSA)
     /* The flags record of the fixture has the DA fields and one of its
@@ -29675,6 +29684,196 @@ static void test_fwtpm_privkey_pool_journal(void)
 
     PlLeaveDir(cwd, dir);
     fwtpm_pass("Private key pool smaller than a journal:", 0);
+}
+
+static FWTPM_NvIndex* PlNvFind(FWTPM_CTX* ctx, UINT32 nvIndex)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+        if (ctx->nvIndices[i].inUse &&
+                ctx->nvIndices[i].nvPublic.nvIndex == nvIndex) {
+            return &ctx->nvIndices[i];
+        }
+    }
+    return NULL;
+}
+
+static int PlNvDefine(FWTPM_CTX* ctx, UINT32 nvIndex, UINT16 size)
+{
+    int rspSize = 0;
+    int pos = BuildNvDefineCmd(gCmd, nvIndex, size,
+        TPMA_NV_OWNERREAD | TPMA_NV_OWNERWRITE | TPMA_NV_NO_DA);
+
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return (int)GetRspRC(gRsp);
+}
+
+/* The data of the NV indices share one pool: an index takes its dataSize,
+ * an undefined index gives it back, and an index the pool has no room for
+ * is refused without a change to the others. */
+static void test_fwtpm_nv_data_pool(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_NvIndex* a;
+    FWTPM_NvIndex* c;
+    FWTPM_NvIndex* nv;
+    UINT32 base = NV_INDEX_FIRST + 0x100;
+    int count = 3;
+    int avail;
+    int sz;
+    int i;
+
+    if (FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 300 ||
+            FWTPM_NV_DATA_POOL_SIZE < 450) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV index data pool:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), FWTPM_NV_DATA_POOL_SIZE);
+
+    AssertIntEQ(PlNvDefine(ctx, base, 100), 0);
+    AssertIntEQ(PlNvDefine(ctx, base + 1, 300), 0);
+    AssertIntEQ(PlNvDefine(ctx, base + 2, 50), 0);
+    a = PlNvFind(ctx, base);
+    nv = PlNvFind(ctx, base + 1);
+    c = PlNvFind(ctx, base + 2);
+    AssertTrue(a != NULL && nv != NULL && c != NULL);
+    AssertTrue(a->data == ctx->nvDataPool);
+    AssertTrue(nv->data == ctx->nvDataPool + 100);
+    AssertTrue(c->data == ctx->nvDataPool + 400);
+    for (i = 0; i < 300; i++) {
+        AssertIntEQ(nv->data[i], 0);
+    }
+    memset(a->data, 0xA1, 100);
+    memset(nv->data, 0xB2, 300);
+    memset(c->data, 0xC3, 50);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), FWTPM_NV_DATA_POOL_SIZE - 450);
+
+    /* Fill what is left. One byte more is then refused, with an index slot
+     * still free, and no counter can be defined. */
+    avail = FWTPM_NV_DATA_POOL_SIZE - 450;
+    while (avail > 0 && count < FWTPM_MAX_NV_INDICES - 1) {
+        sz = (avail > FWTPM_MAX_NV_DATA) ? FWTPM_MAX_NV_DATA : avail;
+        AssertIntEQ(PlNvDefine(ctx, base + (UINT32)count, (UINT16)sz), 0);
+        nv = PlNvFind(ctx, base + (UINT32)count);
+        AssertNotNull(nv);
+        memset(nv->data, 0xD0 + count, (size_t)sz);
+        avail -= sz;
+        count++;
+    }
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), avail);
+    if (avail == 0) {
+        AssertIntEQ(PlNvDefine(ctx, base + 0x40, 1), TPM_RC_NV_SPACE);
+        AssertTrue(PlNvFind(ctx, base + 0x40) == NULL);
+        AssertIntEQ(resource_property(ctx, TPM_PT_NV_COUNTERS_AVAIL), 0);
+        AssertIntEQ(resource_property(ctx, TPM_PT_HR_NV_INDEX), count);
+    }
+
+    /* The bytes of an undefined index are used again: the data behind them
+     * move up */
+    AssertIntEQ(SendNvLockCmd(ctx, TPM_CC_NV_UndefineSpace, base + 1), 0);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), avail + 300);
+    AssertIntEQ(PlNvDefine(ctx, base + 1, 300), 0);
+    AssertTrue(a->data == ctx->nvDataPool);
+    AssertTrue(c->data == ctx->nvDataPool + 100);
+    for (i = 0; i < 100; i++) {
+        AssertIntEQ(a->data[i], 0xA1);
+    }
+    for (i = 0; i < 50; i++) {
+        AssertIntEQ(c->data[i], 0xC3);
+    }
+    nv = PlNvFind(ctx, base + 1);
+    AssertNotNull(nv);
+    AssertTrue(nv->data == ctx->nvDataPool + FWTPM_NV_DATA_POOL_SIZE -
+        avail - 300);
+    for (i = 0; i < 300; i++) {
+        AssertIntEQ(nv->data[i], 0);
+    }
+    for (i = 3; i < count; i++) {
+        nv = PlNvFind(ctx, base + (UINT32)i);
+        AssertNotNull(nv);
+        AssertIntEQ(nv->data[0], 0xD0 + i);
+        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], 0xD0 + i);
+    }
+
+    /* All of it is there after a restart */
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), avail);
+    a = PlNvFind(ctx, base);
+    c = PlNvFind(ctx, base + 2);
+    AssertTrue(a != NULL && c != NULL);
+    AssertIntEQ(a->data[99], 0xA1);
+    AssertIntEQ(c->data[49], 0xC3);
+    for (i = 3; i < count; i++) {
+        nv = PlNvFind(ctx, base + (UINT32)i);
+        AssertNotNull(nv);
+        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], 0xD0 + i);
+    }
+    PlDrop(ctx);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV index data pool:", 0);
+}
+
+/* A journal whose NV data do not fit the pool of this build is not loaded in
+ * part: the start fails and the journal stays as it is. */
+static void test_fwtpm_nv_data_pool_journal(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_NvIndex* nv;
+    static byte data[FWTPM_MAX_NV_DATA];
+    int count = FWTPM_NV_DATA_POOL_SIZE / FWTPM_MAX_NV_DATA + 1;
+    int i;
+
+    if (count > FWTPM_MAX_NV_INDICES) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "NV index data pool smaller than a journal:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    /* Data from outside the pool, as a build with a larger one has them */
+    memset(data, 0x78, sizeof(data));
+    for (i = 0; i < count; i++) {
+        nv = &ctx->nvIndices[i];
+        nv->inUse = 1;
+        nv->nvPublic.nvIndex = NV_INDEX_FIRST + 0x200 + (UINT32)i;
+        nv->nvPublic.nameAlg = TPM_ALG_SHA256;
+        nv->nvPublic.attributes = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+            TPMA_NV_NO_DA | TPMA_NV_WRITTEN;
+        nv->nvPublic.dataSize = (UINT16)sizeof(data);
+        nv->written = 1;
+        nv->data = data;
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    for (i = 0; i < count; i++) {
+        memset(&ctx->nvIndices[i], 0, sizeof(ctx->nvIndices[i]));
+    }
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    PlJournalCheck(&gPlBase);
+
+    AssertIntNE(PlStart(ctx, 0), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlNow, &gPlBase));
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV index data pool smaller than a journal:", 0);
 }
 #endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
@@ -39991,6 +40190,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_layout_compat();
         test_fwtpm_privkey_pool();
         test_fwtpm_privkey_pool_journal();
+        test_fwtpm_nv_data_pool();
+        test_fwtpm_nv_data_pool_journal();
         return 0;
     }
 #endif
@@ -40945,6 +41146,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_layout_compat();
     test_fwtpm_privkey_pool();
     test_fwtpm_privkey_pool_journal();
+    test_fwtpm_nv_data_pool();
+    test_fwtpm_nv_data_pool_journal();
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */

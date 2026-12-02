@@ -2547,8 +2547,13 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 }
                 else if (prop == TPM_PT_NV_COUNTERS)
                     val = nvCounterCount;
-                else if (prop == TPM_PT_NV_COUNTERS_AVAIL)
+                else if (prop == TPM_PT_NV_COUNTERS_AVAIL) {
                     val = nvIndexMax - nvIndexCount;
+                #ifndef FWTPM_NO_NV
+                    if (val > FwNvDataPoolAvail(ctx) / 8)
+                        val = FwNvDataPoolAvail(ctx) / 8;
+                #endif
+                }
                 else if (prop == TPM_PT_PERMANENT) {
                     val = 0;
                     if (ctx->ownerAuth.size > 0)
@@ -7459,8 +7464,7 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 if (ctx->nvIndices[ci].inUse &&
                     !(ctx->nvIndices[ci].nvPublic.attributes &
                         TPMA_NV_PLATFORMCREATE)) {
-                    TPM2_ForceZero(&ctx->nvIndices[ci],
-                        sizeof(ctx->nvIndices[ci]));
+                    FwNvIndexFree(&ctx->nvIndices[ci]);
                 }
             }
         #endif
@@ -18118,7 +18122,6 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Initialize slot */
     if (rc == 0) {
-        int nt;
         XMEMSET(slot, 0, sizeof(FWTPM_NvIndex));
         slot->inUse = 1;
         XMEMCPY(&slot->nvPublic, &publicInfo.nvPublic,
@@ -18131,27 +18134,16 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         /* A counter, bits or extend index starts from zero but is not
          * written until its first Increment, SetBits or Extend. */
-        nt = (int)((slot->nvPublic.attributes & TPMA_NV_TPM_NT) >> 4);
-        if (nt == TPM_NT_COUNTER) {
-            XMEMSET(slot->data, 0, 8);
+        rc = FwNvDataAlloc(ctx, slot);
+        if (rc == 0) {
+            rc = FWTPM_NV_SaveNvIndex(ctx,
+                (int)(slot - ctx->nvIndices));
         }
-        else if (nt == TPM_NT_BITS) {
-            XMEMSET(slot->data, 0, 8);
-        }
-        else if (nt == TPM_NT_EXTEND) {
-            int hSz = TPM2_GetHashDigestSize(slot->nvPublic.nameAlg);
-            if (hSz > 0) {
-                XMEMSET(slot->data, 0, hSz);
-            }
-        }
-
-        rc = FWTPM_NV_SaveNvIndex(ctx,
-            (int)(slot - ctx->nvIndices));
         if (rc == 0) {
             FwRspNoParams(rsp, cmdTag);
         }
         else {
-            TPM2_ForceZero(slot, sizeof(FWTPM_NvIndex));
+            FwNvIndexFree(slot);
         }
     }
 
@@ -18214,7 +18206,7 @@ static TPM_RC FwCmd_NV_UndefineSpace(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FWTPM_NV_DeleteNvIndex(ctx, nvHandle);
         if (rc == 0) {
-            XMEMSET(nv, 0, sizeof(FWTPM_NvIndex));
+            FwNvIndexFree(nv);
             FwRspNoParams(rsp, cmdTag);
         }
     }
@@ -18264,7 +18256,7 @@ static TPM_RC FwCmd_NV_UndefineSpaceSpecial(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = FWTPM_NV_DeleteNvIndex(ctx, nvHandle);
         }
         if (rc == 0) {
-            XMEMSET(nv, 0, sizeof(FWTPM_NvIndex));
+            FwNvIndexFree(nv);
             FwRspNoParams(rsp, cmdTag);
         }
     }

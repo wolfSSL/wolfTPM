@@ -120,20 +120,27 @@ static word32 FwPoolPack(FWTPM_CTX* ctx, byte* pool, word32 poolSz,
     return used;
 }
 
-word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx)
+/* Bytes of a pool that no block has */
+static word32 FwPoolAvail(FWTPM_CTX* ctx, const byte* pool, word32 poolSz,
+    FwPoolRefCb getRef)
 {
     word32 used = 0;
     word32 sz;
     int i;
     byte** ref;
 
-    for (i = 0; (ref = FwPrivKeyPoolRef(ctx, i, &sz)) != NULL; i++) {
-        if (FwPoolOffset(ctx->privKeyPool, sizeof(ctx->privKeyPool), *ref,
-                sz) < sizeof(ctx->privKeyPool)) {
+    for (i = 0; (ref = getRef(ctx, i, &sz)) != NULL; i++) {
+        if (FwPoolOffset(pool, poolSz, *ref, sz) < poolSz) {
             used += sz;
         }
     }
-    return (word32)sizeof(ctx->privKeyPool) - used;
+    return poolSz - used;
+}
+
+word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx)
+{
+    return FwPoolAvail(ctx, ctx->privKeyPool, sizeof(ctx->privKeyPool),
+        FwPrivKeyPoolRef);
 }
 
 int FwPrivKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
@@ -181,6 +188,67 @@ void FwPrimaryCacheFree(FWTPM_PrimaryCache* cache)
     FwPrivKeyFree(&cache->privKey, &cache->privKeySize);
     TPM2_ForceZero(cache, sizeof(FWTPM_PrimaryCache));
 }
+
+#ifndef FWTPM_NO_NV
+/* Bytes an index needs: its dataSize, and never less than what the commands
+ * of its type write */
+static word32 FwNvDataSize(const FWTPM_NvIndex* nv)
+{
+    word32 sz = nv->nvPublic.dataSize;
+    UINT32 nt = (nv->nvPublic.attributes & TPMA_NV_TPM_NT) >> 4;
+    int hSz;
+
+    if ((nt == TPM_NT_COUNTER || nt == TPM_NT_BITS) && sz < 8) {
+        sz = 8;
+    }
+    else if (nt == TPM_NT_EXTEND) {
+        hSz = TPM2_GetHashDigestSize(nv->nvPublic.nameAlg);
+        if (hSz > 0 && sz < (word32)hSz) {
+            sz = (word32)hSz;
+        }
+    }
+    return sz;
+}
+
+static byte** FwNvDataPoolRef(FWTPM_CTX* ctx, int idx, word32* sz)
+{
+    if (idx >= FWTPM_MAX_NV_INDICES) {
+        return NULL;
+    }
+    *sz = FwNvDataSize(&ctx->nvIndices[idx]);
+    return &ctx->nvIndices[idx].data;
+}
+
+word32 FwNvDataPoolAvail(FWTPM_CTX* ctx)
+{
+    return FwPoolAvail(ctx, ctx->nvDataPool, sizeof(ctx->nvDataPool),
+        FwNvDataPoolRef);
+}
+
+int FwNvDataAlloc(FWTPM_CTX* ctx, FWTPM_NvIndex* nv)
+{
+    word32 sz = FwNvDataSize(nv);
+    word32 used;
+
+    nv->data = NULL;
+    used = FwPoolPack(ctx, ctx->nvDataPool, sizeof(ctx->nvDataPool),
+        FwNvDataPoolRef);
+    if (sz > (word32)sizeof(ctx->nvDataPool) - used) {
+        return TPM_RC_NV_SPACE;
+    }
+    /* An index with no data still gets an address */
+    nv->data = ctx->nvDataPool + used;
+    return TPM_RC_SUCCESS;
+}
+
+void FwNvIndexFree(FWTPM_NvIndex* nv)
+{
+    if (nv->data != NULL) {
+        TPM2_ForceZero(nv->data, FwNvDataSize(nv));
+    }
+    TPM2_ForceZero(nv, sizeof(FWTPM_NvIndex));
+}
+#endif /* !FWTPM_NO_NV */
 
 int FWTPM_Init(FWTPM_CTX* ctx)
 {

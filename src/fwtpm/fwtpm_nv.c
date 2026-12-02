@@ -1069,7 +1069,7 @@ static int FwNvMarshalNvIndex(byte* buf, word32* pos, word32 maxSz,
 }
 
 static int FwNvUnmarshalNvIndex(const byte* buf, word32* pos, word32 maxSz,
-    FWTPM_NvIndex* nv)
+    FWTPM_NvIndex* nv, UINT16* dataSz)
 {
     int rc;
     int skipEntry = 0;
@@ -1078,6 +1078,7 @@ static int FwNvUnmarshalNvIndex(const byte* buf, word32* pos, word32 maxSz,
 
     XMEMSET(nv, 0, sizeof(FWTPM_NvIndex));
     nv->inUse = 1;
+    *dataSz = 0;
 
     rc = FwNvUnmarshalNvPublic(buf, pos, maxSz, &nv->nvPublic);
     if (rc == FWTPM_NV_SKIP_ENTRY) {
@@ -1095,12 +1096,13 @@ static int FwNvUnmarshalNvIndex(const byte* buf, word32* pos, word32 maxSz,
         rc = FwNvUnmarshalU16(buf, pos, maxSz, &dataLen);
     }
     if (rc == 0) {
-        if (dataLen > FWTPM_MAX_NV_DATA) {
+        if (dataLen > FWTPM_MAX_NV_DATA || *pos + dataLen > maxSz) {
             return TPM_RC_FAILURE;
         }
-        if (dataLen > 0) {
-            rc = FwNvUnmarshalBytes(buf, pos, maxSz, nv->data, dataLen);
-        }
+        /* The data stay in the record: the caller copies them to the pool */
+        nv->data = (byte*)buf + *pos;
+        *dataSz = dataLen;
+        *pos += dataLen;
     }
     if (rc == TPM_RC_SUCCESS && skipEntry) {
         rc = FWTPM_NV_SKIP_ENTRY;
@@ -2396,12 +2398,14 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
     #ifndef FWTPM_NO_NV
         case FWTPM_NV_TAG_NV_INDEX: {
             FWTPM_NvIndex nv;
+            const byte* data;
+            UINT16 dataSz;
             UINT32 nvType;
             UINT64 counter;
             int i;
             int slot;
 
-            rc = FwNvUnmarshalNvIndex(value, &vPos, vMax, &nv);
+            rc = FwNvUnmarshalNvIndex(value, &vPos, vMax, &nv, &dataSz);
             if ((rc == TPM_RC_SUCCESS || rc == FWTPM_NV_SKIP_ENTRY) &&
                     vPos != vMax) {
                 rc = TPM_RC_FAILURE;
@@ -2416,8 +2420,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                         if (ctx->nvIndices[i].inUse &&
                             ctx->nvIndices[i].nvPublic.nvIndex ==
                                 nv.nvPublic.nvIndex) {
-                            wc_ForceZero(&ctx->nvIndices[i],
-                                sizeof(FWTPM_NvIndex));
+                            FwNvIndexFree(&ctx->nvIndices[i]);
                             break;
                         }
                     }
@@ -2425,16 +2428,29 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             }
             if (rc == TPM_RC_SUCCESS) {
                 nvType = (nv.nvPublic.attributes & TPMA_NV_TPM_NT) >> 4;
-                if (nvType == TPM_NT_COUNTER && nv.written) {
-                    counter = FwLoadU64BE(nv.data);
+                data = nv.data;
+                if (nvType == TPM_NT_COUNTER && nv.written && dataSz >= 8) {
+                    counter = FwLoadU64BE(data);
                     if (counter > ctx->nvCounterMax) {
                         ctx->nvCounterMax = counter;
                     }
                 }
                 slot = FwNvFindOrAllocNvSlot(ctx, nv.nvPublic.nvIndex);
                 if (slot >= 0) {
+                    FwNvIndexFree(&ctx->nvIndices[slot]);
                     XMEMCPY(&ctx->nvIndices[slot], &nv,
                         sizeof(FWTPM_NvIndex));
+                    if (FwNvDataAlloc(ctx, &ctx->nvIndices[slot]) != 0) {
+                        XMEMSET(&ctx->nvIndices[slot], 0,
+                            sizeof(FWTPM_NvIndex));
+                        rc = TPM_RC_NV_SPACE;
+                    }
+                    else {
+                        if (dataSz > nv.nvPublic.dataSize) {
+                            dataSz = nv.nvPublic.dataSize;
+                        }
+                        XMEMCPY(ctx->nvIndices[slot].data, data, dataSz);
+                    }
                 }
                 else {
                     WOLFSSL_MSG("fwTPM NV: no free NV slot, entry dropped");
@@ -2455,8 +2471,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
                     if (ctx->nvIndices[i].inUse &&
                         ctx->nvIndices[i].nvPublic.nvIndex == nvHandle) {
-                        XMEMSET(&ctx->nvIndices[i], 0,
-                            sizeof(FWTPM_NvIndex));
+                        FwNvIndexFree(&ctx->nvIndices[i]);
                         break;
                     }
                 }

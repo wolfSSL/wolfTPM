@@ -291,6 +291,21 @@
 #define FWTPM_MAX_NV_DATA      2048
 #endif
 
+/* The data of the NV indices share one pool, each index taking its dataSize.
+ * The default holds four indices of the largest size. FWTPM_NV_DATA_POOL_MAX
+ * is the largest size for every index. */
+#define FWTPM_NV_DATA_POOL_MAX  (FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA)
+#ifndef FWTPM_NV_DATA_POOL_SIZE
+    #if FWTPM_MAX_NV_INDICES < 4
+        #define FWTPM_NV_DATA_POOL_SIZE  FWTPM_NV_DATA_POOL_MAX
+    #else
+        #define FWTPM_NV_DATA_POOL_SIZE  (4 * FWTPM_MAX_NV_DATA)
+    #endif
+#endif
+#if FWTPM_NV_DATA_POOL_SIZE < FWTPM_MAX_NV_DATA
+    #error FWTPM_NV_DATA_POOL_SIZE must hold an index of FWTPM_MAX_NV_DATA
+#endif
+
 /* Internal buffer sizes — auto-shrink based on the largest enabled PQC
  * parameter set (see FWTPM_MAX_MLDSA_xxx and FWTPM_MAX_MLKEM_xxx above).
  * All macros remain ifndef-guarded for per-board overrides. See
@@ -802,7 +817,7 @@ typedef struct FWTPM_NvIndex {
     int inUse;
     TPMS_NV_PUBLIC nvPublic;            /* Public attributes and metadata */
     TPM2B_AUTH authValue;               /* NV index auth (password) */
-    byte           data[FWTPM_MAX_NV_DATA]; /* NV data contents */
+    byte*          data;                /* NV data contents, in nvDataPool */
     int            written;             /* Has any data been written? */
 } FWTPM_NvIndex;
 
@@ -1027,6 +1042,7 @@ typedef struct FWTPM_CTX {
      * cost of the NV command group, so omit them when that group is disabled. */
 #ifndef FWTPM_NO_NV
     FWTPM_NvIndex nvIndices[FWTPM_MAX_NV_INDICES];
+    byte nvDataPool[FWTPM_NV_DATA_POOL_SIZE];
     UINT64 nvCounterMax;          /* Highest NV counter value ever assigned */
 #endif
 
@@ -1175,6 +1191,16 @@ void FwPersistentFree(FWTPM_Object* obj);
 void FwPrimaryCacheFree(FWTPM_PrimaryCache* cache);
 /* Bytes the pool has left for another key */
 word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx);
+
+#ifndef FWTPM_NO_NV
+/* Data storage of an NV index. FwNvDataAlloc gives the index zeroed data of
+ * the size its public area asks for and returns non-zero when the pool is
+ * full. It can move the data of the other indices, so data is always read
+ * through its index. FwNvIndexFree zeroizes an index and its data. */
+int FwNvDataAlloc(FWTPM_CTX* ctx, FWTPM_NvIndex* nv);
+void FwNvIndexFree(FWTPM_NvIndex* nv);
+word32 FwNvDataPoolAvail(FWTPM_CTX* ctx);
+#endif
 
 /** @defgroup wolfTPM_fwTPM wolfTPM fwTPM (Firmware TPM)
  *
