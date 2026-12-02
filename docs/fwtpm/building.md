@@ -79,6 +79,7 @@ make
 | `WOLFTPM_ADV_IO` | Set with `WOLFTPM_FWTPM_HAL` |
 | `WOLFTPM_FWTPM_NV_APPEND_ONLY` | `--enable-fwtpm-nv-appendonly` (CMake `WOLFTPM_FWTPM_NV_APPEND_ONLY=yes`) |
 | `WOLFTPM_FWTPM_TCG_TEST` | Manually (`CFLAGS=-DWOLFTPM_FWTPM_TCG_TEST`); off by default |
+| `FWTPM_NV_FORMAT4` | Manually (`CFLAGS=-DFWTPM_NV_FORMAT4`); off by default. Keeps the NV journal of a custom NV HAL in format 4 and leaves the format 5 code out (see [HAL and Porting](hal-and-porting.md#journal-format-5)) |
 | `FWTPM_NV_FILE_NO_ATOMIC` | Manually (`CFLAGS=-DFWTPM_NV_FILE_NO_ATOMIC`); off by default. Writes the NV journal file in place instead of replacing it atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 | `FWTPM_NV_PATH_MAX` | Manually (`CFLAGS=-DFWTPM_NV_PATH_MAX=n`); default 256. Longest path of the NV journal file with its terminator, when the file is replaced atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 
