@@ -177,21 +177,34 @@ To give every persistent object, cache entry and NV index the largest size, as e
 
 | Build | `FWTPM_CTX` (bytes) |
 |-------|--------------------:|
-| Default | 71,488 |
-| `MAX_RSA_KEY_BITS=2048` | 56,128 |
-| `NO_RSA` | 56,896 |
-| `FWTPM_MAX_NV_DATA=512` | 65,344 |
-| `FWTPM_MAX_NV_INDICES=8` | 70,208 |
-| `FWTPM_MAX_PERSISTENT=4` | 64,736 |
-| `FWTPM_MAX_PRIMARY_CACHE=2` | 68,632 |
-| `FWTPM_NO_NV` | 60,720 |
-| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,216 |
-| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,168 |
-| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,688 |
-| `FWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX`, `FWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX` | 116,032 |
-| v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,680 |
+| Default | 71,544 |
+| `MAX_RSA_KEY_BITS=2048` | 56,184 |
+| `NO_RSA` | 56,952 |
+| `FWTPM_MAX_NV_DATA=512` | 65,400 |
+| `FWTPM_MAX_NV_INDICES=8` | 70,264 |
+| `FWTPM_MAX_PERSISTENT=4` | 64,792 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 68,688 |
+| `FWTPM_NO_NV` | 60,776 |
+| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,272 |
+| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,224 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,744 |
+| `FWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX`, `FWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX` | 116,088 |
+| v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,736 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
+
+### Stack
+
+`WOLFTPM_SMALL_STACK` moves the large locals of the command handlers and of the NV journal loader to the heap (`XMALLOC`, freed before the function returns). An allocation that fails is reported as `TPM_RC_MEMORY`, and while a journal is read it fails `FWTPM_Init` with the journal left as it is.
+
+Measured for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` from `-fstack-usage` and `-fcallgraph-info`, in the configuration of the table above. The figures are the frames of the wolfTPM functions only; the frames of the wolfCrypt functions they call come on top and depend on the wolfCrypt build.
+
+| Build | Largest frame | Deepest chain of a command handler | Command dispatcher |
+|-------|--------------:|-----------------------------------:|-------------------:|
+| Default | 14,232 (`TPM2_Import`) | 25,408 (`TPM2_Import`) | 1,056 |
+| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 880 |
+
+The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns.
 
 ### v1.85 Embedded RAM Impact
 
