@@ -39902,6 +39902,198 @@ static void test_fwtpm_evictcontrol_stclear_public_only(void)
     fwtpm_pass("EvictControl stClear and public-only:", 0);
 }
 #endif /* !FWTPM_NO_NV */
+
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK) && \
+    !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_CONTEXT)
+/* Send the cmdSz octets in gCmd once for each of their allocations, with
+ * that allocation failing: the command fails, with TPM_RC_MEMORY for the
+ * first memAllocs of them, which are the ones of the handler itself, and it
+ * succeeds once it has no allocation left to fail. */
+static void AllocFailSweep(FWTPM_CTX* ctx, int cmdSz, int memAllocs)
+{
+    static byte cmd[FWTPM_MAX_COMMAND_SIZE];
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int n, rspSize;
+
+    AssertIntLE(cmdSz, (int)sizeof(cmd));
+    memcpy(cmd, gCmd, (size_t)cmdSz);
+    for (n = 1; n < 64; n++) {
+        memcpy(gCmd, cmd, (size_t)cmdSz);
+        fwtpm_test_fail_alloc_at(n);
+        rspSize = 0;
+        FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        rc = GetRspRC(gRsp);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(rc, TPM_RC_SUCCESS);
+        if (n <= memAllocs) {
+            AssertIntEQ(rc, TPM_RC_MEMORY);
+        }
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntGT(n, memAllocs);
+}
+
+/* The handlers that keep their large parameters on the heap in a small
+ * stack build report an allocation that fails as TPM_RC_MEMORY. */
+static void test_fwtpm_handler_alloc_failure(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    UINT32 primaryH, keyH, childH, sessH;
+    byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
+    byte saved[MAX_CONTEXT_SIZE];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte r[32], s[32];
+    int cmdSz, pos, blobSz, savedSz, rspSize = 0;
+    int i, j, n;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x3C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    primaryH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(primaryH, 0);
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+
+    /* Load: inPrivate and inPublic */
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + 6, TPM_CC_Create);
+    PutU32BE(gCmd + 10, primaryH);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE + 4;
+    blobSz = 2 + GetU16BE(gRsp + pos); /* outPrivate */
+    blobSz += 2 + GetU16BE(gRsp + pos + blobSz); /* outPublic */
+    AssertIntLE(blobSz, (int)sizeof(blobs));
+    memcpy(blobs, gRsp + pos, (size_t)blobSz);
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Load);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, blobs, (size_t)blobSz); pos += blobSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 2);
+    childH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* ObjectChangeAuth: outPrivate */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ObjectChangeAuth);
+    PutU32BE(gCmd + pos, childH); pos += 4;
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* newAuth */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 1);
+    FlushHandle(&ctx, childH);
+
+    /* LoadExternal: inPublic, here the one of the child */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    blobSz = 2 + GetU16BE(blobs); /* outPrivate */
+    memcpy(gCmd + pos, blobs + blobSz, (size_t)(2 + GetU16BE(blobs + blobSz)));
+    pos += 2 + GetU16BE(blobs + blobSz);
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 3);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+    /* VerifySignature: signature */
+    AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL, digest,
+        sizeof(digest), r, s), TPM_RC_SUCCESS);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_VerifySignature);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, sizeof(digest)); pos += 2;
+    memcpy(gCmd + pos, digest, sizeof(digest)); pos += sizeof(digest);
+    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, r, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, s, 32); pos += 32;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 1);
+
+    /* PolicySigned: auth */
+    sess = StartPolicySignedSession(&ctx, keyH, 0, r, s);
+    sessH = sess->handle;
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicySigned);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU16BE(gCmd + pos, sess->nonceTPM.size); pos += 2;
+    memcpy(gCmd + pos, sess->nonceTPM.buffer, sess->nonceTPM.size);
+    pos += sess->nonceTPM.size;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* cpHashA */
+    PutU16BE(gCmd + pos, 0); pos += 2; /* policyRef */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* expiration */
+    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, r, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, s, 32); pos += 32;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 1);
+
+    /* ContextLoad of a session: the session and its wrapped image. A load
+     * that fails leaves the saved context loadable. */
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, sessH);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    savedSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(savedSz, (int)sizeof(saved));
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, (size_t)savedSz);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+    memcpy(gCmd + pos, saved, (size_t)savedSz); pos += savedSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 2);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE), sessH);
+
+    /* ContextLoad of an object: a load that fails leaves none of the key in
+     * the key buffer of the slot it took */
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, keyH);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    savedSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(savedSz, (int)sizeof(saved));
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, (size_t)savedSz);
+    for (n = 1; n < 64; n++) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+        memcpy(gCmd + pos, saved, (size_t)savedSz); pos += savedSz;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        fwtpm_test_fail_alloc_at(n);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
+            if (!ctx.objects[i].used) {
+                for (j = 0; j < (int)sizeof(ctx.objectPrivKey[i]); j++) {
+                    AssertIntEQ(ctx.objectPrivKey[i][j], 0);
+                }
+            }
+        }
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntGT(n, 1);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+    FlushHandle(&ctx, sessH);
+    FlushHandle(&ctx, keyH);
+    FlushHandle(&ctx, primaryH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Handler allocation failure:", 0);
+}
+#endif /* WOLFTPM_FWTPM_UNIT_TEST && WOLFTPM_SMALL_STACK && !FWTPM_NO_POLICY &&
+        * !FWTPM_NO_CONTEXT */
 #endif /* HAVE_ECC */
 
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
@@ -42545,6 +42737,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if !defined(FWTPM_NO_ATTESTATION) && defined(WOLFTPM_V185)
     test_fwtpm_evictcontrol_public_only_persists();
 #endif
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK) && \
+    !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_CONTEXT)
+    test_fwtpm_handler_alloc_failure();
 #endif
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
