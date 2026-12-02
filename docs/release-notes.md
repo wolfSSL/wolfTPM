@@ -19,7 +19,17 @@ This page tracks recent wolfTPM releases. It reproduces the Unreleased section a
     `WOLFTPM2_KEYBLOB`, `TPMT_SIGNATURE` and `TPM2B_ENCRYPTED_SECRET`
     structures, so applications and language bindings of such a build must be
     rebuilt. `MAX_RSA_PUB_KEY_BITS` 2048 gives the smallest structures.
-  - The TPM wire format and the fwTPM NV format are unchanged.
+  - The TPM wire format is unchanged.
+* fwTPM NV state written by this release does not load in an older release.
+  - Custom NV HALs convert a format 4 journal to format 5 at the first start.
+  - RSA private keys are stored as one prime; whole keys convert at load.
+* Reduced client code size and stack use.
+  - Shared the command prologue and the finalize-and-send code of the native
+    API in `src/tpm2.c`.
+  - `WOLFTPM_SMALL_STACK` (`--enable-smallstack`) now heap allocates the large
+    command structures and key objects of the wrapper functions.
+  - Added `WOLFTPM_NO_STRINGS` to compile out the response code and algorithm
+    name tables; see the build options.
 * Fixed `--enable-smallstack` in a build that stores RSA keys above 2048 bits or PQC keys: the packet buffers stay at their full size there, since the 1350 byte response limit made creating an RSA 4096 key fail with `TPM_RC_FAILURE`. The limits are now applied in `wolftpm/tpm2_types.h` through `WOLFTPM_SMALL_BUFFERS`.
 * Added `wolfTPM2_AllocatePCRBanks` for changing which PCR banks a TPM allocates.
   - Added `examples/pcr/allocate` to report and re-provision the banks.
