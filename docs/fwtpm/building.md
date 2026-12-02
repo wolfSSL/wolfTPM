@@ -110,6 +110,7 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_MAX_NV_DATA` | 2048 | Maximum data per NV index (bytes) |
 | `FWTPM_NV_DATA_POOL_SIZE` | `4 * FWTPM_MAX_NV_DATA` | Bytes shared by the data of all NV indices, see [Static RAM](#static-ram) |
 | `FWTPM_NV_DATA_POOL_MAX` | `FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA` | Value for `FWTPM_NV_DATA_POOL_SIZE` that holds the largest data size for every NV index |
+| `FWTPM_FULL_POOLS` | not defined | Size both pools at their `_MAX` value, see [Static RAM](#static-ram) |
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | DA failed-auth count before lockout |
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA self-heal interval (seconds per try) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth recovery time (seconds) |
@@ -165,11 +166,11 @@ When a pool has no room:
 - `TPM2_EvictControl` returns `TPM_RC_NV_SPACE` and nothing is made persistent.
 - `TPM2_NV_DefineSpace` and `TPM2_NV_DefineSpace2` return `TPM_RC_NV_SPACE` and no index is defined.
 - `TPM2_CreatePrimary` succeeds and returns the key, but the key is not cached, so the next `TPM2_CreatePrimary` with that template derives it again from the seed.
-- A journal that holds more keys or NV data than the pools of the running build is not loaded in part: `FWTPM_Init` fails and the journal is left as it is. Build with pool sizes that cover what the journal holds.
+- A journal that holds more keys or NV data than the pools of the running build is not loaded in part: `FWTPM_Init` fails and the journal is left as it is. A build with `DEBUG_WOLFTPM` prints a message that names `FWTPM_FULL_POOLS`. Build with that option, or with pool sizes that cover what the journal holds.
 
 `TPM2_GetCapability` reports the limits of the build: `TPM_PT_HR_PERSISTENT_MIN` is the number of keys of `FWTPM_MAX_PRIVKEY_DER` bytes that fit the private key pool (at most `FWTPM_MAX_PERSISTENT`), `TPM_PT_HR_PERSISTENT_AVAIL` the number of such keys that still fit, and `TPM_PT_NV_COUNTERS_AVAIL` the number of counters that still fit. `TPM_PT_NV_INDEX_MAX` stays `FWTPM_MAX_NV_DATA`, which `FWTPM_NV_DATA_POOL_SIZE` may not be smaller than.
 
-To give every persistent object, cache entry and NV index the largest size, build with `-DFWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX -DFWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX`. A device whose journal may hold more than the default pools do needs this, or pool sizes that cover what it holds.
+`FWTPM_FULL_POOLS` sizes both pools at `FWTPM_PRIVKEY_POOL_MAX` and `FWTPM_NV_DATA_POOL_MAX`, which is a key of `FWTPM_MAX_PRIVKEY_DER` bytes for every persistent object and cache entry and `FWTPM_MAX_NV_DATA` bytes for every NV index. Any journal the build can read then fits. A `FWTPM_PRIVKEY_POOL_SIZE` or `FWTPM_NV_DATA_POOL_SIZE` given explicitly takes precedence over it. A device whose journal may hold more than the default pools do needs this option, or pool sizes that cover what it holds. NV data are the usual reason: more than four NV indices of 2,048 bytes do not fit the default NV data pool.
 
 #### Persistent RSA keys
 
@@ -203,7 +204,7 @@ The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, ab
 | `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,352 |
 | The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,304 |
 | `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,848 |
-| `FWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX`, `FWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX` | 116,192 |
+| `FWTPM_FULL_POOLS` | 116,192 |
 | v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,840 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.

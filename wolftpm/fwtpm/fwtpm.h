@@ -241,7 +241,7 @@
 #define FWTPM_PRIVKEY_POOL_MAX \
     ((FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * FWTPM_MAX_PRIVKEY_DER)
 #ifndef FWTPM_PRIVKEY_POOL_SIZE
-    #ifdef NO_RSA
+    #if defined(NO_RSA) || defined(FWTPM_FULL_POOLS)
         #define FWTPM_PRIVKEY_POOL_SIZE  FWTPM_PRIVKEY_POOL_MAX
     #else
         #define FWTPM_PRIVKEY_POOL_SIZE \
@@ -296,7 +296,7 @@
  * is the largest size for every index. */
 #define FWTPM_NV_DATA_POOL_MAX  (FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA)
 #ifndef FWTPM_NV_DATA_POOL_SIZE
-    #if FWTPM_MAX_NV_INDICES < 4
+    #if FWTPM_MAX_NV_INDICES < 4 || defined(FWTPM_FULL_POOLS)
         #define FWTPM_NV_DATA_POOL_SIZE  FWTPM_NV_DATA_POOL_MAX
     #else
         #define FWTPM_NV_DATA_POOL_SIZE  (4 * FWTPM_MAX_NV_DATA)

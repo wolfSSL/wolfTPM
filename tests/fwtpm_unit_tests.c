@@ -32282,6 +32282,48 @@ static void test_fwtpm_persistent_rsa_alloc_failure(void)
 #endif /* WOLFTPM_SMALL_STACK */
 #endif /* !FWTPM_NO_POLICY && !NO_RSA && WOLFSSL_KEY_GEN */
 
+#ifdef FWTPM_FULL_POOLS
+/* With FWTPM_FULL_POOLS a journal loads whose NV indices of the largest size
+ * are more than the default NV data pool holds. */
+static void test_fwtpm_full_pools_journal(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NvIndex* nv;
+    const int count = 6;
+    int i;
+
+    /* a pool size given explicitly takes precedence over FWTPM_FULL_POOLS */
+    if ((int)FWTPM_NV_DATA_POOL_SIZE != (int)FWTPM_NV_DATA_POOL_MAX ||
+            (int)FWTPM_PRIVKEY_POOL_SIZE != (int)FWTPM_PRIVKEY_POOL_MAX ||
+            FWTPM_MAX_NV_INDICES < count) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "FWTPM_FULL_POOLS journal:");
+        return;
+    }
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    for (i = 0; i < count; i++) {
+        AssertIntEQ(PlNvDefine(ctx, NV_INDEX_FIRST + 0x200 + (UINT32)i,
+            FWTPM_MAX_NV_DATA), TPM_RC_SUCCESS);
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    RnDrop(ctx);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    for (i = 0; i < count; i++) {
+        nv = PlNvFind(ctx, NV_INDEX_FIRST + 0x200 + (UINT32)i);
+        AssertNotNull(nv);
+        AssertIntEQ(nv->nvPublic.dataSize, FWTPM_MAX_NV_DATA);
+    }
+    RnDrop(ctx);
+    fwtpm_pass("FWTPM_FULL_POOLS journal:", 0);
+}
+#endif /* FWTPM_FULL_POOLS */
+
 #ifdef WOLFTPM_SMALL_STACK
 /* An allocation that fails while a journal is read fails the start and
  * leaves the journal as it is, in the NV file and on a custom HAL. The
@@ -42912,6 +42954,12 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_persistent_rsa_alloc_failure();
         #endif
     #endif
+    #ifdef FWTPM_FULL_POOLS
+        test_fwtpm_full_pools_journal();
+    #endif
+    #ifdef WOLFTPM_SMALL_STACK
+        test_fwtpm_nv_load_alloc_failure();
+    #endif
         return 0;
     }
 #endif
@@ -43895,6 +43943,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     #ifdef WOLFTPM_SMALL_STACK
     test_fwtpm_persistent_rsa_alloc_failure();
     #endif
+#endif
+#ifdef FWTPM_FULL_POOLS
+    test_fwtpm_full_pools_journal();
 #endif
 #ifdef WOLFTPM_SMALL_STACK
     test_fwtpm_nv_load_alloc_failure();

@@ -1150,6 +1150,11 @@ static int FwNvPoolFull(int rc)
     if (rc == TPM_RC_MEMORY) {
         return rc;
     }
+#ifdef DEBUG_WOLFTPM
+    printf("fwTPM: the NV journal needs more than the private key pool or "
+        "the NV data pool holds. FWTPM_FULL_POOLS sizes both for any "
+        "journal.\n");
+#endif
     return TPM_RC_NV_SPACE;
 }
 
@@ -3049,7 +3054,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     if (FwNvDataAlloc(ctx, &ctx->nvIndices[slot]) != 0) {
                         XMEMSET(&ctx->nvIndices[slot], 0,
                             sizeof(FWTPM_NvIndex));
-                        rc = TPM_RC_NV_SPACE;
+                        rc = FwNvPoolFull(TPM_RC_NV_SPACE);
                     }
                     else {
                         if (dataSz > nv->nvPublic.dataSize) {
