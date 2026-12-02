@@ -10678,9 +10678,11 @@ static void test_fwtpm_hash_mldsa_prehash_matrix(void)
 {
     FWTPM_CTX ctx;
     int i;
+    int rc = 0;
     FWTPM_DECLARE_BUF(sig, MAX_MLDSA_SIG_SIZE);
 
     FWTPM_ALLOC_BUF(sig, MAX_MLDSA_SIG_SIZE);
+    AssertIntEQ(rc, 0);
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
