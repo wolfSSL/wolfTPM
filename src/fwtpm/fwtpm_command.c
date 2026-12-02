@@ -223,12 +223,15 @@ static UINT32 FwGetU32(TPM2_Packet* packet)
     return value;
 }
 
-/* Skip authorization area with bounds checking.
+/* Skip authorization area with bounds checking, when the command has one.
  * Parses the 4-byte authAreaSize and advances cmd->pos past it.
  * Returns TPM_RC_COMMAND_SIZE if the area extends past cmdSize. */
-static TPM_RC FwSkipAuthArea(TPM2_Packet* cmd, int cmdSize)
+static TPM_RC FwSkipAuthArea(TPM2_Packet* cmd, int cmdSize, UINT16 cmdTag)
 {
     UINT32 authAreaSize;
+    if (cmdTag != TPM_ST_SESSIONS) {
+        return TPM_RC_SUCCESS;
+    }
     if (cmd->pos + 4 > cmdSize) {
         return TPM_RC_COMMAND_SIZE;
     }
@@ -1523,9 +1526,7 @@ static TPM_RC FwCmd_Shutdown(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     int oldShutdownState;
     int oldOrderly;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -1582,9 +1583,7 @@ static TPM_RC FwCmd_SelfTest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT8 fullTest = 0;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 1) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -1656,9 +1655,7 @@ static TPM_RC FwCmd_IncrementalSelfTest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     (void)ctx;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     /* Require the TPML_ALG toTest parameter (count + count*TPM_ALG_ID) */
     if (rc == 0 && cmdSize - cmd->pos < 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -1720,9 +1717,7 @@ static TPM_RC FwCmd_GetRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     UINT16 bytesRequested = 0;
     int paramSzPos = -1, paramStart = 0;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -1770,9 +1765,7 @@ static TPM_RC FwCmd_StirRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT16 inDataSize = 0;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1;
     }
@@ -2029,9 +2022,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int paramSzPos, paramStart;
     int moreDataPos;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 12) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -3502,9 +3493,7 @@ static TPM_RC FwCmd_TestParms(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     (void)ctx;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -3665,9 +3654,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         byte pcrSelect[PCR_SELECT_MAX];
     } selections[HASH_COUNT];
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 4) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -3893,8 +3880,8 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     /* Skip authorization area if sessions tag */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -3999,8 +3986,8 @@ static TPM_RC FwCmd_PCR_Reset(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         }
     }
 
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -4057,8 +4044,8 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse eventData size before allocating scratch buffers */
@@ -4165,8 +4152,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_PLATFORM) {
         rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
@@ -4279,8 +4265,7 @@ static TPM_RC FwCmd_PCR_SetAuthPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_PLATFORM) {
         rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
@@ -4361,8 +4346,7 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     pcrHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && pcrHandle > PCR_LAST) {
         rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
@@ -4484,7 +4468,7 @@ static TPM_RC FwCmd_ClockSet(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     TPM2_Packet_ParseU64(cmd, &newTime);
 
@@ -4546,8 +4530,7 @@ static TPM_RC FwCmd_ClockRateAdjust(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)ctx;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Only owner or platform can adjust clock rate */
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
@@ -5118,7 +5101,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area if sessions tag */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse inSensitive (TPM2B_SENSITIVE_CREATE) — capture data for
      * symmetric primary key derivation and hashUnique computation */
@@ -5637,8 +5620,8 @@ static TPM_RC FwCmd_FlushContext(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* flushHandle lives in the parameter area, not the handle area (Part 3),
      * so for a sessions tag skip the authorization area before reading it. */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
     if (rc == 0 && cmd->pos + 4 > cmdSize) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -7366,8 +7349,8 @@ static TPM_RC FwCmd_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 TPM_RC_SEQUENCE : TPM_RC_HANDLE;
         }
     }
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -7420,8 +7403,8 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Check if Clear is disabled by ClearControl (TPM 2.0 spec Section 24.6) */
@@ -7598,8 +7581,8 @@ static TPM_RC FwCmd_ChangeEPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -7674,8 +7657,8 @@ static TPM_RC FwCmd_ChangePPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -7740,8 +7723,7 @@ static TPM_RC FwCmd_ClearControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         disable = FwGetU8(cmd);
@@ -7794,7 +7776,7 @@ static TPM_RC FwCmd_HierarchyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     enable = FwGetU32(cmd);
     state = FwGetU8(cmd);
@@ -7935,7 +7917,7 @@ static TPM_RC FwCmd_ReadOnlyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     state = FwGetU8(cmd);
     /* A truncated command leaves state at 0, which would otherwise be read
@@ -7997,7 +7979,7 @@ static TPM_RC FwCmd_SetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* TPM2B_SET_CAPABILITY_DATA: size || capability || TPMS_TAGGED_CONFIG */
     if (rc == 0) {
@@ -8141,7 +8123,7 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse newAuth (TPM2B_AUTH) */
     if (rc == 0) {
@@ -8219,8 +8201,7 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse authPolicy (TPM2B_DIGEST) */
     if (rc == 0) {
@@ -8327,8 +8308,8 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Only owner and platform are provisioning authorities. */
@@ -8588,8 +8569,8 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse inSensitive (TPM2B_SENSITIVE_CREATE) — capture data */
@@ -8992,8 +8973,8 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse newAuth */
@@ -9098,8 +9079,8 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse inPrivate (TPM2B_PRIVATE) */
@@ -9301,8 +9282,8 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse inPrivate */
@@ -10061,8 +10042,8 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse encryptionKey */
@@ -10456,7 +10437,7 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     objectHandle = FwGetU32(cmd);
     newParentHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse encryptionKeyIn (TPM2B) - save for inner wrapping */
     encKeyInSz = FwGetU16(cmd);
@@ -10688,8 +10669,8 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse handles */
     oldParentH = FwGetU32(cmd);
     newParentH = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0)
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse inDuplicate (TPM2B) */
     if (rc == 0) {
@@ -10924,8 +10905,8 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse inSensitive (TPM2B_SENSITIVE_CREATE) — capture data */
@@ -11282,7 +11263,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
         if (cmd->pos + 4 > cmdSize)
             rc = TPM_RC_COMMAND_SIZE;
-        if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize);
+        if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse digest */
@@ -11455,7 +11436,7 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
         if (cmd->pos + 4 > cmdSize)
             rc = TPM_RC_COMMAND_SIZE;
-        if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize);
+        if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse digest */
@@ -11577,8 +11558,8 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse message */
@@ -11769,8 +11750,8 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse cipherText */
@@ -11930,8 +11911,8 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
 
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1;
@@ -12053,8 +12034,8 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse data (TPM2B_MAX_BUFFER) */
@@ -12241,8 +12222,8 @@ static TPM_RC FwCmd_HMAC_Start(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse auth (TPM2B_AUTH) - auth for the sequence itself */
@@ -12364,9 +12345,7 @@ static TPM_RC FwCmd_HashSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT8 eventBanks = 0;
     int bank;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse auth (TPM2B_AUTH) */
     XMEMSET(&auth, 0, sizeof(auth));
@@ -12507,8 +12486,8 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse buffer (TPM2B_MAX_BUFFER) */
@@ -12713,8 +12692,8 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse final buffer (TPM2B_MAX_BUFFER) */
@@ -12890,8 +12869,8 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse final buffer (TPM2B_MAX_BUFFER) */
@@ -13224,8 +13203,8 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse inPoint (TPM2B_ECC_POINT) */
@@ -13533,8 +13512,8 @@ static TPM_RC FwCmd_ECC_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_ALLOC_BUF(mBuf, FWTPM_MAX_DATA_BUF);
 
     keyHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -13695,8 +13674,8 @@ static TPM_RC FwCmd_ECC_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_ALLOC_BUF(mBuf, FWTPM_MAX_DATA_BUF);
 
     keyHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -13908,8 +13887,8 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* A session-tagged command with no auth handles still carries an auth
      * area between the handles and parameters; skip it before parsing */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse: nonceCaller (TPM2B) */
@@ -14218,7 +14197,7 @@ static TPM_RC FwCmd_PolicyGetDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     sessHandle = FwGetU32(cmd);
 
     /* Skip auth area if present (TPM_ST_SESSIONS) */
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
 #ifdef DEBUG_WOLFTPM
     printf("fwTPM: PolicyGetDigest(session=0x%x)\n", sessHandle);
@@ -14344,7 +14323,7 @@ static TPM_RC FwCmd_PolicyPCR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     sessHandle = FwGetU32(cmd);
 
     /* Skip auth area if present */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse pcrDigest (TPM2B) */
     if (rc == 0) {
@@ -14523,7 +14502,7 @@ static TPM_RC FwCmd_Unseal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     itemHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
 #ifdef DEBUG_WOLFTPM
     printf("fwTPM: Unseal(handle=0x%x)\n", itemHandle);
@@ -14642,7 +14621,7 @@ static FWTPM_Session* FwPolicyParseSession(FWTPM_CTX* ctx,
     UINT32 sessHandle;
     sessHandle = FwGetU32(cmd);
     if (cmdTag == TPM_ST_SESSIONS) {
-        (void)FwSkipAuthArea(cmd, cmdSize);
+        (void)FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
     return FwFindSession(ctx, sessHandle);
 }
@@ -14795,7 +14774,7 @@ static TPM_RC FwCmd_PolicyOR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_ALLOC_VAR(hashCtx, wc_HashAlg);
 
     sessHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         digestCount = FwGetU32(cmd);
@@ -15076,7 +15055,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     sessHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* authHandle is a TPMI_DH_ENTITY: of the permanent handles only the
      * hierarchies and lockout, and no session (Part 2 Sec.9.6). */
@@ -15286,8 +15265,8 @@ static TPM_RC FwCmd_PolicyAuthorize(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM_MAX_DIGEST_SIZE + sizeof(policyRef) + sizeof(TPM2B_NAME));
 
     sessHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0)
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     approvedPolicySz = FwGetU16(cmd);
     if (approvedPolicySz > sizeof(approvedPolicy)) {
@@ -15606,7 +15585,7 @@ static TPM_RC FwCmd_PolicyLocality(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     sessHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     locality = FwGetU8(cmd);
 
@@ -15725,7 +15704,7 @@ static TPM_RC FwCmd_PolicyTransportSPDM(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     XMEMSET(&tpmKeyName, 0, sizeof(tpmKeyName));
 
     sessHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0) rc = FwSpdmParseName(cmd, cmdSize, &reqKeyName);
     if (rc == 0) rc = FwSpdmParseName(cmd, cmdSize, &tpmKeyName);
 
@@ -15808,7 +15787,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authObjHandle = FwGetU32(cmd);
     sessHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Find session early - need nonceTPM for aHash computation */
     if (rc == 0) {
@@ -16098,7 +16077,7 @@ static TPM_RC FwCmd_PolicyNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2_Packet_ParseU32(cmd, &sessHandle);
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse operandB (TPM2B) */
     TPM2_Packet_ParseU16(cmd, &operandBSz);
@@ -17444,8 +17423,7 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 extendCC;
 
     sessHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     sess = FwFindSession(ctx, sessHandle);
     if (sess == NULL) {
@@ -17661,8 +17639,8 @@ static TPM_RC FwCmd_PolicyAuthorizeNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
     sessHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0)
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -17949,7 +17927,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     authHandle = FwGetU32(cmd);
 
     /* Skip auth area */
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
@@ -18200,7 +18178,7 @@ static TPM_RC FwCmd_NV_UndefineSpace(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
@@ -18252,8 +18230,7 @@ static TPM_RC FwCmd_NV_UndefineSpaceSpecial(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     nvHandle = FwGetU32(cmd);
     platformHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Second handle must be TPM_RH_PLATFORM */
     if (rc == 0 && platformHandle != TPM_RH_PLATFORM) {
@@ -18302,7 +18279,7 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     nv = FwFindNvIndex(ctx, nvHandle);
     if (nv == NULL) {
@@ -18355,7 +18332,7 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     nv = FwFindNvIndex(ctx, nvHandle);
     if (nv == NULL) {
@@ -18409,8 +18386,8 @@ static TPM_RC FwCmd_NV_Write(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -18527,7 +18504,7 @@ static TPM_RC FwCmd_NV_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -18596,7 +18573,7 @@ static TPM_RC FwCmd_NV_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -18711,7 +18688,7 @@ static TPM_RC FwCmd_NV_Increment(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -18788,7 +18765,7 @@ static TPM_RC FwCmd_NV_WriteLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -18847,7 +18824,7 @@ static TPM_RC FwCmd_NV_ReadLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -18909,7 +18886,7 @@ static TPM_RC FwCmd_NV_SetBits(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         TPM2_Packet_ParseU64(cmd, &bits);
@@ -18993,7 +18970,7 @@ static TPM_RC FwCmd_NV_ChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     nvHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS) rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* Parse newAuth (TPM2B_AUTH) */
     if (rc == 0) {
@@ -19067,8 +19044,7 @@ static TPM_RC FwCmd_NV_GlobalWriteLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
@@ -19111,8 +19087,7 @@ static TPM_RC FwCmd_DictionaryAttackLockReset(FWTPM_CTX* ctx,
     (void)cmdSize;
 
     lockHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && lockHandle != TPM_RH_LOCKOUT) {
         rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
@@ -19159,8 +19134,7 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
     (void)cmdSize;
 
     lockHandle = FwGetU32(cmd);
-    if (cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         newMaxTries = FwGetU32(cmd);
@@ -19283,8 +19257,8 @@ static TPM_RC FwEncryptDecryptCore(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Wire format:
@@ -19683,9 +19657,7 @@ static TPM_RC FwParseAttestParams(TPM2_Packet* cmd, int cmdSize,
     TPM_RC rc = TPM_RC_SUCCESS;
 
     /* Skip auth area */
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     /* qualifyingData */
     if (rc == 0) {
@@ -20051,8 +20023,8 @@ static TPM_RC FwCmd_CertifyCreation(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* qualifyingData */
@@ -20596,8 +20568,8 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* A session-tagged command with no auth handles still carries an auth
      * area between the handle and parameters; skip it before parsing */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* credential (TPM2B_DIGEST) */
@@ -20764,8 +20736,8 @@ static TPM_RC FwCmd_ActivateCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* credentialBlob (TPM2B_ID_OBJECT) */
@@ -20970,9 +20942,7 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     (void)ctx;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0) {
         curveID = FwGetU16(cmd);
 
@@ -21061,8 +21031,8 @@ static TPM_RC FwCmd_EC_Ephemeral(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     FWTPM_ALLOC_VAR(ephKey, ecc_key);
 
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -21179,8 +21149,8 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Parse keyA handle */
     keyAHandle = FwGetU32(cmd);
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS)
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0)
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
     keyA = FwFindObject(ctx, keyAHandle);
     if (keyA == NULL) {
@@ -21395,9 +21365,7 @@ static TPM_RC FwCmd_Vendor_TCG_Test(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     (void)ctx;
 
-    if (cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
-    }
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 2) {
         rc = TPM_RC_COMMAND_SIZE;
     }
@@ -21467,8 +21435,8 @@ static TPM_RC FwCmd_Encapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     /* Skip authorization area if sessions tag (Encapsulate has Auth Index:
      * None per spec, but the dispatch table allows ST_SESSIONS so consume
      * the bytes for forward compatibility with future input parameters). */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
     /* KEM types per Part 2 Sec.10.3.13 Table 100: ML-KEM (FIPS 203) and ECC
      * DHKEM (RFC 9180 Sec.4.1, ECC kdf MUST be HKDF). Part 3 Sec.14.10.1
@@ -21577,8 +21545,8 @@ static TPM_RC FwCmd_Decapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse ciphertext (TPM2B_KEM_CIPHERTEXT) */
@@ -21870,8 +21838,8 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * still emit a password session. Without skipping, the 4-byte
      * authAreaSize prefix gets mis-parsed as the TPM2B_AUTH and
      * TPM2B_SIGNATURE_CTX size fields. */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse auth (TPM2B_AUTH) */
@@ -22056,8 +22024,8 @@ static TPM_RC FwCmd_VerifySequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Skip auth area when tag is ST_SESSIONS — Table 87 Auth Index: None,
      * but clients may still emit a password session that otherwise
      * desynchronises the auth / hint / context TPM2B parse. */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -22287,8 +22255,8 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse buffer (TPM2B_MAX_BUFFER) */
@@ -22631,8 +22599,8 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse signature (TPMT_SIGNATURE). Save position so the classical
@@ -22961,8 +22929,8 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     /* Skip auth area */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     /* Parse context (TPM2B_SIGNATURE_CTX) */
@@ -23187,8 +23155,8 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Skip auth area (no mandatory auth — Part 3 Sec.20.4 Auth Index: None) */
-    if (rc == 0 && cmdTag == TPM_ST_SESSIONS) {
-        rc = FwSkipAuthArea(cmd, cmdSize);
+    if (rc == 0) {
+        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
