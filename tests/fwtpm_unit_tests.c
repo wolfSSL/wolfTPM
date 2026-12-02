@@ -27526,6 +27526,7 @@ static void test_fwtpm_nv_seed_records_required(void)
 #define PL_FRESH    0x08 /* other seeds: the state is lost */
 #define PL_NOSTART  0x10 /* FWTPM_Init fails */
 #define PL_OTHER    0x20
+#define PL_CLOCK    0x40 /* an allowed one, but for the clock */
 
 /* What a sequence is */
 #define PL_F_FIRST   0x01 /* starts the context itself, without a journal */
@@ -27893,6 +27894,7 @@ static const char* PlResultName(int res)
         case PL_PART:    return "part of the change";
         case PL_FRESH:   return "STATE LOST, fresh seeds";
         case PL_NOSTART: return "INIT FAILS";
+        case PL_CLOCK:   return "other clock";
         default: break;
     }
     return "OTHER STATE";
@@ -30273,7 +30275,8 @@ static int RnIsFirstState(const PlState* got)
 /* Restart on the image as the cut left it */
 static int RnCutResult(int flags)
 {
-    int res;
+    int res, ok;
+    UINT64 clock;
 
     memcpy(gRnCut, gRn.img, sizeof(gRnCut));
     if (RnRestart(&gPlGot) != 0) {
@@ -30291,6 +30294,21 @@ static int RnCutResult(int flags)
     }
     res = PlClassify(&gPlGot, (flags & PL_F_FIRST) ? NULL : &gPlBefore,
         &gPlWant);
+    if (res == PL_OTHER) {
+        /* with the clock of the state before or after, what a sequence may
+         * leave */
+        clock = gPlGot.clock;
+        ok = PL_BEFORE | PL_AFTER | ((flags & PL_F_MULTI) ? PL_PART : 0);
+        gPlGot.clock = gPlBefore.clock;
+        if (PlClassify(&gPlGot, &gPlBefore, &gPlWant) & ok) {
+            res = PL_CLOCK;
+        }
+        gPlGot.clock = gPlWant.clock;
+        if (PlClassify(&gPlGot, &gPlBefore, &gPlWant) & ok) {
+            res = PL_CLOCK;
+        }
+        gPlGot.clock = clock;
+    }
     /* There was no state before a first start: a restart that does not have
      * the state after it has started for the first time itself */
     if ((flags & PL_F_FIRST) && res != PL_AFTER) {
@@ -30536,9 +30554,9 @@ static void RnMakeBase(int flags, word32 align)
 /* What a restart may find after a cut. A HAL with commit boundaries keeps
  * the state before the commit or the one after it. Without them a cut in an
  * append costs that append at most, and a cut in a full save, which erases
- * the one region there is, can lose the journal. An append-only journal that
- * is rewritten to drop a torn tail gets a new Clock checkpoint, and a cut in
- * that rewrite loses it. A format 4 journal is lost by a cut in any commit. */
+ * the one region there is, can lose the journal. A format 4 journal is lost
+ * by a cut in any commit, and an append-only one that is rewritten to drop a
+ * torn tail gets a new Clock checkpoint. */
 static int RnAllowed(const RnSeq* seq)
 {
     int allowed = PL_BEFORE | PL_AFTER;
@@ -30552,9 +30570,11 @@ static int RnAllowed(const RnSeq* seq)
     if (seq->fullSave) {
         allowed |= PL_FRESH;
     }
+#ifdef FWTPM_NV_FORMAT4
     if (gRn.flags & RN_F_APPEND) {
-        allowed |= PL_FRESH | PL_OTHER;
+        allowed |= PL_CLOCK;
     }
+#endif
     return allowed;
 }
 
@@ -30863,14 +30883,38 @@ static void test_fwtpm_nv_flash_append_only(void)
     rc = flash_write(NULL, tornAt, bogus, FNV_PROG);
     AssertIntEQ(rc, 0);
 
-    /* Boot 3: the torn tail is ignored, committed state survives, and the
-     * recovery path rewrites cleanly (an erase happens). */
+    /* Boot 3: the torn tail is ignored and committed state survives. A
+     * format 5 journal goes on behind a void record, with no erase; a format
+     * 4 journal is rewritten (an erase happens). */
     eraseBase = gFlashEraseCnt;
+    isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
     AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
     AssertIntEQ((int)ctx.disableClear, 1);
-    AssertIntGT(gFlashEraseCnt, eraseBase);   /* recovery compaction erased */
+    if (isFmt5) {
+        AssertIntEQ(gFlashEraseCnt, eraseBase);
+        AssertIntEQ(FwLoadU16LE(gFlashNv + tornAt + FNV_PROG),
+            FWTPM_NV_TAG_VOID);
+        AssertIntEQ(FwLoadU32LE(gFlashNv + tornAt + FNV_PROG + 4), tornAt);
+        AssertIntEQ(FwLoadU32LE(gFlashNv + tornAt + FNV_PROG + 8),
+            tornAt + FNV_PROG);
+        /* An append behind the void record, and a restart that needs no
+         * second one */
+        ctx.disableClear = 0;
+        AssertIntEQ(FWTPM_NV_SaveFlags(&ctx), 0);
+        p1 = ctx.nvWritePos;
+        wc_FreeRng(&ctx.rng);
+        rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
+        AssertIntEQ(rc, 0);
+        AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+        AssertIntEQ((int)ctx.disableClear, 0);
+        AssertIntEQ(ctx.nvWritePos, p1);
+        AssertIntEQ(gFlashEraseCnt, eraseBase);
+    }
+    else {
+        AssertIntGT(gFlashEraseCnt, eraseBase);
+    }
     FWTPM_Cleanup(&ctx);
 
     /* Tamper: flip a byte of the full save. Its MAC must fail, so there is
@@ -30968,7 +31012,8 @@ static void test_fwtpm_nv_flash_append_only(void)
 
     /* Partial-header torn write at the append offset: tag programmed but length
      * still erased (0xFFFF). The scan must treat it as a dirty tail, recover
-     * committed state, compact, and leave the append offset writable. */
+     * committed state, set the tail aside (format 4: compact), and leave the
+     * append offset writable. */
     XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
     gFlashEraseCnt = 0; gFlashProgCnt = 0;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
@@ -30988,11 +31033,18 @@ static void test_fwtpm_nv_flash_append_only(void)
     rc = flash_write(NULL, tornAt, bogus, FNV_PROG);
     AssertIntEQ(rc, 0);
     eraseBase = gFlashEraseCnt;
+    isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
     AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
     AssertIntEQ((int)ctx.disableClear, 1);
-    AssertIntGT(gFlashEraseCnt, eraseBase);    /* dirty tail compacted */
+    if (isFmt5) {
+        AssertIntEQ(gFlashEraseCnt, eraseBase);
+        AssertIntGT(ctx.nvWritePos, tornAt + FNV_PROG);
+    }
+    else {
+        AssertIntGT(gFlashEraseCnt, eraseBase); /* dirty tail compacted */
+    }
     rc = FWTPM_NV_SaveFlags(&ctx);             /* append offset is writable */
     AssertIntEQ(rc, 0);
     FWTPM_Cleanup(&ctx);

@@ -1970,6 +1970,57 @@ static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
     return rc;
 }
 
+/* Void records are looked for at multiples of this */
+static word32 FwNv5VoidStep(word32 align)
+{
+    return FwNvRoundUp(16, align);
+}
+
+static const byte fwNv5VoidLabel[4] = { 'v', 'o', 'i', 'd' };
+
+/* Set the bytes between the last commit record and at aside. Write-once
+ * media cannot write over the tail a cut left; the journal goes on behind a
+ * record that names it. */
+static int FwNv5WriteVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    word32 at)
+{
+    byte rec[TLV_HDR_SIZE + 8];
+    byte mac[FWTPM_NV_MAC_SIZE];
+    word32 end = FwNvRoundUp(at + (word32)sizeof(rec) + FWTPM_NV_MAC_SIZE,
+        FwNvAlign(&ctx->nvHal));
+    int rc;
+
+    if (end > FwNv5Limit(ctx)) {
+        return TPM_RC_NV_SPACE;
+    }
+    FwStoreU16LE(rec, FWTPM_NV_TAG_VOID);
+    FwStoreU16LE(rec + 2, (UINT16)(end - at - TLV_HDR_SIZE));
+    FwStoreU32LE(rec + 4, ctx->nvCommitEnd);
+    FwStoreU32LE(rec + 8, at);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    ctx->nvGranuleBase = at;
+    ctx->nvGranuleFill = 0;
+#endif
+    rc = FwNv5Mac(ctx, key, keySz, ctx->nvChain, fwNv5VoidLabel,
+        (word32)sizeof(fwNv5VoidLabel), 0, 0, rec + TLV_HDR_SIZE, 8, mac);
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNvHalWrite(ctx, at, rec, sizeof(rec));
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNvHalWrite(ctx, at + (word32)sizeof(rec), mac, sizeof(mac));
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5WritePad(ctx, at + (word32)sizeof(rec) + FWTPM_NV_MAC_SIZE,
+            end - at - (word32)sizeof(rec) - FWTPM_NV_MAC_SIZE);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        ctx->nvWritePos = end;
+        ctx->nvCommitEnd = end;
+        XMEMCPY(ctx->nvChain, mac, sizeof(mac));
+    }
+    return rc;
+}
+
 /* Append one entry and its commit record. During a full save only the entry
  * is written: the save commits all of them at once. */
 static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
@@ -3397,6 +3448,79 @@ static int FwNv5IsErased(FWTPM_CTX* ctx, word32 from, word32 to)
     return 1;
 }
 
+/* Offset behind the last byte of [from .. to) that is not erased, or from */
+static int FwNv5LastUsed(FWTPM_CTX* ctx, word32 from, word32 to,
+    word32* used)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte chunk[64];
+    word32 n, i;
+
+    *used = from;
+    while (from < to) {
+        n = to - from;
+        if (n > sizeof(chunk)) {
+            n = sizeof(chunk);
+        }
+        if (hal->read(hal->ctx, from, chunk, n) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        for (i = 0; i < n; i++) {
+            if (chunk[i] != 0xFF) {
+                *used = from + i + 1;
+            }
+        }
+        from += n;
+    }
+    wc_ForceZero(chunk, sizeof(chunk));
+    return TPM_RC_SUCCESS;
+}
+
+/* Look for the void record that sets the tail at from aside. When there is
+ * one, *next is where the journal goes on and the chain value is its MAC. */
+static int FwNv5FindVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    FwNv5Image* img, word32 from, word32* next, int* isVoid)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte rec[TLV_HDR_SIZE + 8];
+    byte mac[FWTPM_NV_MAC_SIZE];
+    byte stored[FWTPM_NV_MAC_SIZE];
+    word32 step = FwNv5VoidStep(img->align);
+    word32 at;
+    word32 len;
+    int rc;
+
+    *isVoid = 0;
+    for (at = FwNvRoundUp(from + 1, step);
+            at + sizeof(rec) + sizeof(mac) <= img->limit; at += step) {
+        if (hal->read(hal->ctx, at, rec, sizeof(rec)) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        len = FwLoadU16LE(rec + 2);
+        if (FwLoadU16LE(rec) != FWTPM_NV_TAG_VOID ||
+                len < 8 + sizeof(mac) || at + TLV_HDR_SIZE + len > img->limit ||
+                FwLoadU32LE(rec + 4) != from || FwLoadU32LE(rec + 8) != at) {
+            continue;
+        }
+        rc = FwNv5Mac(ctx, key, keySz, img->chain, fwNv5VoidLabel,
+            (word32)sizeof(fwNv5VoidLabel), 0, 0, rec + TLV_HDR_SIZE, 8, mac);
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
+        }
+        if (hal->read(hal->ctx, at + (word32)sizeof(rec), stored,
+                sizeof(stored)) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        if (TPM2_ConstantCompare(stored, mac, sizeof(mac)) == 0) {
+            XMEMCPY(img->chain, mac, sizeof(mac));
+            *next = at + TLV_HDR_SIZE + len;
+            *isVoid = 1;
+            break;
+        }
+    }
+    return TPM_RC_SUCCESS;
+}
+
 /* Replay the entries of one commit */
 static int FwNv5Replay(FWTPM_CTX* ctx, word32 pos, word32 end,
     byte** valueBufP, word32* valueBufSzP)
@@ -3441,7 +3565,8 @@ static int FwNv5Replay(FWTPM_CTX* ctx, word32 pos, word32 end,
  * verifies moves img->end past it and, with a value buffer, has its entries
  * replayed. Without one the walk stops after the first. The first commit is
  * a full save, so it holds the three seeds. Whatever follows the last commit
- * record that verifies is not part of the journal. */
+ * record that verifies is not part of the journal: it is the tail of a
+ * commit that a power cut tore, and the journal is the state before it. */
 static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     FwNv5Image* img, byte** valueBufP, word32* valueBufSzP)
 {
@@ -3491,20 +3616,34 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
             }
             pos += TLV_HDR_SIZE + len;
         }
-        if (!found || (img->commits == 0 && seeds != 7)) {
-            break;
+        if (found && (img->commits > 0 || seeds == 7)) {
+            rc = FwNv5Mac(ctx, key, keySz, img->chain, NULL, 0, start, pos,
+                tlvHdr, TLV_HDR_SIZE, mac);
+            if (rc != TPM_RC_SUCCESS) {
+                break;
+            }
+            if (hal->read(hal->ctx, pos + TLV_HDR_SIZE, stored,
+                    sizeof(stored)) != TPM_RC_SUCCESS) {
+                return TPM_RC_FAILURE;
+            }
+            found = (TPM2_ConstantCompare(stored, mac, sizeof(mac)) == 0);
         }
-        rc = FwNv5Mac(ctx, key, keySz, img->chain, NULL, 0, start, pos,
-            tlvHdr, TLV_HDR_SIZE, mac);
-        if (rc != TPM_RC_SUCCESS) {
-            break;
+        else {
+            found = 0;
         }
-        if (hal->read(hal->ctx, pos + TLV_HDR_SIZE, stored, sizeof(stored))
-                != TPM_RC_SUCCESS) {
-            return TPM_RC_FAILURE;
-        }
-        if (TPM2_ConstantCompare(stored, mac, sizeof(mac)) != 0) {
-            break;
+        if (!found) {
+            /* The tail of a commit that was cut, unless an earlier start
+             * has set it aside on write-once media */
+            if (valueBufP != NULL && img->commits > 0 &&
+                    FW_NV_APPEND_ONLY(hal)) {
+                rc = FwNv5FindVoid(ctx, key, keySz, img, start, &start,
+                    &found);
+            }
+            if (rc != TPM_RC_SUCCESS || !found) {
+                break;
+            }
+            img->end = start;
+            continue;
         }
         if (valueBufP != NULL) {
             rc = FwNv5Replay(ctx, start, pos, valueBufP, valueBufSzP);
@@ -3614,7 +3753,7 @@ static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
     FwNv5Image img;
     byte key[FWTPM_NV_KEY_SIZE];
     word32 keySz = 0;
-    int erased;
+    word32 used;
     int rc;
 
     ctx->nvFmt5 = 0;
@@ -3627,18 +3766,21 @@ static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
     rc = FwNv5Probe(ctx, key, keySz, 0, hal->maxSize, 0, &img);
     if (rc == TPM_RC_SUCCESS && img.state == FW_NV5_LIVE) {
         rc = FwNv5Load(ctx, key, keySz, &img, valueBufP, valueBufSzP);
-        /* A granule the HAL no longer writes, and on write-once media a
-         * torn tail, are dropped by a full save */
+        /* A granule the HAL no longer writes is dropped by a full save */
         if (rc == TPM_RC_SUCCESS && img.align != FwNvAlign(hal)) {
             rc = FWTPM_NV_Save(ctx);
         }
+        /* Byte-writable media take the next commit over a torn tail.
+         * Write-once media need a void record behind it, or a full save
+         * when there is no room for one. */
         else if (rc == TPM_RC_SUCCESS && FW_NV_APPEND_ONLY(hal)) {
-            erased = FwNv5IsErased(ctx, img.end, img.limit);
-            if (erased < 0) {
-                rc = TPM_RC_FAILURE;
-            }
-            else if (!erased) {
-                rc = FWTPM_NV_Save(ctx);
+            rc = FwNv5LastUsed(ctx, img.end, img.limit, &used);
+            if (rc == TPM_RC_SUCCESS && used > img.end) {
+                rc = FwNv5WriteVoid(ctx, key, keySz,
+                    FwNvRoundUp(used, FwNv5VoidStep(img.align)));
+                if (rc == TPM_RC_NV_SPACE) {
+                    rc = FWTPM_NV_Save(ctx);
+                }
             }
         }
         if (rc == TPM_RC_SUCCESS) {

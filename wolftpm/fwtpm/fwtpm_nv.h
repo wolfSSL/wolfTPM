@@ -114,6 +114,10 @@ typedef struct FWTPM_NV_HEADER {
 /* Format 5 commit record: the chained HMAC over everything since the record
  * before it, then 0xFF pad up to the write granule. */
 #define FWTPM_NV_TAG_COMMIT            0x00F1
+/* Format 5 void record (value: UINT32 from, UINT32 to, HMAC, pad), written
+ * at to on write-once media: the bytes from..to are the tail of a commit
+ * that was cut and are not part of the journal. */
+#define FWTPM_NV_TAG_VOID              0x00F2
 
 /* Hierarchy seeds (48 bytes each) */
 #define FWTPM_NV_TAG_OWNER_SEED        0x0001
