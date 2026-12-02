@@ -247,12 +247,21 @@ static void test_nv_storage(void)
     byte expect[16];
     byte* data;
     size_t size = 0;
+    size_t size1 = 0;
     word32 maxSize;
+    word32 half;
 
     printf("NV secure storage access\n");
     MockTee_Reset();
     CHECK(NvStart() == TPM_RC_SUCCESS, "started");
     maxSize = nv.maxSize;
+    half = maxSize / 2;
+    CHECK(stubHal.twoRegions && stubHal.maxSize == maxSize &&
+        half == FWTPM_OPTEE_NV_MAX_SIZE &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size) != NULL &&
+        size == 0 &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID_1, &size1) != NULL &&
+        size1 == 0, "two regions, an empty object for each");
 
     XMEMSET(expect, 0xFF, sizeof(expect));
     CHECK(stubHal.read(stubHal.ctx, 0, buf, sizeof(buf)) == TPM_RC_SUCCESS &&
@@ -280,6 +289,55 @@ static void test_nv_storage(void)
     CHECK(stubHal.erase(stubHal.ctx, 4, 64) == TPM_RC_SUCCESS &&
         MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size) != NULL &&
         size == 4, "erase to the end truncates");
+
+    /* The second half of the NV is the second object */
+    CHECK(stubHal.write(stubHal.ctx, half + 8, journalBytes, 4) ==
+        TPM_RC_SUCCESS &&
+        (data = MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID_1, &size1))
+            != NULL && size1 == 12 && XMEMCMP(data, expect, 8) == 0 &&
+        XMEMCMP(data + 8, journalBytes, 4) == 0 &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size) != NULL &&
+        size == 4, "write to region 1 goes to its object");
+    CHECK(stubHal.read(stubHal.ctx, half + 8, buf, sizeof(buf)) ==
+        TPM_RC_SUCCESS && XMEMCMP(buf, journalBytes, 4) == 0 &&
+        XMEMCMP(buf + 4, expect, sizeof(buf) - 4) == 0,
+        "read from region 1");
+    CHECK(stubHal.write(stubHal.ctx, half - 2, journalBytes, 6) ==
+        TPM_RC_SUCCESS &&
+        stubHal.read(stubHal.ctx, half - 4, buf, 12) == TPM_RC_SUCCESS &&
+        XMEMCMP(buf, expect, 2) == 0 &&
+        XMEMCMP(buf + 2, journalBytes, 6) == 0 && buf[8] == 0xFF &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size) != NULL &&
+        size == half &&
+        (data = MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID_1, &size1))
+            != NULL && size1 == 12 && XMEMCMP(data, journalBytes + 2, 4) == 0,
+        "access across the two regions is split");
+
+    /* A region is erased by replacing its object, not by truncating it */
+    mockTeeFaults.overwrites = 0;
+    CHECK(stubHal.erase(stubHal.ctx, half, half) == TPM_RC_SUCCESS &&
+        mockTeeFaults.overwrites == 1 &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID_1, &size1) != NULL &&
+        size1 == 0 &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size) != NULL &&
+        size == half, "erase of region 1 replaces its object only");
+    CHECK(stubHal.write(stubHal.ctx, half, journalBytes, 4) ==
+        TPM_RC_SUCCESS &&
+        stubHal.read(stubHal.ctx, half, buf, 4) == TPM_RC_SUCCESS &&
+        XMEMCMP(buf, journalBytes, 4) == 0, "and the new object is in use");
+    CHECK(stubHal.erase(stubHal.ctx, 0, maxSize) == TPM_RC_SUCCESS &&
+        mockTeeFaults.overwrites == 3 &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size) != NULL &&
+        size == 0 &&
+        MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID_1, &size1) != NULL &&
+        size1 == 0, "erase of everything replaces both");
+    stubHal.write(stubHal.ctx, 0, journalBytes, 8);
+    mockTeeFaults.createFail = 1;
+    CHECK(stubHal.erase(stubHal.ctx, 0, half) != TPM_RC_SUCCESS &&
+        stubHal.read(stubHal.ctx, 0, buf, 8) == TPM_RC_SUCCESS &&
+        XMEMCMP(buf, journalBytes, 8) == 0,
+        "erase that fails leaves the object in use");
+    mockTeeFaults.createFail = 0;
 
     CHECK(stubHal.read(stubHal.ctx, maxSize - 4, buf, 8) != TPM_RC_SUCCESS,
         "read beyond the NV size refused");

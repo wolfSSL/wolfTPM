@@ -23,10 +23,14 @@
  *
  * Secure storage is byte addressable and fully rewritable, so the journal
  * runs in its default mode: appendOnly and writeAlign stay 0 and no
- * append-only build option is needed. The backing object is encrypted with
+ * append-only build option is needed. The backing objects are encrypted with
  * the hardware unique key and bound to this TA's UUID by the TEE, so the
- * journal MAC on top of it is defense in depth rather than the only
+ * journal MAC on top of them is defense in depth rather than the only
  * protection.
+ *
+ * The journal has two regions and each is an object of its own: a full save
+ * writes the object that is not in use, so no storage call leaves the TA
+ * without a journal that loads.
  */
 
 #include <wolftpm/tpm2_types.h>
@@ -77,27 +81,17 @@ static int FwOpteeNvFill(TEE_ObjectHandle obj, word32 offset, word32 size)
     return TPM_RC_SUCCESS;
 }
 
-static int FwOpteeNvRead(void* ctx, word32 offset, byte* buf, word32 size)
+static int FwOpteeObjRead(TEE_ObjectHandle obj, word32 offset, byte* buf,
+    word32 size)
 {
-    FWTPM_OPTEE_NV* nv = (FWTPM_OPTEE_NV*)ctx;
     TEE_Result res;
     size_t got = 0;
 
-    if (nv == NULL || buf == NULL || nv->obj == TEE_HANDLE_NULL) {
-        return TPM_RC_FAILURE;
-    }
-    if (size == 0) {
-        return TPM_RC_SUCCESS;
-    }
-    if (offset > nv->maxSize || size > nv->maxSize - offset) {
-        return TPM_RC_FAILURE;
-    }
-
-    res = TEE_SeekObjectData(nv->obj, (intmax_t)offset, TEE_DATA_SEEK_SET);
+    res = TEE_SeekObjectData(obj, (intmax_t)offset, TEE_DATA_SEEK_SET);
     if (res != TEE_SUCCESS) {
         return TPM_RC_FAILURE;
     }
-    res = TEE_ReadObjectData(nv->obj, buf, (size_t)size, &got);
+    res = TEE_ReadObjectData(obj, buf, (size_t)size, &got);
     if (res != TEE_SUCCESS) {
         return TPM_RC_FAILURE;
     }
@@ -109,57 +103,113 @@ static int FwOpteeNvRead(void* ctx, word32 offset, byte* buf, word32 size)
     return TPM_RC_SUCCESS;
 }
 
-static int FwOpteeNvWrite(void* ctx, word32 offset, const byte* buf,
-    word32 size)
+static int FwOpteeObjWrite(TEE_ObjectHandle obj, word32 offset,
+    const byte* buf, word32 size)
 {
-    FWTPM_OPTEE_NV* nv = (FWTPM_OPTEE_NV*)ctx;
     TEE_ObjectInfo info;
     TEE_Result res;
     int rc;
 
-    if (nv == NULL || buf == NULL || nv->obj == TEE_HANDLE_NULL) {
-        return TPM_RC_FAILURE;
-    }
-    if (size == 0) {
-        return TPM_RC_SUCCESS;
-    }
-    if (offset > nv->maxSize || size > nv->maxSize - offset) {
-        return TPM_RC_FAILURE;
-    }
-
     /* A seek past the end of the stream makes the TEE fill the gap with
      * zeroes, which the journal would read as written data rather than as
      * erased NV. Fill it explicitly instead. */
-    res = TEE_GetObjectInfo1(nv->obj, &info);
+    res = TEE_GetObjectInfo1(obj, &info);
     if (res != TEE_SUCCESS) {
         return TPM_RC_FAILURE;
     }
     if (offset > (word32)info.dataSize) {
-        rc = FwOpteeNvFill(nv->obj, (word32)info.dataSize,
+        rc = FwOpteeNvFill(obj, (word32)info.dataSize,
             offset - (word32)info.dataSize);
         if (rc != TPM_RC_SUCCESS) {
             return rc;
         }
     }
 
-    res = TEE_SeekObjectData(nv->obj, (intmax_t)offset, TEE_DATA_SEEK_SET);
+    res = TEE_SeekObjectData(obj, (intmax_t)offset, TEE_DATA_SEEK_SET);
     if (res != TEE_SUCCESS) {
         return TPM_RC_FAILURE;
     }
-    res = TEE_WriteObjectData(nv->obj, buf, (size_t)size);
+    res = TEE_WriteObjectData(obj, buf, (size_t)size);
     if (res != TEE_SUCCESS) {
         return TPM_RC_FAILURE;
     }
     return TPM_RC_SUCCESS;
 }
 
-static int FwOpteeNvErase(void* ctx, word32 offset, word32 size)
+static TEE_Result FwOpteeNvOpen(const char* id, size_t idLen,
+    TEE_ObjectHandle* obj)
 {
-    FWTPM_OPTEE_NV* nv = (FWTPM_OPTEE_NV*)ctx;
+    TEE_Result res;
+
+    res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE, id, idLen,
+        TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_ACCESS_WRITE, obj);
+    if (res == TEE_ERROR_ITEM_NOT_FOUND) {
+        res = TEE_CreatePersistentObject(TEE_STORAGE_PRIVATE, id, idLen,
+            TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_ACCESS_WRITE,
+            TEE_HANDLE_NULL, NULL, 0, obj);
+    }
+    if (res != TEE_SUCCESS) {
+        *obj = TEE_HANDLE_NULL;
+    }
+    return res;
+}
+
+/* Erase a part of one region. A region is erased as a whole by replacing its
+ * object with an empty one, which the TEE does in one step: the object is
+ * the old one or the empty one, whenever power is lost. */
+static int FwOpteeObjErase(TEE_ObjectHandle* obj, const char* id,
+    size_t idLen, word32 offset, word32 size)
+{
     TEE_ObjectInfo info;
     TEE_Result res;
 
-    if (nv == NULL || nv->obj == TEE_HANDLE_NULL) {
+    res = TEE_GetObjectInfo1(*obj, &info);
+    if (res != TEE_SUCCESS) {
+        return TPM_RC_FAILURE;
+    }
+    if (offset >= (word32)info.dataSize) {
+        return TPM_RC_SUCCESS;
+    }
+    if (offset == 0 && size >= (word32)info.dataSize) {
+        TEE_CloseObject(*obj);
+        res = TEE_CreatePersistentObject(TEE_STORAGE_PRIVATE, id, idLen,
+            TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_ACCESS_WRITE |
+            TEE_DATA_FLAG_OVERWRITE, TEE_HANDLE_NULL, NULL, 0, obj);
+        if (res != TEE_SUCCESS) {
+            /* the object is as it was */
+            (void)FwOpteeNvOpen(id, idLen, obj);
+            return TPM_RC_FAILURE;
+        }
+        return TPM_RC_SUCCESS;
+    }
+    /* Erasing to the end of the stream: a later read past the end reports
+     * erased. */
+    if (size >= (word32)info.dataSize - offset) {
+        res = TEE_TruncateObjectData(*obj, (size_t)offset);
+        if (res != TEE_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        return TPM_RC_SUCCESS;
+    }
+    return FwOpteeNvFill(*obj, offset, size);
+}
+
+#define FWTPM_OPTEE_OP_READ  0
+#define FWTPM_OPTEE_OP_WRITE 1
+#define FWTPM_OPTEE_OP_ERASE 2
+
+/* Apply one operation of the journal to the object of each region it
+ * touches */
+static int FwOpteeNvAccess(FWTPM_OPTEE_NV* nv, int op, word32 offset,
+    byte* buf, const byte* src, word32 size)
+{
+    word32 half;
+    word32 n;
+    int region;
+    int rc = TPM_RC_SUCCESS;
+
+    if (nv == NULL || nv->obj == TEE_HANDLE_NULL ||
+            nv->obj1 == TEE_HANDLE_NULL) {
         return TPM_RC_FAILURE;
     }
     if (size == 0) {
@@ -168,21 +218,62 @@ static int FwOpteeNvErase(void* ctx, word32 offset, word32 size)
     if (offset > nv->maxSize || size > nv->maxSize - offset) {
         return TPM_RC_FAILURE;
     }
+    half = nv->maxSize / 2;
 
-    res = TEE_GetObjectInfo1(nv->obj, &info);
-    if (res != TEE_SUCCESS) {
+    for (region = 0; region < 2 && rc == TPM_RC_SUCCESS && size > 0;
+            region++) {
+        TEE_ObjectHandle* obj = (region == 0) ? &nv->obj : &nv->obj1;
+
+        if (offset >= half) {
+            offset -= half;
+            continue;
+        }
+        n = (size > half - offset) ? half - offset : size;
+        if (op == FWTPM_OPTEE_OP_READ) {
+            rc = FwOpteeObjRead(*obj, offset, buf, n);
+            buf += n;
+        }
+        else if (op == FWTPM_OPTEE_OP_WRITE) {
+            rc = FwOpteeObjWrite(*obj, offset, src, n);
+            src += n;
+        }
+        else if (region == 0) {
+            rc = FwOpteeObjErase(obj, FWTPM_OPTEE_NV_OBJECT_ID,
+                sizeof(FWTPM_OPTEE_NV_OBJECT_ID) - 1, offset, n);
+        }
+        else {
+            rc = FwOpteeObjErase(obj, FWTPM_OPTEE_NV_OBJECT_ID_1,
+                sizeof(FWTPM_OPTEE_NV_OBJECT_ID_1) - 1, offset, n);
+        }
+        size -= n;
+        offset = 0;
+    }
+    return rc;
+}
+
+static int FwOpteeNvRead(void* ctx, word32 offset, byte* buf, word32 size)
+{
+    if (buf == NULL) {
         return TPM_RC_FAILURE;
     }
-    /* Erasing to the end of the stream is the common case and truncation is
-     * cheaper than overwriting: a later read past the end reports erased. */
-    if (offset + size >= (word32)info.dataSize) {
-        res = TEE_TruncateObjectData(nv->obj, (size_t)offset);
-        if (res != TEE_SUCCESS) {
-            return TPM_RC_FAILURE;
-        }
-        return TPM_RC_SUCCESS;
+    return FwOpteeNvAccess((FWTPM_OPTEE_NV*)ctx, FWTPM_OPTEE_OP_READ, offset,
+        buf, NULL, size);
+}
+
+static int FwOpteeNvWrite(void* ctx, word32 offset, const byte* buf,
+    word32 size)
+{
+    if (buf == NULL) {
+        return TPM_RC_FAILURE;
     }
-    return FwOpteeNvFill(nv->obj, offset, size);
+    return FwOpteeNvAccess((FWTPM_OPTEE_NV*)ctx, FWTPM_OPTEE_OP_WRITE, offset,
+        NULL, buf, size);
+}
+
+static int FwOpteeNvErase(void* ctx, word32 offset, word32 size)
+{
+    return FwOpteeNvAccess((FWTPM_OPTEE_NV*)ctx, FWTPM_OPTEE_OP_ERASE, offset,
+        NULL, NULL, size);
 }
 
 /* Ask the system PTA to derive a key from the hardware unique key, bound to
@@ -269,19 +360,21 @@ static int FwOpteeStoredKeyCreate(byte* key, word32 keySz)
     return TPM_RC_SUCCESS;
 }
 
-/* The journal's MAC key must stay the same for the life of the journal: the
- * wrong key fails the MAC and regenerates all NV state, and no key at all
- * skips the MAC check, so neither may follow from a transient failure. The
- * choice is therefore made only while the journal is empty, and the fallback
- * object existing is the record of it. With a journal in place and no such
+/* The journal's MAC key must stay the same for the life of the journal: with
+ * the wrong key or with none the journal does not verify and the TA does not
+ * start, so neither may follow from a transient failure. The choice is
+ * therefore made only while both regions are empty, and the fallback object
+ * existing is the record of it. With a journal in place and no such
  * object the key was derived, and a failure to derive it again stops the TA
  * from starting, leaving NV untouched for the next attempt. */
 static int FwOpteeNvResolveKey(FWTPM_OPTEE_NV* nv)
 {
     TEE_ObjectInfo info;
+    TEE_ObjectInfo info1;
     int rc;
 
-    if (TEE_GetObjectInfo1(nv->obj, &info) != TEE_SUCCESS) {
+    if (TEE_GetObjectInfo1(nv->obj, &info) != TEE_SUCCESS ||
+            TEE_GetObjectInfo1(nv->obj1, &info1) != TEE_SUCCESS) {
         return TPM_RC_FAILURE;
     }
 
@@ -290,7 +383,7 @@ static int FwOpteeNvResolveKey(FWTPM_OPTEE_NV* nv)
         return rc;
     }
     rc = FwOpteeDeriveTaKey(nv->integrityKey, sizeof(nv->integrityKey));
-    if (rc == TPM_RC_SUCCESS || info.dataSize > 0) {
+    if (rc == TPM_RC_SUCCESS || info.dataSize > 0 || info1.dataSize > 0) {
         return rc;
     }
     /* Not every platform builds the system PTA in. */
@@ -330,22 +423,20 @@ int FWTPM_OPTEE_NV_SetHAL(FWTPM_CTX* ctx, FWTPM_OPTEE_NV* nv)
     }
 
     nv->obj = TEE_HANDLE_NULL;
-    nv->maxSize = FWTPM_OPTEE_NV_MAX_SIZE;
+    nv->obj1 = TEE_HANDLE_NULL;
+    nv->maxSize = 2 * (word32)FWTPM_OPTEE_NV_MAX_SIZE;
 
-    res = TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE,
-        FWTPM_OPTEE_NV_OBJECT_ID, sizeof(FWTPM_OPTEE_NV_OBJECT_ID) - 1,
-        TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_ACCESS_WRITE,
-        &nv->obj);
-    if (res == TEE_ERROR_ITEM_NOT_FOUND) {
-        /* First boot: an empty object reads as erased, which is how the
-         * journal decides to generate fresh seeds. */
-        res = TEE_CreatePersistentObject(TEE_STORAGE_PRIVATE,
-            FWTPM_OPTEE_NV_OBJECT_ID, sizeof(FWTPM_OPTEE_NV_OBJECT_ID) - 1,
-            TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_ACCESS_WRITE,
-            TEE_HANDLE_NULL, NULL, 0, &nv->obj);
+    /* First boot: an empty object reads as erased, which is how the journal
+     * decides to generate fresh seeds. So does the second object of a TA
+     * that kept its journal in one. */
+    res = FwOpteeNvOpen(FWTPM_OPTEE_NV_OBJECT_ID,
+        sizeof(FWTPM_OPTEE_NV_OBJECT_ID) - 1, &nv->obj);
+    if (res == TEE_SUCCESS) {
+        res = FwOpteeNvOpen(FWTPM_OPTEE_NV_OBJECT_ID_1,
+            sizeof(FWTPM_OPTEE_NV_OBJECT_ID_1) - 1, &nv->obj1);
     }
     if (res != TEE_SUCCESS) {
-        nv->obj = TEE_HANDLE_NULL;
+        FWTPM_OPTEE_NV_Close(nv);
         return TPM_RC_FAILURE;
     }
 
@@ -364,6 +455,7 @@ int FWTPM_OPTEE_NV_SetHAL(FWTPM_CTX* ctx, FWTPM_OPTEE_NV* nv)
     nv->hal.get_integrity_key = FwOpteeNvIntegrityKey;
     nv->hal.ctx = nv;
     nv->hal.maxSize = nv->maxSize;
+    nv->hal.twoRegions = 1;
 
     return FWTPM_NV_SetHAL(ctx, &nv->hal);
 }
@@ -376,6 +468,10 @@ void FWTPM_OPTEE_NV_Close(FWTPM_OPTEE_NV* nv)
     if (nv->obj != TEE_HANDLE_NULL) {
         TEE_CloseObject(nv->obj);
         nv->obj = TEE_HANDLE_NULL;
+    }
+    if (nv->obj1 != TEE_HANDLE_NULL) {
+        TEE_CloseObject(nv->obj1);
+        nv->obj1 = TEE_HANDLE_NULL;
     }
     TPM2_ForceZero(nv->integrityKey, sizeof(nv->integrityKey));
 }
