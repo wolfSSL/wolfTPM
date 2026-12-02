@@ -659,6 +659,8 @@ typedef struct FWTPM_Object {
                                      * FWTPM_CTX.objectPrivKey for a transient
                                      * object, in privKeyPool otherwise */
     int privKeySize;
+    int privKeyPrime;               /* privKey is the prime p of an RSA key,
+                                     * in a persistent object only */
     TPM2B_NAME name;                /* Object name = nameAlg || H(publicArea) */
     TPM2B_NAME qualifiedName;       /* nameAlg || H(parent QN || name) */
     TPM2B_DIGEST seedValue;         /* TPMT_SENSITIVE seedValue, may be empty */
@@ -805,7 +807,20 @@ typedef struct FWTPM_PrimaryCache {
     TPMT_PUBLIC pub;                     /* Generated public area */
     byte* privKey;                       /* DER private key in privKeyPool */
     int privKeySize;
+    int privKeyPrime;                    /* privKey is the prime p instead */
 } FWTPM_PrimaryCache;
+
+/* A persistent RSA object whose private key the current command has rebuilt
+ * from the prime that the pool keeps */
+typedef struct FWTPM_KeyExpand {
+    FWTPM_Object* obj;
+    byte* prime;                         /* in privKeyPool */
+    int primeSz;
+    byte* der;                           /* what obj->privKey is */
+} FWTPM_KeyExpand;
+
+/* Object handles of one command */
+#define FWTPM_MAX_KEY_EXPAND  3
 
 /* IO transport HAL callbacks - socket transport only (not used in TIS mode) */
 #ifndef WOLFTPM_FWTPM_TIS
@@ -1019,6 +1034,7 @@ typedef struct FWTPM_CTX {
     /* Persistent object slots (0x81xxxxxx handles via EvictControl) */
     FWTPM_Object persistent[FWTPM_MAX_PERSISTENT];
     byte privKeyPool[FWTPM_PRIVKEY_POOL_SIZE];
+    FWTPM_KeyExpand keyExpand[FWTPM_MAX_KEY_EXPAND];
 
     /* NV index slots (0x01xxxxxx handles). They are the dominant fixed RAM
      * cost of the NV command group, so omit them when that group is disabled. */
@@ -1189,6 +1205,25 @@ void FwPersistentFree(FWTPM_Object* obj);
 void FwPrimaryCacheFree(FWTPM_PrimaryCache* cache);
 /* Bytes the pool has left for another key */
 word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx);
+/* FwKeyStore stores the prime p of an RSA key in place of the key, when
+ * FwKeyStoredToDer makes exactly that key of it again, and sets isPrime.
+ * src is such a prime already if srcIsPrime is set. */
+int FwKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
+    int* isPrime, const TPMT_PUBLIC* pub, const byte* src, int sz,
+    int srcIsPrime);
+int FwKeyStoredToDer(FWTPM_CTX* ctx, const TPMT_PUBLIC* pub,
+    const byte* key, int keySz, int isPrime, byte* der, int derBufSz,
+    int* derSz);
+/* What the pool keeps of a persistent object, also while a command has its
+ * key rebuilt */
+void FwPersistentStoredKey(FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    const byte** key, int* keySz, int* isPrime);
+/* Rebuild the key of a persistent object for the current command, and put
+ * every such object back the way the pool keeps it. The keys are in keyBuf,
+ * FWTPM_MAX_KEY_EXPAND of FWTPM_MAX_PRIVKEY_DER bytes, or on the heap with
+ * WOLFTPM_SMALL_STACK, which takes no keyBuf. */
+TPM_RC FwPersistentExpand(FWTPM_CTX* ctx, FWTPM_Object* obj, byte* keyBuf);
+void FwPersistentCollapse(FWTPM_CTX* ctx);
 
 #ifndef FWTPM_NO_NV
 /* Data storage of an NV index. FwNvDataAlloc gives the index zeroed data of

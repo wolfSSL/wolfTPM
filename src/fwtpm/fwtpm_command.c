@@ -5330,8 +5330,9 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cached != NULL) {
         /* Use cached key material */
         XMEMCPY(&obj->pub, &cached->pub, sizeof(TPMT_PUBLIC));
-        XMEMCPY(obj->privKey, cached->privKey, cached->privKeySize);
-        obj->privKeySize = cached->privKeySize;
+        rc = (TPM_RC)FwKeyStoredToDer(ctx, &cached->pub, cached->privKey,
+            cached->privKeySize, cached->privKeyPrime, obj->privKey,
+            FWTPM_MAX_PRIVKEY_DER, &obj->privKeySize);
     }
 
     if (rc == 0 && cached == NULL) {
@@ -5545,9 +5546,10 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             if (!ctx->primaryCache[cacheIdx].used) {
                 /* A key the pool has no room for is derived again next
                  * time */
-                if (FwPrivKeyStore(ctx, &ctx->primaryCache[cacheIdx].privKey,
+                if (FwKeyStore(ctx, &ctx->primaryCache[cacheIdx].privKey,
                         &ctx->primaryCache[cacheIdx].privKeySize,
-                        obj->privKey, obj->privKeySize) != 0) {
+                        &ctx->primaryCache[cacheIdx].privKeyPrime, &obj->pub,
+                        obj->privKey, obj->privKeySize, 0) != 0) {
                     break;
                 }
                 ctx->primaryCache[cacheIdx].used = 1;
@@ -8434,17 +8436,19 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 if (!ctx->persistent[i].used) {
                     XMEMCPY(&ctx->persistent[i], obj, sizeof(FWTPM_Object));
                     ctx->persistent[i].handle = persistentHandle;
-                    found = (FwPrivKeyStore(ctx, &ctx->persistent[i].privKey,
-                        &ctx->persistent[i].privKeySize, obj->privKey,
-                        obj->privKeySize) == 0);
-                    if (!found) {
+                    rc = (TPM_RC)FwKeyStore(ctx, &ctx->persistent[i].privKey,
+                        &ctx->persistent[i].privKeySize,
+                        &ctx->persistent[i].privKeyPrime, &obj->pub,
+                        obj->privKey, obj->privKeySize, 0);
+                    if (rc != 0) {
                         TPM2_ForceZero(&ctx->persistent[i],
                             sizeof(FWTPM_Object));
                     }
+                    found = 1;
                     break;
                 }
             }
-            if (!found) {
+            if (!found || rc == TPM_RC_OBJECT_MEMORY) {
                 rc = TPM_RC_NV_SPACE;
             }
         }
@@ -24427,9 +24431,9 @@ static void FwFreeCreatedHandle(FWTPM_CTX* ctx, TPM_HANDLE handle)
     }
 }
 
-int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
+static int FwProcessCommand(FWTPM_CTX* ctx,
     const byte* cmdBuf, int cmdSize,
-    byte* rspBuf, int* rspSize, int locality)
+    byte* rspBuf, int* rspSize, int locality, byte* keyBuf)
 {
     TPM2_Packet cmdPkt, rspPkt;
     UINT16 cmdTag;
@@ -24556,6 +24560,26 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
             *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
                 TPM_ST_NO_SESSIONS, TPM_RC_VALUE | TPM_RC_H |
                 ((TPM_RC)(transientIdx + 1) << 8));
+            return TPM_RC_SUCCESS;
+        }
+    }
+
+    /* The pool keeps one prime of a persistent RSA key: the handlers get the
+     * key. ReadPublic does not use it. */
+    for (transientIdx = 0; cmdCode != TPM_CC_ReadPublic &&
+            transientIdx < (int)entry->inHandleCnt && transientIdx < 4;
+            transientIdx++) {
+        transientHandle = FwLoadU32BE(cmdBuf + TPM2_HEADER_SIZE +
+            transientIdx * 4);
+        for (pj = 0; pj < FWTPM_MAX_PERSISTENT; pj++) {
+            if (ctx->persistent[pj].used &&
+                    ctx->persistent[pj].handle == transientHandle) {
+                rc = FwPersistentExpand(ctx, &ctx->persistent[pj], keyBuf);
+            }
+        }
+        if (rc != TPM_RC_SUCCESS) {
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, rc);
             return TPM_RC_SUCCESS;
         }
     }
@@ -25931,6 +25955,25 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
 
     TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
     return rspCryptoFailure ? TPM_RC_FAILURE : TPM_RC_SUCCESS;
+}
+
+int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
+    const byte* cmdBuf, int cmdSize,
+    byte* rspBuf, int* rspSize, int locality)
+{
+    int rc;
+#ifdef WOLFTPM_SMALL_STACK
+    byte* keyBuf = NULL;
+#else
+    byte keyBuf[FWTPM_MAX_KEY_EXPAND * FWTPM_MAX_PRIVKEY_DER];
+#endif
+
+    rc = FwProcessCommand(ctx, cmdBuf, cmdSize, rspBuf, rspSize, locality,
+        keyBuf);
+    if (ctx != NULL) {
+        FwPersistentCollapse(ctx);
+    }
+    return rc;
 }
 
 #endif /* WOLFTPM_FWTPM */

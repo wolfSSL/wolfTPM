@@ -34,6 +34,7 @@
 #include <wolftpm/fwtpm/fwtpm.h>
 #include <wolftpm/fwtpm/fwtpm_command.h>
 #include <wolftpm/fwtpm/fwtpm_nv.h>
+#include <wolftpm/fwtpm/fwtpm_crypto.h>
 #include <string.h>
 
 /* Clock resumes from its NV checkpoint and becomes safe one checkpoint
@@ -69,8 +70,17 @@ static byte** FwPrivKeyPoolRef(FWTPM_CTX* ctx, int idx, word32* sz)
     int keySz = 0;
 
     if (idx < FWTPM_MAX_PERSISTENT) {
+        int i;
+
         ref = &ctx->persistent[idx].privKey;
         keySz = ctx->persistent[idx].privKeySize;
+        for (i = 0; i < FWTPM_MAX_KEY_EXPAND; i++) {
+            if (ctx->keyExpand[i].obj == &ctx->persistent[idx] &&
+                    ctx->keyExpand[i].der == *ref) {
+                ref = &ctx->keyExpand[i].prime;
+                keySz = ctx->keyExpand[i].primeSz;
+            }
+        }
     }
     else if (idx < FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) {
         idx -= FWTPM_MAX_PERSISTENT;
@@ -190,6 +200,173 @@ void FwPrivKeyFree(byte** privKey, int* privKeySize)
     }
     *privKey = NULL;
     *privKeySize = 0;
+}
+
+int FwKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
+    int* isPrime, const TPMT_PUBLIC* pub, const byte* src, int sz,
+    int srcIsPrime)
+{
+    int rc = TPM_RC_SUCCESS;
+#ifndef NO_RSA
+    FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+    int primeSz = 0;
+
+    if (!srcIsPrime && pub->type == TPM_ALG_RSA && sz > 0) {
+        FWTPM_ALLOC_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+        if (rc == TPM_RC_SUCCESS) {
+            rc = FwRsaDerToPrime(src, sz, &ctx->rng, prime, &primeSz);
+        }
+        if (rc == TPM_RC_SUCCESS && primeSz > 0) {
+            src = prime;
+            sz = primeSz;
+            srcIsPrime = 1;
+        }
+    }
+#else
+    (void)pub;
+#endif
+    *isPrime = 0;
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwPrivKeyStore(ctx, privKey, privKeySize, src, sz);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        *isPrime = (srcIsPrime != 0);
+    }
+#ifndef NO_RSA
+    TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    FWTPM_FREE_BUF(prime);
+#endif
+    return rc;
+}
+
+int FwKeyStoredToDer(FWTPM_CTX* ctx, const TPMT_PUBLIC* pub,
+    const byte* key, int keySz, int isPrime, byte* der, int derBufSz,
+    int* derSz)
+{
+    int rc = TPM_RC_SUCCESS;
+
+#ifndef NO_RSA
+    if (isPrime) {
+        return (int)FwRsaKeyFromPrime(pub, key, (word32)keySz, 1, der,
+            derBufSz, derSz, &ctx->rng);
+    }
+#else
+    (void)ctx;
+    (void)pub;
+    (void)isPrime;
+#endif
+    if (keySz < 0 || keySz > derBufSz) {
+        rc = TPM_RC_FAILURE;
+    }
+    else {
+        XMEMCPY(der, key, (size_t)keySz);
+        *derSz = keySz;
+    }
+    return rc;
+}
+
+void FwPersistentStoredKey(FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    const byte** key, int* keySz, int* isPrime)
+{
+    int i;
+
+    *key = obj->privKey;
+    *keySz = obj->privKeySize;
+    *isPrime = obj->privKeyPrime;
+    for (i = 0; i < FWTPM_MAX_KEY_EXPAND; i++) {
+        if (ctx->keyExpand[i].obj == obj &&
+                ctx->keyExpand[i].der == obj->privKey) {
+            *key = ctx->keyExpand[i].prime;
+            *keySz = ctx->keyExpand[i].primeSz;
+            *isPrime = 1;
+        }
+    }
+}
+
+TPM_RC FwPersistentExpand(FWTPM_CTX* ctx, FWTPM_Object* obj, byte* keyBuf)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_KeyExpand* slot = NULL;
+    byte* der = NULL;
+    int derSz = 0;
+    int i;
+
+    if (!obj->privKeyPrime) {
+        return TPM_RC_SUCCESS;
+    }
+    for (i = 0; i < FWTPM_MAX_KEY_EXPAND && slot == NULL; i++) {
+        if (ctx->keyExpand[i].obj == NULL) {
+            slot = &ctx->keyExpand[i];
+        }
+    }
+    if (slot == NULL) {
+        rc = TPM_RC_FAILURE;
+    }
+#ifdef WOLFTPM_SMALL_STACK
+    (void)keyBuf;
+    if (rc == TPM_RC_SUCCESS) {
+        der = (byte*)FwTmpAlloc(FWTPM_MAX_PRIVKEY_DER, 0);
+        if (der == NULL) {
+            rc = TPM_RC_MEMORY;
+        }
+    }
+#else
+    if (rc == TPM_RC_SUCCESS) {
+        der = keyBuf + (size_t)(slot - ctx->keyExpand) * FWTPM_MAX_PRIVKEY_DER;
+    }
+#endif
+    if (rc == TPM_RC_SUCCESS) {
+        rc = (TPM_RC)FwKeyStoredToDer(ctx, &obj->pub, obj->privKey,
+            obj->privKeySize, 1, der, FWTPM_MAX_PRIVKEY_DER, &derSz);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        slot->obj = obj;
+        slot->prime = obj->privKey;
+        slot->primeSz = obj->privKeySize;
+        slot->der = der;
+        obj->privKey = der;
+        obj->privKeySize = derSz;
+        obj->privKeyPrime = 0;
+    }
+    else if (der != NULL) {
+        TPM2_ForceZero(der, FWTPM_MAX_PRIVKEY_DER);
+    #ifdef WOLFTPM_SMALL_STACK
+        XFREE(der, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    #endif
+    }
+    return rc;
+}
+
+void FwPersistentCollapse(FWTPM_CTX* ctx)
+{
+    FWTPM_KeyExpand* slot;
+    int orphan = 0;
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_KEY_EXPAND; i++) {
+        slot = &ctx->keyExpand[i];
+        if (slot->obj == NULL) {
+            continue;
+        }
+        if (slot->obj->used && slot->obj->privKey == slot->der) {
+            slot->obj->privKey = slot->prime;
+            slot->obj->privKeySize = slot->primeSz;
+            slot->obj->privKeyPrime = 1;
+        }
+        else {
+            /* The command freed the object: its prime is still in the pool */
+            orphan = 1;
+        }
+        TPM2_ForceZero(slot->der, FWTPM_MAX_PRIVKEY_DER);
+    #ifdef WOLFTPM_SMALL_STACK
+        XFREE(slot->der, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    #endif
+        XMEMSET(slot, 0, sizeof(*slot));
+    }
+    if (orphan) {
+        (void)FwPoolPack(ctx, ctx->privKeyPool, sizeof(ctx->privKeyPool),
+            FwPrivKeyPoolRef);
+    }
 }
 
 void FwPersistentFree(FWTPM_Object* obj)

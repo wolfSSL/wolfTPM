@@ -28085,6 +28085,7 @@ typedef struct PlState {
     byte cacheHash[WC_SHA256_DIGEST_SIZE];
     byte persistentKey[32];
     byte nvData[8];
+    byte keysHash[WC_SHA256_DIGEST_SIZE];
 } PlState;
 
 typedef struct PlField {
@@ -28101,7 +28102,7 @@ static const PlField gPlFields[] = {
     PL_FIELD(clock), PL_FIELD(pcrDigest), PL_FIELD(pcrUpdateCounter),
     PL_FIELD(pcrAuth), PL_FIELD(pcrBanks), PL_FIELD(ownerPolicy),
     PL_FIELD(flags), PL_FIELD(cacheHash), PL_FIELD(persistentKey),
-    PL_FIELD(nvData)
+    PL_FIELD(nvData), PL_FIELD(keysHash)
 };
 #define PL_FIELD_COUNT ((int)(sizeof(gPlFields) / sizeof(gPlFields[0])))
 
@@ -28250,6 +28251,7 @@ static int PlPersSlot(FWTPM_CTX* ctx)
 static void PlCapture(FWTPM_CTX* ctx, PlState* st)
 {
     int i;
+    wc_Sha256 sha;
 
     memset(st, 0, sizeof(*st));
     memcpy(st->ownerSeed, ctx->ownerSeed, FWTPM_SEED_SIZE);
@@ -28269,6 +28271,22 @@ static void PlCapture(FWTPM_CTX* ctx, PlState* st)
         memcpy(st->nvData, ctx->nvIndices[i].data,
             st->nvIndex.nvPublic.dataSize);
     }
+    /* what the pool keeps of every other persistent key, and in which form */
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx->persistent[i].used &&
+                ctx->persistent[i].handle != PL_PERSISTENT) {
+            byte hdr[5];
+
+            PutU32BE(hdr, ctx->persistent[i].handle);
+            hdr[4] = (byte)ctx->persistent[i].privKeyPrime;
+            AssertIntEQ(wc_Sha256Update(&sha, hdr, sizeof(hdr)), 0);
+            AssertIntEQ(wc_Sha256Update(&sha, ctx->persistent[i].privKey,
+                (word32)ctx->persistent[i].privKeySize), 0);
+        }
+    }
+    AssertIntEQ(wc_Sha256Final(&sha, st->keysHash), 0);
+    wc_Sha256Free(&sha);
     i = PlPersSlot(ctx);
     if (i >= 0) {
         memcpy(&st->persistent, &ctx->persistent[i], sizeof(st->persistent));
@@ -31807,6 +31825,462 @@ static void test_fwtpm_privkey_pool_journal_hal(void)
     }
     fwtpm_pass("Private key pool and a custom HAL journal:", 0);
 }
+
+#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+/* PlFillBase has one persistent object of its own */
+#define PR_KEYS  ((FWTPM_MAX_PERSISTENT < 9) ? FWTPM_MAX_PERSISTENT - 1 : 8)
+
+/* An RSA 2048 storage key as two private keys that differ in d: [0] is the
+ * one its prime p gives, [1] has d modulo lcm(p-1, q-1). Each has a child. */
+static FWTPM_Object gPrObj;
+static byte gPrDer[2][FWTPM_MAX_PRIVKEY_DER];
+static int gPrDerSz[2];
+static byte gPrChildPriv[2][sizeof(TPM2B_PRIVATE)];
+static byte gPrChildPub[2][sizeof(TPM2B_PUBLIC)];
+static UINT16 gPrChildPrivSz[2], gPrChildPubSz[2];
+
+static void PrMakeKeys(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    static byte priv[sizeof(TPM2B_PRIVATE)], pub[sizeof(TPM2B_PUBLIC)];
+    UINT16 privSz = 0, pubSz = 0;
+    UINT32 srk, h = 0;
+    FWTPM_Object* obj = NULL;
+    RsaKey key;
+    mp_int a, b, g, l;
+    word32 idx;
+    int cmdSz, rspSize = 0, tries, differs = 0;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    srk = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    for (tries = 0; tries < 64 && !differs; tries++) {
+        if (h != 0) {
+            FlushHandle(ctx, h);
+        }
+        CreateChildBlobs(ctx, srk, priv, &privSz, pub, &pubSz);
+        h = LoadChild(ctx, srk, priv, privSz, pub, pubSz);
+        obj = TransientObj(ctx, h);
+        gPrDerSz[0] = obj->privKeySize;
+        memcpy(gPrDer[0], obj->privKey, (size_t)obj->privKeySize);
+
+        idx = 0;
+        AssertIntEQ(wc_InitRsaKey(&key, NULL), 0);
+        AssertIntEQ(wc_RsaPrivateKeyDecode(gPrDer[0], &idx, &key,
+            (word32)gPrDerSz[0]), 0);
+        AssertIntEQ(mp_init_multi(&a, &b, &g, &l, NULL, NULL), 0);
+        AssertIntEQ(mp_sub_d(&key.p, 1, &a), 0);
+        AssertIntEQ(mp_sub_d(&key.q, 1, &b), 0);
+        AssertIntEQ(mp_gcd(&a, &b, &g), 0);
+        AssertIntEQ(mp_mul(&a, &b, &l), 0);
+        AssertIntEQ(mp_div(&l, &g, &l, NULL), 0);
+        AssertIntEQ(mp_mod(&key.d, &l, &a), 0);
+        differs = (mp_cmp(&a, &key.d) != MP_EQ);
+        if (differs) {
+            AssertIntEQ(mp_copy(&a, &key.d), 0);
+            gPrDerSz[1] = wc_RsaKeyToDer(&key, gPrDer[1], sizeof(gPrDer[1]));
+            AssertIntGT(gPrDerSz[1], 0);
+        }
+        mp_clear(&a);
+        mp_clear(&b);
+        mp_clear(&g);
+        mp_clear(&l);
+        wc_FreeRsaKey(&key);
+    }
+    AssertTrue(differs);
+    memcpy(&gPrObj, obj, sizeof(gPrObj));
+
+    CreateChildBlobs(ctx, h, gPrChildPriv[0], &gPrChildPrivSz[0],
+        gPrChildPub[0], &gPrChildPubSz[0]);
+    memcpy(obj->privKey, gPrDer[1], (size_t)gPrDerSz[1]);
+    obj->privKeySize = gPrDerSz[1];
+    CreateChildBlobs(ctx, h, gPrChildPriv[1], &gPrChildPrivSz[1],
+        gPrChildPub[1], &gPrChildPubSz[1]);
+    RnDrop(ctx);
+}
+
+/* Give a started context PR_KEYS persistent copies of the key with the whole
+ * private key each, the second one with the other d. Their keys are outside
+ * the pool, so a save writes the records a build without the one-prime form
+ * wrote. */
+static void PrFillWhole(FWTPM_CTX* ctx)
+{
+    FWTPM_Object* obj;
+    int i;
+
+    for (i = 0; i < PR_KEYS; i++) {
+        obj = &ctx->persistent[FWTPM_MAX_PERSISTENT - 1 - i];
+        AssertIntEQ(obj->used, 0);
+        memcpy(obj, &gPrObj, sizeof(*obj));
+        obj->handle = PERSISTENT_FIRST + (UINT32)i;
+        obj->hierarchy = TPM_RH_OWNER;
+        obj->privKey = gPrDer[i == 1];
+        obj->privKeySize = gPrDerSz[i == 1];
+        obj->privKeyPrime = 0;
+    }
+}
+
+static void PrDropWhole(FWTPM_CTX* ctx)
+{
+    int i;
+
+    for (i = 0; i < PR_KEYS; i++) {
+        memset(&ctx->persistent[FWTPM_MAX_PERSISTENT - 1 - i], 0,
+            sizeof(FWTPM_Object));
+    }
+}
+
+static FWTPM_Object* PrFind(FWTPM_CTX* ctx, UINT32 handle)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx->persistent[i].used && ctx->persistent[i].handle == handle) {
+            return &ctx->persistent[i];
+        }
+    }
+    return NULL;
+}
+
+/* The keys as a start leaves them: one prime in the pool, the key with the
+ * other d whole */
+static void PrCheckKeys(FWTPM_CTX* ctx, int first)
+{
+    FWTPM_Object* obj;
+    int i;
+
+    for (i = first; i < PR_KEYS; i++) {
+        obj = PrFind(ctx, PERSISTENT_FIRST + (UINT32)i);
+        AssertNotNull(obj);
+        AssertTrue((uintptr_t)obj->privKey - (uintptr_t)ctx->privKeyPool <
+            sizeof(ctx->privKeyPool));
+        if (i == 1) {
+            AssertIntEQ(obj->privKeyPrime, 0);
+            AssertIntEQ(obj->privKeySize, gPrDerSz[1]);
+            AssertIntEQ(memcmp(obj->privKey, gPrDer[1],
+                (size_t)gPrDerSz[1]), 0);
+        }
+        else {
+            AssertIntEQ(obj->privKeyPrime, 1);
+            AssertIntEQ(obj->privKeySize,
+                (int)gPrObj.pub.unique.rsa.size / 2);
+        }
+    }
+}
+
+/* Each child loads under the key it was made with, and under no other */
+static void PrCheckChildren(FWTPM_CTX* ctx)
+{
+    UINT32 h;
+
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    FlushHandle(ctx, h);
+    h = LoadChild(ctx, PERSISTENT_FIRST + 1, gPrChildPriv[1],
+        gPrChildPrivSz[1], gPrChildPub[1], gPrChildPubSz[1]);
+    FlushHandle(ctx, h);
+    AssertIntNE(SendLoadCmd(ctx, PERSISTENT_FIRST, gPrChildPriv[1],
+        gPrChildPrivSz[1], gPrChildPub[1], gPrChildPubSz[1]),
+        TPM_RC_SUCCESS);
+    if (PR_KEYS > 2) {
+        h = LoadChild(ctx, PERSISTENT_FIRST + 2, gPrChildPriv[0],
+            gPrChildPrivSz[0], gPrChildPub[0], gPrChildPubSz[0]);
+        FlushHandle(ctx, h);
+    }
+}
+
+static void PrMakeBase(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = flags;
+    gRn.align = align;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    PrFillWhole(ctx);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PrDropWhole(ctx);
+    RnDrop(ctx);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+}
+
+/* A persistent RSA key is one prime in the pool and in the journal, where
+ * that prime gives the key back exactly, and the whole key otherwise. A
+ * journal that has whole keys loads, also with more of them than the pool
+ * holds whole, and the next save writes the primes. The key of a command is
+ * the whole one, so the children of a persistent storage key keep loading. */
+static void test_fwtpm_persistent_rsa_prime(void)
+{
+    static const RnSeq save = { "first save, one prime", PlOpSave, 0, 0, 1 };
+#ifndef NO_FILESYSTEM
+    char dir[40];
+    int cwd;
+#endif
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_Object* obj;
+    word32 avail;
+
+    /* the tests load under the keys at three handles, and the pool holds
+     * the primes, one whole key and the 32-byte key of PlFillBase */
+    if (PR_KEYS < 3 || FWTPM_PRIVKEY_POOL_SIZE < (PR_KEYS - 1) *
+            (MAX_RSA_KEY_BYTES / 2) + FWTPM_MAX_PRIVKEY_DER + 32) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Persistent RSA key as one prime:");
+        return;
+    }
+    PrMakeKeys();
+
+    /* a journal with whole keys */
+    PrMakeBase(RN_F_KEY | RN_F_HOOKS, 0);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRn.ops, 0);
+    PrCheckKeys(ctx, 0);
+    /* the primes, the one whole key and the 32-byte key of PlFillBase: with
+     * RSA 2048 as the largest key that is about 2,000 bytes of a pool of
+     * 6,912, where the whole keys are about 8,350 */
+    AssertIntEQ((int)(sizeof(ctx->privKeyPool) - FwPrivKeyPoolAvail(ctx)),
+        (PR_KEYS - 1) * (gPrObj.pub.unique.rsa.size / 2) + gPrDerSz[1] + 32);
+    RnDrop(ctx);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    PrCheckChildren(ctx);
+    /* a command leaves the pool as it was */
+    PrCheckKeys(ctx, 0);
+
+    /* an object that a command frees gives its prime back */
+    ctx->ownerAuth.size = 0;
+    avail = FwPrivKeyPoolAvail(ctx);
+    AssertIntEQ(PlEvict(ctx, PERSISTENT_FIRST, PERSISTENT_FIRST),
+        TPM_RC_SUCCESS);
+    AssertTrue(PrFind(ctx, PERSISTENT_FIRST) == NULL);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx),
+        (int)avail + gPrObj.pub.unique.rsa.size / 2);
+    PrCheckKeys(ctx, 1);
+
+    /* a loaded key that is made persistent is one prime as well */
+    AssertIntEQ(SendLoadCmd(ctx, PERSISTENT_FIRST + 2, gPrChildPriv[0],
+        gPrChildPrivSz[0], gPrChildPub[0], gPrChildPubSz[0]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(PlEvict(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE),
+        PERSISTENT_FIRST + 0x40), TPM_RC_SUCCESS);
+    obj = PrFind(ctx, PERSISTENT_FIRST + 0x40);
+    AssertNotNull(obj);
+    AssertIntEQ(obj->privKeyPrime, 1);
+
+    /* the journal after a full save: the same keys in the same forms */
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntNE(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+    RnDrop(ctx);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 1);
+    obj = PrFind(ctx, PERSISTENT_FIRST + 0x40);
+    AssertNotNull(obj);
+    AssertIntEQ(obj->privKeyPrime, 1);
+    AssertIntEQ(SendLoadCmd(ctx, PERSISTENT_FIRST + 1, gPrChildPriv[1],
+        gPrChildPrivSz[1], gPrChildPub[1], gPrChildPubSz[1]),
+        TPM_RC_SUCCESS);
+    RnDrop(ctx);
+
+    /* a power cut in the first save after such a start */
+    PrMakeBase(RN_F_KEY | RN_F_HOOKS, 0);
+    RnRunCuts(&save, RnAllowed(&save));
+    PrMakeBase(RN_F_KEY, 0);
+    RnRunCuts(&save, RnAllowed(&save));
+#ifndef FWTPM_NV_FORMAT4
+    PrMakeBase(RN_F_KEY | RN_F_TWO, 0);
+    RnRunCuts(&save, RnAllowed(&save));
+#endif
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    PrMakeBase(RN_F_KEY | RN_F_APPEND, 16);
+    RnRunCuts(&save, RnAllowed(&save));
+#endif
+
+#ifndef NO_FILESYSTEM
+    /* ... and in the NV file */
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&gPlNow);
+    PlDirStore(&gPlNow);
+    gPlClockMs = 1000;
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    PrFillWhole(ctx);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PrDropWhole(ctx);
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    PlRunCuts("first save, one prime", PlOpSave, 0, PL_CUT_OK);
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    PrCheckChildren(ctx);
+    PlDrop(ctx);
+    PlLeaveDir(cwd, dir);
+#endif
+
+    fwtpm_pass("Persistent RSA key as one prime:", 0);
+}
+
+#ifdef WOLFTPM_SMALL_STACK
+#define PR_CHILD  (PERSISTENT_FIRST + 0x41)
+
+/* What the pool keeps of a persistent object: where, how much, in which form
+ * and what */
+typedef struct PrKept {
+    byte* privKey;
+    int privKeySize;
+    int privKeyPrime;
+    byte key[MAX_RSA_KEY_BYTES / 2];
+} PrKept;
+
+static void PrKeep(FWTPM_CTX* ctx, UINT32 handle, PrKept* kept)
+{
+    FWTPM_Object* obj = PrFind(ctx, handle);
+
+    AssertNotNull(obj);
+    AssertIntEQ(obj->privKeyPrime, 1);
+    AssertTrue(obj->privKeySize <= (int)sizeof(kept->key));
+    kept->privKey = obj->privKey;
+    kept->privKeySize = obj->privKeySize;
+    kept->privKeyPrime = obj->privKeyPrime;
+    memcpy(kept->key, obj->privKey, (size_t)obj->privKeySize);
+}
+
+static void PrAssertKept(FWTPM_CTX* ctx, UINT32 handle, const PrKept* kept)
+{
+    FWTPM_Object* obj = PrFind(ctx, handle);
+    int i;
+
+    AssertNotNull(obj);
+    AssertTrue(obj->privKey == kept->privKey);
+    AssertIntEQ(obj->privKeySize, kept->privKeySize);
+    AssertIntEQ(obj->privKeyPrime, kept->privKeyPrime);
+    AssertIntEQ(memcmp(obj->privKey, kept->key, (size_t)kept->privKeySize),
+        0);
+    for (i = 0; i < FWTPM_MAX_KEY_EXPAND; i++) {
+        AssertTrue(ctx->keyExpand[i].obj == NULL);
+    }
+}
+
+static TPM_RC PrChangeAuth(FWTPM_CTX* ctx, UINT32 objectH, UINT32 parentH)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_ObjectChangeAuth);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, objectH); pos += 4;
+    PutU32BE(gCmd + pos, parentH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* The key of a persistent RSA object is rebuilt on the heap for a command.
+ * When that allocation fails the command returns TPM_RC_MEMORY and the
+ * objects and the pool are as before it, with one such object in the command
+ * and with two, where the second allocation fails after the first key was
+ * rebuilt. The command then succeeds. */
+static void test_fwtpm_persistent_rsa_alloc_failure(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    PrKept parent, child;
+    word32 avail;
+    UINT32 h;
+    int n, rc;
+
+    if (PR_KEYS < 3) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Persistent RSA key allocation failure:");
+        return;
+    }
+    PrMakeBase(RN_F_KEY | RN_F_HOOKS, 0);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    ctx->ownerAuth.size = 0;
+    /* a slot for the child */
+    AssertIntEQ(PlEvict(ctx, PERSISTENT_FIRST + 2, PERSISTENT_FIRST + 2),
+        TPM_RC_SUCCESS);
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    AssertIntEQ(PlEvict(ctx, h, PR_CHILD), TPM_RC_SUCCESS);
+    FlushHandle(ctx, h);
+    PrKeep(ctx, PERSISTENT_FIRST, &parent);
+    PrKeep(ctx, PR_CHILD, &child);
+    avail = FwPrivKeyPoolAvail(ctx);
+
+    /* one persistent RSA object: Load under it */
+    fwtpm_test_fail_alloc_at(1);
+    AssertIntEQ(SendLoadCmd(ctx, PERSISTENT_FIRST, gPrChildPriv[0],
+        gPrChildPrivSz[0], gPrChildPub[0], gPrChildPubSz[0]),
+        TPM_RC_MEMORY);
+    AssertIntEQ(gFwTpmAllocFailCount, 0);
+    PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    FlushHandle(ctx, h);
+    PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+
+    /* two: ObjectChangeAuth of a persistent child of a persistent parent */
+    for (n = 1; n <= 2; n++) {
+        fwtpm_test_fail_alloc_at(n);
+        AssertIntEQ(PrChangeAuth(ctx, PR_CHILD, PERSISTENT_FIRST),
+            TPM_RC_MEMORY);
+        AssertIntEQ(gFwTpmAllocFailCount, 0);
+        PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+        PrAssertKept(ctx, PR_CHILD, &child);
+        AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+    }
+    AssertIntEQ(PrChangeAuth(ctx, PR_CHILD, PERSISTENT_FIRST),
+        TPM_RC_SUCCESS);
+    PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+    PrAssertKept(ctx, PR_CHILD, &child);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+
+    /* EvictControl that makes an RSA key persistent */
+    AssertIntEQ(PlEvict(ctx, PR_CHILD, PR_CHILD), TPM_RC_SUCCESS);
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    avail = FwPrivKeyPoolAvail(ctx);
+    rc = TPM_RC_SUCCESS;
+    for (n = 1; n < 64; n++) {
+        fwtpm_test_fail_alloc_at(n);
+        rc = PlEvict(ctx, h, PR_CHILD);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntEQ(rc, TPM_RC_MEMORY);
+        AssertTrue(PrFind(ctx, PR_CHILD) == NULL);
+        AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+        PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntGT(n, 3);
+    AssertNotNull(PrFind(ctx, PR_CHILD));
+    AssertIntEQ(PrFind(ctx, PR_CHILD)->privKeyPrime, 1);
+    FlushHandle(ctx, h);
+
+    RnDrop(ctx);
+    fwtpm_pass("Persistent RSA key allocation failure:", 0);
+}
+#endif /* WOLFTPM_SMALL_STACK */
+#endif /* !FWTPM_NO_POLICY && !NO_RSA && WOLFSSL_KEY_GEN */
 
 #ifdef WOLFTPM_SMALL_STACK
 /* An allocation that fails while a journal is read fails the start and
@@ -42431,6 +42905,13 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_format4_migration();
         test_fwtpm_nv_two_regions();
         test_fwtpm_privkey_pool_journal_hal();
+    #if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && \
+        defined(WOLFSSL_KEY_GEN)
+        test_fwtpm_persistent_rsa_prime();
+        #ifdef WOLFTPM_SMALL_STACK
+        test_fwtpm_persistent_rsa_alloc_failure();
+        #endif
+    #endif
         return 0;
     }
 #endif
@@ -43409,6 +43890,12 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_format4_migration();
     test_fwtpm_nv_two_regions();
     test_fwtpm_privkey_pool_journal_hal();
+#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    test_fwtpm_persistent_rsa_prime();
+    #ifdef WOLFTPM_SMALL_STACK
+    test_fwtpm_persistent_rsa_alloc_failure();
+    #endif
+#endif
 #ifdef WOLFTPM_SMALL_STACK
     test_fwtpm_nv_load_alloc_failure();
 #endif

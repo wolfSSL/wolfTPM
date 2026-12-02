@@ -364,7 +364,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: false
             extra_cflags: -DWOLFTPM_SMALL_STACK
-            expect_passed: 'Handler allocation failure:;NV journal load allocation failure:'
+            expect_passed: 'Handler allocation failure:;NV journal load allocation failure:;Persistent RSA key allocation failure:'
 
           # --enable-smallstack also gives the client its 1,350-byte response
           # buffer: make check runs the examples, RSA keys included, in it.

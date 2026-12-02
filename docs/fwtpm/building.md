@@ -158,38 +158,53 @@ All TPM state is in `FWTPM_CTX`, of which the integrator has one instance. Its s
 | Command and response buffers | `FWTPM_MAX_COMMAND_SIZE` | One of each |
 | PCR | `IMPLEMENTATION_PCR`, the hash algorithms built | Each bank at its own digest size |
 
-**Pools.** A persistent object or a primary cache entry takes as many bytes of the private key pool as its private key has: about 1,200 for RSA 2048, 2,350 for RSA 4096, 120 to 170 for ECC P-256 and P-384, and the key or seed size for a symmetric, keyed-hash, ML-DSA or ML-KEM object. An NV index takes its `dataSize` from the NV data pool. Bytes of a deleted object or index are used again, and neither pool fragments.
+**Pools.** A persistent object or a primary cache entry takes as many bytes of the private key pool as what is kept of its private key: one prime for an RSA key (128 bytes for RSA 2048, 256 for RSA 4096, see [Persistent RSA keys](#persistent-rsa-keys)), 120 to 170 for ECC P-256 and P-384, and the key or seed size for a symmetric, keyed-hash, ML-DSA or ML-KEM object. An NV index takes its `dataSize` from the NV data pool. Bytes of a deleted object or index are used again, and neither pool fragments.
 
 When a pool has no room:
 
 - `TPM2_EvictControl` returns `TPM_RC_NV_SPACE` and nothing is made persistent.
 - `TPM2_NV_DefineSpace` and `TPM2_NV_DefineSpace2` return `TPM_RC_NV_SPACE` and no index is defined.
 - `TPM2_CreatePrimary` succeeds and returns the key, but the key is not cached, so the next `TPM2_CreatePrimary` with that template derives it again from the seed.
-- A journal that holds more keys or NV data than the pools of the running build is not loaded in part: `FWTPM_Init` fails and the journal is left as it is. Build with the pool sizes the journal was written with, or larger.
+- A journal that holds more keys or NV data than the pools of the running build is not loaded in part: `FWTPM_Init` fails and the journal is left as it is. Build with pool sizes that cover what the journal holds.
 
 `TPM2_GetCapability` reports the limits of the build: `TPM_PT_HR_PERSISTENT_MIN` is the number of keys of `FWTPM_MAX_PRIVKEY_DER` bytes that fit the private key pool (at most `FWTPM_MAX_PERSISTENT`), `TPM_PT_HR_PERSISTENT_AVAIL` the number of such keys that still fit, and `TPM_PT_NV_COUNTERS_AVAIL` the number of counters that still fit. `TPM_PT_NV_INDEX_MAX` stays `FWTPM_MAX_NV_DATA`, which `FWTPM_NV_DATA_POOL_SIZE` may not be smaller than.
 
-The pools do not change the NV journal: a journal written by a build without them loads, and the records written are the same.
+To give every persistent object, cache entry and NV index the largest size, build with `-DFWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX -DFWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX`. A device whose journal may hold more than the default pools do needs this, or pool sizes that cover what it holds.
 
-To give every persistent object, cache entry and NV index the largest size, as each slot reserved before the pools, build with `-DFWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX -DFWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX`. A device whose journal may hold more than the default pools do needs this, or pool sizes that cover what it holds.
+#### Persistent RSA keys
+
+The pool and the NV journal keep the prime p of a persistent or cached RSA key in place of the whole private key. A command that names a persistent RSA object by handle gets the whole key: it is derived from p and the public area before the handler runs, with `FwRsaComputeCRT`, and zeroized when the command ends. The keys are in the stack frame of `FWTPM_ProcessCommand`, which has `FWTPM_MAX_KEY_EXPAND` buffers of `FWTPM_MAX_PRIVKEY_DER` bytes for them. With `WOLFTPM_SMALL_STACK` they are on the heap instead, one buffer of `FWTPM_MAX_PRIVKEY_DER` bytes for each such object of the command, and the command returns `TPM_RC_MEMORY` with nothing changed when one cannot be allocated. No other build uses the heap for this. `TPM2_ReadPublic` does not use the key and skips this. A command has at most three object handles, which is what `FWTPM_MAX_KEY_EXPAND` is (not overridable). `TPM2_CreatePrimary` derives the key of a cached RSA primary the same way.
+
+The one-prime form is used for a key only when deriving it from p gives the same private key byte for byte. Any other key is kept whole, as before, and takes its full size from the pool. Keys that the fwTPM generated or imported qualify, except those generated with a wolfCrypt built without `WC_RSA_BLINDING`.
+
+A journal with whole RSA keys loads: `FWTPM_Init` converts each key that qualifies while it reads the journal, so eight persistent RSA 2048 keys take 1,024 bytes of the pool instead of about 9,500. The journal is not written by this. The next save of the object, or the next full save, writes the one-prime record. See [NV journal](hal-and-porting.md#nv-storage-hal-for-embedded-ports) for the record.
+
+Cost, measured on an x86-64 host (wolfCrypt 5.9.1 with `sp_int`, `-O2`, average of 300 commands and of 100 starts, three runs each within 1%):
+
+| Operation | Whole key | One prime |
+|-----------|----------:|----------:|
+| A command that names one persistent RSA 2048 object (`TPM2_Load` of a child under it, with the flush) | 0.49 ms | 0.97 ms |
+| `FWTPM_Init` on a journal with eight persistent RSA 2048 keys | 3.9 ms while it converts them | 0.07 ms |
+
+The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, about half of one RSA 2048 private key operation there (1.01 ms).
 
 **Measured `FWTPM_CTX` size.** `sizeof(FWTPM_CTX)` for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` and the wolfCrypt settings of the STM32H5 example in wolftpm-examples (RSA up to 4096 bits, ECC P-256 and P-384, SHA-1, SHA-256, SHA-384 and SHA-512, no v1.85). Each row changes only what it names.
 
 | Build | `FWTPM_CTX` (bytes) |
 |-------|--------------------:|
-| Default | 71,544 |
-| `MAX_RSA_KEY_BITS=2048` | 56,184 |
-| `NO_RSA` | 56,952 |
-| `FWTPM_MAX_NV_DATA=512` | 65,400 |
-| `FWTPM_MAX_NV_INDICES=8` | 70,264 |
-| `FWTPM_MAX_PERSISTENT=4` | 64,792 |
-| `FWTPM_MAX_PRIMARY_CACHE=2` | 68,688 |
-| `FWTPM_NO_NV` | 60,776 |
-| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,272 |
-| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,224 |
-| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,744 |
-| `FWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX`, `FWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX` | 116,088 |
-| v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,736 |
+| Default | 71,648 |
+| `MAX_RSA_KEY_BITS=2048` | 56,288 |
+| `NO_RSA` | 57,056 |
+| `FWTPM_MAX_NV_DATA=512` | 65,504 |
+| `FWTPM_MAX_NV_INDICES=8` | 70,368 |
+| `FWTPM_MAX_PERSISTENT=4` | 64,880 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 68,784 |
+| `FWTPM_NO_NV` | 60,880 |
+| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,352 |
+| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,304 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,848 |
+| `FWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX`, `FWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX` | 116,192 |
+| v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,840 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
 
@@ -201,10 +216,10 @@ Measured for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` from `-fstack-usag
 
 | Build | Largest frame | Deepest chain of a command handler | Command dispatcher |
 |-------|--------------:|-----------------------------------:|-------------------:|
-| Default | 14,232 (`TPM2_Import`) | 32,256 (`TPM2_Import`) | 1,056 |
-| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 880 |
+| Default | 14,232 (`TPM2_Import`) | 32,256 (`TPM2_Import`) | 8,736 |
+| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 904 |
 
-The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns.
+The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns. In the default build it holds the `FWTPM_MAX_KEY_EXPAND` buffers of `FWTPM_MAX_PRIVKEY_DER` bytes for the keys of persistent RSA objects, 7,680 bytes of the figure here.
 
 ### v1.85 Embedded RAM Impact
 
