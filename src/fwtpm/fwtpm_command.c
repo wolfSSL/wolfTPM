@@ -159,35 +159,37 @@ static int FwBuildErrorResponse(byte* rsp, int rspBufSz, UINT16 tag, TPM_RC rc)
 }
 
 /* Mark the start of response parameters. Writes a parameterSize placeholder
- * when sessions are present. Returns the position where parameters begin.
- * Caller must call FwRspParamsEnd() after writing parameters. */
-int FwRspParamsBegin(TPM2_Packet* rsp, UINT16 cmdTag, int* paramSzPos)
+ * when sessions are present and returns its position, or -1 without
+ * sessions. Caller must call FwRspParamsEnd() after writing parameters. */
+int FwRspParamsBegin(TPM2_Packet* rsp, UINT16 cmdTag)
 {
+    int paramSzPos = -1;
+
     if (cmdTag == TPM_ST_SESSIONS) {
-        *paramSzPos = rsp->pos;
+        paramSzPos = rsp->pos;
         TPM2_Packet_AppendU32(rsp, 0); /* parameterSize placeholder */
     }
-    else {
-        *paramSzPos = -1;
-    }
-    return rsp->pos;
+    return paramSzPos;
 }
 
 /* Patch the parameterSize placeholder and finalize the response.
  * If no sessions, writes the response header (tag + size + rc). */
-void FwRspParamsEnd(TPM2_Packet* rsp, UINT16 cmdTag,
-    int paramSzPos, int paramStart)
+void FwRspParamsEnd(TPM2_Packet* rsp, int paramSzPos)
 {
+    int paramStart = paramSzPos + (int)sizeof(UINT32);
+
     /* Patch parameterSize if sessions */
-    if (paramSzPos >= 0 && rsp->pos >= paramStart) {
-        int paramSize = rsp->pos - paramStart;
-        int savedPos = rsp->pos;
-        rsp->pos = paramSzPos;
-        TPM2_Packet_AppendU32(rsp, (UINT32)paramSize);
-        rsp->pos = savedPos;
+    if (paramSzPos >= 0) {
+        if (rsp->pos >= paramStart) {
+            int paramSize = rsp->pos - paramStart;
+            int savedPos = rsp->pos;
+            rsp->pos = paramSzPos;
+            TPM2_Packet_AppendU32(rsp, (UINT32)paramSize);
+            rsp->pos = savedPos;
+        }
     }
     /* Finalize if no sessions (otherwise ProcessCommand handles it) */
-    if (cmdTag != TPM_ST_SESSIONS) {
+    else {
         FwRspFinalize(rsp, TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS);
     }
 }
@@ -195,9 +197,9 @@ void FwRspParamsEnd(TPM2_Packet* rsp, UINT16 cmdTag,
 /* Response with no output parameters (common for policy/management cmds) */
 static void FwRspNoParams(TPM2_Packet* rsp, UINT16 cmdTag)
 {
-    int paramSzPos, paramStart;
-    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
-    FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+    int paramSzPos;
+    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
+    FwRspParamsEnd(rsp, paramSzPos);
 }
 
 /* Parse an integer of a command. It is zero when the command is too short,
@@ -1651,7 +1653,7 @@ static TPM_RC FwCmd_IncrementalSelfTest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 toTestCount = 0;
     UINT32 i;
     UINT16 alg;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)ctx;
 
@@ -1682,9 +1684,9 @@ static TPM_RC FwCmd_IncrementalSelfTest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* No-op stub: report nothing left to test via an empty toDoList.
      * Acceptable for non-FIPS; must be revisited for FIPS builds. */
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU32(rsp, 0); /* toDoList count = 0 */
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
     return rc;
 }
@@ -1694,18 +1696,18 @@ static TPM_RC FwCmd_GetTestResult(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
 {
     UINT32 testResult;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)cmd; (void)cmdSize;
 
     /* Report NEEDS_TEST until TPM2_SelfTest has completed successfully */
     testResult = ctx->selfTestRun ? TPM_RC_SUCCESS : TPM_RC_NEEDS_TEST;
 
-    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
     /* outData (TPM2B_MAX_BUFFER) - empty */
     TPM2_Packet_AppendU16(rsp, 0);
     TPM2_Packet_AppendU32(rsp, testResult);
-    FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+    FwRspParamsEnd(rsp, paramSzPos);
     return TPM_RC_SUCCESS;
 }
 
@@ -1715,7 +1717,7 @@ static TPM_RC FwCmd_GetRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 {
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT16 bytesRequested = 0;
-    int paramSzPos = -1, paramStart = 0;
+    int paramSzPos = -1;
 
     rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0 && cmdSize - cmd->pos < 2) {
@@ -1732,7 +1734,7 @@ static TPM_RC FwCmd_GetRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         printf("fwTPM: GetRandom(%d)\n", bytesRequested);
     #endif
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         /* TPM2B_DIGEST: size + data */
         TPM2_Packet_AppendU16(rsp, bytesRequested);
 
@@ -1752,7 +1754,7 @@ static TPM_RC FwCmd_GetRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     if (rc == 0) {
         rsp->pos += bytesRequested;
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -2019,7 +2021,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 property = 0;
     UINT32 propertyCount = 0;
     UINT32 i;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int moreDataPos;
 
     rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
@@ -2054,7 +2056,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         return TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
     }
 
-    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
     /* moreData (TPMI_YES_NO) - default NO; a capability case that truncates its
      * list to propertyCount back-patches this byte to YES via moreDataPos. */
@@ -2900,7 +2902,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             break;
     }
 
-    FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+    FwRspParamsEnd(rsp, paramSzPos);
     return rc;
 }
 
@@ -3647,7 +3649,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     int totalDigests = 0;
     int digestCountPos = 0;
     int savedPos = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     struct {
         UINT16 hashAlg;
         UINT8 sizeOfSelect;
@@ -3735,7 +3737,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             }
         }
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU32(rsp, ctx->pcrUpdateCounter);
         TPM2_Packet_AppendU32(rsp, pcrSelCount);
         for (s = 0; s < numSel; s++) {
@@ -3782,7 +3784,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         TPM2_Packet_AppendU32(rsp, (UINT32)totalDigests);
         rsp->pos = savedPos;
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -4016,7 +4018,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(eventData, FWTPM_MAX_DATA_BUF);
     FWTPM_DECLARE_BUF(digestBuf, FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
     int pcrIndex;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int bankCount = 0;
     int digestSz[FWTPM_PCR_BANKS];
     UINT16 bankAlgs[FWTPM_PCR_BANKS];
@@ -4116,14 +4118,14 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
 
         /* Build response: TPML_DIGEST_VALUES */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU32(rsp, (UINT32)bankCount);
         for (b = 0; b < bankCount; b++) {
             TPM2_Packet_AppendU16(rsp, bankAlgs[b]);
             TPM2_Packet_AppendBytes(rsp,
                 digestBuf + b * TPM_MAX_DIGEST_SIZE, digestSz[b]);
         }
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     FWTPM_FREE_BUF(digestBuf);
@@ -4142,7 +4144,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 count = 0;
     UINT32 c;
     UINT8 newBanks = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int anySelected = 0;
     int b;
     UINT8 selByte = 0;
@@ -4219,12 +4221,12 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         /* Storing an empty result would persist "no banks at all" to NV */
         if (newBanks == 0) {
-            paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+            paramSzPos = FwRspParamsBegin(rsp, cmdTag);
             TPM2_Packet_AppendU8(rsp, 0); /* allocationSuccess = NO */
             TPM2_Packet_AppendU32(rsp, (UINT32)IMPLEMENTATION_PCR);
             TPM2_Packet_AppendU32(rsp, sizeNeeded);
             TPM2_Packet_AppendU32(rsp, sizeAvailable);
-            FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+            FwRspParamsEnd(rsp, paramSzPos);
             return rc;
         }
 
@@ -4235,12 +4237,12 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             return rc;
         }
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU8(rsp, 1); /* allocationSuccess = YES */
         TPM2_Packet_AppendU32(rsp, (UINT32)IMPLEMENTATION_PCR);
         TPM2_Packet_AppendU32(rsp, sizeNeeded);
         TPM2_Packet_AppendU32(rsp, sizeAvailable);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -4431,7 +4433,7 @@ static TPM_RC FwCmd_ReadClock(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM2_Packet* rsp, UINT16 cmdTag)
 {
     UINT64 clockMs;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)cmd;
     (void)cmdSize;
@@ -4445,14 +4447,14 @@ static TPM_RC FwCmd_ReadClock(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
      * Uses clock HAL (if set) + clockOffset. clockOffset is persisted to NV
      * and can be advanced via ClockSet. */
     clockMs = FwClockReported(ctx);
-    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
     TPM2_Packet_AppendU64(rsp, FwTimeMs(ctx)); /* time */
     TPM2_Packet_AppendU64(rsp, clockMs); /* clock */
     TPM2_Packet_AppendU32(rsp, ctx->resetCount);
     TPM2_Packet_AppendU32(rsp, ctx->restartCount);
     TPM2_Packet_AppendU8(rsp, FwClockSafe(ctx));
 
-    FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+    FwRspParamsEnd(rsp, paramSzPos);
     return TPM_RC_SUCCESS; /* always succeeds */
 }
 
@@ -5073,7 +5075,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Object* obj = NULL;
     TPM_HANDLE objHandle = 0;
     byte* seed;
-    int paramSzPos = 0, paramStart = 0;
+    int paramSzPos = 0;
     byte templateHash[WC_SHA256_DIGEST_SIZE];
     FWTPM_PrimaryCache* cached = NULL;
     int cacheIdx;
@@ -5568,7 +5570,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* objectHandle */
         TPM2_Packet_AppendU32(rsp, objHandle);
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outPublic (TPM2B_PUBLIC) */
         outPub.size = 0; /* filled by AppendPublic */
@@ -5592,7 +5594,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendU16(rsp, obj->name.size);
         TPM2_Packet_AppendBytes(rsp, obj->name.name, obj->name.size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     /* Cleanup on error */
@@ -7329,7 +7331,7 @@ static TPM_RC FwCmd_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 objectHandle = 0;
     FWTPM_Object* obj = NULL;
     TPM2B_PUBLIC outPub;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -7355,7 +7357,7 @@ static TPM_RC FwCmd_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* outPublic */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         outPub.size = 0;
         XMEMCPY(&outPub.publicArea, &obj->pub, sizeof(TPMT_PUBLIC));
         TPM2_Packet_AppendPublic(rsp, &outPub);
@@ -7369,7 +7371,7 @@ static TPM_RC FwCmd_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendBytes(rsp, obj->qualifiedName.name,
             obj->qualifiedName.size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -8531,7 +8533,7 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(privKeyDer, FWTPM_MAX_PRIVKEY_DER);
     int privKeyDerSz = 0;
     TPM2B_DIGEST seedValue;
-    int paramSzPos = 0, paramStart = 0;
+    int paramSzPos = 0;
     FWTPM_DECLARE_VAR(outPub, TPM2B_PUBLIC);
     int cdMarkPos = 0;
     int cdStart2;
@@ -8869,7 +8871,7 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         FWTPM_DECLARE_BUF(pubBuf2, FWTPM_MAX_PUB_BUF);
         TPM2_Packet tmpPkt2;
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outPrivate (TPM2B_PRIVATE) */
         TPM2_Packet_AppendU16(rsp, outPrivate->size);
@@ -8916,7 +8918,7 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             inPublic->publicArea.nameAlg, cdStart2, rsp->pos - cdStart2,
             objName, objNameSz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(&userAuth, sizeof(userAuth));
@@ -8946,7 +8948,7 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Object* parent = NULL;
     TPM2B_PRIVATE outPrivate;
     TPM2B_NAME parentCheck;
-    int paramSzPos = 0, paramStart = 0;
+    int paramSzPos = 0;
 
     XMEMSET(&newAuth, 0, sizeof(newAuth));
     XMEMSET(&outPrivate, 0, sizeof(outPrivate));
@@ -9036,10 +9038,10 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Response */
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, outPrivate.size);
         TPM2_Packet_AppendBytes(rsp, outPrivate.buffer, outPrivate.size);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(&newAuth, sizeof(newAuth));
@@ -9060,7 +9062,7 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Object* obj = NULL;
     TPM_HANDLE objHandle = 0;
     UINT16 sensitiveType = 0;
-    int paramSzPos = 0, paramStart = 0;
+    int paramSzPos = 0;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -9175,13 +9177,13 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* objectHandle */
         TPM2_Packet_AppendU32(rsp, objHandle);
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
             /* name (TPM2B_NAME) */
             TPM2_Packet_AppendU16(rsp, obj->name.size);
             TPM2_Packet_AppendBytes(rsp, obj->name.name, obj->name.size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     /* Cleanup on error */
@@ -9272,7 +9274,7 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_HANDLE objHandle = 0;
     FWTPM_DECLARE_BUF(privKeyDer, FWTPM_MAX_PRIVKEY_DER);
     int privKeyDerSz = 0;
-    int paramSzPos = 0, paramStart = 0;
+    int paramSzPos = 0;
 
     FWTPM_ALLOC_BUF(qBuf, FWTPM_MAX_DER_SIG_BUF);
     FWTPM_CALLOC_BUF(privKeyDer, FWTPM_MAX_PRIVKEY_DER);
@@ -9634,13 +9636,13 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* objectHandle (before parameterSize) */
         TPM2_Packet_AppendU32(rsp, objHandle);
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
             /* name */
             TPM2_Packet_AppendU16(rsp, obj->name.size);
             TPM2_Packet_AppendBytes(rsp, obj->name.name, obj->name.size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     /* Cleanup on error */
@@ -9995,7 +9997,7 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_VAR(outPrivate, TPM2B_PRIVATE);
     FWTPM_DECLARE_BUF(privKeyDer, FWTPM_MAX_PRIVKEY_DER);
     int privKeyDerSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     TPMI_ALG_HASH parentNameAlg;
     int symKeySz;
     int digestSz;
@@ -10376,10 +10378,10 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Build response */
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, outPrivate->size);
         TPM2_Packet_AppendBytes(rsp, outPrivate->buffer, outPrivate->size);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(seedBuf, sizeof(seedBuf));
@@ -10420,7 +10422,7 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Object* obj = NULL;
     FWTPM_Object* newParent = NULL;
     FWTPM_DECLARE_VAR(outPrivate, TPM2B_PRIVATE);
-    int paramSzPos, paramStart;
+    int paramSzPos;
     byte seedBuf[FWTPM_MAX_HMAC_DIGEST_SIZE];
     int seedSz = 0;
     FWTPM_DECLARE_BUF(encSeedBuf, FWTPM_MAX_PUB_BUF);
@@ -10592,7 +10594,7 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
 
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* encryptionKeyOut (TPM2B) - return generated key if we made one */
         if (symAlg != TPM_ALG_NULL && encKeyInSz == 0) {
@@ -10618,7 +10620,7 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_AppendU16(rsp, 0);
         }
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(encKeyIn, sizeof(encKeyIn));
@@ -10653,7 +10655,7 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int seedSz = 0;
     byte aesKey[FWTPM_MAX_SYM_KEY_SIZE];
     byte hmacKeyBuf[FWTPM_MAX_HMAC_KEY_SIZE];
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)cmdSize;
 
@@ -10831,12 +10833,12 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         /* Build response: outDuplicate(TPM2B) + outSymSeed(TPM2B) */
         if (rc == 0) {
-            paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+            paramSzPos = FwRspParamsBegin(rsp, cmdTag);
             TPM2_Packet_AppendU16(rsp, dupSz);
             TPM2_Packet_AppendBytes(rsp, dupBuf, dupSz);
             TPM2_Packet_AppendU16(rsp, (UINT16)encSeedSz);
             TPM2_Packet_AppendBytes(rsp, encSeedBuf, encSeedSz);
-            FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+            FwRspParamsEnd(rsp, paramSzPos);
         }
 
         TPM2_ForceZero(seedBuf, sizeof(seedBuf));
@@ -10872,7 +10874,6 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(privKeyDer, FWTPM_MAX_PRIVKEY_DER);
     int privKeyDerSz = 0;
     int paramSzPos = 0;
-    int paramStart = 0;
     FWTPM_DECLARE_VAR(outPub, TPM2B_PUBLIC);
     TPM2B_DIGEST seedValue;
 
@@ -11174,7 +11175,7 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* objectHandle (before parameterSize) */
         TPM2_Packet_AppendU32(rsp, objHandle);
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
             /* outPrivate */
             TPM2_Packet_AppendU16(rsp, outPrivate->size);
@@ -11190,7 +11191,7 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_AppendU16(rsp, obj->name.size);
             TPM2_Packet_AppendBytes(rsp, obj->name.name, obj->name.size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     if (rc != 0 && obj != NULL) {
@@ -11230,7 +11231,6 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int ticketSupplied = 0;
     FWTPM_Object* obj = NULL;
     int paramSzPos = 0;
-    int paramStart = 0;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -11393,7 +11393,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* parameterSize */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         rc = FwSignDigestAndAppend(ctx, obj, sigScheme, sigHashAlg,
             digest.buffer, digest.size, rsp);
@@ -11403,7 +11403,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
     return rc;
 }
@@ -11418,7 +11418,6 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPMT_SIGNATURE sig;
     FWTPM_Object* obj = NULL;
     int paramSzPos = 0;
-    int paramStart = 0;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -11469,7 +11468,7 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* parameterSize */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         if ((obj->pub.objectAttributes & TPMA_OBJECT_sign) == 0) {
             rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
@@ -11504,7 +11503,7 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             NULL, 0);
 
         if (rc == 0) {
-            FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+            FwRspParamsEnd(rsp, paramSzPos);
         }
     }
     return rc;
@@ -11527,7 +11526,7 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int rsaKeyInit = 0;
     FWTPM_DECLARE_BUF(outBuf, FWTPM_MAX_PUB_BUF);
     int outSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     FWTPM_ALLOC_VAR(rsaKey, RsaKey);
     FWTPM_CALLOC_VAR(message, TPM2B_PUBLIC_KEY_RSA);
@@ -11675,12 +11674,12 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* parameterSize */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         TPM2_Packet_AppendU16(rsp, (UINT16)outSz);
         TPM2_Packet_AppendBytes(rsp, outBuf, outSz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     if (rsaKeyInit) {
@@ -11709,7 +11708,7 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int rsaKeyInit = 0;
     FWTPM_DECLARE_BUF(outBuf, FWTPM_MAX_PUB_BUF);
     int outSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     FWTPM_ALLOC_VAR(rsaKey, RsaKey);
     FWTPM_CALLOC_VAR(cipherText, TPM2B_PUBLIC_KEY_RSA);
@@ -11863,12 +11862,12 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* parameterSize */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         TPM2_Packet_AppendU16(rsp, (UINT16)outSz);
         TPM2_Packet_AppendBytes(rsp, outBuf, outSz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     if (rsaKeyInit) {
@@ -11906,7 +11905,7 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     byte digest[TPM_MAX_DIGEST_SIZE];
     int digestSz = 0;
     enum wc_HashType wcHash;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int trc;
 
     FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
@@ -11967,7 +11966,7 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outHash (TPM2B_DIGEST) */
         TPM2_Packet_AppendU16(rsp, (UINT16)digestSz);
@@ -11978,7 +11977,7 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             hierarchy, hashAlg, digest, digestSz, NULL, 0);
         if (trc != 0) rc = TPM_RC_FAILURE;
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(digest, sizeof(digest));
@@ -12001,7 +12000,7 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int hmacInit = 0;
     int wcHashType = WC_HASH_TYPE_NONE;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     enum wc_HashType ht;
 
     FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
@@ -12116,13 +12115,13 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outHMAC (TPM2B_DIGEST) */
         TPM2_Packet_AppendU16(rsp, (UINT16)digestSz);
         TPM2_Packet_AppendBytes(rsp, digest, digestSz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     if (hmacInit) {
@@ -12658,7 +12657,7 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int digestSz = 0;
     FWTPM_HashSeq* seq = NULL;
     TPMI_ALG_HASH hashAlg = TPM_ALG_NULL;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int trc;
     int hashCopyInit = 0;
     int hmacCopyInit = 0;
@@ -12780,7 +12779,7 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* result (TPM2B_DIGEST) */
         TPM2_Packet_AppendU16(rsp, (UINT16)digestSz);
@@ -12791,7 +12790,7 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             hierarchy, hashAlg, digest, digestSz, NULL, 0);
         if (trc != 0) rc = TPM_RC_FAILURE;
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     if (hmacCopyInit) {
@@ -12837,7 +12836,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_VAR(eventCopies, FWTPM_EventHashCopies);
     int digestSz[FWTPM_PCR_BANKS];
     FWTPM_HashSeq* seq = NULL;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int pcrIndex = 0;
     int bank;
     int bankCount = 0;
@@ -12975,7 +12974,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
 
         /* Build response: TPML_DIGEST_VALUES */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         TPM2_Packet_AppendU32(rsp, (UINT32)bankCount);
         for (bank = 0; bank < FWTPM_PCR_BANKS; bank++) {
@@ -12987,7 +12986,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     for (bank = 0; bank < FWTPM_PCR_BANKS; bank++) {
@@ -13028,7 +13027,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     word32 zSz;
     byte qxBuf[MAX_ECC_BYTES], qyBuf[MAX_ECC_BYTES];
     word32 qxSz, qySz;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int markPos;
 
     FWTPM_ALLOC_VAR(pubKey, ecc_key);
@@ -13117,7 +13116,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* zPoint (TPM2B_ECC_POINT) */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -13134,7 +13133,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendBytes(rsp, qyBuf, qySz);
         TPM2_Packet_PlaceU16(rsp, markPos);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(zBuf, sizeof(zBuf));
@@ -13165,7 +13164,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_VAR(inPoint, TPM2B_ECC_POINT);
     byte zBuf[MAX_ECC_BYTES];
     word32 zSz;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int markPos;
 
     FWTPM_ALLOC_VAR(privKey, ecc_key);
@@ -13282,7 +13281,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outPoint (TPM2B_ECC_POINT) - x-only shared secret */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -13291,7 +13290,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendU16(rsp, 0); /* y = empty */
         TPM2_Packet_PlaceU16(rsp, markPos);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(zBuf, sizeof(zBuf));
@@ -13497,7 +13496,7 @@ static TPM_RC FwCmd_ECC_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT16 curveId;
     word32 x2Sz = 0, y2Sz = 0;
     int c3Sz = 0;
-    int paramSzPos, paramStart, markPos;
+    int paramSzPos, markPos;
     FWTPM_DECLARE_VAR(ephKey, ecc_key);
     FWTPM_DECLARE_VAR(pubKey, ecc_key);
     FWTPM_DECLARE_BUF(mBuf, FWTPM_MAX_DATA_BUF);
@@ -13608,7 +13607,7 @@ static TPM_RC FwCmd_ECC_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* C1 (TPM2B_ECC_POINT), uncompressed */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -13626,7 +13625,7 @@ static TPM_RC FwCmd_ECC_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendU16(rsp, (UINT16)c3Sz);
         TPM2_Packet_AppendBytes(rsp, c3, c3Sz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(x2, sizeof(x2));
@@ -13658,7 +13657,7 @@ static TPM_RC FwCmd_ECC_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT16 curveId;
     word32 x2Sz = 0, y2Sz = 0;
     int calcC3Sz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     FWTPM_DECLARE_VAR(privKey, ecc_key);
     FWTPM_DECLARE_VAR(c1Key, ecc_key);
     FWTPM_DECLARE_VAR(c1, TPM2B_ECC_POINT);
@@ -13832,10 +13831,10 @@ static TPM_RC FwCmd_ECC_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, c2Sz);
         TPM2_Packet_AppendBytes(rsp, mBuf, c2Sz);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(x2, sizeof(x2));
@@ -13877,7 +13876,6 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_HANDLE sessHandle = 0;
     int nonceSize = 0;
     int paramSzPos = 0;
-    int paramStart = 0;
 
     FWTPM_ALLOC_BUF(encSalt, FWTPM_MAX_PUB_BUF);
 
@@ -14158,11 +14156,11 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         /* sessionHandle(U32) + nonceTPM(TPM2B) */
         TPM2_Packet_AppendU32(rsp, sessHandle);
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, sess->nonceTPM.size);
         TPM2_Packet_AppendBytes(rsp, sess->nonceTPM.buffer,
             sess->nonceTPM.size);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     /* Cleanup on error: free session if it was allocated */
@@ -14189,7 +14187,7 @@ static TPM_RC FwCmd_PolicyGetDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT32 sessHandle;
     FWTPM_Session* sess;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)cmdSize;
 
@@ -14216,14 +14214,14 @@ static TPM_RC FwCmd_PolicyGetDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Build response */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* policyDigest (TPM2B_DIGEST) */
         TPM2_Packet_AppendU16(rsp, sess->policyDigest.size);
         TPM2_Packet_AppendBytes(rsp, sess->policyDigest.buffer,
             sess->policyDigest.size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -14498,7 +14496,7 @@ static TPM_RC FwCmd_Unseal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT32 itemHandle;
     FWTPM_Object* obj;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     (void)cmdSize;
 
     itemHandle = FwGetU32(cmd);
@@ -14527,12 +14525,12 @@ static TPM_RC FwCmd_Unseal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Response: outData (TPM2B_SENSITIVE_DATA) = the sealed bytes */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, (UINT16)obj->privKeySize);
         if (obj->privKeySize > 0) {
             TPM2_Packet_AppendBytes(rsp, obj->privKey, obj->privKeySize);
         }
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -15050,7 +15048,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int ticketDataSz = 0;
     int ticketHmacSz = 0;
     int expiresOnReset = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
@@ -15202,7 +15200,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         /* Response: timeout(TPM2B) + ticket(TPMT_TK_AUTH) */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         if (expiration < 0 && sess->sessionType == TPM_SE_POLICY) {
             TPM2_Packet_AppendU16(rsp, 8);
             TPM2_Packet_AppendU64(rsp, wireTimeout);
@@ -15217,7 +15215,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_AppendU32(rsp, TPM_RH_NULL);
             TPM2_Packet_AppendU16(rsp, 0);
         }
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(ticketHmac, sizeof(ticketHmac));
@@ -15783,7 +15781,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int ticketDataSz = 0;
     int ticketHmacSz = 0;
     int expiresOnReset = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     authObjHandle = FwGetU32(cmd);
     sessHandle = FwGetU32(cmd);
@@ -16014,7 +16012,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         if (expiration < 0 && sess->sessionType == TPM_SE_POLICY) {
             TPM2_Packet_AppendU16(rsp, 8);
             TPM2_Packet_AppendU64(rsp, wireTimeout);
@@ -16029,7 +16027,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_AppendU32(rsp, TPM_RH_NULL);
             TPM2_Packet_AppendU16(rsp, 0);
         }
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(ticketHmac, sizeof(ticketHmac));
@@ -18271,7 +18269,7 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     TPMI_RH_NV_INDEX nvHandle;
     FWTPM_NvIndex* nv;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int markPos;
     byte nameBuf[2 + TPM_MAX_DIGEST_SIZE];
     UINT16 nameSz = 0;
@@ -18290,7 +18288,7 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwNvIndexName(nv, nameBuf, &nameSz);
     }
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* TPM2B_NV_PUBLIC: size + marshaled fields */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -18307,7 +18305,7 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendU16(rsp, nameSz);
         TPM2_Packet_AppendBytes(rsp, nameBuf, nameSz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -18324,7 +18322,7 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     TPMI_RH_NV_INDEX nvHandle;
     FWTPM_NvIndex* nv;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int markPos;
     byte nameBuf[2 + TPM_MAX_DIGEST_SIZE];
     UINT16 nameSz = 0;
@@ -18343,7 +18341,7 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwNvIndexName(nv, nameBuf, &nameSz);
     }
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* TPM2B_NV_PUBLIC_2: size + TPMT_NV_PUBLIC_2 */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -18361,7 +18359,7 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendU16(rsp, nameSz);
         TPM2_Packet_AppendBytes(rsp, nameBuf, nameSz);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -18498,7 +18496,7 @@ static TPM_RC FwCmd_NV_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPMI_RH_NV_INDEX nvHandle;
     FWTPM_NvIndex* nv;
     UINT16 readSize = 0, offset = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)cmdSize;
 
@@ -18542,10 +18540,10 @@ static TPM_RC FwCmd_NV_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, readSize);
         TPM2_Packet_AppendBytes(rsp, nv->data + offset, readSize);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -19209,7 +19207,7 @@ static TPM_RC FwEncryptDecryptCore(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Object* obj = NULL;
     FWTPM_DECLARE_VAR(aes, Aes);
     int aesInit = 0;
-    int paramSzPos = 0, paramStart = 0;
+    int paramSzPos = 0;
     word32 blk = 0;
 
     (void)ctx;
@@ -19486,7 +19484,7 @@ static TPM_RC FwEncryptDecryptCore(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* --- Build response --- */
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outData (TPM2B_MAX_BUFFER) */
         TPM2_Packet_AppendU16(rsp, inDataSize);
@@ -19501,7 +19499,7 @@ static TPM_RC FwEncryptDecryptCore(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_AppendBytes(rsp, ivBuf, sizeof(ivBuf));
         }
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
 #ifdef WOLFTPM_SMALL_STACK
@@ -20513,7 +20511,6 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2B_NAME objectName;
     FWTPM_Object* keyObj = NULL;
     int paramSzPos = 0;
-    int paramStart = 0;
     byte seed[64];
     int seedSz = 0;
     FWTPM_DECLARE_BUF(encSeed, FWTPM_MAX_PUB_BUF);
@@ -20645,7 +20642,7 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         int blobStart;
         int blobSz;
         int savedPos;
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         /* credentialBlob = TPM2B_ID_OBJECT:
          *   size(2) | integrity(TPM2B) | encIdentity(raw) */
         blobSzPos = rsp->pos;
@@ -20670,7 +20667,7 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             /* secret = TPM2B_ENCRYPTED_SECRET */
             TPM2_Packet_AppendU16(rsp, (UINT16)encSeedSz);
             TPM2_Packet_AppendBytes(rsp, encSeed, encSeedSz);
-            FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+            FwRspParamsEnd(rsp, paramSzPos);
         }
     }
 
@@ -20701,7 +20698,7 @@ static TPM_RC FwCmd_ActivateCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(blobBuf, FWTPM_MAX_DATA_BUF);
     UINT16 secretSz = 0;
     FWTPM_DECLARE_BUF(secretBuf, FWTPM_MAX_PUB_BUF);
-    int paramSzPos, paramStart;
+    int paramSzPos;
     byte seed[64];
     int seedSzInt = 0;
     byte symKey[32];  /* up to AES-256 */
@@ -20851,10 +20848,10 @@ static TPM_RC FwCmd_ActivateCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Build response: TPM2B_DIGEST */
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, credSz);
         TPM2_Packet_AppendBytes(rsp, credOut, credSz);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(seed, sizeof(seed));
@@ -20938,7 +20935,7 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int paramSz;
     int padSz;
     const char* fields[6];
-    int paramSzPos = -1, paramStart = 0;
+    int paramSzPos = -1;
 
     (void)ctx;
 
@@ -20962,7 +20959,7 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #endif
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, curveID);
         TPM2_Packet_AppendU16(rsp, keyBits);
         TPM2_Packet_AppendU16(rsp, TPM_ALG_NULL); /* kdf */
@@ -21004,7 +21001,7 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -21025,7 +21022,7 @@ static TPM_RC FwCmd_EC_Ephemeral(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     byte qxBuf[66], qyBuf[66]; /* max P-521 */
     word32 qxSz = 0, qySz = 0;
     int markPos;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     word32 derSz;
     int keyInit = 0;
 
@@ -21099,7 +21096,7 @@ static TPM_RC FwCmd_EC_Ephemeral(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
 
         /* Response: TPM2B_ECC_POINT Q + UINT16 counter */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* TPM2B_ECC_POINT: size(2) + {x(TPM2B) + y(TPM2B)} */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -21110,7 +21107,7 @@ static TPM_RC FwCmd_EC_Ephemeral(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_PlaceU16(rsp, markPos);
 
         TPM2_Packet_AppendU16(rsp, ctx->ecEphemeralCounter);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     FWTPM_FREE_VAR(ephKey);
@@ -21138,7 +21135,7 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     word32 z1xSz, z1ySz, z2xSz, z2ySz;
     int wcCurve;
     int markPos;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int ephInit = 0, privAInit = 0, peerInit = 0;
 
     (void)cmdSize;
@@ -21308,7 +21305,7 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * TPM 2.0 Part 3 Sec.14.7: Z value is the x-coordinate; y is populated
      * for spec-strictness and TPM_ALG_ECMQV compatibility. */
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* outZ1 */
         TPM2_Packet_MarkU16(rsp, &markPos);
@@ -21326,7 +21323,7 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_AppendBytes(rsp, z2yBuf, z2ySz);
         TPM2_Packet_PlaceU16(rsp, markPos);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     /* Cleanup */
@@ -21361,7 +21358,7 @@ static TPM_RC FwCmd_Vendor_TCG_Test(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT16 dataSize = 0;
     byte dataBuf[128];
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     (void)ctx;
 
@@ -21389,12 +21386,12 @@ static TPM_RC FwCmd_Vendor_TCG_Test(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         printf("fwTPM: Vendor_TCG_Test(dataSz=%d)\n", dataSize);
     #endif
         /* Echo back the input data */
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, dataSize);
         if (dataSize > 0) {
             TPM2_Packet_AppendBytes(rsp, dataBuf, dataSize);
         }
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     return rc;
@@ -21416,7 +21413,7 @@ static TPM_RC FwCmd_Encapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPMI_MLKEM_PARAMETER_SET ps = TPM_MLKEM_NONE;
     TPM2B_SHARED_SECRET sharedSecret;
     FWTPM_DECLARE_VAR(ciphertext, TPM2B_KEM_CIPHERTEXT);
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     FWTPM_CALLOC_VAR(ciphertext, TPM2B_KEM_CIPHERTEXT);
     XMEMSET(&sharedSecret, 0, sizeof(sharedSecret));
@@ -21462,7 +21459,7 @@ static TPM_RC FwCmd_Encapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* sharedSecret (TPM2B_SHARED_SECRET) */
         TPM2_Packet_AppendU16(rsp, sharedSecret.size);
@@ -21472,7 +21469,7 @@ static TPM_RC FwCmd_Encapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         TPM2_Packet_AppendU16(rsp, ciphertext->size);
         TPM2_Packet_AppendBytes(rsp, ciphertext->buffer, ciphertext->size);
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(&sharedSecret, sizeof(sharedSecret));
@@ -21492,7 +21489,7 @@ static TPM_RC FwCmd_Decapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPMI_MLKEM_PARAMETER_SET ps = TPM_MLKEM_NONE;
     TPM2B_SHARED_SECRET sharedSecret;
     FWTPM_DECLARE_VAR(ciphertext, TPM2B_KEM_CIPHERTEXT);
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     FWTPM_CALLOC_VAR(ciphertext, TPM2B_KEM_CIPHERTEXT);
     XMEMSET(&sharedSecret, 0, sizeof(sharedSecret));
@@ -21582,10 +21579,10 @@ static TPM_RC FwCmd_Decapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, sharedSecret.size);
         TPM2_Packet_AppendBytes(rsp, sharedSecret.buffer, sharedSecret.size);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(&sharedSecret, sizeof(sharedSecret));
@@ -21799,7 +21796,7 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_SignSeq* seq = NULL;
     TPM_HANDLE seqHandle = 0;
     UINT16 authSz = 0, ctxSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -21966,8 +21963,8 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * emitted BEFORE the parameterSize field, not inside the
          * parameter area. */
         TPM2_Packet_AppendU32(rsp, seqHandle);
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
     else if (seq != NULL) {
         FwFreeSignSeq(seq);
@@ -21987,7 +21984,7 @@ static TPM_RC FwCmd_VerifySequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_SignSeq* seq = NULL;
     TPM_HANDLE seqHandle = 0;
     UINT16 authSz = 0, hintSz = 0, ctxSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -22154,8 +22151,8 @@ static TPM_RC FwCmd_VerifySequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* sequenceHandle is an output handle per Table 87 — emitted
          * before parameterSize. */
         TPM2_Packet_AppendU32(rsp, seqHandle);
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
     else if (seq != NULL) {
         FwFreeSignSeq(seq);
@@ -22176,7 +22173,7 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT16 bufSize = 0;
     FWTPM_DECLARE_BUF(msgBuf, FWTPM_MAX_DATA_BUF);
     FWTPM_DECLARE_VAR(sigOut, TPM2B_MLDSA_SIGNATURE);
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     FWTPM_ALLOC_BUF(msgBuf, FWTPM_MAX_DATA_BUF);
     FWTPM_CALLOC_VAR(sigOut, TPM2B_MLDSA_SIGNATURE);
@@ -22408,11 +22405,11 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 }
                 if (rc == 0) {
                     digestSz = TPM2_GetHashDigestSize(seq->hashAlg);
-                    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+                    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
                     TPM2_Packet_AppendU16(rsp, TPM_ALG_HMAC);
                     TPM2_Packet_AppendU16(rsp, seq->hashAlg);
                     TPM2_Packet_AppendBytes(rsp, hmacOut, digestSz);
-                    FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+                    FwRspParamsEnd(rsp, paramSzPos);
                     TPM2_ForceZero(hmacOut, sizeof(hmacOut));
                     FwFreeSignSeq(seq);
                     FWTPM_FREE_BUF(msgBuf);
@@ -22465,14 +22462,13 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                         rc = TPM_RC_SCHEME;
                     }
                     else {
-                        paramStart = FwRspParamsBegin(rsp, cmdTag,
-                            &paramSzPos);
+                        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
                         rc = FwSignDigestAndAppend(ctx, keyObj,
                             schemeAlg, hashAlg,
                             digestOut, digestSz, rsp);
                         /* Always pair Begin with End so the param-size
                          * back-patch fires even on failure. */
-                        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+                        FwRspParamsEnd(rsp, paramSzPos);
                         if (rc == 0) {
                             FwFreeSignSeq(seq);
                             FWTPM_FREE_BUF(msgBuf);
@@ -22493,7 +22489,7 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* signature (TPMT_SIGNATURE) alg-specific wire format:
          * Pure ML-DSA: sigAlg + TPM2B. Hash-ML-DSA: sigAlg + hash + TPM2B. */
@@ -22509,7 +22505,7 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_AppendBytes(rsp, sigOut->buffer, sigOut->size);
         }
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
 
         FwFreeSignSeq(seq);
     }
@@ -22543,7 +22539,7 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(sigBuf, MAX_MLDSA_SIG_SIZE);
     byte ticketHmac[TPM_MAX_DIGEST_SIZE];
     int sigSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     UINT32 ticketHier = 0;
     int ticketHmacSz = 0;
     int sigStartPos = 0;
@@ -22808,7 +22804,7 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* TPMT_TK_VERIFIED with tag = TPM_ST_MESSAGE_VERIFIED. Per Part 2
          * Sec.10.6.5 Table 112 the ticket hierarchy is the hierarchy of
@@ -22851,7 +22847,7 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     /* Free slot on every Complete failure once seq has been resolved
@@ -22883,7 +22879,7 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     UINT32 validationHier;
     UINT16 validationDigestSz;
     byte validationDigest[TPM_MAX_DIGEST_SIZE];
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
     FWTPM_CALLOC_VAR(sigCtx, TPM2B_SIGNATURE_CTX);
     FWTPM_CALLOC_VAR(digest, TPM2B_DIGEST);
@@ -23066,7 +23062,7 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     if (rc == 0) {
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         if (obj->pub.type == TPM_ALG_HASH_MLDSA) {
             /* signature: sigAlg + hash + TPM2B (Hash-ML-DSA shape) */
@@ -23102,7 +23098,7 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         }
 
         if (rc == 0) {
-            FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+            FwRspParamsEnd(rsp, paramSzPos);
         }
     }
 
@@ -23126,7 +23122,7 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(sigBuf, MAX_MLDSA_SIG_SIZE);
     UINT16 sigAlg = 0, sigHashAlg = 0, wireSize = 0;
     int sigSz = 0;
-    int paramSzPos, paramStart;
+    int paramSzPos;
     int sigStartPos = 0;
     TPMT_SIGNATURE classicalSig;
 
@@ -23304,7 +23300,7 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * sig.signature.any.hashAlg. */
         TPMI_ALG_HASH keyHashAlg = sigHashAlg;
 
-        paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+        paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
         /* TPMT_TK_VERIFIED with tag = TPM_ST_DIGEST_VERIFIED. Per Part 2
          * Sec.10.6.5 Table 112 the ticket hierarchy is the hierarchy of
@@ -23343,7 +23339,7 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 metaBytes, 2);
         }
 
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
 
     FWTPM_FREE_VAR(sigCtx);
