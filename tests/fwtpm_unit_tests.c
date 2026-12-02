@@ -11744,10 +11744,10 @@ static void CheckCreationData(FWTPM_CTX* ctx, int pos, UINT16 parentNameAlg,
     int cdStart = pos + 2;
     int i;
 
-    memcpy(pcrs, ctx->pcrDigest[0][FWTPM_PCR_BANK_SHA256],
+    memcpy(pcrs, FWTPM_PCR_DIGEST(ctx, 0, FWTPM_PCR_BANK_SHA256),
         WC_SHA256_DIGEST_SIZE);
     memcpy(pcrs + WC_SHA256_DIGEST_SIZE,
-        ctx->pcrDigest[7][FWTPM_PCR_BANK_SHA256], WC_SHA256_DIGEST_SIZE);
+        FWTPM_PCR_DIGEST(ctx, 7, FWTPM_PCR_BANK_SHA256), WC_SHA256_DIGEST_SIZE);
     AssertIntEQ(wc_Sha256Hash(pcrs, (word32)sizeof(pcrs), digest), 0);
 
     pos = cdStart;
@@ -29025,7 +29025,8 @@ static void test_fwtpm_nv_file_compat(void)
     byte want[FWTPM_SEED_SIZE];
     int slot;
     int oldEnd;
-    int skip = (sizeof(ctx->pcrDigest) + 4 != PL_FIXTURE_PCR_SZ);
+    int skip = (IMPLEMENTATION_PCR * FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE +
+        4 != PL_FIXTURE_PCR_SZ);
 
 #ifdef FWTPM_NO_DA
     /* The fixture is from a build with dictionary attack protection. Its
@@ -29383,12 +29384,12 @@ static void test_fwtpm_nv_layout_compat(void)
         for (b = 0; b < 3; b++) {
             if (p == pcrs[0] || p == pcrs[1] || p == pcrs[2]) {
                 n = (p == pcrs[0]) ? 0 : ((p == pcrs[1]) ? 1 : 2);
-                PlLayoutBlock(ctx->pcrDigest[p][b], dsz[b],
+                PlLayoutBlock(FWTPM_PCR_DIGEST(ctx, p, b), dsz[b],
                     (byte)(0x50 + n * 4 + b), (byte)(0x50 + n * 4 + b),
                     (byte)(0xF0 + n * 4 + b));
             }
             else {
-                AssertIntEQ(memcmp(ctx->pcrDigest[p][b], zero,
+                AssertIntEQ(memcmp(FWTPM_PCR_DIGEST(ctx, p, b), zero,
                     (size_t)dsz[b]), 0);
             }
         }
@@ -34508,10 +34509,10 @@ static void test_fwtpm_pcr_extend_unallocated_bank(void)
     algs[0] = TPM_ALG_SHA1;
     algs[1] = TPM_ALG_SHA256;
     AssertIntEQ(SendPcrExtendAlgs(&ctx, algs, 2), TPM_RC_SUCCESS);
-    AssertIntEQ(memcmp(ctx.pcrDigest[pcr][FWTPM_PCR_BANK_SHA1], zero,
-        sizeof(zero)), 0);
-    AssertIntNE(memcmp(ctx.pcrDigest[pcr][FWTPM_PCR_BANK_SHA256], zero,
-        sizeof(zero)), 0);
+    AssertIntEQ(memcmp(FWTPM_PCR_DIGEST(&ctx, pcr, FWTPM_PCR_BANK_SHA1), zero,
+        TPM_SHA_DIGEST_SIZE), 0);
+    AssertIntNE(memcmp(FWTPM_PCR_DIGEST(&ctx, pcr, FWTPM_PCR_BANK_SHA256), zero,
+        TPM_SHA256_DIGEST_SIZE), 0);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Extend skips unallocated bank:", 0);

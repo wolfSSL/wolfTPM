@@ -482,6 +482,35 @@
     #endif
 #endif
 
+/* A PCR is stored with each bank at its own digest size, the banks one after
+ * the other in bank order. */
+#ifdef WOLFSSL_SHA384
+    #define FWTPM_PCR_BANK_SIZE(bank) \
+        (((bank) == 0) ? TPM_SHA256_DIGEST_SIZE : \
+         (((bank) == 1) ? TPM_SHA384_DIGEST_SIZE : TPM_SHA_DIGEST_SIZE))
+    #ifndef NO_SHA
+        #define FWTPM_PCR_SIZE (TPM_SHA256_DIGEST_SIZE + \
+            TPM_SHA384_DIGEST_SIZE + TPM_SHA_DIGEST_SIZE)
+    #else
+        #define FWTPM_PCR_SIZE (TPM_SHA256_DIGEST_SIZE + \
+            TPM_SHA384_DIGEST_SIZE)
+    #endif
+#else
+    #define FWTPM_PCR_BANK_SIZE(bank) \
+        (((bank) == 0) ? TPM_SHA256_DIGEST_SIZE : TPM_SHA_DIGEST_SIZE)
+    #ifndef NO_SHA
+        #define FWTPM_PCR_SIZE (TPM_SHA256_DIGEST_SIZE + TPM_SHA_DIGEST_SIZE)
+    #else
+        #define FWTPM_PCR_SIZE TPM_SHA256_DIGEST_SIZE
+    #endif
+#endif
+/* 0, 32 and 80 for bank 0, 1 and 2 */
+#define FWTPM_PCR_BANK_OFFSET(bank) \
+    ((bank) * TPM_SHA256_DIGEST_SIZE + ((bank) >> 1) * \
+        (TPM_SHA384_DIGEST_SIZE - TPM_SHA256_DIGEST_SIZE))
+#define FWTPM_PCR_DIGEST(ctx, pcr, bank) \
+    (&(ctx)->pcrDigest[pcr][FWTPM_PCR_BANK_OFFSET(bank)])
+
 /* Max digest size we track (SHA-512 = 64 bytes) */
 #ifndef TPM_MAX_DIGEST_SIZE
 #define TPM_MAX_DIGEST_SIZE    64
@@ -938,8 +967,8 @@ typedef struct FWTPM_CTX {
     UINT32 restartCount;        /* Restart/Resume count, reset by TPM Reset */
     byte timeEpoch[TPM_SHA384_DIGEST_SIZE]; /* Opaque ticket epoch nonce */
 
-    /* PCR state: [pcrIndex][bank][digest bytes] */
-    byte pcrDigest[IMPLEMENTATION_PCR][FWTPM_PCR_BANKS][TPM_MAX_DIGEST_SIZE];
+    /* PCR state: [pcrIndex][bank digests], see FWTPM_PCR_DIGEST */
+    byte pcrDigest[IMPLEMENTATION_PCR][FWTPM_PCR_SIZE];
     UINT32 pcrUpdateCounter;
 
     /* Per-PCR auth values (set by PCR_SetAuthValue) */

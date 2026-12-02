@@ -1186,7 +1186,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 {
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT16 startupType = 0;
-    int i, b;
+    int i;
     int stateShutdown = 0;
     UINT32 oldResetCount = 0;
     UINT32 oldRestartCount = 0;
@@ -1283,11 +1283,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 XMEMSET(&ctx->primaryCache[i], 0,
                     sizeof(ctx->primaryCache[i]));
             }
-            for (b = 0; b < FWTPM_PCR_BANKS; b++) {
-                for (i = 0; i < IMPLEMENTATION_PCR; i++) {
-                    XMEMSET(ctx->pcrDigest[i][b], 0, TPM_MAX_DIGEST_SIZE);
-                }
-            }
+            XMEMSET(ctx->pcrDigest, 0, sizeof(ctx->pcrDigest));
             /* A staged TPM2_PCR_Allocate takes effect here, and only here */
             if (ctx->pcrAllocPending) {
                 ctx->pcrAllocatedBanks = ctx->pcrAllocatedBanksPending;
@@ -3754,7 +3750,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                         if (pcrIndex < IMPLEMENTATION_PCR) {
                             TPM2_Packet_AppendU16(rsp, (UINT16)dSize);
                             TPM2_Packet_AppendBytes(rsp,
-                                ctx->pcrDigest[pcrIndex][bank], dSize);
+                                FWTPM_PCR_DIGEST(ctx, pcrIndex, bank), dSize);
                             totalDigests++;
                         }
                     }
@@ -3841,8 +3837,7 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     UINT16 hashAlg;
     int bank, dSize, pcrIndex;
     enum wc_HashType wcHash;
-    FWTPM_DECLARE_BUF(pcrDigest,
-        FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
+    FWTPM_DECLARE_BUF(pcrDigest, FWTPM_PCR_SIZE);
     byte newDigest[TPM_MAX_DIGEST_SIZE];
     byte concat[TPM_MAX_DIGEST_SIZE * 2];
 
@@ -3886,12 +3881,10 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     #endif
     }
     if (rc == 0) {
-        FWTPM_ALLOC_BUF(pcrDigest,
-            FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
+        FWTPM_ALLOC_BUF(pcrDigest, FWTPM_PCR_SIZE);
     }
     if (rc == 0) {
-        XMEMCPY(pcrDigest, ctx->pcrDigest[pcrIndex],
-            FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
+        XMEMCPY(pcrDigest, ctx->pcrDigest[pcrIndex], FWTPM_PCR_SIZE);
     }
 
     for (d = 0; d < digestCount && rc == 0; d++) {
@@ -3924,20 +3917,19 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
         /* PCR_new = H(PCR_old || digest_in) */
         wcHash = FwGetWcHashType(hashAlg);
-        XMEMCPY(concat, pcrDigest + bank * TPM_MAX_DIGEST_SIZE, dSize);
+        XMEMCPY(concat, pcrDigest + FWTPM_PCR_BANK_OFFSET(bank), dSize);
         XMEMCPY(concat + dSize, cmd->buf + cmd->pos, dSize);
         rc = wc_Hash(wcHash, concat, dSize * 2, newDigest, dSize);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
             break;
         }
-        XMEMCPY(pcrDigest + bank * TPM_MAX_DIGEST_SIZE, newDigest, dSize);
+        XMEMCPY(pcrDigest + FWTPM_PCR_BANK_OFFSET(bank), newDigest, dSize);
         cmd->pos += dSize;
     }
 
     if (rc == 0) {
-        XMEMCPY(ctx->pcrDigest[pcrIndex], pcrDigest,
-            FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
+        XMEMCPY(ctx->pcrDigest[pcrIndex], pcrDigest, FWTPM_PCR_SIZE);
         ctx->pcrUpdateCounter++;
         FwRspNoParams(rsp, cmdTag);
     }
@@ -3953,7 +3945,6 @@ static TPM_RC FwCmd_PCR_Reset(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT32 pcrHandle = 0;
     int pcrIndex = 0;
-    int b;
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -3986,9 +3977,7 @@ static TPM_RC FwCmd_PCR_Reset(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         printf("fwTPM: PCR_Reset(pcr=%d)\n", pcrIndex);
     #endif
 
-        for (b = 0; b < FWTPM_PCR_BANKS; b++) {
-            XMEMSET(ctx->pcrDigest[pcrIndex][b], 0, TPM_MAX_DIGEST_SIZE);
-        }
+        XMEMSET(ctx->pcrDigest[pcrIndex], 0, sizeof(ctx->pcrDigest[pcrIndex]));
 
         ctx->pcrUpdateCounter++;
         FwRspNoParams(rsp, cmdTag);
@@ -4083,7 +4072,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = wc_Hash(wcHash, eventData, eventSize, eventDigest,
             digestSz[bankCount]);
         if (rc == 0) {
-            XMEMCPY(concat, ctx->pcrDigest[pcrIndex][b],
+            XMEMCPY(concat, FWTPM_PCR_DIGEST(ctx, pcrIndex, b),
                 digestSz[bankCount]);
             XMEMCPY(concat + digestSz[bankCount], eventDigest,
                 digestSz[bankCount]);
@@ -4091,7 +4080,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 newPcr, digestSz[bankCount]);
         }
         if (rc == 0) {
-            XMEMCPY(ctx->pcrDigest[pcrIndex][b], newPcr,
+            XMEMCPY(FWTPM_PCR_DIGEST(ctx, pcrIndex, b), newPcr,
                 digestSz[bankCount]);
             bankCount++;
         }
@@ -4946,7 +4935,7 @@ static TPM_RC FwAppendCreationData(FWTPM_CTX* ctx, TPM2_Packet* rsp,
             for (bit = 0; bit < 8 && rc == 0; bit++) {
                 if ((sel & (1 << bit)) != 0 &&
                         wc_HashUpdate(hashCtx, wcHash,
-                            ctx->pcrDigest[j * 8 + bit][bank],
+                            FWTPM_PCR_DIGEST(ctx, j * 8 + bit, bank),
                             (word32)bankDSz) != 0) {
                     rc = TPM_RC_FAILURE;
                 }
@@ -12937,7 +12926,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 byte* digest = digestBuf + bank * TPM_MAX_DIGEST_SIZE;
                 byte* newPcr = newPcrBuf + bank * TPM_MAX_DIGEST_SIZE;
                 wcHash = FwGetWcHashType(FwGetPcrBankAlg(bank));
-                XMEMCPY(concat, ctx->pcrDigest[pcrIndex][bank],
+                XMEMCPY(concat, FWTPM_PCR_DIGEST(ctx, pcrIndex, bank),
                     digestSz[bank]);
                 XMEMCPY(concat + digestSz[bank], digest, digestSz[bank]);
                 if (wc_Hash(wcHash, concat, digestSz[bank] * 2,
@@ -12949,7 +12938,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (rc == 0 && extendBanks != 0) {
             for (bank = 0; bank < FWTPM_PCR_BANKS; bank++) {
                 if ((extendBanks & (1u << bank)) != 0u) {
-                    XMEMCPY(ctx->pcrDigest[pcrIndex][bank],
+                    XMEMCPY(FWTPM_PCR_DIGEST(ctx, pcrIndex, bank),
                         newPcrBuf + bank * TPM_MAX_DIGEST_SIZE,
                         digestSz[bank]);
                 }
@@ -14392,7 +14381,8 @@ static TPM_RC FwCmd_PolicyPCR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                         (pcrs.pcrSelections[i].pcrSelect[j / 8] &
                             (1 << (j % 8)))) {
                         if (wc_HashUpdate(hashCtx, wcHash,
-                                ctx->pcrDigest[j][bankIdx], pcrDSz) != 0) {
+                                FWTPM_PCR_DIGEST(ctx, j, bankIdx),
+                                pcrDSz) != 0) {
                             rc = TPM_RC_FAILURE;
                         }
                     }
@@ -19872,7 +19862,7 @@ static TPM_RC FwCmd_Quote(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                                 int pcrIdx = j * 8 + pcr;
                                 if (pcrIdx < IMPLEMENTATION_PCR) {
                                     if (wc_HashUpdate(hashCtx, wcH,
-                                            ctx->pcrDigest[pcrIdx][bank],
+                                            FWTPM_PCR_DIGEST(ctx, pcrIdx, bank),
                                             bankDSz) != 0) {
                                         rc = TPM_RC_FAILURE;
                                         break;

@@ -946,6 +946,30 @@ static int FwNvUnmarshalName(const byte* buf, word32* pos, word32 maxSz,
     return rc;
 }
 
+/* PCR state value: every digest in a TPM_MAX_DIGEST_SIZE field, zero padded,
+ * then the update counter */
+#define FWTPM_NV_PCR_STATE_SIZE ((word32)(IMPLEMENTATION_PCR * \
+    FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE + 4))
+
+static void FwNvMarshalPcrState(byte* buf, word32* pos, word32 maxSz,
+    const FWTPM_CTX* ctx)
+{
+    int i;
+    byte* field;
+
+    if (*pos + FWTPM_NV_PCR_STATE_SIZE > maxSz) {
+        return;
+    }
+    for (i = 0; i < IMPLEMENTATION_PCR * FWTPM_PCR_BANKS; i++) {
+        field = buf + *pos;
+        XMEMSET(field, 0, TPM_MAX_DIGEST_SIZE);
+        XMEMCPY(field, FWTPM_PCR_DIGEST(ctx, i / FWTPM_PCR_BANKS,
+            i % FWTPM_PCR_BANKS), FWTPM_PCR_BANK_SIZE(i % FWTPM_PCR_BANKS));
+        *pos += TPM_MAX_DIGEST_SIZE;
+    }
+    FwNvMarshalU32(buf, pos, maxSz, ctx->pcrUpdateCounter);
+}
+
 #ifndef FWTPM_NO_NV
 /* Marshal TPMS_NV_PUBLIC manually (no packet function exists) */
 static int FwNvMarshalNvPublic(byte* buf, word32* pos, word32 maxSz,
@@ -2033,15 +2057,21 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
 
         case FWTPM_NV_TAG_PCR_STATE: {
             UINT32 updateCounter = 0;
+            int i;
 
-            if (valueLen != (word32)sizeof(ctx->pcrDigest) + 4) {
+            if (valueLen != FWTPM_NV_PCR_STATE_SIZE) {
                 rc = TPM_RC_FAILURE;
                 break;
             }
-            vPos = (word32)sizeof(ctx->pcrDigest);
+            vPos = FWTPM_NV_PCR_STATE_SIZE - 4;
             rc = FwNvUnmarshalU32(value, &vPos, vMax, &updateCounter);
             if (rc == TPM_RC_SUCCESS && vPos == vMax) {
-                XMEMCPY(ctx->pcrDigest, value, sizeof(ctx->pcrDigest));
+                for (i = 0; i < IMPLEMENTATION_PCR * FWTPM_PCR_BANKS; i++) {
+                    XMEMCPY(FWTPM_PCR_DIGEST(ctx, i / FWTPM_PCR_BANKS,
+                            i % FWTPM_PCR_BANKS),
+                        value + i * TPM_MAX_DIGEST_SIZE,
+                        FWTPM_PCR_BANK_SIZE(i % FWTPM_PCR_BANKS));
+                }
                 ctx->pcrUpdateCounter = updateCounter;
             }
             else {
@@ -3352,9 +3382,7 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     /* --- PCR state --- */
     if (rc == 0) {
         pos = 0;
-        FwNvMarshalBytes(buf, &pos, bufSz,
-            (const byte*)ctx->pcrDigest, sizeof(ctx->pcrDigest));
-        FwNvMarshalU32(buf, &pos, bufSz, ctx->pcrUpdateCounter);
+        FwNvMarshalPcrState(buf, &pos, bufSz, ctx);
         rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PCR_STATE,
             buf, (UINT16)pos);
     }
@@ -3771,7 +3799,7 @@ int FWTPM_NV_SavePcrState(FWTPM_CTX* ctx)
     int rc;
     byte* buf;
     word32 pos = 0;
-    word32 bufSz = (word32)sizeof(ctx->pcrDigest) + 4;
+    word32 bufSz = FWTPM_NV_PCR_STATE_SIZE;
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
@@ -3782,9 +3810,7 @@ int FWTPM_NV_SavePcrState(FWTPM_CTX* ctx)
         return TPM_RC_MEMORY;
     }
 
-    FwNvMarshalBytes(buf, &pos, bufSz,
-        (const byte*)ctx->pcrDigest, sizeof(ctx->pcrDigest));
-    FwNvMarshalU32(buf, &pos, bufSz, ctx->pcrUpdateCounter);
+    FwNvMarshalPcrState(buf, &pos, bufSz, ctx);
 
     rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PCR_STATE, buf, (UINT16)pos);
 
