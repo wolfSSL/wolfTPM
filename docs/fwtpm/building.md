@@ -193,18 +193,18 @@ The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, ab
 
 | Build | `FWTPM_CTX` (bytes) |
 |-------|--------------------:|
-| Default | 71,648 |
+| Default | 63,968 |
 | `MAX_RSA_KEY_BITS=2048` | 56,288 |
-| `NO_RSA` | 57,056 |
-| `FWTPM_MAX_NV_DATA=512` | 65,504 |
-| `FWTPM_MAX_NV_INDICES=8` | 70,368 |
-| `FWTPM_MAX_PERSISTENT=4` | 64,880 |
-| `FWTPM_MAX_PRIMARY_CACHE=2` | 68,784 |
-| `FWTPM_NO_NV` | 60,880 |
+| `NO_RSA` | 49,376 |
+| `FWTPM_MAX_NV_DATA=512` | 57,824 |
+| `FWTPM_MAX_NV_INDICES=8` | 62,688 |
+| `FWTPM_MAX_PERSISTENT=4` | 59,248 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 62,128 |
+| `FWTPM_NO_NV` | 53,200 |
 | `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,352 |
 | The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,304 |
-| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,848 |
-| `FWTPM_FULL_POOLS` | 116,192 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 51,168 |
+| `FWTPM_FULL_POOLS` | 108,512 |
 | v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,840 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
@@ -217,8 +217,8 @@ Measured for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` from `-fstack-usag
 
 | Build | Largest frame | Deepest chain of a command handler | Command dispatcher |
 |-------|--------------:|-----------------------------------:|-------------------:|
-| Default | 14,232 (`TPM2_Import`) | 32,256 (`TPM2_Import`) | 8,736 |
-| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 904 |
+| Default | 13,720 (`TPM2_Import`) | 31,488 (`TPM2_Import`) | 8,736 |
+| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 896 |
 
 The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns. In the default build it holds the `FWTPM_MAX_KEY_EXPAND` buffers of `FWTPM_MAX_PRIVKEY_DER` bytes for the keys of persistent RSA objects, 7,680 bytes of the figure here.
 

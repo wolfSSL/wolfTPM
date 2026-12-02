@@ -14351,6 +14351,153 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
 }
 #endif /* !WOLFTPM2_NO_WOLFCRYPT && !NO_ASN */
 
+#define TEST_RSA_MAX_HANDLE 0x81000230
+
+/* An RSA key of the largest size the build supports is created, loaded,
+ * signs, encrypts, is imported and persists. */
+static void test_wolfTPM2_RsaMaxKeyBits(void)
+{
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_RSA) && \
+    !(defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD))
+    int rc;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY srk;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_KEY persist;
+    WOLFTPM2_KEYBLOB blob;
+    TPMT_PUBLIC publicTemplate;
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte sig[MAX_RSA_KEY_BYTES];
+    byte cipher[MAX_RSA_KEY_BYTES];
+    byte plain[TPM_SHA256_DIGEST_SIZE];
+    int sigSz, cipherSz, plainSz;
+    const int modSz = MAX_RSA_KEY_BITS / 8;
+#if defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+    WOLFTPM2_KEY imported;
+    RsaKey wolfKey;
+    WC_RNG rng;
+    byte e[sizeof(word32)];
+    byte n[MAX_RSA_KEY_BYTES];
+    byte d[MAX_RSA_KEY_BYTES];
+    byte p[MAX_RSA_KEY_BYTES];
+    byte q[MAX_RSA_KEY_BYTES];
+    word32 eSz, nSz, dSz, pSz, qSz;
+#endif
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&srk, 0, sizeof(srk));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&persist, 0, sizeof(persist));
+    XMEMSET(&blob, 0, sizeof(blob));
+    XMEMSET(digest, 0x5A, sizeof(digest));
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "RSA max key bits:");
+        return;
+    }
+    rc = wolfTPM2_CreateSRK(&dev, &srk, TPM_ALG_RSA, NULL, 0);
+    if (rc != 0) {
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM Wrapper: %-40s Skipped\n", "RSA max key bits:");
+        return;
+    }
+
+    rc = wolfTPM2_GetKeyTemplate_RSA(&publicTemplate,
+        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_sign | TPMA_OBJECT_decrypt | TPMA_OBJECT_noDA);
+    AssertIntEQ(rc, 0);
+    publicTemplate.parameters.rsaDetail.keyBits = MAX_RSA_KEY_BITS;
+    rc = wolfTPM2_CreateKey(&dev, &blob, &srk.handle, &publicTemplate,
+        NULL, 0);
+    if (rc == (TPM_RC_VALUE | TPM_RC_P | TPM_RC_2)) {
+        /* the TPM does not create RSA keys of this size */
+        wolfTPM2_UnloadHandle(&dev, &srk.handle);
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM Wrapper: %-40s Skipped (not supported)\n",
+            "RSA max key bits:");
+        return;
+    }
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(blob.pub.publicArea.unique.rsa.size, modSz);
+    rc = wolfTPM2_LoadKey(&dev, &blob, &srk.handle);
+    AssertIntEQ(rc, 0);
+    XMEMCPY(&key.handle, &blob.handle, sizeof(key.handle));
+    XMEMCPY(&key.pub, &blob.pub, sizeof(key.pub));
+
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHashScheme(&dev, &key, digest, (int)sizeof(digest),
+        sig, &sigSz, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(sigSz, modSz);
+    rc = wolfTPM2_VerifyHashScheme(&dev, &key, sig, sigSz, digest,
+        (int)sizeof(digest), TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+
+    cipherSz = (int)sizeof(cipher);
+    rc = wolfTPM2_RsaEncrypt(&dev, &key, TPM_ALG_OAEP, digest,
+        (int)sizeof(digest), cipher, &cipherSz);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(cipherSz, modSz);
+    plainSz = (int)sizeof(plain);
+    rc = wolfTPM2_RsaDecrypt(&dev, &key, TPM_ALG_OAEP, cipher, cipherSz,
+        plain, &plainSz);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(plainSz, (int)sizeof(digest));
+    AssertIntEQ(XMEMCMP(plain, digest, sizeof(digest)), 0);
+
+#if defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+    XMEMSET(&imported, 0, sizeof(imported));
+    AssertIntEQ(wc_InitRng(&rng), 0);
+    AssertIntEQ(wc_InitRsaKey(&wolfKey, NULL), 0);
+    AssertIntEQ(wc_MakeRsaKey(&wolfKey, MAX_RSA_KEY_BITS, WC_RSA_EXPONENT,
+        &rng), 0);
+    eSz = (word32)sizeof(e);
+    nSz = dSz = pSz = qSz = (word32)sizeof(n);
+    AssertIntEQ(wc_RsaExportKey(&wolfKey, e, &eSz, n, &nSz, d, &dSz, p, &pSz,
+        q, &qSz), 0);
+    rc = wolfTPM2_LoadRsaPrivateKey(&dev, &srk, &imported, n, nSz,
+        WC_RSA_EXPONENT, q, qSz);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(imported.pub.publicArea.unique.rsa.size, modSz);
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHashScheme(&dev, &imported, digest,
+        (int)sizeof(digest), sig, &sigSz, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(sigSz, modSz);
+    rc = wolfTPM2_VerifyHashScheme(&dev, &imported, sig, sigSz, digest,
+        (int)sizeof(digest), TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    wolfTPM2_UnloadHandle(&dev, &imported.handle);
+    wc_FreeRsaKey(&wolfKey);
+    wc_FreeRng(&rng);
+#endif
+
+    if (wolfTPM2_ReadPublicKey(&dev, &persist, TEST_RSA_MAX_HANDLE) == 0) {
+        AssertIntEQ(wolfTPM2_NVDeleteKey(&dev, TPM_RH_OWNER, &persist), 0);
+    }
+    rc = wolfTPM2_NVStoreKey(&dev, TPM_RH_OWNER, &key, TEST_RSA_MAX_HANDLE);
+    AssertIntEQ(rc, 0);
+    XMEMSET(&persist, 0, sizeof(persist));
+    rc = wolfTPM2_ReadPublicKey(&dev, &persist, TEST_RSA_MAX_HANDLE);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(persist.pub.publicArea.unique.rsa.size, modSz);
+    AssertIntEQ(XMEMCMP(persist.pub.publicArea.unique.rsa.buffer,
+        blob.pub.publicArea.unique.rsa.buffer, (size_t)modSz), 0);
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHashScheme(&dev, &persist, digest, (int)sizeof(digest),
+        sig, &sigSz, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(sigSz, modSz);
+    AssertIntEQ(wolfTPM2_NVDeleteKey(&dev, TPM_RH_OWNER, &persist), 0);
+
+    wolfTPM2_UnloadHandle(&dev, &key.handle);
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "RSA max key bits:");
+#endif
+}
+
 /* Test NULL parentKey handling in LoadRsaPrivateKey_ex and LoadEccPrivateKey */
 static void test_wolfTPM2_LoadPrivateKey_NullParent(void)
 {
@@ -16197,6 +16344,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_DecodeDer_DefaultAttribs();
     test_wolfTPM2_DecodeDer_WrapKeyScaling();
     #endif
+    test_wolfTPM2_RsaMaxKeyBits();
     test_wolfTPM2_LoadPrivateKey_NullParent();
     test_wolfTPM2_EncryptDecryptBlock();
     #ifdef HAVE_ECC

@@ -33413,8 +33413,8 @@ static void fwtpm_rsa_max_pub(TPMT_PUBLIC* pub, byte fill)
     XMEMSET(pub->unique.rsa.buffer, fill, modSz);
 }
 
-/* A public area too large for the buffer, which stays in bounds because
- * MAX_RSA_KEY_BYTES is twice the modulus width. */
+/* A public area too large for the buffer, which stays in bounds where
+ * MAX_RSA_KEY_BYTES is wider than the largest key the fwTPM stores. */
 static void fwtpm_rsa_oversize_pub(TPMT_PUBLIC* pub, byte fill)
 {
     fwtpm_rsa_max_pub(pub, fill);
@@ -33438,8 +33438,8 @@ static void test_fwtpm_public_name_rsa_overflow(void)
     pkt.size = (int)sizeof(bufA);
     TPM2_Packet_AppendPublicArea(&pkt, &pub);
     if (!pkt.overflow) {
-        /* A PQC build sizes this buffer for ML-DSA, so no RSA public area
-         * the build can represent is large enough to overflow it. */
+        /* No RSA public area the build can represent is large enough to
+         * overflow this buffer. */
         printf("Test fwTPM: %-6s %-42s Skipped\n", "",
             "Public name refuses an oversized area:");
         return;

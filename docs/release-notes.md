@@ -4,6 +4,22 @@ This page tracks recent wolfTPM releases. It reproduces the Unreleased section a
 
 ## Unreleased
 
+* ABI change for builds that raise `MAX_RSA_KEY_BITS`: `TPM2B_PUBLIC_KEY_RSA` is sized at the RSA modulus.
+  - Added `MAX_RSA_PUB_KEY_BITS`, the largest RSA public key, signature or
+    ciphertext the structures carry. It defaults to 4096, or to
+    `MAX_RSA_KEY_BITS` when that is larger. `MAX_RSA_KEY_BITS` keeps its
+    meaning as the largest key that is created, loaded or stored.
+  - `MAX_RSA_KEY_BYTES` is the modulus size of `MAX_RSA_PUB_KEY_BITS`, no
+    longer twice the modulus of `MAX_RSA_KEY_BITS`. A buffer an application
+    sizes with it for more than one modulus (a PEM or DER encoding, for
+    example) needs its own size.
+  - The default build (`MAX_RSA_KEY_BITS` 2048) keeps every structure size.
+  - A build with `MAX_RSA_KEY_BITS` 4096 (the SLB9672, SLB9673 and SLB9678
+    options) gets smaller `TPMT_PUBLIC`, `TPM2B_PUBLIC`, `WOLFTPM2_KEY`,
+    `WOLFTPM2_KEYBLOB`, `TPMT_SIGNATURE` and `TPM2B_ENCRYPTED_SECRET`
+    structures, so applications and language bindings of such a build must be
+    rebuilt. `MAX_RSA_PUB_KEY_BITS` 2048 gives the smallest structures.
+  - The TPM wire format and the fwTPM NV format are unchanged.
 * Added `wolfTPM2_AllocatePCRBanks` for changing which PCR banks a TPM allocates.
   - Added `examples/pcr/allocate` to report and re-provision the banks.
   - Fixed the fwTPM applying the allocation immediately instead of at the next
