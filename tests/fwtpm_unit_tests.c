@@ -16143,6 +16143,44 @@ static void test_fwtpm_nv_integrity_key_too_long(void)
     fwtpm_pass("NV integrity key too long:", 0);
 }
 
+static word32 gTnvKeyCap;
+static word32 gTnvKeyNeed;
+static int TnvKeyCapped(void* c, byte* key, word32* keySz)
+{
+    (void)c;
+    gTnvKeyCap = *keySz;
+    if (*keySz < gTnvKeyNeed) {
+        return TPM_RC_FAILURE;
+    }
+    memset(key, 0x5A, gTnvKeyNeed);
+    *keySz = gTnvKeyNeed;
+    return 0;
+}
+
+/* The key callback is told the size of the buffer it fills, so one that
+ * holds a longer key can refuse instead of writing past the end. */
+static void test_fwtpm_nv_integrity_key_capacity(void)
+{
+    FWTPM_CTX ctx;
+
+    memset(gTnvBuf, 0, sizeof(gTnvBuf));
+    gTnvKeyCap = 0;
+    gTnvKeyNeed = 32;
+    TnvSetHal(&ctx);
+    ctx.nvHal.get_integrity_key = TnvKeyCapped;
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(gTnvKeyCap, 32);
+    FWTPM_Cleanup(&ctx);
+
+    gTnvKeyCap = 0;
+    gTnvKeyNeed = 48;
+    TnvSetHal(&ctx);
+    ctx.nvHal.get_integrity_key = TnvKeyCapped;
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+    AssertIntEQ(gTnvKeyCap, 32);
+    fwtpm_pass("NV integrity key capacity:", 0);
+}
+
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
 static int TnvFileLoad(const char* path, byte* buf, size_t maxSz)
 {
@@ -27322,6 +27360,10 @@ static void MockNvStripTag(UINT16 strip)
             break;
         }
         sz = 4 + (word32)FwLoadU16LE(gMockNvStore + pos + 2);
+        AssertTrue(sz <= MOCK_NV_SIZE - pos);
+        if (sz > MOCK_NV_SIZE - pos) {
+            break;
+        }
         if (tag != strip) {
             memmove(gMockNvStore + out, gMockNvStore + pos, sz);
             out += sz;
@@ -28728,6 +28770,11 @@ static void PlJournalCheck(const PlDir* d)
     AssertTrue(FwLoadU32LE(d->nv + 4) == FWTPM_NV_VERSION);
     end = FwLoadU32LE(d->nv + 8);
     AssertTrue(end >= sizeof(FWTPM_NV_HEADER));
+    AssertTrue(end <= sizeof(d->nv) - sizeof(mac));
+    if (end < sizeof(FWTPM_NV_HEADER) ||
+            end > sizeof(d->nv) - sizeof(mac)) {
+        return;
+    }
     AssertIntEQ(d->nvSz, (int)(end + sizeof(mac)));
     PlJournalMac(d, end, mac);
     AssertIntEQ(memcmp(mac, d->nv + end, sizeof(mac)), 0);
@@ -28742,9 +28789,18 @@ static void PlStripSeeds(PlDir* d)
     word32 sz;
     UINT16 tag;
 
+    AssertTrue(end >= pos);
+    AssertTrue(end <= sizeof(d->nv) - WC_SHA256_DIGEST_SIZE);
+    if (end < pos || end > sizeof(d->nv) - WC_SHA256_DIGEST_SIZE) {
+        return;
+    }
     while (pos + 4 <= end) {
         tag = FwLoadU16LE(d->nv + pos);
         sz = 4 + (word32)FwLoadU16LE(d->nv + pos + 2);
+        AssertTrue(sz <= end - pos);
+        if (sz > end - pos) {
+            break;
+        }
         if (tag != FWTPM_NV_TAG_OWNER_SEED &&
                 tag != FWTPM_NV_TAG_ENDORSEMENT_SEED &&
                 tag != FWTPM_NV_TAG_PLATFORM_SEED) {
@@ -34969,7 +35025,8 @@ static TPM_RC SendEccSign(FWTPM_CTX* ctx, UINT32 keyH, UINT16 sigScheme,
 
 #ifdef WOLFTPM_V185
 /* LoadExternal of the TPM2B_PUBLIC pub with no sensitive area, or Import of
- * it under parentH with nothing else. An object that loads is flushed. */
+ * it under parentH with nothing else, or Load of it with a private area
+ * that is not one. An object that loads is flushed. */
 static TPM_RC SendPublicOnly(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
     const byte* pub, int pubSz)
 {
@@ -34980,6 +35037,14 @@ static TPM_RC SendPublicOnly(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
         PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
         memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
         PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    }
+    else if (cc == TPM_CC_Load) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+        PutU32BE(gCmd + pos, parentH); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU16BE(gCmd + pos, 16); pos += 2; /* inPrivate */
+        memset(gCmd + pos, 0x5A, 16); pos += 16;
+        memcpy(gCmd + pos, pub, pubSz); pos += pubSz;
     }
     else {
         pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
@@ -35028,7 +35093,8 @@ static int BuildKeyedHashPublic(byte* pub, UINT32 attributes, int hmac)
  * parameter 2 of both commands. */
 static void test_fwtpm_x509sign_load_import(void)
 {
-    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import };
+    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import,
+        TPM_CC_Load };
     FWTPM_CTX ctx;
     UINT32 keyH, parentH;
     byte pub[sizeof(TPM2B_PUBLIC)];
@@ -35083,7 +35149,8 @@ static void test_fwtpm_x509sign_load_import(void)
         AssertIntEQ(SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz),
             TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
 
-        /* with sign it loads; the Import goes on to its empty duplicate */
+        /* with sign it loads; the Import goes on to its empty duplicate and
+         * the Load to its private area */
         PutU32BE(pub + 6, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign |
             TPMA_OBJECT_x509sign);
         rc = SendPublicOnly(&ctx, cc[i], parentH, pub, pubSz);
@@ -35119,7 +35186,7 @@ static void test_fwtpm_x509sign_load_import(void)
 
     FlushHandle(&ctx, parentH);
     FWTPM_Cleanup(&ctx);
-    fwtpm_pass("x509sign in LoadExternal and Import:", 0);
+    fwtpm_pass("x509sign in LoadExternal, Import and Load:", 0);
 }
 #endif /* WOLFTPM_V185 */
 
@@ -36919,9 +36986,12 @@ static void test_fwtpm_gettime_privacy_admin_handle(void)
 #if !defined(FWTPM_NO_CLOCK) && !defined(FWTPM_NO_POLICY)
 /* clockInfo.safe as ReadClock, GetTime and PolicyCounterTimer report it:
  * each has to be expect. GetTime carries it twice, in the clockInfo of the
- * attestation and in the time that is attested. */
-static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect)
+ * attestation and in the time that is attested. clockInfo.clock is zero in
+ * all of them when zero is set and is not when it is clear. */
+static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect,
+    int zero)
 {
+    static const byte none[8] = { 0 };
     UINT32 sessH;
     int pos, rspSize = 0;
 
@@ -36930,6 +37000,7 @@ static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect)
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 24], expect);
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 8, none, 8) == 0, zero);
 
     AssertIntEQ(SendGetTime(ctx, TPM_RH_ENDORSEMENT, signH), TPM_RC_SUCCESS);
     /* paramSize(4) | attest size(2) | magic(4) | type(2) | qualifiedSigner
@@ -36938,14 +37009,23 @@ static void CheckClockSafe(FWTPM_CTX* ctx, UINT32 signH, byte expect)
     pos += 2 + GetU16BE(gRsp + pos);
     pos += 2 + GetU16BE(gRsp + pos);
     AssertIntEQ(gRsp[pos + 16], expect);
+    AssertIntEQ(memcmp(gRsp + pos, none, 8) == 0, zero);
     pos += 17 + 8 + 8;
     AssertIntEQ(gRsp[pos + 16], expect);
+    AssertIntEQ(memcmp(gRsp + pos, none, 8) == 0, zero);
 
     /* safe is the last octet of TPMS_TIME_INFO and the operand is NO */
     sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
     AssertIntNE(sessH, 0);
     AssertIntEQ(SendPolicyCounterTimer(ctx, sessH, 1, 24),
         (expect == NO) ? TPM_RC_SUCCESS : TPM_RC_POLICY);
+    FlushHandle(ctx, sessH);
+
+    /* clock follows time in TPMS_TIME_INFO and the operand is zero */
+    sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
+    AssertIntNE(sessH, 0);
+    AssertIntEQ(SendPolicyCounterTimer(ctx, sessH, 8, 8),
+        zero ? TPM_RC_SUCCESS : TPM_RC_POLICY);
     FlushHandle(ctx, sessH);
 }
 
@@ -36967,15 +37047,14 @@ static TPM_RC SendOwnerClockCmd(FWTPM_CTX* ctx, UINT32 cc, UINT32 authHandle,
 }
 
 /* With no clock HAL registered Clock does not advance, so clockInfo.safe is
- * reported NO whatever the TPM holds for it, also after ClockSet, which
- * still stores its value, and after Clear. With a clock HAL the stored
- * state is what is reported. */
+ * reported NO and clockInfo.clock zero whatever the TPM holds for them,
+ * also after ClockSet, which still stores its value, and after Clear. With
+ * a clock HAL the stored state is what is reported. */
 static void test_fwtpm_clock_safe_needs_hal(void)
 {
     FWTPM_CTX ctx;
     UINT32 signH;
     const UINT64 newTime = 0x100000;
-    int pos, rspSize = 0;
 
     (void)remove(FWTPM_NV_FILE);
     memset(&ctx, 0, sizeof(ctx));
@@ -36986,17 +37065,12 @@ static void test_fwtpm_clock_safe_needs_hal(void)
     signH = CreateEccSignPrimaryScheme(&ctx, 0x00050472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(ctx.clockSafe, 1);
-    CheckClockSafe(&ctx, signH, NO);
+    CheckClockSafe(&ctx, signH, NO, 1);
 
     AssertIntEQ(SendOwnerClockCmd(&ctx, TPM_CC_ClockSet, TPM_RH_OWNER,
         newTime), TPM_RC_SUCCESS);
-    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, TPM2_HEADER_SIZE,
-        TPM_CC_ReadClock);
-    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
-    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 8), 0);
-    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 12), (UINT32)newTime);
-    CheckClockSafe(&ctx, signH, NO);
+    AssertIntEQ(FWTPM_Clock_GetMs(&ctx) == newTime, 1);
+    CheckClockSafe(&ctx, signH, NO, 1);
 
     FlushHandle(&ctx, signH);
     AssertIntEQ(SendOwnerClockCmd(&ctx, TPM_CC_Clear, TPM_RH_PLATFORM, 0),
@@ -37004,7 +37078,7 @@ static void test_fwtpm_clock_safe_needs_hal(void)
     signH = CreateEccSignPrimaryScheme(&ctx, 0x00050472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(ctx.clockSafe, 1);
-    CheckClockSafe(&ctx, signH, NO);
+    CheckClockSafe(&ctx, signH, NO, 1);
     FlushHandle(&ctx, signH);
     FWTPM_Cleanup(&ctx);
 
@@ -37017,13 +37091,13 @@ static void test_fwtpm_clock_safe_needs_hal(void)
     signH = CreateEccSignPrimaryScheme(&ctx, 0x00050472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(ctx.clockSafe, 1);
-    CheckClockSafe(&ctx, signH, YES);
+    CheckClockSafe(&ctx, signH, YES, 0);
     ctx.clockSafe = 0;
-    CheckClockSafe(&ctx, signH, NO);
+    CheckClockSafe(&ctx, signH, NO, 0);
     ctx.clockSafe = 1;
     AssertIntEQ(SendOwnerClockCmd(&ctx, TPM_CC_ClockSet, TPM_RH_OWNER,
         newTime), TPM_RC_SUCCESS);
-    CheckClockSafe(&ctx, signH, YES);
+    CheckClockSafe(&ctx, signH, YES, 0);
     FlushHandle(&ctx, signH);
     FWTPM_Cleanup(&ctx);
 
@@ -37369,7 +37443,10 @@ static void test_fwtpm_qualified_name_persistent(void)
         len = (UINT16)(hdr[2] | (hdr[3] << 8));
         off += (word32)sizeof(hdr);
         if (tag == FWTPM_NV_TAG_PERSISTENT) {
-            AssertIntLE(len, (int)sizeof(record));
+            AssertTrue(len <= sizeof(record));
+            if (len > sizeof(record)) {
+                break;
+            }
             AssertIntEQ(ctx.nvHal.read(ctx.nvHal.ctx, off, record, len), 0);
             recordSz = len;
         }
@@ -40078,6 +40155,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_read_error_keeps_journal();
     test_fwtpm_nv_integrity_key_failure();
     test_fwtpm_nv_integrity_key_too_long();
+    test_fwtpm_nv_integrity_key_capacity();
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
     test_fwtpm_nv_key_file_unusable();
 #endif

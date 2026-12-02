@@ -4413,6 +4413,13 @@ static UINT8 FwClockSafe(const FWTPM_CTX* ctx)
     return (UINT8)((ctx->clockSafe && ctx->clockHal.get_ms != NULL) ?
         YES : NO);
 }
+
+/* clockInfo.clock is zero with no clock HAL registered (Part 2
+ * Sec.10.10.5). What ClockSet stored is reported once there is one. */
+static UINT64 FwClockReported(FWTPM_CTX* ctx)
+{
+    return (ctx->clockHal.get_ms != NULL) ? FWTPM_Clock_GetMs(ctx) : 0;
+}
 #endif
 
 #ifndef FWTPM_NO_CLOCK
@@ -4434,7 +4441,7 @@ static TPM_RC FwCmd_ReadClock(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
      *                 restartCount(4) + safe(1)
      * Uses clock HAL (if set) + clockOffset. clockOffset is persisted to NV
      * and can be advanced via ClockSet. */
-    clockMs = FWTPM_Clock_GetMs(ctx);
+    clockMs = FwClockReported(ctx);
     paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
     TPM2_Packet_AppendU64(rsp, FwTimeMs(ctx)); /* time */
     TPM2_Packet_AppendU64(rsp, clockMs); /* clock */
@@ -9099,6 +9106,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #ifdef WOLFTPM_V185
     if (rc == 0) {
         rc = FwValidateLimitedAttributes(&inPublic.publicArea);
+    }
+    if (rc == 0 && FwX509SignMisused(&inPublic.publicArea)) {
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #endif /* WOLFTPM_V185 */
 #ifdef DEBUG_WOLFTPM
@@ -16850,7 +16860,7 @@ static TPM_RC FwCmd_PolicyCounterTimer(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Marshal TPMS_TIME_INFO into timeInfo buffer */
     if (rc == 0) {
         int p = 0;
-        UINT64 t = FWTPM_Clock_GetMs(ctx);
+        UINT64 t = FwClockReported(ctx);
         /* time (8 bytes big-endian) */
         FwStoreU64BE(timeInfo + p, FwTimeMs(ctx)); p += 8;
         /* clockInfo.clock (8 bytes) */
@@ -19537,7 +19547,7 @@ static TPM_RC FwCmd_EncryptDecrypt2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 static void FwAppendClockInfo(FWTPM_CTX* ctx, TPM2_Packet* pkt,
     UINT32 resetObfuscation, UINT32 restartObfuscation)
 {
-    TPM2_Packet_AppendU64(pkt, FWTPM_Clock_GetMs(ctx));
+    TPM2_Packet_AppendU64(pkt, FwClockReported(ctx));
     TPM2_Packet_AppendU32(pkt, ctx->resetCount + resetObfuscation);
     TPM2_Packet_AppendU32(pkt, ctx->restartCount + restartObfuscation);
     TPM2_Packet_AppendU8(pkt, FwClockSafe(ctx)); /* safe */

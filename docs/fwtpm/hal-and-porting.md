@@ -97,7 +97,7 @@ FWTPM_NV_SetHAL(&ctx, &hal);           /* before FWTPM_Init() */
 
 In append-only mode the journal buffers a pending program granule internally and flushes full, aligned granules through `write()`. A programmed cell is never rewritten, and a whole sector is erased only on compaction. The header sector is therefore not erased on every append, and a torn final commit (for example from power loss) is ignored on the next load while all previously committed state survives.
 
-A `get_integrity_key` callback is strongly recommended on flash, so the MAC checkpoints authenticate the journal and reject a torn or tampered tail. When the callback returns an error or a zero-length key, `FWTPM_Init()` and NV saves fail instead of running without the MAC. Setting `writeAlign <= 1` selects no buffering, so byte-writable NV (EEPROM or FRAM) works with a plain `write()`.
+A `get_integrity_key` callback is strongly recommended on flash, so the MAC checkpoints authenticate the journal and reject a torn or tampered tail. The callback has the signature `int (*get_integrity_key)(void* ctx, byte* key, word32* keySz)`. `keySz` is in/out: on entry it holds the size of the `key` buffer, which is 32 bytes, and on success the callback returns 0 with it set to the key length. A callback whose key does not fit must return an error without writing it. When the callback returns an error, a zero-length key or a length above the size it was given, `FWTPM_Init()` and NV saves fail instead of running without the MAC. Setting `writeAlign <= 1` selects no buffering, so byte-writable NV (EEPROM or FRAM) works with a plain `write()`.
 
 !!! warning
     Compaction still erases the whole region before rewriting, so a power loss during compaction itself remains a vulnerable window. A future two-region ping-pong layout would close it.
@@ -183,7 +183,7 @@ The two fsyncs of an atomic commit are the new file and the directory. Copying t
 
 ## Clock HAL
 
-The clock HAL is optional. It supplies `get_ms()`, which returns milliseconds since boot. Register it with `FWTPM_Clock_SetHAL()` before `FWTPM_Init()`. With a clock HAL registered, dictionary attack protection self-heals over time (see [Overview](overview.md)). Without a clock HAL the TPM clock does not advance, so `TPMS_CLOCK_INFO.safe` is reported as NO in `TPM2_ReadClock`, the attestation commands and `TPM2_PolicyCounterTimer`.
+The clock HAL is optional. It supplies `get_ms()`, which returns milliseconds since boot. Register it with `FWTPM_Clock_SetHAL()` before `FWTPM_Init()`. With a clock HAL registered, dictionary attack protection self-heals over time (see [Overview](overview.md)). Without a clock HAL the TPM clock does not advance, so `TPMS_CLOCK_INFO.safe` is reported as NO and `TPMS_CLOCK_INFO.clock` as zero in `TPM2_ReadClock`, the attestation commands and `TPM2_PolicyCounterTimer`. `TPM2_ClockSet` still stores its value, which is reported once a clock HAL is registered.
 
 ## Porting Example
 
