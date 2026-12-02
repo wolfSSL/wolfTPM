@@ -858,15 +858,16 @@ static int FwNvMarshalPublic(byte* buf, word32* pos, word32 maxSz,
     TPMT_PUBLIC* pub)
 {
     TPM2_Packet pkt;
-    TPM2B_PUBLIC pub2b;
+    int markSz = 0;
 
     XMEMSET(&pkt, 0, sizeof(pkt));
     pkt.buf = buf + *pos;
     pkt.pos = 0;
     pkt.size = (int)(maxSz - *pos);
 
-    XMEMCPY(&pub2b.publicArea, pub, sizeof(TPMT_PUBLIC));
-    TPM2_Packet_AppendPublic(&pkt, &pub2b);
+    TPM2_Packet_MarkU16(&pkt, &markSz);
+    TPM2_Packet_AppendPublicArea(&pkt, pub);
+    TPM2_Packet_PlaceU16(&pkt, markSz);
 
     if (pkt.overflow || pkt.pos <= 0 ||
             (word32)pkt.pos > (maxSz - *pos)) {
@@ -880,9 +881,9 @@ static int FwNvUnmarshalPublic(const byte* buf, word32* pos, word32 maxSz,
     TPMT_PUBLIC* pub)
 {
     TPM2_Packet pkt;
-    TPM2B_PUBLIC pub2b;
+    FWTPM_DECLARE_VAR(pub2b, TPM2B_PUBLIC);
     UINT16 pubSz;
-    int skipEntry = 0;
+    int rc = TPM_RC_SUCCESS;
 
     if (*pos > maxSz || maxSz - *pos < 2) {
         return TPM_RC_FAILURE;
@@ -892,27 +893,33 @@ static int FwNvUnmarshalPublic(const byte* buf, word32* pos, word32 maxSz,
         return TPM_RC_FAILURE;
     }
 
-    XMEMSET(&pkt, 0, sizeof(pkt));
-    XMEMSET(&pub2b, 0, sizeof(pub2b));
-    pkt.buf = (byte*)(buf + *pos);
-    pkt.pos = 0;
-    pkt.size = (int)pubSz + 2;
+    FWTPM_CALLOC_VAR(pub2b, TPM2B_PUBLIC);
+    if (rc == TPM_RC_SUCCESS) {
+        XMEMSET(&pkt, 0, sizeof(pkt));
+        pkt.buf = (byte*)(buf + *pos);
+        pkt.pos = 0;
+        pkt.size = (int)pubSz + 2;
 
-    TPM2_Packet_ParsePublic(&pkt, &pub2b);
+        TPM2_Packet_ParsePublic(&pkt, pub2b);
 
-    if (pkt.overflow || pkt.pos != pkt.size || pub2b.size != pubSz) {
-        return TPM_RC_FAILURE;
+        if (pkt.overflow || pkt.pos != pkt.size || pub2b->size != pubSz) {
+            rc = TPM_RC_FAILURE;
+        }
     }
-    /* authPolicy.size must equal the nameAlg digest size (Part 3 Sec.31.3) */
-    if (pub2b.publicArea.authPolicy.size > 0 &&
-            (int)pub2b.publicArea.authPolicy.size !=
-                TPM2_GetHashDigestSize(pub2b.publicArea.nameAlg)) {
-        skipEntry = 1;
-    }
-    XMEMCPY(pub, &pub2b.publicArea, sizeof(TPMT_PUBLIC));
+    if (rc == TPM_RC_SUCCESS) {
+        /* authPolicy.size must equal the nameAlg digest size (Part 3
+         * Sec.31.3) */
+        if (pub2b->publicArea.authPolicy.size > 0 &&
+                (int)pub2b->publicArea.authPolicy.size !=
+                    TPM2_GetHashDigestSize(pub2b->publicArea.nameAlg)) {
+            rc = FWTPM_NV_SKIP_ENTRY;
+        }
+        XMEMCPY(pub, &pub2b->publicArea, sizeof(TPMT_PUBLIC));
 
-    *pos += pkt.pos;
-    return skipEntry ? FWTPM_NV_SKIP_ENTRY : TPM_RC_SUCCESS;
+        *pos += pkt.pos;
+    }
+    FWTPM_FREE_VAR(pub2b);
+    return rc;
 }
 
 /* Marshal TPM2B_NAME: UINT16 size + byte[size] */
@@ -2958,7 +2965,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
 
     #ifndef FWTPM_NO_NV
         case FWTPM_NV_TAG_NV_INDEX: {
-            FWTPM_NvIndex nv;
+            FWTPM_DECLARE_VAR(nv, FWTPM_NvIndex);
             const byte* data;
             UINT16 dataSz;
             UINT32 nvType;
@@ -2966,21 +2973,24 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             int i;
             int slot;
 
-            rc = FwNvUnmarshalNvIndex(value, &vPos, vMax, &nv, &dataSz);
+            FWTPM_ALLOC_VAR(nv, FWTPM_NvIndex);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = FwNvUnmarshalNvIndex(value, &vPos, vMax, nv, &dataSz);
+            }
             if ((rc == TPM_RC_SUCCESS || rc == FWTPM_NV_SKIP_ENTRY) &&
                     vPos != vMax) {
                 rc = TPM_RC_FAILURE;
             }
             if (rc == FWTPM_NV_SKIP_ENTRY) {
-                if (nv.nvPublic.nvIndex < NV_INDEX_FIRST ||
-                        nv.nvPublic.nvIndex > NV_INDEX_LAST) {
+                if (nv->nvPublic.nvIndex < NV_INDEX_FIRST ||
+                        nv->nvPublic.nvIndex > NV_INDEX_LAST) {
                     rc = TPM_RC_FAILURE;
                 }
                 else {
                     for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
                         if (ctx->nvIndices[i].inUse &&
                             ctx->nvIndices[i].nvPublic.nvIndex ==
-                                nv.nvPublic.nvIndex) {
+                                nv->nvPublic.nvIndex) {
                             FwNvIndexFree(&ctx->nvIndices[i]);
                             break;
                         }
@@ -2988,18 +2998,18 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 }
             }
             if (rc == TPM_RC_SUCCESS) {
-                nvType = (nv.nvPublic.attributes & TPMA_NV_TPM_NT) >> 4;
-                data = nv.data;
-                if (nvType == TPM_NT_COUNTER && nv.written && dataSz >= 8) {
+                nvType = (nv->nvPublic.attributes & TPMA_NV_TPM_NT) >> 4;
+                data = nv->data;
+                if (nvType == TPM_NT_COUNTER && nv->written && dataSz >= 8) {
                     counter = FwLoadU64BE(data);
                     if (counter > ctx->nvCounterMax) {
                         ctx->nvCounterMax = counter;
                     }
                 }
-                slot = FwNvFindOrAllocNvSlot(ctx, nv.nvPublic.nvIndex);
+                slot = FwNvFindOrAllocNvSlot(ctx, nv->nvPublic.nvIndex);
                 if (slot >= 0) {
                     FwNvIndexFree(&ctx->nvIndices[slot]);
-                    XMEMCPY(&ctx->nvIndices[slot], &nv,
+                    XMEMCPY(&ctx->nvIndices[slot], nv,
                         sizeof(FWTPM_NvIndex));
                     if (FwNvDataAlloc(ctx, &ctx->nvIndices[slot]) != 0) {
                         XMEMSET(&ctx->nvIndices[slot], 0,
@@ -3007,8 +3017,8 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                         rc = TPM_RC_NV_SPACE;
                     }
                     else {
-                        if (dataSz > nv.nvPublic.dataSize) {
-                            dataSz = nv.nvPublic.dataSize;
+                        if (dataSz > nv->nvPublic.dataSize) {
+                            dataSz = nv->nvPublic.dataSize;
                         }
                         XMEMCPY(ctx->nvIndices[slot].data, data, dataSz);
                     }
@@ -3017,7 +3027,8 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     WOLFSSL_MSG("fwTPM NV: no free NV slot, entry dropped");
                 }
             }
-            wc_ForceZero(&nv, sizeof(nv));
+            TPM2_ForceZero(nv, sizeof(*nv));
+            FWTPM_FREE_VAR(nv);
             break;
         }
 
@@ -3051,23 +3062,27 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
     #endif /* !FWTPM_NO_NV */
 
         case FWTPM_NV_TAG_PERSISTENT: {
-            FWTPM_Object obj;
+            FWTPM_DECLARE_VAR(obj, FWTPM_Object);
             int i;
             int slot;
-            rc = FwNvUnmarshalObject(value, &vPos, vMax, &obj);
+
+            FWTPM_ALLOC_VAR(obj, FWTPM_Object);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = FwNvUnmarshalObject(value, &vPos, vMax, obj);
+            }
             if ((rc == TPM_RC_SUCCESS || rc == FWTPM_NV_SKIP_ENTRY) &&
                     vPos != vMax) {
                 rc = TPM_RC_FAILURE;
             }
             if (rc == FWTPM_NV_SKIP_ENTRY) {
-                if (obj.handle < PERSISTENT_FIRST ||
-                        obj.handle > PERSISTENT_LAST) {
+                if (obj->handle < PERSISTENT_FIRST ||
+                        obj->handle > PERSISTENT_LAST) {
                     rc = TPM_RC_FAILURE;
                 }
                 else {
                     for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
                         if (ctx->persistent[i].used &&
-                                ctx->persistent[i].handle == obj.handle) {
+                                ctx->persistent[i].handle == obj->handle) {
                             FwPersistentFree(&ctx->persistent[i]);
                             break;
                         }
@@ -3075,21 +3090,22 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 }
             }
             if (rc == TPM_RC_SUCCESS) {
-                slot = FwNvFindOrAllocPersSlot(ctx, obj.handle);
+                slot = FwNvFindOrAllocPersSlot(ctx, obj->handle);
                 if (slot >= 0) {
                     FwPersistentFree(&ctx->persistent[slot]);
-                    XMEMCPY(&ctx->persistent[slot], &obj,
+                    XMEMCPY(&ctx->persistent[slot], obj,
                         sizeof(FWTPM_Object));
                     if (FwPrivKeyStore(ctx, &ctx->persistent[slot].privKey,
-                            &ctx->persistent[slot].privKeySize, obj.privKey,
-                            obj.privKeySize) != 0) {
+                            &ctx->persistent[slot].privKeySize, obj->privKey,
+                            obj->privKeySize) != 0) {
                         TPM2_ForceZero(&ctx->persistent[slot],
                             sizeof(FWTPM_Object));
                         rc = TPM_RC_NV_SPACE;
                     }
                 }
             }
-            wc_ForceZero(&obj, sizeof(obj));
+            TPM2_ForceZero(obj, sizeof(*obj));
+            FWTPM_FREE_VAR(obj);
             break;
         }
 
@@ -3114,10 +3130,14 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
         }
 
         case FWTPM_NV_TAG_PRIMARY_CACHE: {
-            FWTPM_PrimaryCache cache;
+            FWTPM_DECLARE_VAR(cache, FWTPM_PrimaryCache);
             int i;
             int slot;
-            rc = FwNvUnmarshalPrimaryCache(value, &vPos, vMax, &cache);
+
+            FWTPM_ALLOC_VAR(cache, FWTPM_PrimaryCache);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = FwNvUnmarshalPrimaryCache(value, &vPos, vMax, cache);
+            }
             if ((rc == TPM_RC_SUCCESS || rc == FWTPM_NV_SKIP_ENTRY) &&
                     vPos != vMax) {
                 rc = TPM_RC_FAILURE;
@@ -3125,31 +3145,32 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             if (rc == FWTPM_NV_SKIP_ENTRY) {
                 for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
                     if (ctx->primaryCache[i].used &&
-                        ctx->primaryCache[i].hierarchy == cache.hierarchy &&
+                        ctx->primaryCache[i].hierarchy == cache->hierarchy &&
                         XMEMCMP(ctx->primaryCache[i].templateHash,
-                            cache.templateHash, WC_SHA256_DIGEST_SIZE) == 0) {
+                            cache->templateHash, WC_SHA256_DIGEST_SIZE) == 0) {
                         FwPrimaryCacheFree(&ctx->primaryCache[i]);
                         break;
                     }
                 }
             }
             if (rc == TPM_RC_SUCCESS) {
-                slot = FwNvFindOrAllocCacheSlot(ctx, cache.hierarchy,
-                    cache.templateHash);
+                slot = FwNvFindOrAllocCacheSlot(ctx, cache->hierarchy,
+                    cache->templateHash);
                 if (slot >= 0) {
                     FwPrimaryCacheFree(&ctx->primaryCache[slot]);
-                    XMEMCPY(&ctx->primaryCache[slot], &cache,
+                    XMEMCPY(&ctx->primaryCache[slot], cache,
                         sizeof(FWTPM_PrimaryCache));
                     if (FwPrivKeyStore(ctx, &ctx->primaryCache[slot].privKey,
                             &ctx->primaryCache[slot].privKeySize,
-                            cache.privKey, cache.privKeySize) != 0) {
+                            cache->privKey, cache->privKeySize) != 0) {
                         TPM2_ForceZero(&ctx->primaryCache[slot],
                             sizeof(FWTPM_PrimaryCache));
                         rc = TPM_RC_NV_SPACE;
                     }
                 }
             }
-            wc_ForceZero(&cache, sizeof(cache));
+            TPM2_ForceZero(cache, sizeof(*cache));
+            FWTPM_FREE_VAR(cache);
             break;
         }
 

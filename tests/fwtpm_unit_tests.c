@@ -31304,7 +31304,69 @@ static void test_fwtpm_privkey_pool_journal_hal(void)
     }
     fwtpm_pass("Private key pool and a custom HAL journal:", 0);
 }
-#endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
+
+#ifdef WOLFTPM_SMALL_STACK
+/* An allocation that fails while a journal is read fails the start and
+ * leaves the journal as it is, in the NV file and on a custom HAL. The
+ * start with nothing left to fail has the whole state. */
+static void test_fwtpm_nv_load_alloc_failure(void)
+{
+#ifndef NO_FILESYSTEM
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+#endif
+    int n, rc = 0;
+
+#ifndef NO_FILESYSTEM
+    PlMakeBase();
+    AssertIntEQ(PlStartOn(&gPlBase), 0);
+    memcpy(&gPlBefore, &gPlGot, sizeof(gPlBefore));
+    for (n = 1; n < 64; n++) {
+        PlDirStore(&gPlBase);
+        PlArm(NULL, 0);
+        fwtpm_test_fail_alloc_at(n);
+        rc = PlStart(&gPlLoad, 0);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(rc, 0);
+        PlDirLoad(&gPlNow);
+        AssertTrue(PlDirSame(&gPlNow, &gPlBase));
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, 0);
+    /* a public area for each of the NV index, object and cache records */
+    AssertIntGT(n, 3);
+    PlCapture(&gPlLoad, &gPlGot);
+    PlDrop(&gPlLoad);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+    PlLeaveDir(cwd, dir);
+#endif
+
+    RnMakeBase(RN_F_KEY, 0);
+    memcpy(&gPlBefore, &gPlGot, sizeof(gPlBefore));
+    for (n = 1; n < 64; n++) {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        fwtpm_test_fail_alloc_at(n);
+        rc = RnStart(&gPlLoad, 0);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(rc, 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, 0);
+    AssertIntGT(n, 3);
+    PlCapture(&gPlLoad, &gPlGot);
+    RnDrop(&gPlLoad);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+
+    fwtpm_pass("NV journal load allocation failure:", 0);
+}
+#endif /* WOLFTPM_SMALL_STACK */
+#endif /* WOLFTPM_FWTPM_UNIT_TEST && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
 
 /* Register a mock NV HAL before FWTPM_Init and verify that NV writes
@@ -42833,6 +42895,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_format4_migration();
     test_fwtpm_nv_two_regions();
     test_fwtpm_privkey_pool_journal_hal();
+#ifdef WOLFTPM_SMALL_STACK
+    test_fwtpm_nv_load_alloc_failure();
+#endif
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */
