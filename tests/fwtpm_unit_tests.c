@@ -30000,6 +30000,7 @@ static void test_fwtpm_nv_data_pool_journal(void)
 #define RN_F_HOOKS    0x02 /* begin and commit */
 #define RN_F_APPEND   0x04 /* write-once, append-only */
 #define RN_F_NOERASE  0x08
+#define RN_F_FIXKEY   0x10 /* the key of the journal fixture */
 
 typedef struct RnHal {
     byte img[RN_SIZE];
@@ -30141,6 +30142,9 @@ static int RnKey(void* c, byte* key, word32* keySz)
 {
     (void)c;
     memset(key, 0x5A, 32);
+    if (gRn.flags & RN_F_FIXKEY) {
+        memcpy(key, gPlFixtureKey, 32);
+    }
     *keySz = 32;
     return 0;
 }
@@ -30655,6 +30659,297 @@ static void test_fwtpm_nv_format5_layout(void)
 #else
     printf("Test fwTPM: %-6s %-42s Skipped\n", "",
         "NV format 5 journal layout:");
+#endif
+}
+
+#ifndef FWTPM_NV_FORMAT4
+/* Offset behind the last byte of an image that is not erased */
+static word32 RnLastUsed(const byte* img)
+{
+    word32 used = 0;
+    word32 i;
+
+    for (i = 0; i < RN_SIZE; i++) {
+        if (img[i] != 0xFF) {
+            used = i + 1;
+        }
+    }
+    return used;
+}
+
+/* Start on the image as it is with the HAL kept on format 4, which leaves a
+ * format 4 journal as it is, and say what it holds */
+static void RnState4(PlState* st)
+{
+    static byte img[RN_SIZE];
+
+    memcpy(img, gRn.img, sizeof(img));
+    FWTPM_NV_TestFormat4(1);
+    AssertIntEQ(RnRestart(st), 0);
+    FWTPM_NV_TestFormat4(0);
+    memcpy(gRn.img, img, sizeof(gRn.img));
+}
+
+/* Give the HAL a format 4 journal with the base state. With fill it has so
+ * many appended records that no full save fits behind them. */
+static void RnMakeBase4(int flags, word32 align, int fill)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    FWTPM_NV_TestFormat4(1);
+    RnMakeBase(flags, align);
+    if (fill) {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        AssertIntEQ(RnStart(ctx, 0), 0);
+        while (ctx->nvWritePos < RN_SIZE - 1024) {
+            AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+        }
+        RnDrop(ctx);
+        memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+    }
+    FWTPM_NV_TestFormat4(0);
+    AssertIntEQ(FwLoadU32LE(gRnBase), FWTPM_NV_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRnBase + 4), FWTPM_NV_VERSION);
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnState4(&gPlBefore);
+}
+
+static void RnAssertSame(const PlState* got, const PlState* want)
+{
+    int i;
+
+    for (i = 0; i < PL_FIELD_COUNT; i++) {
+        if (memcmp((const byte*)got + gPlFields[i].off,
+                (const byte*)want + gPlFields[i].off, gPlFields[i].sz) != 0) {
+            printf("  state differs: %s\n", gPlFields[i].name);
+        }
+    }
+    AssertIntEQ(memcmp(got, want, sizeof(*got)), 0);
+}
+
+/* Start on the image and stop before operation cutAt of that start */
+static int RnStartCut(int cutAt)
+{
+    int rc;
+    int fired;
+
+    gPlClockMs = 1000;
+    memset(&gPlRun, 0, sizeof(gPlRun));
+    RnArm(NULL, cutAt);
+    RnSetHal(&gPlRun);
+    rc = FWTPM_Init(&gPlRun);
+    fired = gRn.fired;
+    gRn.dead = 1;
+    RnRunDrop(rc == 0);
+    return fired;
+}
+
+/* The first start on a format 4 journal converts it. Cut that start before
+ * each of its writes, and the start after it too: every restart has the
+ * state of the format 4 journal. */
+static void RnMigrateCuts(int tears)
+{
+    static byte afterCut[RN_SIZE];
+    int n, m, mTotal, mStep, t, total;
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    AssertIntEQ(RnStartCut(0), 0);
+    total = gRn.ops;
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    RnAssertSame(&gPlGot, &gPlBefore);
+
+    for (t = 0; t < RN_TEAR_COUNT; t++) {
+        if (!(tears & (1 << t))) {
+            continue;
+        }
+        gRn.tear = t;
+        for (n = 1; n <= total; n++) {
+            memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+            AssertIntEQ(RnStartCut(n), 1);
+            memcpy(afterCut, gRn.img, sizeof(afterCut));
+            AssertIntEQ(RnRestart(&gPlGot), 0);
+            RnAssertSame(&gPlGot, &gPlBefore);
+            gRnCuts++;
+            mTotal = gRn.ops;
+            mStep = RnCutStride(mTotal);
+
+            for (m = 1; m < RN_SIZE; m = RnNextCut(m, mStep, mTotal, n)) {
+                memcpy(gRn.img, afterCut, sizeof(gRn.img));
+                if (!RnStartCut(m)) {
+                    break;
+                }
+                AssertIntEQ(RnRestart(&gPlGot), 0);
+                RnAssertSame(&gPlGot, &gPlBefore);
+                gRnSecondCuts++;
+            }
+        }
+    }
+    gRn.tear = RN_TEAR_NONE;
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  migration, HAL flags %d align %d: %d writes; %d cuts, "
+        "%d second cuts so far\n", gRn.flags, (int)gRn.align, total, gRnCuts,
+        gRnSecondCuts);
+#endif
+}
+
+/* A format 4 journal with room behind it is converted by a format 5 image
+ * written there. The format 4 journal is not written to. Appends go to the
+ * image, and the next full save moves the journal to the start. */
+static void RnMigrateStaged(int flags, word32 align, int tears)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    word32 end4;
+
+    RnMakeBase4(flags, align, 0);
+    RnMigrateCuts(tears);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    end4 = RnLastUsed(gRnBase);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntGT(gRn.ops, 0);
+    AssertIntEQ(ctx->nvFmt5, 1);
+    AssertIntEQ(ctx->nvStaged, 1);
+    AssertTrue(ctx->nvBase >= end4);
+    AssertIntEQ(memcmp(gRn.img, gRnBase, end4), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + ctx->nvBase), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU16LE(gRn.img + ctx->nvBase + 18) &
+        FWTPM_NV5_FLAG_STAGED, FWTPM_NV5_FLAG_STAGED);
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    RnDrop(ctx);
+
+    /* A restart finds the image and writes nothing */
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRn.ops, 0);
+    AssertIntEQ(ctx->nvStaged, 1);
+    AssertIntEQ(ctx->disableClear, 1);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvStaged, 0);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.flags[0], 1);
+    AssertIntEQ(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+}
+
+/* A format 4 journal that leaves no room for a full save behind it. A HAL
+ * with commit boundaries rewrites it as one commit. Any other stays on
+ * format 4, with nothing written, until its next full save. */
+static void RnMigrateNoRoom(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    RnMakeBase4(flags, align, 1);
+    RnMigrateCuts(0x1);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    if (flags & RN_F_HOOKS) {
+        AssertIntGT(gRn.ops, 0);
+        AssertIntEQ(ctx->nvFmt5, 1);
+        AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    }
+    else {
+        AssertIntEQ(gRn.ops, 0);
+        AssertIntEQ(ctx->nvFmt5, 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+        /* the journal is in use as it was */
+        ctx->disableClear = 1;
+        AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+        AssertIntEQ(ctx->nvFmt5, 0);
+        AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV_MAGIC);
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+        AssertIntEQ(ctx->nvFmt5, 1);
+        AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    }
+    AssertIntEQ(ctx->nvStaged, 0);
+    AssertIntEQ(ctx->nvBase, 0);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+}
+#endif /* !FWTPM_NV_FORMAT4 */
+
+/* The format 4 journal of a custom HAL is converted to format 5 by its first
+ * start, with no state lost wherever that start is cut. */
+static void test_fwtpm_nv_format4_migration(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    int skip = (IMPLEMENTATION_PCR * FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE +
+        4 != PL_FIXTURE_PCR_SZ);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    word32 end4;
+#endif
+    byte want[FWTPM_SEED_SIZE];
+
+    gRnCuts = 0;
+    gRnSecondCuts = 0;
+    RnMigrateStaged(RN_F_KEY, 0, 0x7);
+    RnMigrateStaged(0, 1, 0x1);
+    RnMigrateStaged(RN_F_KEY | RN_F_NOERASE, 0, 0x1);
+    RnMigrateStaged(RN_F_KEY | RN_F_HOOKS, 0, 0x1);
+    RnMigrateNoRoom(RN_F_KEY, 0);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_HOOKS, 0);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnMigrateStaged(RN_F_KEY | RN_F_APPEND, 1, 0x7);
+    RnMigrateStaged(RN_F_KEY | RN_F_APPEND, 16, 0x7);
+    RnMigrateStaged(RN_F_KEY | RN_F_APPEND, 64, 0x7);
+    RnMigrateStaged(RN_F_APPEND, 16, 0x1);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_APPEND, 16);
+
+    /* The tail of a format 4 commit that was cut: the image goes behind it */
+    RnMakeBase4(RN_F_KEY | RN_F_APPEND, 16, 0);
+    end4 = RnLastUsed(gRnBase);
+    memset(gRnBase + end4, 0x5A, 16);
+    RnMigrateCuts(0x7);
+    AssertIntEQ(RnStartCut(0), 0);
+    AssertIntEQ(memcmp(gRn.img, gRnBase, end4 + 16), 0);
+#endif
+    AssertIntGT(gRnCuts, 0);
+
+    /* The journal of an earlier release, as its file backend wrote it */
+#ifdef FWTPM_NO_DA
+    skip = 1;
+#endif
+    if (!skip) {
+        memset(&gRn, 0, sizeof(gRn));
+        gRn.flags = RN_F_KEY | RN_F_FIXKEY;
+        memset(gRnBase, 0xFF, sizeof(gRnBase));
+        memcpy(gRnBase, gPlFixtureHead, sizeof(gPlFixtureHead));
+        memcpy(gRnBase + sizeof(gPlFixtureHead) + PL_FIXTURE_PCR_SZ,
+            gPlFixtureTail, sizeof(gPlFixtureTail));
+        memset(gRnBase + sizeof(gPlFixtureHead), 0, PL_FIXTURE_PCR_SZ);
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnState4(&gPlBefore);
+        memset(want, 0xA1, sizeof(want));
+        AssertIntEQ(memcmp(gPlBefore.ownerSeed, want, sizeof(want)), 0);
+        AssertIntEQ(gPlBefore.ownerAuth.size, 4);
+        AssertIntEQ(gPlBefore.nvIndex.inUse, 1);
+        AssertIntEQ(gPlBefore.persistent.used, 1);
+        AssertIntEQ((int)gPlBefore.clock, 5000);
+        gPlClockMs = 5000;
+        RnMigrateCuts(0x1);
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        AssertIntEQ(RnStartCut(0), 0);
+        AssertIntGT(gRn.ops, 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gPlFixtureHead) +
+            PL_FIXTURE_PCR_SZ + sizeof(gPlFixtureTail)), 0);
+    }
+    fwtpm_pass("NV format 4 journal converted:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV format 4 journal converted:");
 #endif
 }
 
@@ -41042,6 +41337,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
         test_fwtpm_nv_format5_layout();
         test_fwtpm_nv_hal_power_cut();
+        test_fwtpm_nv_format4_migration();
         return 0;
     }
 #endif
@@ -41998,8 +42294,11 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_privkey_pool_journal();
     test_fwtpm_nv_data_pool();
     test_fwtpm_nv_data_pool_journal();
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     test_fwtpm_nv_format5_layout();
     test_fwtpm_nv_hal_power_cut();
+    test_fwtpm_nv_format4_migration();
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */

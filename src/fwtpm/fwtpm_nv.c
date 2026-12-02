@@ -1970,6 +1970,69 @@ static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
     return rc;
 }
 
+/* The journal a full save started from. A save that writes its image
+ * beside that journal goes back to it when it fails. */
+typedef struct FwNv5Saved {
+    word32 writePos;
+    word32 base;
+    word32 commitEnd;
+    word32 seq;
+    byte chain[FWTPM_NV_MAC_SIZE];
+    byte fmt5;
+    byte staged;
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    word32 granuleBase;
+    word32 granuleFill;
+    int rebuild;
+#endif
+} FwNv5Saved;
+
+/* Returns 1 when the save leaves the journal in use as it is */
+static int FwNv5SaveEnter(FWTPM_CTX* ctx, FwNv5Saved* sv)
+{
+    sv->writePos = ctx->nvWritePos;
+    sv->base = ctx->nvBase;
+    sv->commitEnd = ctx->nvCommitEnd;
+    sv->seq = ctx->nvSeq;
+    XMEMCPY(sv->chain, ctx->nvChain, sizeof(sv->chain));
+    sv->fmt5 = ctx->nvFmt5;
+    sv->staged = ctx->nvStaged;
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    sv->granuleBase = ctx->nvGranuleBase;
+    sv->granuleFill = ctx->nvGranuleFill;
+    sv->rebuild = ctx->nvRebuild;
+#endif
+    return ctx->nvSaveMode != 0;
+}
+
+static void FwNv5SaveRestore(FWTPM_CTX* ctx, const FwNv5Saved* sv)
+{
+    ctx->nvWritePos = sv->writePos;
+    ctx->nvBase = sv->base;
+    ctx->nvCommitEnd = sv->commitEnd;
+    ctx->nvSeq = sv->seq;
+    XMEMCPY(ctx->nvChain, sv->chain, sizeof(sv->chain));
+    ctx->nvFmt5 = sv->fmt5;
+    ctx->nvStaged = sv->staged;
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    ctx->nvGranuleBase = sv->granuleBase;
+    ctx->nvGranuleFill = sv->granuleFill;
+    ctx->nvRebuild = sv->rebuild;
+#endif
+}
+
+/* Write the header of the image a full save builds */
+static int FwNv5SaveBegin(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    const FwNv5Saved* sv)
+{
+    if (ctx->nvSaveMode != 0) {
+        return FwNv5WriteHeader(ctx, key, keySz, ctx->nvSaveBase,
+            ctx->nvHal.maxSize, 1, FWTPM_NV5_FLAG_STAGED);
+    }
+    return FwNv5WriteHeader(ctx, key, keySz, 0, ctx->nvHal.maxSize,
+        sv->fmt5 ? sv->seq + 1 : 1, 0);
+}
+
 /* Void records are looked for at multiples of this */
 static word32 FwNv5VoidStep(word32 align)
 {
@@ -3394,7 +3457,11 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
     /* A torn commit after the last good checkpoint (trailing data entries, or
      * a partial header at the append offset) leaves un-erased cells that block
      * future appends; rewrite the recovered state cleanly. */
-    if (rc == TPM_RC_SUCCESS && (scanPos > lastMacEnd || dirtyTail)) {
+    if (rc == TPM_RC_SUCCESS && (scanPos > lastMacEnd || dirtyTail)
+    #ifndef FWTPM_NV_FORMAT4
+            && !ctx->nvMigrate /* converted instead */
+    #endif
+            ) {
         rc = FWTPM_NV_Save(ctx);
     }
 
@@ -3745,6 +3812,140 @@ static int FwNv5Load(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     return rc;
 }
 
+/* A format 4 journal is converted by a format 5 image that is written behind
+ * it, where nothing of it is overwritten: until the image has its commit
+ * record the format 4 journal is the one that loads. Look for such an image.
+ * The last one that is live counts. */
+static int FwNv5FindStaged(FWTPM_CTX* ctx, const byte* key, word32 keySz,
+    FwNv5Image* img, int* isLive)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    FwNv5Image cand;
+    byte magic[4];
+    word32 step = FwNv5VoidStep(FwNvAlign(hal));
+    word32 at;
+    int rc;
+
+    *isLive = 0;
+    for (at = step; at < hal->maxSize &&
+            hal->maxSize - at > FWTPM_NV5_HDR_SIZE; at += step) {
+        if (hal->read(hal->ctx, at, magic, sizeof(magic))
+                != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        if (FwLoadU32LE(magic) != FWTPM_NV5_MAGIC) {
+            continue;
+        }
+        rc = FwNv5Probe(ctx, key, keySz, at, hal->maxSize,
+            FWTPM_NV5_FLAG_STAGED, &cand);
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
+        }
+        if (cand.state == FW_NV5_LIVE) {
+            XMEMCPY(img, &cand, sizeof(*img));
+            *isLive = 1;
+        }
+    }
+    return TPM_RC_SUCCESS;
+}
+
+static int FwNvNoRead(void* ctx, word32 offset, byte* buf, word32 size)
+{
+    (void)ctx;
+    (void)offset;
+    XMEMSET(buf, 0xFF, size);
+    return TPM_RC_SUCCESS;
+}
+
+static int FwNvNoWrite(void* ctx, word32 offset, const byte* buf, word32 size)
+{
+    (void)ctx;
+    (void)offset;
+    (void)buf;
+    (void)size;
+    return TPM_RC_SUCCESS;
+}
+
+/* Size of the image a full save writes now: it is run on a HAL that keeps
+ * nothing, and the context goes back to the journal it has. */
+static int FwNv5Measure(FWTPM_CTX* ctx, word32* need)
+{
+    FWTPM_NV_HAL hal;
+    UINT64 clockNvValue = ctx->clockNvValue;
+    int clockSafe = ctx->clockSafe;
+    int rc;
+
+    XMEMCPY(&hal, &ctx->nvHal, sizeof(hal));
+    ctx->nvHal.read = FwNvNoRead;
+    ctx->nvHal.write = FwNvNoWrite;
+    ctx->nvHal.erase = NULL;
+    ctx->nvHal.begin = NULL;
+    ctx->nvHal.commit = NULL;
+    ctx->nvHal.maxSize = 0x7FFFFFFFUL;
+    ctx->nvSaveMode = 1;
+    ctx->nvSaveBase = 0;
+    rc = FWTPM_NV_Save(ctx);
+    *need = ctx->nvWritePos;
+    ctx->nvSaveMode = 0;
+    XMEMCPY(&ctx->nvHal, &hal, sizeof(hal));
+    ctx->clockNvValue = clockNvValue;
+    ctx->clockSafe = clockSafe;
+    return rc;
+}
+
+/* Convert the format 4 journal the context was loaded from */
+static int FwNv5Migrate(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    FwNv5Saved sv;
+    word32 end = ctx->nvWritePos + FWTPM_NV_MAC_SIZE;
+    word32 need = 0;
+    word32 at;
+    int dirty = 0;
+    int rc = TPM_RC_SUCCESS;
+
+    /* A torn tail of an append-only journal is still there */
+    if (FW_NV_APPEND_ONLY(hal)) {
+        rc = FwNv5LastUsed(ctx, ctx->nvWritePos, hal->maxSize, &end);
+        dirty = (end > ctx->nvWritePos);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        /* the measuring save goes back to the format 4 journal */
+        (void)FwNv5SaveEnter(ctx, &sv);
+        rc = FwNv5Measure(ctx, &need);
+        FwNv5SaveRestore(ctx, &sv);
+    }
+    if (rc != TPM_RC_SUCCESS) {
+        return rc;
+    }
+    at = FwNvRoundUp(end, FwNv5VoidStep(FwNvAlign(hal)));
+    if (at < hal->maxSize && need <= hal->maxSize - at) {
+        ctx->nvSaveMode = 1;
+        ctx->nvSaveBase = at;
+        rc = FWTPM_NV_Save(ctx);
+        ctx->nvSaveMode = 0;
+        if (rc != TPM_RC_SUCCESS) {
+            /* The format 4 journal is intact and stays in use. Write-once
+             * media may hold a part of the image where it would append. */
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+            if (FW_NV_APPEND_ONLY(hal)) {
+                ctx->nvRebuild = 1;
+            }
+#endif
+            rc = TPM_RC_SUCCESS;
+        }
+    }
+    else if (FwNvHalHasCommit(hal) || dirty) {
+        /* No room behind the journal. The HAL makes the rewrite one commit,
+         * or the torn tail has to go before the next append as it always
+         * had. */
+        rc = FWTPM_NV_Save(ctx);
+    }
+    /* Otherwise the journal stays format 4 until the next full save, which
+     * rewrites the region either way. */
+    return rc;
+}
+
 /* Load a format 5 journal. Returns FWTPM_NV_LOADED when there is one,
  * TPM_RC_SUCCESS when the media hold something else, and an error code. */
 static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
@@ -3752,11 +3953,16 @@ static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
     FWTPM_NV_HAL* hal = &ctx->nvHal;
     FwNv5Image img;
     byte key[FWTPM_NV_KEY_SIZE];
+    byte hdr[8];
     word32 keySz = 0;
     word32 used;
+    int isLive;
     int rc;
 
     ctx->nvFmt5 = 0;
+    ctx->nvStaged = 0;
+    ctx->nvSaveMode = 0;
+    ctx->nvMigrate = 0;
     if (hal->maxSize <= FWTPM_NV5_HDR_SIZE) {
         return TPM_RC_SUCCESS;
     }
@@ -3764,8 +3970,25 @@ static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
         return TPM_RC_FAILURE;
     }
     rc = FwNv5Probe(ctx, key, keySz, 0, hal->maxSize, 0, &img);
-    if (rc == TPM_RC_SUCCESS && img.state == FW_NV5_LIVE) {
+    isLive = (rc == TPM_RC_SUCCESS && img.state == FW_NV5_LIVE);
+    if (rc == TPM_RC_SUCCESS && !isLive) {
+        /* A format 4 journal is converted, unless that was done already */
+        if (hal->read(hal->ctx, 0, hdr, sizeof(hdr)) != TPM_RC_SUCCESS) {
+            rc = TPM_RC_FAILURE;
+        }
+        else if (FwLoadU32LE(hdr) == FWTPM_NV_MAGIC &&
+                FwLoadU32LE(hdr + 4) == FWTPM_NV_VERSION) {
+            rc = FwNv5FindStaged(ctx, key, keySz, &img, &isLive);
+            if (rc == TPM_RC_SUCCESS && !isLive) {
+                ctx->nvMigrate = 1;
+            }
+        }
+    }
+    if (rc == TPM_RC_SUCCESS && isLive) {
         rc = FwNv5Load(ctx, key, keySz, &img, valueBufP, valueBufSzP);
+        if (rc == TPM_RC_SUCCESS) {
+            ctx->nvStaged = (img.base != 0);
+        }
         /* A granule the HAL no longer writes is dropped by a full save */
         if (rc == TPM_RC_SUCCESS && img.align != FwNvAlign(hal)) {
             rc = FWTPM_NV_Save(ctx);
@@ -3879,6 +4102,7 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
 
     /* Try to read existing NV header */
     XMEMSET(hdrBuf, 0, sizeof(hdrBuf));
+    XMEMSET(&hdr, 0, sizeof(hdr));
     /* A read error is not an empty journal: fail rather than regenerate, so
      * a transient storage fault cannot replace the seeds. */
     if (rc == TPM_RC_SUCCESS &&
@@ -4067,9 +4291,16 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         }
         rc = FwNvGenFreshState(ctx);
     }
+#ifndef FWTPM_NV_FORMAT4
     if (rc == FWTPM_NV_LOADED) {
         rc = TPM_RC_SUCCESS;
     }
+    /* A format 4 journal was loaded and none written: convert it */
+    else if (rc == TPM_RC_SUCCESS && ctx->nvMigrate && !ctx->nvFmt5) {
+        rc = FwNv5Migrate(ctx);
+    }
+    ctx->nvMigrate = 0;
+#endif
 
 #ifndef FWTPM_NO_NV
     /* An image saved with the global write lock flag set has no lock record
@@ -4104,6 +4335,10 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     int haveKey;
     int erased = 0;
     int fmt5 = 0;
+    int keep = 0;
+#ifndef FWTPM_NV_FORMAT4
+    FwNv5Saved sv;
+#endif
     int hasCommit;
     int commitRc;
     UINT64 clockValue = 0;
@@ -4145,11 +4380,15 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
 
     ctx->nvCompacting = 1;
 #ifndef FWTPM_NV_FORMAT4
+    XMEMSET(&sv, 0, sizeof(sv));
     fmt5 = FwNvWantFormat5(hal);
+    if (fmt5) {
+        keep = FwNv5SaveEnter(ctx, &sv);
+    }
 #endif
 
     /* Erase NV storage */
-    if (hal->erase != NULL) {
+    if (hal->erase != NULL && !keep) {
         rc = hal->erase(hal->ctx, 0, hal->maxSize);
     }
 
@@ -4182,9 +4421,8 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
 #ifndef FWTPM_NV_FORMAT4
     /* A format 5 image is not loaded before its first commit record */
     if (rc == 0 && fmt5) {
-        erased = 1;
-        rc = FwNv5WriteHeader(ctx, key, keySz, 0, hal->maxSize,
-            ctx->nvFmt5 ? ctx->nvSeq + 1 : 1, 0);
+        erased = !keep;
+        rc = FwNv5SaveBegin(ctx, key, keySz, &sv);
     }
 #endif
 
@@ -4346,6 +4584,12 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
         if (ctx->nvOrderly && !clockSafe) {
             clockValue = ctx->clockNvValue;
         }
+    #ifndef FWTPM_NV_FORMAT4
+        /* Converting a journal changes nothing it holds */
+        else if (ctx->nvMigrate) {
+            clockValue = ctx->clockNvValue;
+        }
+    #endif
         else {
             clockValue = FWTPM_Clock_GetMs(ctx);
             if (clockValue >= ctx->clockUnsafeUntil) {
@@ -4540,6 +4784,9 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
 #ifndef FWTPM_NV_FORMAT4
     if (rc == 0 && fmt5) {
         rc = FwNv5WriteCommit(ctx, key, keySz);
+        if (rc == 0) {
+            ctx->nvStaged = (byte)keep;
+        }
     }
 #endif
     if (hasCommit) {
@@ -4558,6 +4805,11 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     /* A compaction that did not reach its checkpoint leaves the rewritten
      * snapshot unsealed on the log, so it must be rebuilt before any append. */
     ctx->nvRebuild = (rc != TPM_RC_SUCCESS);
+#endif
+#ifndef FWTPM_NV_FORMAT4
+    if (rc != 0 && keep) {
+        FwNv5SaveRestore(ctx, &sv);
+    }
 #endif
 
 #ifdef DEBUG_WOLFTPM

@@ -1117,8 +1117,12 @@ typedef struct FWTPM_CTX {
     word32 nvBase;
     word32 nvCommitEnd;
     word32 nvSeq;
+    word32 nvSaveBase;  /* where the next full save writes a staged image */
     byte nvChain[TPM_SHA256_DIGEST_SIZE];
     byte nvFmt5;        /* the journal in use is format 5 */
+    byte nvStaged;      /* ... and lies behind the format 4 one it replaces */
+    byte nvSaveMode;    /* the next full save writes a staged image */
+    byte nvMigrate;     /* a format 4 journal is loaded to be converted */
 #endif
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY

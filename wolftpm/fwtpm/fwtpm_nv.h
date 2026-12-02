@@ -46,6 +46,7 @@
 #define FWTPM_NV5_HDR_SIZE 32
 #define FWTPM_NV5_FLAG_TWO_REGIONS  0x0001
 #define FWTPM_NV5_FLAG_APPEND_ONLY  0x0002
+#define FWTPM_NV5_FLAG_STAGED       0x0004 /* behind a format 4 journal */
 /* Reserved TPMA_NV bits [9:8] and [24:20]. */
 #define FWTPM_NV_RESERVED_ATTR_MASK  0x01F00300UL
 
