@@ -1,0 +1,90 @@
+name: fwTPM HVC Linux driver build
+
+# Builds the fwTPM HVC port's Linux pieces, which make check does not: the
+# tpm_fwtpm_hvc kernel module (arm64 only, it issues SMCCC hypervisor calls)
+# and the fwtpm-nvd daemon. The module is built against the arm64 runner's own
+# kernel headers, and cross-compiled against Raspberry Pi kernels so that the
+# driver's kernel version checks are compiled on both sides. Build only; the
+# module needs the EL2 monitor to load.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+    paths:
+      - 'src/fwtpm/ports/hvc/linux/**'
+      - 'wolftpm/fwtpm/fwtpm_hvc.h'
+      - '.github/workflows/fwtpm-hvc-linux.yml'
+  pull_request:
+    branches: [ '*' ]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/fwtpm/ports/hvc/linux/**'
+      - 'wolftpm/fwtpm/fwtpm_hvc.h'
+      - '.github/workflows/fwtpm-hvc-linux.yml'
+  repository_dispatch:
+    types: [nightly-trigger]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  runner-kernel:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel headers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q "linux-headers-$(uname -r)"
+
+      - name: Build the module and the daemon
+        working-directory: src/fwtpm/ports/hvc/linux
+        run: |
+          make modules KCFLAGS=-Werror
+          make fwtpm-nvd CFLAGS="-O2 -Wall -Wextra -Werror"
+          modinfo tpm_fwtpm_hvc.ko | grep -E '^(vermagic|description)'
+
+  rpi-kernel:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [ rpi-6.6.y, rpi-6.12.y, rpi-6.18.y ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the cross toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu bc bison flex \
+              libssl-dev
+
+      # A shallow clone is quicker than restoring a 2 GB prepared tree, and
+      # preparing it takes seconds.
+      - name: Prepare the kernel for out-of-tree modules
+        run: |
+          git clone -q --depth 1 --branch "${{ matrix.branch }}" \
+              https://github.com/raspberrypi/linux.git linux
+          make -C linux -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+              bcm2712_defconfig
+          make -C linux -s -j"$(nproc)" ARCH=arm64 \
+              CROSS_COMPILE=aarch64-linux-gnu- modules_prepare
+
+      # modules_prepare writes no Module.symvers, so modpost cannot resolve
+      # the TPM core's exports; that is a warning, any compiler warning fails.
+      - name: Build the module
+        run: |
+          make -C linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+              M="$GITHUB_WORKSPACE/src/fwtpm/ports/hvc/linux" \
+              KCFLAGS=-Werror KBUILD_MODPOST_WARN=1 modules
+          modinfo src/fwtpm/ports/hvc/linux/tpm_fwtpm_hvc.ko | \
+              grep -E '^(vermagic|description)'
