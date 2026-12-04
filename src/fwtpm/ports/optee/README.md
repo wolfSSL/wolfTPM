@@ -71,6 +71,24 @@ A read past the end of the stream is reported as erased (`0xFF`), which is how
 the journal recognizes unwritten NV and decides to generate fresh seeds on
 first boot.
 
+The journal has two regions (`twoRegions` on the HAL) and each is a secure
+storage object of its own: `wolftpm.fwtpm.nv` and `wolftpm.fwtpm.nv.1`, of at
+most `FWTPM_OPTEE_NV_MAX_SIZE` bytes each (64 KB by default), which is the
+size the TPM state has to fit. A full save writes the object that is not in
+use, and a region is erased by replacing its object with an empty one
+(`TEE_DATA_FLAG_OVERWRITE`), so no storage call leaves the TA without a
+journal that loads: after a power loss the TA starts with the state before
+the interrupted change or the state after it. See "Two regions" in
+`docs/fwtpm/hal-and-porting.md`.
+
+A TA of an earlier release kept a format 4 journal in `wolftpm.fwtpm.nv`
+alone. The first start of this release converts it without losing state. A
+journal that no power loss leaves behind, including one whose MAC does not
+verify, is kept as it is and `TA_CreateEntryPoint` fails; remove both objects
+to start with a new state. An earlier release does not read the new journal
+and starts with fresh seeds on it, so do not downgrade a TA that must keep its
+TPM state.
+
 `get_integrity_key` asks the system PTA for a key derived from the hardware
 unique key and bound to the TA UUID. Platforms built without the system PTA
 fall back to a random key in its own secure storage object. Secure storage is
@@ -88,7 +106,7 @@ system does not provide it against an attacker who controls the normal world
 file system.
 
 The key is resolved once, when the trusted application starts, and the choice
-between the two is made only while the journal is empty. The fallback object
+between the two is made only while both journal objects are empty. The fallback object
 existing is the record of that choice. Once a journal exists, failing to
 obtain its key makes `TA_CreateEntryPoint` return
 `TEE_ERROR_STORAGE_NOT_AVAILABLE` and leaves NV untouched, so the next session

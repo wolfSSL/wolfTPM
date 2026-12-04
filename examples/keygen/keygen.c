@@ -49,6 +49,10 @@
 #ifndef SRK_PUB_FILE
     #define SRK_PUB_FILE "srk.pub"
 #endif
+#ifndef KEYGEN_MAX_PUB_PEM_SZ
+    /* PEM of an RSA public key: base64 of the modulus plus encoding */
+    #define KEYGEN_MAX_PUB_PEM_SZ (MAX_RSA_KEY_BYTES * 2)
+#endif
 
 #if !defined(NO_FILESYSTEM) && !defined(NO_WRITE_TEMP_FILES)
     #ifndef AK_NAME_FILE
@@ -673,7 +677,7 @@ int TPM2_Keygen_Example(void* userCtx, int argc, char *argv[])
 #if !defined(NO_FILESYSTEM) && !defined(NO_WRITE_TEMP_FILES) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_ASN)
     if (pemFiles) {
-        byte pem[MAX_RSA_KEY_BYTES];
+        byte pem[KEYGEN_MAX_PUB_PEM_SZ];
         word32 pemSz;
 
         pemFilename = (endorseKey) ? pemFileEk : pemFileSrk;

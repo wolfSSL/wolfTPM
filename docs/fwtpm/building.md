@@ -79,6 +79,7 @@ make
 | `WOLFTPM_ADV_IO` | Set with `WOLFTPM_FWTPM_HAL` |
 | `WOLFTPM_FWTPM_NV_APPEND_ONLY` | `--enable-fwtpm-nv-appendonly` (CMake `WOLFTPM_FWTPM_NV_APPEND_ONLY=yes`) |
 | `WOLFTPM_FWTPM_TCG_TEST` | Manually (`CFLAGS=-DWOLFTPM_FWTPM_TCG_TEST`); off by default |
+| `FWTPM_NV_FORMAT4` | Manually (`CFLAGS=-DFWTPM_NV_FORMAT4`); off by default. Keeps the NV journal of a custom NV HAL in format 4 and leaves the format 5 code out (see [HAL and Porting](hal-and-porting.md#journal-format-5)) |
 | `FWTPM_NV_FILE_NO_ATOMIC` | Manually (`CFLAGS=-DFWTPM_NV_FILE_NO_ATOMIC`); off by default. Writes the NV journal file in place instead of replacing it atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 | `FWTPM_NV_PATH_MAX` | Manually (`CFLAGS=-DFWTPM_NV_PATH_MAX=n`); default 256. Longest path of the NV journal file with its terminator, when the file is replaced atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 
@@ -99,11 +100,17 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_MAX_OBJECTS` | 3 (autoconf `fwtpm_server`: 7) | Maximum concurrently loaded transient objects |
 | `FWTPM_MAX_PERSISTENT` | 8 | Maximum persistent objects (via `EvictControl`) |
 | `FWTPM_MAX_PRIVKEY_DER` | 1280 (256 with `NO_RSA`) | Maximum DER-encoded private key size (bytes) |
+| `FWTPM_MAX_ECC_PRIVKEY_DER` | 256 | Maximum DER-encoded ECC private key size (bytes); sizes the `EC_Ephemeral` key |
+| `FWTPM_PRIVKEY_POOL_SIZE` | `(FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * 256 + 3 * FWTPM_MAX_PRIVKEY_DER` (`FWTPM_PRIVKEY_POOL_MAX` with `NO_RSA`) | Bytes shared by the private keys of the persistent objects and the primary cache, see [Static RAM](#static-ram) |
+| `FWTPM_PRIVKEY_POOL_MAX` | `(FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * FWTPM_MAX_PRIVKEY_DER` | Value for `FWTPM_PRIVKEY_POOL_SIZE` that holds a key of the largest size for every persistent object and cache entry |
 | `FWTPM_MAX_HASH_SEQ` | 4 | Maximum concurrent hash and HMAC sequences |
 | `FWTPM_MAX_PRIMARY_CACHE` | 4 | Cached primary keys per hierarchy and template |
 | `FWTPM_MAX_SESSIONS` | 4 | Maximum concurrent auth sessions |
 | `FWTPM_MAX_NV_INDICES` | 16 | Maximum NV RAM index slots; omitted from `FWTPM_CTX` with `FWTPM_NO_NV` |
 | `FWTPM_MAX_NV_DATA` | 2048 | Maximum data per NV index (bytes) |
+| `FWTPM_NV_DATA_POOL_SIZE` | `4 * FWTPM_MAX_NV_DATA` | Bytes shared by the data of all NV indices, see [Static RAM](#static-ram) |
+| `FWTPM_NV_DATA_POOL_MAX` | `FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA` | Value for `FWTPM_NV_DATA_POOL_SIZE` that holds the largest data size for every NV index |
+| `FWTPM_FULL_POOLS` | not defined | Size both pools at their `_MAX` value, see [Static RAM](#static-ram) |
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | DA failed-auth count before lockout |
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA self-heal interval (seconds per try) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth recovery time (seconds) |
@@ -123,6 +130,7 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_NV_FILE` | `"fwtpm_nv.bin"` | Default NV storage file path |
 | `FWTPM_NV_MAX_WRITE_ALIGN` | 64 | Max append-only program granule in bytes (upper bound on a HAL's `writeAlign`); sizes the pending-granule buffer when `WOLFTPM_FWTPM_NV_APPEND_ONLY` is set |
 | `FWTPM_PCR_BANKS` | 2 | Number of PCR banks (SHA-256 and SHA-384) |
+| `FWTPM_PCR_SIZE` | 100 | Bytes of one PCR over all banks, each bank at its digest size (not overridable) |
 | `FWTPM_TIS_BURST_COUNT` | 64 | TIS FIFO burst count (bytes per transfer) |
 | `FWTPM_TIS_FIFO_SIZE` | 4096 | TIS command and response FIFO size |
 
@@ -135,6 +143,84 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 
 !!! note
     `WOLFTPM_SMALL_STACK` and `WOLFTPM2_NO_HEAP` are mutually exclusive. Defining both is a compile error.
+
+### Static RAM
+
+All TPM state is in `FWTPM_CTX`, of which the integrator has one instance. Its size is fixed at compile time by the macros above. Most of it is storage for objects and NV indices:
+
+| `FWTPM_CTX` member | Sized by | Holds |
+|--------------------|----------|-------|
+| Transient object slots | `FWTPM_MAX_OBJECTS` | Public area, names and auth of each loaded object, and a private key of `FWTPM_MAX_PRIVKEY_DER` bytes for each |
+| Persistent object slots | `FWTPM_MAX_PERSISTENT` | Public area, names and auth of each persistent object |
+| Primary cache | `FWTPM_MAX_PRIMARY_CACHE` | Public area of each cached primary key |
+| Private key pool | `FWTPM_PRIVKEY_POOL_SIZE` | Private keys of the persistent objects and of the primary cache |
+| NV index slots | `FWTPM_MAX_NV_INDICES` | Public area and auth of each NV index |
+| NV data pool | `FWTPM_NV_DATA_POOL_SIZE` | Data of all NV indices |
+| Command and response buffers | `FWTPM_MAX_COMMAND_SIZE` | One of each |
+| PCR | `IMPLEMENTATION_PCR`, the hash algorithms built | Each bank at its own digest size |
+
+**Pools.** A persistent object or a primary cache entry takes as many bytes of the private key pool as what is kept of its private key: one prime for an RSA key (128 bytes for RSA 2048, 256 for RSA 4096, see [Persistent RSA keys](#persistent-rsa-keys)), 120 to 170 for ECC P-256 and P-384, and the key or seed size for a symmetric, keyed-hash, ML-DSA or ML-KEM object. An NV index takes its `dataSize` from the NV data pool. Bytes of a deleted object or index are used again, and neither pool fragments.
+
+When a pool has no room:
+
+- `TPM2_EvictControl` returns `TPM_RC_NV_SPACE` and nothing is made persistent.
+- `TPM2_NV_DefineSpace` and `TPM2_NV_DefineSpace2` return `TPM_RC_NV_SPACE` and no index is defined.
+- `TPM2_CreatePrimary` succeeds and returns the key, but the key is not cached, so the next `TPM2_CreatePrimary` with that template derives it again from the seed.
+- A journal that holds more keys or NV data than the pools of the running build is not loaded in part: `FWTPM_Init` fails and the journal is left as it is. A build with `DEBUG_WOLFTPM` prints a message that names `FWTPM_FULL_POOLS`. Build with that option, or with pool sizes that cover what the journal holds.
+
+`TPM2_GetCapability` reports the limits of the build: `TPM_PT_HR_PERSISTENT_MIN` is the number of keys of `FWTPM_MAX_PRIVKEY_DER` bytes that fit the private key pool (at most `FWTPM_MAX_PERSISTENT`), `TPM_PT_HR_PERSISTENT_AVAIL` the number of such keys that still fit, and `TPM_PT_NV_COUNTERS_AVAIL` the number of counters that still fit. `TPM_PT_NV_INDEX_MAX` stays `FWTPM_MAX_NV_DATA`, which `FWTPM_NV_DATA_POOL_SIZE` may not be smaller than.
+
+`FWTPM_FULL_POOLS` sizes both pools at `FWTPM_PRIVKEY_POOL_MAX` and `FWTPM_NV_DATA_POOL_MAX`, which is a key of `FWTPM_MAX_PRIVKEY_DER` bytes for every persistent object and cache entry and `FWTPM_MAX_NV_DATA` bytes for every NV index. Any journal the build can read then fits. A `FWTPM_PRIVKEY_POOL_SIZE` or `FWTPM_NV_DATA_POOL_SIZE` given explicitly takes precedence over it. A device whose journal may hold more than the default pools do needs this option, or pool sizes that cover what it holds. NV data are the usual reason: more than four NV indices of 2,048 bytes do not fit the default NV data pool.
+
+#### Persistent RSA keys
+
+The pool and the NV journal keep the prime p of a persistent or cached RSA key in place of the whole private key. A command that names a persistent RSA object by handle gets the whole key: it is derived from p and the public area before the handler runs, with `FwRsaComputeCRT`, and zeroized when the command ends. The keys are in the stack frame of `FWTPM_ProcessCommand`, which has `FWTPM_MAX_KEY_EXPAND` buffers of `FWTPM_MAX_PRIVKEY_DER` bytes for them. With `WOLFTPM_SMALL_STACK` they are on the heap instead, one buffer of `FWTPM_MAX_PRIVKEY_DER` bytes for each such object of the command, and the command returns `TPM_RC_MEMORY` with nothing changed when one cannot be allocated. No other build uses the heap for this. `TPM2_ReadPublic` does not use the key and skips this. A command has at most three object handles, which is what `FWTPM_MAX_KEY_EXPAND` is (not overridable). `TPM2_CreatePrimary` derives the key of a cached RSA primary the same way.
+
+The one-prime form is used for a key only when deriving it from p gives the same private key byte for byte. Any other key is kept whole, as before, and takes its full size from the pool. Keys that the fwTPM generated or imported qualify, except those generated with a wolfCrypt built without `WC_RSA_BLINDING`.
+
+A journal with whole RSA keys loads: `FWTPM_Init` converts each key that qualifies while it reads the journal, so eight persistent RSA 2048 keys take 1,024 bytes of the pool instead of about 9,500. The journal is not written by this. The next save of the object, or the next full save, writes the one-prime record. See [NV journal](hal-and-porting.md#nv-storage-hal-for-embedded-ports) for the record.
+
+Cost, measured on an x86-64 host (wolfCrypt 5.9.1 with `sp_int`, `-O2`, average of 300 commands and of 100 starts, three runs each within 1%):
+
+| Operation | Whole key | One prime |
+|-----------|----------:|----------:|
+| A command that names one persistent RSA 2048 object (`TPM2_Load` of a child under it, with the flush) | 0.49 ms | 0.97 ms |
+| `FWTPM_Init` on a journal with eight persistent RSA 2048 keys | 3.9 ms while it converts them | 0.07 ms |
+
+The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, about half of one RSA 2048 private key operation there (1.01 ms).
+
+**Measured `FWTPM_CTX` size.** `sizeof(FWTPM_CTX)` for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` and the wolfCrypt settings of the STM32H5 example in wolftpm-examples (RSA up to 4096 bits, ECC P-256 and P-384, SHA-1, SHA-256, SHA-384 and SHA-512, no v1.85). Each row changes only what it names.
+
+| Build | `FWTPM_CTX` (bytes) |
+|-------|--------------------:|
+| Default | 63,968 |
+| `MAX_RSA_KEY_BITS=2048` | 56,288 |
+| `NO_RSA` | 49,376 |
+| `FWTPM_MAX_NV_DATA=512` | 57,824 |
+| `FWTPM_MAX_NV_INDICES=8` | 62,688 |
+| `FWTPM_MAX_PERSISTENT=4` | 59,248 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 62,128 |
+| `FWTPM_NO_NV` | 53,200 |
+| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,352 |
+| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,304 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 51,168 |
+| `FWTPM_FULL_POOLS` | 108,512 |
+| v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,840 |
+
+`NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
+
+### Stack
+
+`WOLFTPM_SMALL_STACK` moves the large locals of the command handlers and of the NV journal loader to the heap (`XMALLOC`, freed before the function returns). An allocation that fails is reported as `TPM_RC_MEMORY`, and while a journal is read it fails `FWTPM_Init` with the journal left as it is.
+
+Measured for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` from `-fstack-usage` and `-fcallgraph-info`, in the configuration of the table above. The figures are the frames of the wolfTPM functions only; the frames of the wolfCrypt functions they call come on top and depend on the wolfCrypt build.
+
+| Build | Largest frame | Deepest chain of a command handler | Command dispatcher |
+|-------|--------------:|-----------------------------------:|-------------------:|
+| Default | 13,720 (`TPM2_Import`) | 31,488 (`TPM2_Import`) | 8,736 |
+| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 896 |
+
+The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns. In the default build it holds the `FWTPM_MAX_KEY_EXPAND` buffers of `FWTPM_MAX_PRIVKEY_DER` bytes for the keys of persistent RSA objects, 7,680 bytes of the figure here.
 
 ### v1.85 Embedded RAM Impact
 

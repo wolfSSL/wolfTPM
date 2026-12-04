@@ -334,6 +334,12 @@ jobs:
             wolftpm_cflags: "-DWOLFTPM_USE_SYMMETRIC"
             test_command: "make check && WOLFSSL_PATH=./wolfssl ./examples/run_examples.sh"
 
+          # Response code and algorithm name tables compiled out
+          - name: no-strings
+            wolftpm_config: "--enable-swtpm --disable-fwtpm"
+            wolftpm_cflags: "-DWOLFTPM_NO_STRINGS"
+            test_command: "make check"
+
           # Software ECDHE
           - name: swecdhe
             wolftpm_config: "--enable-swtpm --disable-fwtpm"

@@ -49,6 +49,7 @@ struct MockTeeSession {
 MockTeeFaults mockTeeFaults;
 
 static struct MockTeeObject mockObjects[MOCK_TEE_MAX_OBJECTS];
+static struct MockTeeObject mockSnapshot[MOCK_TEE_MAX_OBJECTS];
 static struct MockTeeSession mockPtaSession;
 static uint8_t mockDerivedKey[32];
 
@@ -102,6 +103,49 @@ void MockTee_DeleteObject(const char* id)
     if (obj != NULL) {
         memset(obj, 0, sizeof(*obj));
     }
+}
+
+void MockTee_SetObject(const char* id, const uint8_t* data, size_t size)
+{
+    struct MockTeeObject* obj = MockTee_Find(id, strlen(id));
+    int i;
+
+    for (i = 0; obj == NULL && i < MOCK_TEE_MAX_OBJECTS; i++) {
+        if (!mockObjects[i].exists) {
+            obj = &mockObjects[i];
+        }
+    }
+    if (obj == NULL || size > MOCK_TEE_MAX_DATA ||
+            strlen(id) > MOCK_TEE_MAX_ID) {
+        fprintf(stderr, "mock TEE: no room for object %s\n", id);
+        abort();
+    }
+    memset(obj, 0, sizeof(*obj));
+    obj->exists = 1;
+    obj->idLen = strlen(id);
+    memcpy(obj->id, id, obj->idLen);
+    memcpy(obj->data, data, size);
+    obj->size = size;
+}
+
+void MockTee_Snapshot(void)
+{
+    memcpy(mockSnapshot, mockObjects, sizeof(mockSnapshot));
+}
+
+void MockTee_Restore(void)
+{
+    memcpy(mockObjects, mockSnapshot, sizeof(mockObjects));
+}
+
+/* Every call that changes secure storage is atomic, as the TEE makes it.
+ * Returns non-zero when power was lost before this one: it and every later
+ * one change nothing. */
+static int MockTee_Cut(void)
+{
+    mockTeeFaults.changes++;
+    return mockTeeFaults.cutAt != 0 &&
+        mockTeeFaults.changes >= mockTeeFaults.cutAt;
 }
 
 void* TEE_Malloc(size_t size, uint32_t hint)
@@ -176,15 +220,23 @@ TEE_Result TEE_CreatePersistentObject(uint32_t storageID,
     TEE_ObjectHandle attributes, const void* initialData,
     size_t initialDataLen, TEE_ObjectHandle* object)
 {
+    struct MockTeeObject* old;
     int i;
 
     (void)storageID;
-    (void)flags;
     (void)attributes;
+    old = MockTee_Find(objectID, objectIDLen);
     if (mockTeeFaults.createFail || objectIDLen > MOCK_TEE_MAX_ID ||
             initialDataLen > MOCK_TEE_MAX_DATA ||
-            MockTee_Find(objectID, objectIDLen) != NULL) {
+            (old != NULL && !(flags & TEE_DATA_FLAG_OVERWRITE))) {
         return TEE_ERROR_GENERIC;
+    }
+    if (MockTee_Cut()) {
+        return TEE_ERROR_GENERIC;
+    }
+    if (old != NULL) {
+        old->exists = 0;
+        mockTeeFaults.overwrites++;
     }
     for (i = 0; i < MOCK_TEE_MAX_OBJECTS; i++) {
         if (!mockObjects[i].exists) {
@@ -249,6 +301,9 @@ TEE_Result TEE_WriteObjectData(TEE_ObjectHandle object, const void* buffer,
     if (size > MOCK_TEE_MAX_DATA - object->pos) {
         return TEE_ERROR_STORAGE_NO_SPACE;
     }
+    if (MockTee_Cut()) {
+        return TEE_ERROR_GENERIC;
+    }
     /* A real TEE zero-fills a gap left by seeking past the end. */
     if (object->pos > object->size) {
         memset(object->data + object->size, 0, object->pos - object->size);
@@ -265,6 +320,9 @@ TEE_Result TEE_TruncateObjectData(TEE_ObjectHandle object, size_t size)
 {
     if (size > MOCK_TEE_MAX_DATA) {
         return TEE_ERROR_STORAGE_NO_SPACE;
+    }
+    if (MockTee_Cut()) {
+        return TEE_ERROR_GENERIC;
     }
     if (size > object->size) {
         memset(object->data + object->size, 0, size - object->size);

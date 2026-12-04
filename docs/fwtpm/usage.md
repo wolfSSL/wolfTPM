@@ -83,6 +83,14 @@ On POSIX platforms, unless built with `FWTPM_NV_FILE_NO_ATOMIC`, every change is
 
 Embedded targets replace the file backend with a flash, EEPROM, or other NV HAL, including an append-only mode for write-once flash. See [HAL and Porting](hal-and-porting.md).
 
+## Key Blobs
+
+The `outPrivate` of an RSA key holds one prime of the key, encrypted and authenticated under its parent. `TPM2_Load` derives the other prime and the CRT values from that prime and the public modulus, without a variable-time operation on a secret. With an empty auth value `outPrivate` is 222 bytes for an RSA 2048 storage key and 318 bytes for an RSA 4096 key that is not a storage key. The `TPM2_Create` response of the RSA 2048 storage key is 716 bytes, which fits the 1,350-byte response buffer of a client built with `--enable-smallstack`.
+
+A blob from a release that kept the whole private key in `outPrivate` (1,287 bytes for the same RSA 2048 storage key) loads as before. `TPM2_ObjectChangeAuth` on such a key returns the one-prime form when the key is exactly the one `TPM2_Load` derives from the prime, and the whole key otherwise, which is the case for keys that a wolfCrypt without `WC_RSA_BLINDING` generated. The children of a storage key therefore stay loadable under either form.
+
+Loaded transient keys hold the whole private key. Persistent and cached RSA keys keep one prime in the key pool and the NV journal under the same rule; see [Persistent RSA keys](building.md#persistent-rsa-keys).
+
 ## Transport Modes
 
 ### Socket / SWTPM (Default)
@@ -169,6 +177,8 @@ All tests below run in GitHub Actions CI. Run them manually before PR submission
 | fwtpm-tis | `--enable-fwtpm --disable-swtpm --enable-debug` | | TIS/SHM transport |
 | fwtpm-v185 | `--enable-fwtpm --enable-v185` | | PQC: wrapper and handler unit tests |
 | fwtpm-macos-socket | `--enable-fwtpm --enable-swtpm --enable-debug` | | macOS runner |
+| fwtpm-small-stack | `--enable-fwtpm --enable-swtpm` | `-DWOLFTPM_SMALL_STACK` | Heap for large locals; allocation failure unit tests |
+| fwtpm-small-stack-client | `--enable-fwtpm --enable-swtpm --enable-smallstack` | | The examples through a client with the 1,350-byte response buffer |
 
 **Runtime tests, gated builds (`fwtpm-gated-runtime` job):**
 
@@ -178,6 +188,8 @@ These configurations remove commands, so `make check` (which drives the examples
 |------|---------------|---------------|-------------|
 | all-gates-ecc-only | `--enable-fwtpm --enable-swtpm` | `--disable-rsa` | the eleven command-group `-DFWTPM_NO_*` gates together (NV retained) |
 | all-gates-mldsa | `--enable-fwtpm --enable-swtpm --enable-v185 --enable-mldsa` | `--enable-dilithium --enable-mlkem` | the same eleven gates; proves SequenceUpdate survives for ML-DSA while SequenceComplete does not |
+| full-pools | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_FULL_POOLS`: both pools at their largest size |
+| small-stack-v185 | `--enable-fwtpm --enable-swtpm --enable-v185 --enable-smallstack` | `--enable-dilithium --enable-mlkem` | none; the PQC unit tests with heap-allocated buffers |
 | reduced-pcr | `--enable-fwtpm --enable-swtpm` | | `-DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8` |
 
 **Build-only tests:**
@@ -206,7 +218,6 @@ These configurations remove commands, so `make check` (which drives the examples
 | fwtpm-reduced-pcr | `--enable-fwtpm --enable-swtpm` | | `-DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8` |
 | fwtpm-no-rsa-no-policy | `--enable-fwtpm --enable-swtpm` | `--disable-rsa` | `-DFWTPM_NO_POLICY` |
 | fwtpm-no-ecc-no-nv | `--enable-fwtpm --enable-swtpm` | `--disable-ecc` | `-DFWTPM_NO_NV` |
-| fwtpm-small-stack | `--enable-fwtpm --enable-swtpm` | | `-DWOLFTPM_SMALL_STACK` |
 
 **Pedantic builds (build-only, -Werror):**
 

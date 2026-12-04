@@ -37,6 +37,9 @@ typedef struct MockTeeFaults {
     TEE_Result openFailResult;/* ...with this result */
     int        createFail;    /* TEE_CreatePersistentObject fails */
     int        ptaCalls;      /* key derivations performed */
+    int        cutAt;         /* power is lost before this storage change */
+    int        changes;       /* storage changes made or refused */
+    int        overwrites;    /* objects replaced by a new one */
 } MockTeeFaults;
 
 extern MockTeeFaults mockTeeFaults;
@@ -49,6 +52,11 @@ void MockTee_SetDerivedKey(const uint8_t* key, size_t keySz);
 uint8_t* MockTee_ObjectData(const char* id, size_t* size);
 /* Remove one object from secure storage. */
 void MockTee_DeleteObject(const char* id);
+/* Give an object these contents, creating it when it is not there. */
+void MockTee_SetObject(const char* id, const uint8_t* data, size_t size);
+/* Keep a copy of secure storage, and go back to it. */
+void MockTee_Snapshot(void);
+void MockTee_Restore(void);
 
 #ifdef __cplusplus
     }  /* extern "C" */

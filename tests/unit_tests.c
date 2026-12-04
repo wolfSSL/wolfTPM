@@ -3592,11 +3592,7 @@ static void test_wolfTPM2_BoundSession_EmptyAuth_ParamEnc(void)
     WOLFTPM2_KEY child;
     WOLFTPM2_SESSION session;
     TPMT_PUBLIC publicTemplate;
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    /* RSA Create responses exceed the reduced small-stack response buffer. */
-    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     TPM_ALG_ID srkAlg = TPM_ALG_RSA;
 #else
     TPM_ALG_ID srkAlg = TPM_ALG_ECC;
@@ -3637,13 +3633,7 @@ static void test_wolfTPM2_BoundSession_EmptyAuth_ParamEnc(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
 
     /* Create+load a child under the EmptyAuth SRK; fails pre-fix. */
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    rc = wolfTPM2_GetKeyTemplate_ECC(&publicTemplate,
-        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
-        TPMA_OBJECT_sign | TPMA_OBJECT_noDA,
-        TPM_ECC_NIST_P256, TPM_ALG_ECDSA);
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     rc = wolfTPM2_GetKeyTemplate_RSA(&publicTemplate,
         TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
         TPMA_OBJECT_sign | TPMA_OBJECT_noDA);
@@ -3695,10 +3685,7 @@ static void test_wolfTPM2_Hmac_ParamEnc(void)
         0xaf,0x0b,0xf1,0x2b,0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,
         0x26,0xe9,0x37,0x6c,0x2e,0x32,0xcf,0xf7
     };
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     TPM_ALG_ID srkAlg = TPM_ALG_RSA;
 #else
     TPM_ALG_ID srkAlg = TPM_ALG_ECC;
@@ -4084,11 +4071,7 @@ static void test_wolfTPM2_CreateLoaded_ParamEnc(void)
     WOLFTPM2_KEYBLOB child;
     WOLFTPM2_SESSION session;
     TPMT_PUBLIC publicTemplate;
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    /* RSA CreateLoaded responses exceed the small-stack response buffer. */
-    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     TPM_ALG_ID srkAlg = TPM_ALG_RSA;
 #else
     TPM_ALG_ID srkAlg = TPM_ALG_ECC;
@@ -4125,13 +4108,7 @@ static void test_wolfTPM2_CreateLoaded_ParamEnc(void)
          TPMA_SESSION_continueSession));
     AssertIntEQ(rc, TPM_RC_SUCCESS);
 
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    rc = wolfTPM2_GetKeyTemplate_ECC(&publicTemplate,
-        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
-        TPMA_OBJECT_sign | TPMA_OBJECT_noDA,
-        TPM_ECC_NIST_P256, TPM_ALG_ECDSA);
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     rc = wolfTPM2_GetKeyTemplate_RSA(&publicTemplate,
         TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
         TPMA_OBJECT_sign | TPMA_OBJECT_noDA);
@@ -10435,6 +10412,13 @@ static void test_SealAndKeyedHash_Boundaries(void)
 
 static void test_GetAlgId(void)
 {
+#ifdef WOLFTPM_NO_STRINGS
+    AssertIntEQ(TPM2_GetAlgId("SHA256"), TPM_ALG_ERROR);
+    AssertStrEQ(TPM2_GetAlgName(TPM_ALG_SHA256), "Unknown");
+    AssertStrEQ(TPM2_GetRCString(TPM_RC_SUCCESS), "Success");
+    AssertStrEQ(TPM2_GetRCString(TPM_RC_FAILURE), "Error");
+    AssertStrEQ(TPM2_GetRCString(BAD_FUNC_ARG), "Error");
+#else
     AssertIntEQ(TPM2_GetAlgId("SHA256"), TPM_ALG_SHA256);
     AssertIntEQ(TPM2_GetAlgId("SHA3_256"), TPM_ALG_SHA3_256);
     AssertIntEQ(TPM2_GetAlgId("SHA3_384"), TPM_ALG_SHA3_384);
@@ -10445,6 +10429,7 @@ static void test_GetAlgId(void)
     AssertIntEQ(TPM2_GetAlgId("HashML-DSA"), TPM_ALG_HASH_MLDSA);
 #endif
     AssertIntEQ(TPM2_GetAlgId("not_a_real_alg"), TPM_ALG_ERROR);
+#endif
 }
 
 static void test_wolfTPM2_CSR(void)
@@ -10711,10 +10696,7 @@ static void test_wolfTPM2_CryptoDevCb_FreeNoFinal(void)
     Hmac* hmacLast;
     byte mac[TPM_SHA256_DIGEST_SIZE];
     byte macSw[TPM_SHA256_DIGEST_SIZE];
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     TPM_ALG_ID srkAlg = TPM_ALG_RSA;
 #else
     TPM_ALG_ID srkAlg = TPM_ALG_ECC;
@@ -11043,10 +11025,7 @@ static void test_wolfTPM2_CryptoDevCb_HmacFreeNoFinal(void)
     byte mac[TPM_SHA256_DIGEST_SIZE];
     byte macSw[TPM_SHA256_DIGEST_SIZE];
     byte data[64];
-#if defined(WOLFTPM_SMALL_STACK) && defined(WOLFTPM_FWTPM_BUILD) && \
-    defined(HAVE_ECC)
-    TPM_ALG_ID srkAlg = TPM_ALG_ECC;
-#elif !defined(NO_RSA)
+#if !defined(NO_RSA)
     TPM_ALG_ID srkAlg = TPM_ALG_RSA;
 #else
     TPM_ALG_ID srkAlg = TPM_ALG_ECC;
@@ -11552,10 +11531,6 @@ static void test_wolfTPM2_CryptoDevCb_MlDsaSign(void)
 #define TEST_KEYID_HANDLE(id) (((TPM_HANDLE)(id)[0] << 24) | \
     ((TPM_HANDLE)(id)[1] << 16) | ((TPM_HANDLE)(id)[2] << 8) | \
     (TPM_HANDLE)(id)[3])
-/* An RSA Create response does not fit the reduced small-stack buffer */
-#if !defined(WOLFTPM_SMALL_STACK) || !defined(WOLFTPM_FWTPM_BUILD)
-    #define TEST_KEYID_RSA_CREATE
-#endif
 
 static void test_wolfTPM2_CryptoDevCb_KeyId(void)
 {
@@ -11586,8 +11561,7 @@ static void test_wolfTPM2_CryptoDevCb_KeyId(void)
     RsaKey rsaId;
     byte rsaSig[256];
 #endif
-#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && \
-    defined(TEST_KEYID_RSA_CREATE)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     RsaKey rsaGen;
     byte rsaKeyId[4] = { 0x81, 0x00, 0x02, 0x21 };
     byte rsaOut[256];
@@ -11701,8 +11675,7 @@ static void test_wolfTPM2_CryptoDevCb_KeyId(void)
     wc_ecc_free(&idKey);
     wc_ecc_free(&genKey);
 
-#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && \
-    defined(TEST_KEYID_RSA_CREATE)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     rc = wc_InitRsaKey_Id(&rsaGen, rsaKeyId, (int)sizeof(rsaKeyId), NULL,
         tpmDevId);
     AssertIntEQ(rc, 0);
@@ -11799,8 +11772,7 @@ static void test_wolfTPM2_CryptoDevCb_TransientKeyId(void)
     byte sig[ECC_MAX_SIG_SIZE];
     word32 sigSz = (word32)sizeof(sig);
     int verified = 0;
-#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && \
-    defined(TEST_KEYID_RSA_CREATE)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     RsaKey rsaGen;
     RsaKey rsaId;
     byte rsaSig[256];
@@ -11973,8 +11945,7 @@ static void test_wolfTPM2_CryptoDevCb_TransientKeyId(void)
     wc_ecc_free(&idKey);
     AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &blob.handle), 0);
 
-#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && \
-    defined(TEST_KEYID_RSA_CREATE)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     /* RSA keygen with the sentinel id, then a key with another modulus */
     rc = wc_InitRsaKey_Id(&rsaGen, transientId, (int)sizeof(transientId),
         NULL, tpmDevId);
@@ -12127,7 +12098,6 @@ static void test_wolfTPM2_CryptoDevCb_KeyIdRefused(void)
     wc_FreeRsaKey(&rsaId);
     AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &rsaSrk.handle), 0);
 
-#ifdef TEST_KEYID_RSA_CREATE
     /* an RSA key with a padding scheme */
     rc = wolfTPM2_GetKeyTemplate_RSA_ex(&publicTemplate, TPM_ALG_SHA256,
         attribs | TPMA_OBJECT_decrypt, 2048, 0, TPM_ALG_OAEP, TPM_ALG_SHA256);
@@ -12164,7 +12134,6 @@ static void test_wolfTPM2_CryptoDevCb_KeyIdRefused(void)
     AssertIntEQ(rc, 256);
     wc_FreeRsaKey(&rsaId);
     AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &tpmKey.handle), 0);
-#endif
 
     /* an ECC key with a scheme other than ECDSA */
     rc = wolfTPM2_GetKeyTemplate_ECC(&publicTemplate,
@@ -14343,6 +14312,152 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
 }
 #endif /* !WOLFTPM2_NO_WOLFCRYPT && !NO_ASN */
 
+#define TEST_RSA_MAX_HANDLE 0x81000230
+
+/* An RSA key of the largest size the build supports is created, loaded,
+ * signs, encrypts, is imported and persists. */
+static void test_wolfTPM2_RsaMaxKeyBits(void)
+{
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_RSA)
+    int rc;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY srk;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_KEY persist;
+    WOLFTPM2_KEYBLOB blob;
+    TPMT_PUBLIC publicTemplate;
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte sig[MAX_RSA_KEY_BYTES];
+    byte cipher[MAX_RSA_KEY_BYTES];
+    byte plain[TPM_SHA256_DIGEST_SIZE];
+    int sigSz, cipherSz, plainSz;
+    const int modSz = MAX_RSA_KEY_BITS / 8;
+#if defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+    WOLFTPM2_KEY imported;
+    RsaKey wolfKey;
+    WC_RNG rng;
+    byte e[sizeof(word32)];
+    byte n[MAX_RSA_KEY_BYTES];
+    byte d[MAX_RSA_KEY_BYTES];
+    byte p[MAX_RSA_KEY_BYTES];
+    byte q[MAX_RSA_KEY_BYTES];
+    word32 eSz, nSz, dSz, pSz, qSz;
+#endif
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&srk, 0, sizeof(srk));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&persist, 0, sizeof(persist));
+    XMEMSET(&blob, 0, sizeof(blob));
+    XMEMSET(digest, 0x5A, sizeof(digest));
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "RSA max key bits:");
+        return;
+    }
+    rc = wolfTPM2_CreateSRK(&dev, &srk, TPM_ALG_RSA, NULL, 0);
+    if (rc != 0) {
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM Wrapper: %-40s Skipped\n", "RSA max key bits:");
+        return;
+    }
+
+    rc = wolfTPM2_GetKeyTemplate_RSA(&publicTemplate,
+        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_sign | TPMA_OBJECT_decrypt | TPMA_OBJECT_noDA);
+    AssertIntEQ(rc, 0);
+    publicTemplate.parameters.rsaDetail.keyBits = MAX_RSA_KEY_BITS;
+    rc = wolfTPM2_CreateKey(&dev, &blob, &srk.handle, &publicTemplate,
+        NULL, 0);
+    if (rc == (TPM_RC_VALUE | TPM_RC_P | TPM_RC_2)) {
+        /* the TPM does not create RSA keys of this size */
+        wolfTPM2_UnloadHandle(&dev, &srk.handle);
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM Wrapper: %-40s Skipped (not supported)\n",
+            "RSA max key bits:");
+        return;
+    }
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(blob.pub.publicArea.unique.rsa.size, modSz);
+    rc = wolfTPM2_LoadKey(&dev, &blob, &srk.handle);
+    AssertIntEQ(rc, 0);
+    XMEMCPY(&key.handle, &blob.handle, sizeof(key.handle));
+    XMEMCPY(&key.pub, &blob.pub, sizeof(key.pub));
+
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHashScheme(&dev, &key, digest, (int)sizeof(digest),
+        sig, &sigSz, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(sigSz, modSz);
+    rc = wolfTPM2_VerifyHashScheme(&dev, &key, sig, sigSz, digest,
+        (int)sizeof(digest), TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+
+    cipherSz = (int)sizeof(cipher);
+    rc = wolfTPM2_RsaEncrypt(&dev, &key, TPM_ALG_OAEP, digest,
+        (int)sizeof(digest), cipher, &cipherSz);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(cipherSz, modSz);
+    plainSz = (int)sizeof(plain);
+    rc = wolfTPM2_RsaDecrypt(&dev, &key, TPM_ALG_OAEP, cipher, cipherSz,
+        plain, &plainSz);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(plainSz, (int)sizeof(digest));
+    AssertIntEQ(XMEMCMP(plain, digest, sizeof(digest)), 0);
+
+#if defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+    XMEMSET(&imported, 0, sizeof(imported));
+    AssertIntEQ(wc_InitRng(&rng), 0);
+    AssertIntEQ(wc_InitRsaKey(&wolfKey, NULL), 0);
+    AssertIntEQ(wc_MakeRsaKey(&wolfKey, MAX_RSA_KEY_BITS, WC_RSA_EXPONENT,
+        &rng), 0);
+    eSz = (word32)sizeof(e);
+    nSz = dSz = pSz = qSz = (word32)sizeof(n);
+    AssertIntEQ(wc_RsaExportKey(&wolfKey, e, &eSz, n, &nSz, d, &dSz, p, &pSz,
+        q, &qSz), 0);
+    rc = wolfTPM2_LoadRsaPrivateKey(&dev, &srk, &imported, n, nSz,
+        WC_RSA_EXPONENT, q, qSz);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(imported.pub.publicArea.unique.rsa.size, modSz);
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHashScheme(&dev, &imported, digest,
+        (int)sizeof(digest), sig, &sigSz, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(sigSz, modSz);
+    rc = wolfTPM2_VerifyHashScheme(&dev, &imported, sig, sigSz, digest,
+        (int)sizeof(digest), TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    wolfTPM2_UnloadHandle(&dev, &imported.handle);
+    wc_FreeRsaKey(&wolfKey);
+    wc_FreeRng(&rng);
+#endif
+
+    if (wolfTPM2_ReadPublicKey(&dev, &persist, TEST_RSA_MAX_HANDLE) == 0) {
+        AssertIntEQ(wolfTPM2_NVDeleteKey(&dev, TPM_RH_OWNER, &persist), 0);
+    }
+    rc = wolfTPM2_NVStoreKey(&dev, TPM_RH_OWNER, &key, TEST_RSA_MAX_HANDLE);
+    AssertIntEQ(rc, 0);
+    XMEMSET(&persist, 0, sizeof(persist));
+    rc = wolfTPM2_ReadPublicKey(&dev, &persist, TEST_RSA_MAX_HANDLE);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(persist.pub.publicArea.unique.rsa.size, modSz);
+    AssertIntEQ(XMEMCMP(persist.pub.publicArea.unique.rsa.buffer,
+        blob.pub.publicArea.unique.rsa.buffer, (size_t)modSz), 0);
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHashScheme(&dev, &persist, digest, (int)sizeof(digest),
+        sig, &sigSz, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(sigSz, modSz);
+    AssertIntEQ(wolfTPM2_NVDeleteKey(&dev, TPM_RH_OWNER, &persist), 0);
+
+    wolfTPM2_UnloadHandle(&dev, &key.handle);
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "RSA max key bits:");
+#endif
+}
+
 /* Test NULL parentKey handling in LoadRsaPrivateKey_ex and LoadEccPrivateKey */
 static void test_wolfTPM2_LoadPrivateKey_NullParent(void)
 {
@@ -16189,6 +16304,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_DecodeDer_DefaultAttribs();
     test_wolfTPM2_DecodeDer_WrapKeyScaling();
     #endif
+    test_wolfTPM2_RsaMaxKeyBits();
     test_wolfTPM2_LoadPrivateKey_NullParent();
     test_wolfTPM2_EncryptDecryptBlock();
     #ifdef HAVE_ECC
@@ -16209,10 +16325,7 @@ int unit_tests(int argc, char *argv[])
         !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC)
     test_readKeyBlob_PrivOverflow();
     #endif
-    /* An RSA Create response does not fit the reduced small-stack buffer. */
-    #if !defined(WOLFTPM_SMALL_STACK) || !defined(WOLFTPM_FWTPM_BUILD)
     test_wolfTPM2_KeyBlob(TPM_ALG_RSA);
-    #endif
     test_wolfTPM2_KeyBlob(TPM_ALG_ECC);
     #if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC) && \
         !defined(WOLFTPM2_NO_ASN)
