@@ -40451,7 +40451,7 @@ static void ReadNames(FWTPM_CTX* ctx, UINT32 handle, TPM2B_NAME* name,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
-    AssertTrue(rspSize <= (int)sizeof(gRsp));
+    AssertTrue(rspSize < (int)sizeof(gRsp));
     pos = TPM2_HEADER_SIZE;
     AssertTrue(rspSize - pos >= 2);
     pubSz = GetU16BE(gRsp + pos); pos += 2; /* outPublic */
