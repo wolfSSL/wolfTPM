@@ -355,6 +355,10 @@ exit:
         if (rc == BAD_FUNC_ARG) {
             printf("The firmware file may be for a different part\n");
         }
+        else if (rc > 0 && (rc & RC_MAX_FMT1) == TPM_RC_VALUE) {
+            printf("The firmware file may be for a different source "
+                "version\n");
+        }
     #endif
     }
 

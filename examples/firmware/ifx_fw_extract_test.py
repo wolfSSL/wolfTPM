@@ -160,6 +160,9 @@ def main():
     rc, out, man, dat = run(tool, tmp, image, extract=False)
     check("group list", rc == 0 and "Found group 00000005" in out)
     check("group not found", run(tool, tmp, image, "7")[0] != 0)
+    rc, out, man, dat = run(tool, tmp, image, "0")
+    check("group image without a group", rc != 0 and man is None and
+          dat is None and "No key group chosen" in out)
     bad = bytearray(image)
     pos = image.index(b"first manifest") - 2
     bad[pos:pos + 2] = struct.pack(">H", 5000)
