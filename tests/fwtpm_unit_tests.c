@@ -72,6 +72,8 @@
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
 int FWTPM_IO_TestHandleMssimSignal(FWTPM_CTX* ctx, SOCKET_T clientFd,
     UINT32 tssCmd);
+int FWTPM_IO_TestHandleCommandConnection(FWTPM_CTX* ctx, SOCKET_T clientFd);
+int FWTPM_IO_TestHandlePlatformCommand(FWTPM_CTX* ctx, SOCKET_T clientFd);
 int FWTPM_IO_TestSendMssimReply(FWTPM_CTX* ctx, SOCKET_T clientFd,
     const byte* rsp, int rspSize);
 int FWTPM_IO_TestSetWritevLimit(size_t limit);
@@ -29726,6 +29728,84 @@ static void test_fwtpm_mssim_hash_data_framing(void)
     fwtpm_pass("MSSIM unsupported hash-data framing:", 0);
 }
 
+static void test_fwtpm_mssim_remote_handshake(void)
+{
+    FWTPM_CTX ctx;
+    byte req[8];
+    byte reply[12];
+    UINT32 flags;
+    int sockets[2];
+
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    PutU32BE(req, FWTPM_TCP_REMOTE_HANDSHAKE);
+    PutU32BE(req + 4, 1);
+    AssertIntEQ((int)write(sockets[1], req, sizeof(req)), (int)sizeof(req));
+    AssertIntEQ(FWTPM_IO_TestHandleCommandConnection(&ctx, sockets[0]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ((int)read(sockets[1], reply, sizeof(reply)),
+        (int)sizeof(reply));
+    AssertIntEQ((int)GetU32BE(reply), FWTPM_TCP_SERVER_VERSION);
+    flags = GetU32BE(reply + 4);
+    AssertTrue((flags & FWTPM_TCP_FLAG_PLATFORM_AVAILABLE) != 0);
+    AssertTrue((flags & FWTPM_TCP_FLAG_NO_NV_CTL) != 0);
+#ifndef FWTPM_ALLOW_PLATFORM_PP
+    AssertTrue((flags & FWTPM_TCP_FLAG_SUPPORTS_PP) == 0);
+#endif
+    AssertIntEQ((int)GetU32BE(reply + 8), 0);
+
+    /* client version 0 is refused */
+    PutU32BE(req + 4, 0);
+    AssertIntEQ((int)write(sockets[1], req, sizeof(req)), (int)sizeof(req));
+    AssertIntEQ(FWTPM_IO_TestHandleCommandConnection(&ctx, sockets[0]),
+        TPM_RC_FAILURE);
+
+    (void)close(sockets[1]);
+    (void)close(sockets[0]);
+    fwtpm_pass("MSSIM remote handshake:", 0);
+}
+
+/* RESTART is a clock restart in the reference simulator, so it must leave the
+ * TPM started; only RESET requires a new TPM2_Startup. */
+static void test_fwtpm_mssim_platform_signals(void)
+{
+    FWTPM_CTX ctx;
+    byte req[4];
+    byte ack[4];
+    int sockets[2];
+    int i;
+    static const UINT32 ignored[] = {
+        FWTPM_TCP_SIGNAL_RESTART, FWTPM_TCP_SIGNAL_NV_OFF,
+        FWTPM_TCP_SIGNAL_KEY_CACHE_ON, FWTPM_TCP_SIGNAL_KEY_CACHE_OFF,
+        FWTPM_TCP_SIGNAL_CANCEL_ON, FWTPM_TCP_SIGNAL_CANCEL_OFF
+    };
+
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    ctx.wasStarted = 1;
+    for (i = 0; i < (int)(sizeof(ignored) / sizeof(ignored[0])); i++) {
+        PutU32BE(req, ignored[i]);
+        AssertIntEQ((int)write(sockets[1], req, sizeof(req)),
+            (int)sizeof(req));
+        AssertIntEQ(FWTPM_IO_TestHandlePlatformCommand(&ctx, sockets[0]),
+            TPM_RC_SUCCESS);
+        AssertIntEQ((int)read(sockets[1], ack, sizeof(ack)), (int)sizeof(ack));
+        AssertIntEQ((int)GetU32BE(ack), 0);
+        AssertIntEQ(ctx.wasStarted, 1);
+    }
+
+    PutU32BE(req, FWTPM_TCP_SIGNAL_RESET);
+    AssertIntEQ((int)write(sockets[1], req, sizeof(req)), (int)sizeof(req));
+    AssertIntEQ(FWTPM_IO_TestHandlePlatformCommand(&ctx, sockets[0]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ((int)read(sockets[1], ack, sizeof(ack)), (int)sizeof(ack));
+    AssertIntEQ(ctx.wasStarted, 0);
+
+    (void)close(sockets[1]);
+    (void)close(sockets[0]);
+    fwtpm_pass("MSSIM platform signals:", 0);
+}
+
 /* An mssim reply is size(4) + response + ack(4). Whether it goes out as one
  * vectored write or three sequential ones, the byte stream on the wire must
  * be identical and in that order. Builds with FWTPM_NO_WRITEV exercise the
@@ -40374,6 +40454,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     test_fwtpm_mssim_hash_data_framing();
+    test_fwtpm_mssim_remote_handshake();
+    test_fwtpm_mssim_platform_signals();
     test_fwtpm_mssim_reply_framing();
     test_fwtpm_mssim_reply_partial_writes();
     test_fwtpm_mssim_accept_nodelay();

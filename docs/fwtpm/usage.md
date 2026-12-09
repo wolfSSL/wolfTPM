@@ -102,14 +102,19 @@ Built with `--enable-fwtpm --enable-swtpm`. The server listens on two TCP ports 
 | `SIGNAL_PHYS_PRES_OFF` | 4 | Deassert physical presence |
 | `SIGNAL_HASH_START` | 5 | Start measured boot hash |
 | `SIGNAL_HASH_DATA` | 6 | Provide measured boot data |
-| `SIGNAL_HASH_END` | 9 | End measured boot hash |
+| `SIGNAL_HASH_END` | 7 | End measured boot hash |
 | `SEND_COMMAND` | 8 | Send TPM command (command port) |
+| `SIGNAL_CANCEL_ON` | 9 | Cancel current command |
+| `SIGNAL_CANCEL_OFF` | 10 | Clear cancel |
 | `SIGNAL_NV_ON` | 11 | NV storage available |
-| `SIGNAL_CANCEL_ON` | 13 | Cancel current command |
-| `SIGNAL_CANCEL_OFF` | 14 | Clear cancel |
+| `SIGNAL_NV_OFF` | 12 | NV storage unavailable (ignored) |
+| `SIGNAL_KEY_CACHE_ON` / `_OFF` | 13 / 14 | Key cache control (ignored) |
+| `REMOTE_HANDSHAKE` | 15 | Exchange client and server version and simulator flags (command port) |
 | `SIGNAL_RESET` | 17 | Reset TPM |
+| `SIGNAL_RESTART` | 18 | Clock restart (acknowledged; TPM stays started) |
 | `SESSION_END` | 20 | End TCP session |
 | `STOP` | 21 | Stop server |
+| `TEST_FAILURE_MODE` | 30 | Acknowledged; fwTPM has no forced failure mode |
 
 wolfTPM clients connect through the standard SWTPM interface, which is compatible with `tpm2-tools` and other SWTPM-aware software.
 

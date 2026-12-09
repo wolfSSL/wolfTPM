@@ -126,6 +126,20 @@ int FWTPM_IO_TestHandleMssimSignal(FWTPM_CTX* ctx, SOCKET_T clientFd,
     return HandleMssimSignal(ctx, clientFd, tssCmd);
 }
 
+int FWTPM_IO_TestHandlePlatformCommand(FWTPM_CTX* ctx, SOCKET_T clientFd);
+
+int FWTPM_IO_TestHandlePlatformCommand(FWTPM_CTX* ctx, SOCKET_T clientFd)
+{
+    return HandlePlatformCommand(ctx, clientFd);
+}
+
+int FWTPM_IO_TestHandleCommandConnection(FWTPM_CTX* ctx, SOCKET_T clientFd);
+
+int FWTPM_IO_TestHandleCommandConnection(FWTPM_CTX* ctx, SOCKET_T clientFd)
+{
+    return HandleCommandConnection(ctx, clientFd);
+}
+
 int FWTPM_IO_TestSendMssimReply(FWTPM_CTX* ctx, SOCKET_T clientFd,
     const byte* rsp, int rspSize);
 

@@ -37,14 +37,27 @@
 #define FWTPM_TCP_SIGNAL_PHYS_PRES_OFF  4
 #define FWTPM_TCP_SIGNAL_HASH_START     5
 #define FWTPM_TCP_SIGNAL_HASH_DATA      6
-#define FWTPM_TCP_SIGNAL_HASH_END       9
+#define FWTPM_TCP_SIGNAL_HASH_END       7
 #define FWTPM_TCP_SEND_COMMAND          8
+#define FWTPM_TCP_SIGNAL_CANCEL_ON      9
+#define FWTPM_TCP_SIGNAL_CANCEL_OFF    10
 #define FWTPM_TCP_SIGNAL_NV_ON         11
-#define FWTPM_TCP_SIGNAL_CANCEL_ON     13
-#define FWTPM_TCP_SIGNAL_CANCEL_OFF    14
+#define FWTPM_TCP_SIGNAL_NV_OFF        12
+#define FWTPM_TCP_SIGNAL_KEY_CACHE_ON  13
+#define FWTPM_TCP_SIGNAL_KEY_CACHE_OFF 14
+#define FWTPM_TCP_REMOTE_HANDSHAKE     15
 #define FWTPM_TCP_SIGNAL_RESET         17
+#define FWTPM_TCP_SIGNAL_RESTART       18
 #define FWTPM_TCP_SESSION_END          20
 #define FWTPM_TCP_STOP                 21
+#define FWTPM_TCP_TEST_FAILURE_MODE    30
+
+/* REMOTE_HANDSHAKE reply: server version and simulator flags */
+#define FWTPM_TCP_SERVER_VERSION          1
+#define FWTPM_TCP_FLAG_PLATFORM_AVAILABLE 0x01
+#define FWTPM_TCP_FLAG_IN_RAW_MODE        0x04
+#define FWTPM_TCP_FLAG_SUPPORTS_PP        0x08
+#define FWTPM_TCP_FLAG_NO_NV_CTL          0x40
 
 /* FWTPM_IO_CTX is defined in fwtpm.h (included above) */
 

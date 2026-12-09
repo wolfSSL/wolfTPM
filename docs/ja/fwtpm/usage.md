@@ -100,14 +100,19 @@ tpm2_getrandom 8
 | `SIGNAL_PHYS_PRES_OFF` | 4 | 物理プレゼンスをデアサート |
 | `SIGNAL_HASH_START` | 5 | メジャードブートのハッシュを開始 |
 | `SIGNAL_HASH_DATA` | 6 | メジャードブートのデータを提供 |
-| `SIGNAL_HASH_END` | 9 | メジャードブートのハッシュを終了 |
+| `SIGNAL_HASH_END` | 7 | メジャードブートのハッシュを終了 |
 | `SEND_COMMAND` | 8 | TPM コマンドを送信 (コマンドポート) |
+| `SIGNAL_CANCEL_ON` | 9 | 現在のコマンドをキャンセル |
+| `SIGNAL_CANCEL_OFF` | 10 | キャンセルを解除 |
 | `SIGNAL_NV_ON` | 11 | NV ストレージが利用可能 |
-| `SIGNAL_CANCEL_ON` | 13 | 現在のコマンドをキャンセル |
-| `SIGNAL_CANCEL_OFF` | 14 | キャンセルを解除 |
+| `SIGNAL_NV_OFF` | 12 | NV ストレージが利用不可 (無視) |
+| `SIGNAL_KEY_CACHE_ON` / `_OFF` | 13 / 14 | キーキャッシュ制御 (無視) |
+| `REMOTE_HANDSHAKE` | 15 | クライアントとサーバーのバージョンおよびシミュレータフラグを交換 (コマンドポート) |
 | `SIGNAL_RESET` | 17 | TPM をリセット |
+| `SIGNAL_RESTART` | 18 | クロックの再起動 (応答のみ。TPM は起動状態のまま) |
 | `SESSION_END` | 20 | TCP セッションを終了 |
 | `STOP` | 21 | サーバーを停止 |
+| `TEST_FAILURE_MODE` | 30 | 応答のみ。fwTPM には強制的な障害モードはありません |
 
 wolfTPM クライアントは標準の SWTPM インターフェースを通じて接続します。これは `tpm2-tools` やその他の SWTPM 対応ソフトウェアと互換性があります。
 

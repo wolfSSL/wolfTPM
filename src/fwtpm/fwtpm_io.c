@@ -447,6 +447,10 @@ static int HandlePlatformCommand(FWTPM_CTX* ctx, SOCKET_T clientFd)
 
         case FWTPM_TCP_SIGNAL_CANCEL_ON:
         case FWTPM_TCP_SIGNAL_CANCEL_OFF:
+        case FWTPM_TCP_SIGNAL_NV_OFF:
+        case FWTPM_TCP_SIGNAL_RESTART:
+        case FWTPM_TCP_SIGNAL_KEY_CACHE_ON:
+        case FWTPM_TCP_SIGNAL_KEY_CACHE_OFF:
         case FWTPM_TCP_SIGNAL_HASH_START:
         case FWTPM_TCP_SIGNAL_HASH_END:
 #ifdef FWTPM_NO_PP
@@ -632,6 +636,39 @@ static int IsMssimSignal(UINT32 cmd)
     }
 }
 
+/* --- mssim REMOTE_HANDSHAKE: client version in; server version, flags and
+ * ack out. NV_ON/NV_OFF have no effect, so the flags report no NV control. */
+static int HandleRemoteHandshake(FWTPM_CTX* ctx, SOCKET_T clientFd)
+{
+    int rc;
+    UINT32 netVal;
+    UINT32 reply[3];
+    UINT32 flags = FWTPM_TCP_FLAG_PLATFORM_AVAILABLE |
+        FWTPM_TCP_FLAG_IN_RAW_MODE | FWTPM_TCP_FLAG_NO_NV_CTL;
+
+#if !defined(FWTPM_NO_PP) && defined(FWTPM_ALLOW_PLATFORM_PP)
+    /* The PP signal is honored only when no PP HAL overrides it */
+    if (ctx->ppHal.get_pp == NULL) {
+        flags |= FWTPM_TCP_FLAG_SUPPORTS_PP;
+    }
+#endif
+
+    rc = TransportRecv(ctx, FWTPM_IO_TYPE_COMMAND, clientFd, &netVal,
+        (int)sizeof(netVal));
+    if (rc != TPM_RC_SUCCESS) {
+        return rc;
+    }
+    if (FwTpmSwapU32(netVal) == 0U) {
+        return TPM_RC_FAILURE;
+    }
+
+    reply[0] = FwTpmSwapU32(FWTPM_TCP_SERVER_VERSION);
+    reply[1] = FwTpmSwapU32(flags);
+    reply[2] = FwTpmSwapU32(0); /* ack */
+    return TransportSend(ctx, FWTPM_IO_TYPE_COMMAND, clientFd, reply,
+        (int)sizeof(reply));
+}
+
 /* --- Command port handler (auto-detects mssim vs swtpm protocol) ---
  * mssim: first 4 bytes are a small protocol command (1-21)
  * swtpm: first 4 bytes are raw TPM header (tag 0x8001/0x8002 + size) */
@@ -715,6 +752,10 @@ static int HandleCommandConnection(FWTPM_CTX* ctx, SOCKET_T clientFd)
         tssCmd == FWTPM_TCP_SIGNAL_RESET ||
         tssCmd == FWTPM_TCP_STOP) {
         return TPM_RC_FAILURE;
+    }
+
+    if (tssCmd == FWTPM_TCP_REMOTE_HANDSHAKE) {
+        return HandleRemoteHandshake(ctx, clientFd);
     }
 
     /* Handle remaining (non state-mutating) platform signals on command port */
