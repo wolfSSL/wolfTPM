@@ -11271,8 +11271,9 @@ static void test_wolfTPM2_CryptoDevCb_CopyFail(void)
     AssertIntEQ(rc, 0);
     rc = wc_ShaUpdate(&sha1, data, (word32)sizeof(data) / 2);
     AssertIntEQ(rc, 0);
+    /* newer wolfSSL refuses a self-copy; either way the hash must survive */
     rc = wc_ShaCopy(&sha1, &sha1);
-    AssertIntEQ(rc, 0);
+    AssertTrue(rc == 0 || rc == BAD_FUNC_ARG);
     rc = wc_ShaUpdate(&sha1, &data[sizeof(data) / 2],
         (word32)sizeof(data) / 2);
     AssertIntEQ(rc, 0);

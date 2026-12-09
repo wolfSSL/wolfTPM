@@ -114,7 +114,7 @@ KeyGroupId 0x7, FwCounter 1253 (254 same)
 
 ### Infineon SLB9670
 
-Build with `./configure --enable-infineon=slb9670`. The SLI9670 (automotive, AEC-Q100) and SLM9670 (industrial, JEDEC JESD-47) use the same update scheme and the same build option; their firmware is 13.x where the SLB9670 runs 7.x. The update has been run on the SLB9670 only.
+Build with `./configure --enable-infineon=slb9670`. The SLI9670 (automotive, AEC-Q100) and SLM9670 (industrial, JEDEC JESD-47) use the same update scheme and the same build option; their firmware is 13.x where the SLB9670 runs 7.x. The update has been run on the SLB9670 (7.x), and on the SLI9670 and SLM9670 from 13.11.4555 through 13.16.19393 to 13.17.19691.
 
 The SLB9670 uses an older update scheme. The `.bin` holds one signed policy parameter block and the firmware, and applies to the source firmware versions it lists. `TPM2_FieldUpgradeStartVendor` sends the policy parameter block under a platform policy session, which requires an empty platform auth. The TPM then switches to its boot loader, which accepts only the TPM 1.2 framed `TPM_FieldUpgrade` command for the firmware data blocks and the completion.
 
@@ -158,7 +158,7 @@ FwCounter 64
 Notes:
 
 * Each update start uses one of the remaining updates shown as `FwCounter`. A start the TPM refuses does not. An update that is interrupted and then resumed uses two.
-* An image applies only to the source firmware versions it lists, and only moves to a newer version.
+* An image applies only to the source firmware versions it lists, and only moves to a newer version. The TPM refuses the start of an image for another source version with `TPM_RC_VALUE`.
 * The TPM must be reset or power cycled after the update completes.
 * If an update is interrupted the TPM stays in the boot loader. Power cycle the TPM and run `ifx_fw_update` again with the manifest and data from the same image to resume. A resumed update is not checked against the part named in the image, because the boot loader does not report the part.
 * An interrupted update can be retried seven times. After eight attempts without a completed update the TPM is blocked permanently; the count starts again once an update completes. An interruption during the last remaining update leaves the TPM in the boot loader for good.

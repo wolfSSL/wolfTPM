@@ -379,7 +379,7 @@ int main(int argc, char **argv)
     int rc;
     uint8_t *manifest = NULL, *data = NULL, *fw = NULL, *model = NULL;
     uint8_t *manifestOut = NULL;
-    size_t manifest_size, data_size, fw_size, model_size = 0;
+    size_t manifest_size = 0, data_size = 0, fw_size = 0, model_size = 0;
     uint32_t keygroup_id = 0;
 
     if (argc <= 1 ||
@@ -417,6 +417,11 @@ int main(int argc, char **argv)
             goto exit;
         }
 
+        if (argc >= 5 && manifest == NULL) {
+            LOG("No key group chosen, pass one of the groups listed.");
+            rc = EXIT_FAILURE;
+            goto exit;
+        }
         if (argc >= 5) {
             if (model_size > 0) {
                 /* the model follows the policy parameter block */
