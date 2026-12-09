@@ -32546,6 +32546,8 @@ static void test_fwtpm_nv_flash_append_only(void)
     byte hdrBuf[sizeof(FWTPM_NV_HEADER)];
     word32 tornAt;
     word32 p1;
+    word32 p2;
+    byte b;
     int rc;
     int eraseBase;
     int progBase;
@@ -32626,6 +32628,17 @@ static void test_fwtpm_nv_flash_append_only(void)
         AssertIntEQ((int)ctx.disableClear, 0);
         AssertIntEQ(ctx.nvWritePos, p1);
         AssertIntEQ(gFlashEraseCnt, eraseBase);
+        /* The MAC of a void record does not cover its length: one that
+         * was changed fails the start instead of moving the replay */
+        wc_FreeRng(&ctx.rng);
+        b = gFlashNv[tornAt + FNV_PROG + 2];
+        AssertIntEQ(b & 0x04, 0x04);
+        gFlashNv[tornAt + FNV_PROG + 2] = (byte)(b & ~0x04);
+        AssertIntNE(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+        gFlashNv[tornAt + FNV_PROG + 2] = b;
+        rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
+        AssertIntEQ(rc, 0);
+        AssertIntEQ((int)ctx.disableClear, 0);
     }
     else {
         AssertIntGT(gFlashEraseCnt, eraseBase);
@@ -32694,9 +32707,9 @@ static void test_fwtpm_nv_flash_append_only(void)
     FWTPM_Cleanup(&ctx);
 
     /* Two commits, then tamper a byte covered by the later one (but after
-     * the first). A format 5 journal cannot tell this from a commit that a
-     * power cut tore, and rolls back to the first commit. A format 4 journal
-     * is rejected and fresh state generated. */
+     * the first). The commit record of the later one is written whole, so
+     * this is not a cut: a format 5 journal fails the start and is kept, a
+     * format 4 journal is rejected and fresh state generated. */
     XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
     gFlashEraseCnt = 0; gFlashProgCnt = 0;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
@@ -32709,18 +32722,28 @@ static void test_fwtpm_nv_flash_append_only(void)
     ctx.disableClear = 0;
     rc = FWTPM_NV_SaveFlags(&ctx);            /* checkpoint 2 */
     AssertIntEQ(rc, 0);
+    p2 = ctx.nvWritePos;                       /* aligned end of checkpoint 2 */
     wc_FreeRng(&ctx.rng);                      /* drop ctx, keep flash layout */
     /* Flip a byte in the second FLAGS entry value: covered by checkpoint 2,
      * not by checkpoint 1, so checkpoint 1 stays valid. */
     gFlashNv[p1 + tlvHdrSize] ^= 0xFF;
     isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
-    AssertIntEQ(rc, 0);
     if (isFmt5) {
+        AssertIntNE(rc, 0);
+        AssertIntEQ(NvImgIsFormat5(gFlashNv), 1);
+        /* A commit record cut while its MAC was written has its last MAC
+         * granule and its seal erased: the journal goes back to the commit
+         * before it */
+        gFlashNv[p1 + tlvHdrSize] ^= 0xFF;
+        XMEMSET(gFlashNv + p2 - 2 * FNV_PROG, 0xFF, 2 * FNV_PROG);
+        rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
+        AssertIntEQ(rc, 0);
         AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
         AssertIntEQ((int)ctx.disableClear, 1);
     }
     else {
+        AssertIntEQ(rc, 0);
         AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
     }
     FWTPM_Cleanup(&ctx);

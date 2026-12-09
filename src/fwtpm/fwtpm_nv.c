@@ -1975,11 +1975,15 @@ static int FwNv5WriteHeader(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     return rc;
 }
 
-/* Size of a commit record written at pos: it ends on a write granule */
+/* Size of a commit record written at pos: it ends on a write granule. With
+ * write granules a seal of zeros follows the MAC in a granule of its own,
+ * programmed after it (see FwNv5Sealed). */
 static word32 FwNv5CommitSize(const FWTPM_NV_HAL* hal, word32 pos)
 {
-    return FwNvRoundUp(pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
-        FwNvAlign(hal)) - pos;
+    word32 align = FwNvAlign(hal);
+
+    return FwNvRoundUp(pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE, align) - pos +
+        ((align > 1) ? align : 0);
 }
 
 /* Commit everything written since the last commit record */
@@ -1987,10 +1991,17 @@ static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
 {
     byte tlvHdr[TLV_HDR_SIZE];
     byte mac[FWTPM_NV_MAC_SIZE];
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    byte seal[FWTPM_NV_MAX_WRITE_ALIGN];
+#endif
     word32 pos = ctx->nvWritePos;
+    word32 sealLen = FwNvAlign(&ctx->nvHal);
     word32 padLen;
     int rc;
 
+    if (sealLen <= 1) {
+        sealLen = 0;
+    }
     padLen = FwNv5CommitSize(&ctx->nvHal, pos) - TLV_HDR_SIZE -
         FWTPM_NV_MAC_SIZE;
     if (FWTPM_NV_MAC_SIZE + padLen > 0xFFFF) {
@@ -2012,8 +2023,15 @@ static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
     }
     if (rc == TPM_RC_SUCCESS) {
         rc = FwNv5WritePad(ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
-            padLen);
+            padLen - sealLen);
     }
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    if (rc == TPM_RC_SUCCESS && sealLen > 0) {
+        XMEMSET(seal, 0, sizeof(seal));
+        rc = FwNvHalWrite(ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE +
+            padLen - sealLen, seal, sealLen);
+    }
+#endif
     if (rc == TPM_RC_SUCCESS) {
         ctx->nvWritePos = pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE + padLen;
         ctx->nvCommitEnd = ctx->nvWritePos;
@@ -3699,6 +3717,8 @@ static int FwNv5LastUsed(FWTPM_CTX* ctx, word32 from, word32 to,
     return TPM_RC_SUCCESS;
 }
 
+static int FwNv5Damaged(void);
+
 /* Look for the void record that sets the tail at from aside. When there is
  * one, *next is where the journal goes on and the chain value is its MAC. */
 static int FwNv5FindVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
@@ -3719,9 +3739,10 @@ static int FwNv5FindVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
         if (hal->read(hal->ctx, at, rec, sizeof(rec)) != TPM_RC_SUCCESS) {
             return TPM_RC_FAILURE;
         }
-        len = FwLoadU16LE(rec + 2);
+        len = FwNvRoundUp(at + (word32)sizeof(rec) + (word32)sizeof(mac),
+            img->align) - at - TLV_HDR_SIZE;
         if (FwLoadU16LE(rec) != FWTPM_NV_TAG_VOID ||
-                len < 8 + sizeof(mac) || at + TLV_HDR_SIZE + len > img->limit ||
+                at + TLV_HDR_SIZE + len > img->limit ||
                 FwLoadU32LE(rec + 4) != from || FwLoadU32LE(rec + 8) != at) {
             continue;
         }
@@ -3735,6 +3756,11 @@ static int FwNv5FindVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
             return TPM_RC_FAILURE;
         }
         if (TPM2_ConstantCompare(stored, mac, sizeof(mac)) == 0) {
+            /* The MAC does not cover the length, which is the one the
+             * record was written with */
+            if (FwLoadU16LE(rec + 2) != len) {
+                return FwNv5Damaged();
+            }
             XMEMCPY(img->chain, mac, sizeof(mac));
             *next = at + TLV_HDR_SIZE + len;
             *isVoid = 1;
@@ -3784,6 +3810,34 @@ static int FwNv5Replay(FWTPM_CTX* ctx, word32 pos, word32 end,
     return rc;
 }
 
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+/* Returns 1 when the commit record at pos has its seal: it was written whole.
+ * A cut leaves the seal erased, or under a void record, which is never all
+ * zeros. The seal is where a record at pos has it, whatever its length says.
+ * Returns 0 when not, negative on a read error. */
+static int FwNv5Sealed(FWTPM_CTX* ctx, const FwNv5Image* img, word32 pos)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte seal[FWTPM_NV_MAX_WRITE_ALIGN];
+    word32 at = FwNvRoundUp(pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
+        img->align);
+    word32 i;
+
+    if (img->align > sizeof(seal) || at + img->align > img->limit) {
+        return 0;
+    }
+    if (hal->read(hal->ctx, at, seal, img->align) != TPM_RC_SUCCESS) {
+        return -1;
+    }
+    for (i = 0; i < img->align; i++) {
+        if (seal[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
 /* Follow the commit records of an image from its header on. Each one that
  * verifies moves img->end past it and, with a value buffer, has its entries
  * replayed. Without one the walk stops after the first. The first commit is
@@ -3809,6 +3863,9 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     img->commits = 0;
     while (rc == TPM_RC_SUCCESS) {
         pos = start;
+    #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+        tag = FWTPM_NV_TAG_FREE;
+    #endif
         seeds = 0;
         found = 0;
         while (pos + TLV_HDR_SIZE <= img->limit) {
@@ -3854,6 +3911,18 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
         else {
             found = 0;
         }
+    #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+        if (!found && tag == FWTPM_NV_TAG_COMMIT && img->commits > 0 &&
+                keySz > 0 && img->align > 1 && FW_NV_APPEND_ONLY(hal)) {
+            rc = FwNv5Sealed(ctx, img, pos);
+            if (rc > 0) {
+                return FwNv5Damaged();
+            }
+            if (rc < 0) {
+                return TPM_RC_FAILURE;
+            }
+        }
+    #endif
         if (!found) {
             /* The tail of a commit that was cut, unless an earlier start
              * has set it aside on write-once media */
