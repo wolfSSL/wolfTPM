@@ -75,6 +75,23 @@ export TPM2TOOLS_TCTI="swtpm:host=localhost,port=2321"
 tpm2_getrandom 8
 ```
 
+## Snap パッケージ
+
+`snap/snapcraft.yaml` は、ソケットモードのサーバーを `wolftpm-fwtpm` snap としてパッケージ化します。`fwtpm_server` は TPM 2.0 v1.85 のコマンド (ML-DSA、ML-KEM) を有効にしてビルドされ、wolfSSL `v5.9.4-stable` に静的リンクされます。対象は amd64 と arm64 で、strict confinement を使用します。
+
+```sh
+snapcraft pack
+sudo snap install --dangerous ./wolftpm-fwtpm_*.snap
+
+# Listens on localhost:2321 (command) and :2322 (platform); options as above
+wolftpm-fwtpm
+wolftpm-fwtpm --clear
+```
+
+この snap には、go-tpm2 のテストスイート (`go test ./... -args -use-mssim`) など、TCG リファレンスシミュレータの snap 向けに書かれたツールのための `tpm2-simulator` アプリも含まれています。このアプリはリファレンスシミュレータと同じコマンドライン `[-m] [-e] [port]` を受け付けます。`-m` はクリアされた TPM から開始し、`-e` は状態を保持せず、プラットフォームポートはコマンドポート + 1 です。NV 状態はカレントディレクトリに保存されます。状態ファイルはリファレンスシミュレータの `NVChip` ではなく `fwtpm_nv.bin` なので、`NVChip` ファイルは読み込めません。`--` で始まるオプションはそのまま `fwtpm_server` に渡されます。`wolftpm-fwtpm.tpm2-simulator` として起動するか、`sudo snap alias wolftpm-fwtpm.tpm2-simulator tpm2-simulator` を実行した後に `tpm2-simulator` として起動します。
+
+NV 状態 (`fwtpm_nv.bin` とその鍵ファイル) は `~/snap/wolftpm-fwtpm/current/` (`$SNAP_USER_DATA`) に保存されます。ユーザーごとに個別の TPM を持ち、snap の更新時には snapd が状態を引き継ぎます。
+
 ## NV の永続化
 
 サーバーは、永続的な状態 (階層シード、認可値、PCR の状態、NV インデックス) を `fwtpm_nv.bin` (`FWTPM_NV_FILE` で変更可能) に保存します。初回起動時にシードがランダムに生成されて保存され、以降の起動では既存の状態が再読み込みされます。

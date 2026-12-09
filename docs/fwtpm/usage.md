@@ -75,6 +75,23 @@ export TPM2TOOLS_TCTI="swtpm:host=localhost,port=2321"
 tpm2_getrandom 8
 ```
 
+## Snap Package
+
+`snap/snapcraft.yaml` packages the socket-mode server as the `wolftpm-fwtpm` snap: `fwtpm_server` built with the TPM 2.0 v1.85 commands (ML-DSA, ML-KEM), statically linked against wolfSSL `v5.9.4-stable`, for amd64 and arm64 with strict confinement.
+
+```sh
+snapcraft pack
+sudo snap install --dangerous ./wolftpm-fwtpm_*.snap
+
+# Listens on localhost:2321 (command) and :2322 (platform); options as above
+wolftpm-fwtpm
+wolftpm-fwtpm --clear
+```
+
+The snap also has a `tpm2-simulator` app for tools written for the TCG reference simulator snap, such as the go-tpm2 test suite (`go test ./... -args -use-mssim`). It takes that simulator's command line, `[-m] [-e] [port]`: `-m` starts from a cleared TPM, `-e` keeps no state, and the platform port is the command port plus one. It keeps the NV state in the current directory. The state file is `fwtpm_nv.bin`, not the reference simulator's `NVChip`, so `NVChip` files cannot be loaded. Options that start with `--` are passed to `fwtpm_server` unchanged. It is invoked as `wolftpm-fwtpm.tpm2-simulator`, or as `tpm2-simulator` after `sudo snap alias wolftpm-fwtpm.tpm2-simulator tpm2-simulator`.
+
+The NV state (`fwtpm_nv.bin` and its key file) is kept in `~/snap/wolftpm-fwtpm/current/` (`$SNAP_USER_DATA`), so each user has their own TPM and snapd carries the state across snap refreshes.
+
 ## NV Persistence
 
 The server stores persistent state (hierarchy seeds, auth values, PCR state, NV indices) in `fwtpm_nv.bin` (configurable with `FWTPM_NV_FILE`). On first start, seeds are randomly generated and saved. Later starts reload the existing state.

@@ -1,0 +1,4 @@
+#!/bin/sh
+# fwtpm_server keeps fwtpm_nv.bin in its working directory
+cd "$SNAP_USER_DATA" || exit 1
+exec "$SNAP/usr/bin/fwtpm_server" "$@"

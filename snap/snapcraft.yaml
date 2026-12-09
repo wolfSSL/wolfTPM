@@ -1,0 +1,93 @@
+name: wolftpm-fwtpm
+title: wolfTPM fwTPM
+summary: TPM 2.0 simulator (wolfTPM fwTPM) with v1.85 post-quantum support
+description: |
+  The wolfTPM firmware TPM (fwTPM) server, a TPM 2.0 implementation built on
+  wolfCrypt. It listens on localhost:2321 (command) and localhost:2322
+  (platform) and speaks the Microsoft TPM simulator (mssim) protocol, so it
+  works with tpm2-tools, tpm2-tss, go-tpm2 and wolfTPM clients. The swtpm
+  TCTI is also detected on the command port.
+
+  This build includes the TPM 2.0 v1.85 commands with ML-DSA and ML-KEM.
+
+  NV state is kept in $SNAP_USER_DATA. Pass --clear to
+  start from a cleared TPM, --port and --platform-port to change the ports.
+
+  The tpm2-simulator app takes the TCG reference simulator's command line
+  ([-m] [-e] [port]) and keeps its state in the working directory, so it can
+  stand in for the tpm2-simulator snap, for example in go-tpm2's tests.
+website: https://www.wolfssl.com/products/wolftpm/
+source-code: https://github.com/wolfSSL/wolfTPM
+issues: https://github.com/wolfSSL/wolfTPM/issues
+contact: https://github.com/wolfSSL/wolfTPM/issues
+license: GPL-3.0-or-later
+adopt-info: wolftpm
+base: core24
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  wolftpm-fwtpm:
+    command: bin/fwtpm-wrapper
+    plugs: [network, network-bind]
+  tpm2-simulator:
+    command: bin/tpm2-simulator-compat
+    plugs: [home, network, network-bind]
+
+parts:
+  wolfssl:
+    plugin: autotools
+    source: https://github.com/wolfSSL/wolfssl.git
+    source-tag: v5.9.4-stable
+    source-depth: 1
+    build-environment:
+      - CFLAGS: "-O2 -DWC_RSA_NO_PADDING -DWOLFSSL_PUBLIC_ECC_ADD_DBL"
+    autotools-configure-parameters:
+      - --prefix=/usr
+      - --disable-shared
+      - --enable-static
+      - --enable-wolftpm
+      - --enable-pkcallbacks
+      - --enable-keygen
+      - --enable-dilithium
+      - --enable-mlkem
+      - --enable-experimental
+      - --enable-harden
+      - --enable-x963kdf
+    prime:
+      - -*
+
+  wolftpm:
+    after: [wolfssl]
+    plugin: autotools
+    source: .
+    build-packages: [git]
+    build-environment:
+      - LIBS: "-lm -lpthread"
+    autotools-configure-parameters:
+      - --prefix=/usr
+      - --disable-shared
+      - --enable-static
+      - --enable-fwtpm
+      - --enable-swtpm
+      - --enable-v185
+      - --with-wolfcrypt=$CRAFT_STAGE/usr
+    override-pull: |
+      craftctl default
+      craftctl set version="$(git -c safe.directory='*' -C "$CRAFT_PROJECT_DIR" describe --tags --always | sed 's/^v//')"
+    prime:
+      - usr/bin/fwtpm_server
+
+  wrapper:
+    plugin: dump
+    source: snap/local
+    organize:
+      fwtpm-wrapper: bin/fwtpm-wrapper
+      tpm2-simulator-compat: bin/tpm2-simulator-compat
+    prime:
+      - bin/fwtpm-wrapper
+      - bin/tpm2-simulator-compat

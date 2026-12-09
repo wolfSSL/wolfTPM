@@ -269,3 +269,9 @@ oom-*
 timeout-*
 fuzz_corpus
 run.out
+
+# Snap build outputs from `snapcraft pack`
+*.snap
+/parts/
+/stage/
+/prime/

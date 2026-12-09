@@ -1,0 +1,47 @@
+#!/bin/sh
+# Accepts the command line of the TCG reference simulator, as used by
+# go-tpm2's testutil: [-m] [-e] [port]. -m starts from a cleared TPM, -e keeps
+# no state, the platform port is port + 1. The NV state stays in the working
+# directory. Options starting with -- are passed to fwtpm_server unchanged.
+SERVER="$SNAP/usr/bin/fwtpm_server"
+
+case "$1" in
+    --*) exec "$SERVER" "$@" ;;
+esac
+
+clear=
+ephemeral=
+port=
+for arg in "$@"; do
+    case "$arg" in
+        -m) clear=--clear ;;
+        -e) ephemeral=1 ;;
+        -*) echo "tpm2-simulator: unknown option $arg" >&2; exit 1 ;;
+        *[!0-9]*|'') echo "tpm2-simulator: invalid port $arg" >&2; exit 1 ;;
+        *)
+            if [ -n "$port" ]; then
+                echo "tpm2-simulator: more than one port" >&2; exit 1
+            fi
+            port=$arg
+            ;;
+    esac
+done
+port=${port:-2321}
+# leading zeros would make the shell read the port as octal
+port=${port#"${port%%[!0]*}"}
+
+if [ -z "$ephemeral" ]; then
+    [ -w . ] || cd "$SNAP_USER_DATA" || exit 1
+    exec "$SERVER" $clear --port "$port" --platform-port "$((port + 1))"
+fi
+
+dir=$(mktemp -d) || exit 1
+cd "$dir" || exit 1
+"$SERVER" --clear --port "$port" --platform-port "$((port + 1))" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null' INT TERM
+wait "$pid"
+rc=$?
+wait "$pid" 2>/dev/null && rc=$?
+cd / && rm -rf "$dir"
+exit $rc

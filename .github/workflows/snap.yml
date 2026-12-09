@@ -1,0 +1,86 @@
+name: fwTPM Snap
+
+# Packs snap/snapcraft.yaml, installs the snap and runs tpm2-tools against it
+# over the mssim TCTI, including a restart on the same ports, natively on
+# amd64 and arm64.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ '*' ]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'snap/**'
+      - 'src/fwtpm/**'
+      - 'wolftpm/fwtpm/**'
+      - 'configure.ac'
+      - '.github/workflows/snap.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snap:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pack snap
+        id: build
+        uses: snapcore/action-build@v1
+
+      - name: Install snap and tpm2-tools
+        run: |
+          sudo snap install --dangerous ${{ steps.build.outputs.snap }}
+          sudo apt-get update
+          sudo apt-get install -y tpm2-tools
+
+      - name: Smoke test
+        env:
+          TPM2TOOLS_TCTI: mssim:host=localhost,port=2321
+        run: |
+          wolftpm-fwtpm --version
+          wolftpm-fwtpm > server1.log 2>&1 &
+          P=$!
+          sleep 2
+          tpm2_startup -c
+          tpm2_getrandom --hex 8
+          tpm2_createprimary -C o -G rsa2048 -c rsa.ctx
+          tpm2_createprimary -C o -G ecc256 -c ecc.ctx
+          tpm2_getcap properties-fixed | grep -A2 TPM2_PT_REVISION
+          kill $P
+          wait $P || true
+          test -s ~/snap/wolftpm-fwtpm/current/fwtpm_nv.bin
+
+          # Restart at once on the same ports, through the tpm2-simulator app
+          # with the TCG reference simulator's command line
+          mkdir -p simdir
+          (cd simdir && exec wolftpm-fwtpm.tpm2-simulator -m 2321) > server2.log 2>&1 &
+          P=$!
+          sleep 2
+          tpm2_startup -c
+          tpm2_getrandom --hex 8
+          kill $P
+          wait $P || true
+          test -s simdir/fwtpm_nv.bin
+
+      - name: Show server logs
+        if: failure()
+        run: cat server1.log server2.log || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wolftpm-fwtpm-snap-${{ runner.arch }}
+          path: ${{ steps.build.outputs.snap }}
+          retention-days: 14
