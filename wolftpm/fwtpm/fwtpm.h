@@ -239,7 +239,7 @@
 #define FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY   86400   /* seconds */
 #endif
 #ifndef FWTPM_DA_MAX_TRIES_LIMIT
-#define FWTPM_DA_MAX_TRIES_LIMIT            0xFFFF
+#define FWTPM_DA_MAX_TRIES_LIMIT            0xFFFFFFFFUL
 #endif
 
 /* Maximum transient objects loaded at once (TPM 2.0 spec minimum: 3) */

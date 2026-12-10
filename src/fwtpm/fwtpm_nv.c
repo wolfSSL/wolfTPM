@@ -3113,16 +3113,20 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 ctx->phNvDisabled = (flags8 & 0x80) ? 1 : 0;
                 ctx->resetCount = resetCount;
             #ifndef FWTPM_NO_DA
-                if ((maxTries == 0 && !noTries) ||
-                        maxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
+                if (maxTries == 0 && !noTries) {
                     maxTries = FWTPM_DA_DEFAULT_MAX_TRIES;
                 }
+            #if FWTPM_DA_MAX_TRIES_LIMIT < 0xFFFFFFFFUL
+                if (maxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
+                    maxTries = FWTPM_DA_DEFAULT_MAX_TRIES;
+                }
+            #endif
                 ctx->daMaxTries = maxTries;
                 ctx->daRecoveryTime = recoveryTime;
                 ctx->daLockoutRecovery = lockoutRecovery;
                 ctx->daUsed = 0;
                 if (haveFailedTries) {
-                    if (failedTries > FWTPM_DA_MAX_TRIES_LIMIT) {
+                    if (failedTries > 0xFFFF && failedTries > maxTries) {
                         failedTries = maxTries;
                     }
                     ctx->daFailedTries = failedTries;

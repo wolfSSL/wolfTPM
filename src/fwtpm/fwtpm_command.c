@@ -19553,9 +19553,11 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
     /* Reject values the NV loader cannot preserve across restart. A
      * newMaxTries of zero is kept: it puts the TPM in lockout (Part 3
      * Sec.25.3). */
+#if FWTPM_DA_MAX_TRIES_LIMIT < 0xFFFFFFFFUL
     if (rc == 0 && newMaxTries > FWTPM_DA_MAX_TRIES_LIMIT) {
         rc = TPM_RC_VALUE;
     }
+#endif
 
     if (rc == 0) {
         UINT32 oldMaxTries = ctx->daMaxTries;

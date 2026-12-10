@@ -20422,6 +20422,30 @@ static void test_fwtpm_da_parameters_and_reset(void)
     AssertIntEQ(SendSimpleSessionCmd(&ctx, TPM_CC_DictionaryAttackLockReset,
         TPM_RH_LOCKOUT), TPM_RC_SUCCESS);
 
+#if FWTPM_DA_MAX_TRIES_LIMIT == 0xFFFFFFFFUL
+    /* The largest newMaxTries is accepted and survives a restart */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_DictionaryAttackParameters);
+    PutU32BE(gCmd + pos, TPM_RH_LOCKOUT); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + pos, 0xFFFFFFFFUL); pos += 4; /* newMaxTries */
+    PutU32BE(gCmd + pos, 60); pos += 4;  /* newRecoveryTime */
+    PutU32BE(gCmd + pos, 300); pos += 4; /* lockoutRecovery */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+#ifndef FWTPM_NO_NV
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#endif
+    AssertTrue(ctx.daMaxTries == 0xFFFFFFFFUL);
+
+    /* Put back a low limit for the tests that follow */
+    ctx.daMaxTries = 10;
+#endif
+
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("DA Parameters/LockReset:", 0);
 }

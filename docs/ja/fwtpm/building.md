@@ -105,7 +105,7 @@ make
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | ロックアウトに至る DA の認証失敗回数 |
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA の自己回復間隔 (1 回あたりの秒数) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth の回復時間 (秒) |
-| `FWTPM_DA_MAX_TRIES_LIMIT` | 0xFFFF | 再生された `maxTries` または `failedTries` の上限クランプ値 |
+| `FWTPM_DA_MAX_TRIES_LIMIT` | 0xFFFFFFFF | コマンドまたはジャーナルから受け付ける `maxTries` の最大値 |
 | `FWTPM_MAX_DATA_BUF` | 1024 | 一般データ用の内部バッファ |
 | `FWTPM_MAX_INPUT_BUFFER` | `FWTPM_MAX_COMMAND_SIZE` - 1024 | ハッシュ、HMAC、シーケンスコマンドが受け付けるデータバッファの最大サイズ (`TPM_PT_INPUT_BUFFER` として報告) |
 | `FWTPM_MAX_PUB_BUF` | 512 | 公開領域と署名用の内部バッファ |
