@@ -693,6 +693,19 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             extra_cflags: -DFWTPM_NO_NV
 
+          # The append-only NV journal is compiled in by its own option only,
+          # and with it the power-cut tests of a write-once NV HAL.
+          - name: nv-append-only
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-fwtpm-nv-appendonly
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2
+
+          # The same with every NV HAL kept on the format 4 journal.
+          - name: nv-append-only-format4
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-fwtpm-nv-appendonly
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2 -DFWTPM_NV_FORMAT4
+
     steps:
       - name: Checkout wolfTPM
         uses: actions/checkout@v4

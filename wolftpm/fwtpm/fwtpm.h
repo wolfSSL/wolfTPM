@@ -901,6 +901,12 @@ struct FWTPM_NV_HAL_S {
     /* Append-only (write-once flash) mode; needs WOLFTPM_FWTPM_NV_APPEND_ONLY.
      * Remaining bits reserved. */
     unsigned int appendOnly : 1;
+    /* Keep the journal in two regions, [0, maxSize/2) and [maxSize/2,
+     * maxSize), and write every full save to the one that is not in use, so
+     * that a power loss during a full save keeps the state. maxSize/2 must
+     * be a multiple of the erase block and of writeAlign, and erase must
+     * change nothing outside the range it is given. */
+    unsigned int twoRegions : 1;
     /* Optional commit boundaries, used when both are set and the journal is
      * not append-only. begin is called before the reads, writes and erase of
      * one journal commit (one appended entry, or one full save) and commit
@@ -1110,6 +1116,22 @@ typedef struct FWTPM_CTX {
     word32 nvWritePos;
     int nvCompacting;   /* Guard flag to prevent cyclic recursion during NV compaction */
     UINT32 nvDeleteHandle; /* Item a pending deletion omits from compaction */
+
+#ifndef FWTPM_NV_FORMAT4
+    /* Format 5 journal: the image in use, the end of its last commit record
+     * and the MAC chain value there */
+    word32 nvBase;
+    word32 nvCommitEnd;
+    word32 nvSeq;
+    word32 nvSaveBase;  /* where the next full save writes a staged image */
+    byte nvChain[TPM_SHA256_DIGEST_SIZE];
+    byte nvFmt5;        /* the journal in use is format 5 */
+    byte nvStaged;      /* ... and lies behind the format 4 one it replaces */
+    byte nvSaveMode;    /* the next full save writes a staged image */
+    byte nvMigrate;     /* a format 4 journal is loaded to be converted */
+    byte nvTwo;         /* the journal alternates between two regions */
+    byte nvOldAlign;    /* the image in use has another write granule */
+#endif
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     /* Append-only pending program granule (word-backed for alignment; element

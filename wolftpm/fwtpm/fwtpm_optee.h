@@ -111,10 +111,14 @@
 
 #if defined(WOLFTPM_FWTPM) && defined(WOLFSSL_OPTEE)
 
-/* Object ID of the NV journal in TEE_STORAGE_PRIVATE. Private storage is
- * keyed to the TA UUID, so the name only has to be unique within the TA. */
+/* Object IDs of the NV journal in TEE_STORAGE_PRIVATE, one for each of its
+ * two regions. Private storage is keyed to the TA UUID, so the names only
+ * have to be unique within the TA. */
 #ifndef FWTPM_OPTEE_NV_OBJECT_ID
 #define FWTPM_OPTEE_NV_OBJECT_ID "wolftpm.fwtpm.nv"
+#endif
+#ifndef FWTPM_OPTEE_NV_OBJECT_ID_1
+#define FWTPM_OPTEE_NV_OBJECT_ID_1 "wolftpm.fwtpm.nv.1"
 #endif
 
 /* Object ID of the fallback integrity key, used only when the platform has
@@ -123,6 +127,7 @@
 #define FWTPM_OPTEE_KEY_OBJECT_ID "wolftpm.fwtpm.nvkey"
 #endif
 
+/* Size of one region, which is what the TPM state has to fit in */
 #ifndef FWTPM_OPTEE_NV_MAX_SIZE
 #define FWTPM_OPTEE_NV_MAX_SIZE (64 * 1024)
 #endif
@@ -133,7 +138,8 @@
 typedef struct FWTPM_OPTEE_NV {
     FWTPM_NV_HAL hal;
     TEE_ObjectHandle obj;
-    word32 maxSize;
+    word32 maxSize;     /* both regions */
+    TEE_ObjectHandle obj1;
     byte integrityKey[WC_SHA256_DIGEST_SIZE];
 } FWTPM_OPTEE_NV;
 
