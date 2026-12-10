@@ -134,6 +134,10 @@ check_PROGRAMS += tests/fwtpm_hvc_drv.test
 noinst_PROGRAMS += tests/fwtpm_hvc_drv.test
 tests_fwtpm_hvc_drv_test_SOURCES = tests/hvc/fwtpm_hvc_drv_tests.c
 tests_fwtpm_hvc_drv_test_CPPFLAGS = -I$(srcdir)/src/fwtpm/ports/hvc/linux
+
+check_PROGRAMS += tests/fwtpm_hvc_client.test
+noinst_PROGRAMS += tests/fwtpm_hvc_client.test
+tests_fwtpm_hvc_client_test_SOURCES = tests/hvc/fwtpm_hvc_client_tests.c
 endif
 
 EXTRA_DIST += tests/optee/README.md \
