@@ -2662,6 +2662,36 @@ static int FwNvAppendEntry(FWTPM_CTX* ctx, UINT16 tag,
     return FwNvAppendEntryEx(ctx, tag, value, valueLen, NULL);
 }
 
+#ifndef FWTPM_NO_AUDIT
+#define FWTPM_NV_AUDIT_SZ (2 + 8 + FWTPM_AUDIT_CMD_BYTES)
+
+static word32 FwNvMarshalAudit(FWTPM_CTX* ctx, byte* buf, word32 bufSz)
+{
+    word32 pos = 0;
+
+    FwNvMarshalU16(buf, &pos, bufSz, ctx->auditHashAlg);
+    FwNvMarshalU32(buf, &pos, bufSz,
+        (UINT32)(ctx->auditCounter & 0xFFFFFFFF));
+    FwNvMarshalU32(buf, &pos, bufSz,
+        (UINT32)(ctx->auditCounter >> 32));
+    FwNvMarshalBytes(buf, &pos, bufSz, ctx->auditCmds,
+        FWTPM_AUDIT_CMD_BYTES);
+    return pos;
+}
+
+/* Matches FwAuditDefaults: the record is written only once that changes */
+static int FwNvAuditIsDefault(FWTPM_CTX* ctx)
+{
+    byte cmds[FWTPM_AUDIT_CMD_BYTES];
+    word32 bit = TPM_CC_SetCommandCodeAuditStatus - TPM_CC_FIRST;
+
+    XMEMSET(cmds, 0, sizeof(cmds));
+    cmds[bit / 8] = (byte)(1u << (bit % 8));
+    return ctx->auditHashAlg == TPM_ALG_SHA256 && ctx->auditCounter == 0 &&
+        XMEMCMP(cmds, ctx->auditCmds, sizeof(cmds)) == 0;
+}
+#endif
+
 /* ========================================================================= */
 /* Journal Load (Init)                                                       */
 /* ========================================================================= */
@@ -3438,6 +3468,47 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             }
             break;
 
+    #ifndef FWTPM_NO_AUDIT
+        case FWTPM_NV_TAG_AUDIT: {
+            UINT16 alg = 0;
+            UINT32 lo = 0, hi = 0;
+            word32 cmdSz;
+            rc = FwNvUnmarshalU16(value, &vPos, vMax, &alg);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = FwNvUnmarshalU32(value, &vPos, vMax, &lo);
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = FwNvUnmarshalU32(value, &vPos, vMax, &hi);
+            }
+            if (rc == TPM_RC_SUCCESS && TPM2_GetHashDigestSize(alg) <= 0) {
+                rc = TPM_RC_FAILURE;
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                ctx->auditHashAlg = alg;
+                ctx->auditCounter = (UINT64)lo | ((UINT64)hi << 32);
+                cmdSz = vMax - vPos;
+                if (cmdSz > FWTPM_AUDIT_CMD_BYTES) {
+                    cmdSz = FWTPM_AUDIT_CMD_BYTES;
+                }
+                XMEMSET(ctx->auditCmds, 0, sizeof(ctx->auditCmds));
+                XMEMCPY(ctx->auditCmds, value + vPos, cmdSz);
+                ctx->auditDigest.size = 0;
+            }
+            break;
+        }
+
+        case FWTPM_NV_TAG_AUDIT_DIGEST:
+            if ((int)valueLen != TPM2_GetHashDigestSize(ctx->auditHashAlg) ||
+                    valueLen > sizeof(ctx->auditDigest.buffer)) {
+                rc = TPM_RC_FAILURE;
+            }
+            else {
+                XMEMCPY(ctx->auditDigest.buffer, value, valueLen);
+                ctx->auditDigest.size = valueLen;
+            }
+            break;
+    #endif
+
         default:
             /* Unknown tag - skip */
             break;
@@ -3493,6 +3564,10 @@ static int FwNvGenFreshState(FWTPM_CTX* ctx)
     XMEMSET(&ctx->endorsementAuth, 0, sizeof(ctx->endorsementAuth));
     XMEMSET(&ctx->platformAuth, 0, sizeof(ctx->platformAuth));
     XMEMSET(&ctx->lockoutAuth, 0, sizeof(ctx->lockoutAuth));
+
+#ifndef FWTPM_NO_AUDIT
+    FwAuditDefaults(ctx);
+#endif
 
 #ifndef FWTPM_NO_DA
     /* DA protection defaults */
@@ -5252,6 +5327,19 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
         }
     }
 
+#ifndef FWTPM_NO_AUDIT
+    /* --- Command audit --- */
+    if (rc == 0 && !FwNvAuditIsDefault(ctx)) {
+        pos = FwNvMarshalAudit(ctx, buf, bufSz);
+        rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_AUDIT, buf, (UINT16)pos);
+    }
+    if (rc == 0 && ctx->nvOrderly && ctx->shutdownStateSaved &&
+            ctx->auditDigest.size > 0) {
+        rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_AUDIT_DIGEST,
+            ctx->auditDigest.buffer, ctx->auditDigest.size);
+    }
+#endif
+
     /* --- Hierarchy policies --- */
     for (i = 0; i < 4 && rc == 0; i++) {
         UINT32 hier;
@@ -5702,6 +5790,34 @@ int FWTPM_NV_SaveConfigs(FWTPM_CTX* ctx)
     }
     return rc;
 #endif /* FWTPM_NO_NV */
+}
+
+int FWTPM_NV_SaveAudit(FWTPM_CTX* ctx)
+{
+#if defined(FWTPM_NO_NV) || defined(FWTPM_NO_AUDIT)
+    if (ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    return TPM_RC_SUCCESS;
+#else
+    int rc;
+    int oldOrderly;
+    byte buf[FWTPM_NV_AUDIT_SZ];
+    word32 pos;
+
+    if (ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+
+    pos = FwNvMarshalAudit(ctx, buf, sizeof(buf));
+    oldOrderly = ctx->nvOrderly;
+    ctx->nvOrderly = 0;
+    rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_AUDIT, buf, (UINT16)pos);
+    if (rc != TPM_RC_SUCCESS) {
+        ctx->nvOrderly = oldOrderly;
+    }
+    return rc;
+#endif
 }
 
 int FWTPM_NV_SaveClock(FWTPM_CTX* ctx)

@@ -12364,13 +12364,13 @@ static void ComputeAuthHmac(const byte* key, UINT16 keySz,
 
 /* A Hash/StirRandom audit session authorizes no entity: its HMAC key is
  * the unbound, unsalted session key, which is empty in this fixture. */
-static int BuildNoHandleAuditCmd(FWTPM_CTX* ctx, TPM_CC code, UINT32 sessH,
-    const byte* params, int paramsSz, const byte* nonce)
+static int BuildNoHandleAuditCmdAttrs(FWTPM_CTX* ctx, TPM_CC code,
+    UINT32 sessH, const byte* params, int paramsSz, const byte* nonce,
+    UINT8 attrs)
 {
     FWTPM_Session* sess = NULL;
     byte cc[4], cpHash[WC_SHA256_DIGEST_SIZE], mac[WC_SHA256_DIGEST_SIZE];
     wc_Sha256 sha;
-    UINT8 attrs = TPMA_SESSION_audit | TPMA_SESSION_continueSession;
     int i, pos, authStart;
 
     for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
@@ -12403,6 +12403,171 @@ static int BuildNoHandleAuditCmd(FWTPM_CTX* ctx, TPM_CC code, UINT32 sessH,
     PutU32BE(gCmd + 2, (UINT32)pos);
     return pos;
 }
+
+static int BuildNoHandleAuditCmd(FWTPM_CTX* ctx, TPM_CC code, UINT32 sessH,
+    const byte* params, int paramsSz, const byte* nonce)
+{
+    return BuildNoHandleAuditCmdAttrs(ctx, code, sessH, params, paramsSz,
+        nonce, TPMA_SESSION_audit | TPMA_SESSION_continueSession);
+}
+
+#ifndef FWTPM_NO_AUDIT
+/* Run an audited GetRandom(8) and return the response session attributes.
+ * The session digest must have been extended with H(cc || params) and
+ * H(rc || cc || response parameters), Part 1 Sec.17.2. */
+static UINT8 RunAuditedGetRandom(FWTPM_CTX* ctx, UINT32 sessH, UINT8 attrs,
+    byte* digest)
+{
+    static const byte params[2] = { 0x00, 0x08 };
+    byte nonce[WC_SHA256_DIGEST_SIZE], cc[4], rc0[4];
+    byte cpHash[WC_SHA256_DIGEST_SIZE], rpHash[WC_SHA256_DIGEST_SIZE];
+    wc_Sha256 sha;
+    int pos, rspSize = 0;
+    /* header, parameterSize, randomBytes(2 + 8), nonceTPM(2 + 32) */
+    const int attrPos = TPM2_HEADER_SIZE + 4 + 10 + 2 + WC_SHA256_DIGEST_SIZE;
+
+    XMEMSET(nonce, 0x6A, sizeof(nonce));
+    pos = BuildNoHandleAuditCmdAttrs(ctx, TPM_CC_GetRandom, sessH, params,
+        sizeof(params), nonce, attrs);
+    AssertIntEQ(FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0), 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 4), 8);
+
+    PutU32BE(cc, TPM_CC_GetRandom);
+    PutU32BE(rc0, TPM_RC_SUCCESS);
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cc, sizeof(cc)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, params, sizeof(params)), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, cpHash), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, rc0, sizeof(rc0)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cc, sizeof(cc)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, gRsp + TPM2_HEADER_SIZE + 4, 10), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, rpHash), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, digest, WC_SHA256_DIGEST_SIZE), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cpHash, sizeof(cpHash)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, rpHash, sizeof(rpHash)), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, digest), 0);
+    wc_Sha256Free(&sha);
+
+    return gRsp[attrPos];
+}
+
+/* GetRandom(8) with auditExclusive SET */
+static TPM_RC SendExclusiveGetRandom(FWTPM_CTX* ctx, UINT32 sessH, UINT8 attrs)
+{
+    static const byte params[2] = { 0x00, 0x08 };
+    byte nonce[WC_SHA256_DIGEST_SIZE];
+    int pos, rspSize = 0;
+
+    XMEMSET(nonce, 0x6B, sizeof(nonce));
+    pos = BuildNoHandleAuditCmdAttrs(ctx, TPM_CC_GetRandom, sessH, params,
+        sizeof(params), nonce, (UINT8)(attrs | TPMA_SESSION_auditExclusive));
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* Session audit: the digest chain, the exclusive status and auditReset */
+static void test_fwtpm_session_audit(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess = NULL;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    UINT32 sessH;
+    UINT8 attrs;
+    int i, rspSize, cmdSz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    AssertIntNE(sessH, 0);
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx.sessions[i].used && ctx.sessions[i].handle == sessH) {
+            sess = &ctx.sessions[i];
+        }
+    }
+    AssertNotNull(sess);
+
+    /* auditExclusive fails until the session is exclusive, so it cannot
+     * start the audit, and the failure leaves the session unchanged */
+    AssertIntEQ(SendExclusiveGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession), TPM_RC_EXCLUSIVE);
+    AssertIntEQ(SendExclusiveGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_auditReset | TPMA_SESSION_continueSession),
+        TPM_RC_EXCLUSIVE);
+    AssertIntEQ(sess->isAudit, 0);
+
+    /* First use starts the digest from zero and makes the session
+     * exclusive; auditReset is never returned in a response */
+    XMEMSET(digest, 0, sizeof(digest));
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_auditReset | TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive |
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(sess->auditDigest.size, WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive |
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    /* A command that allows sessions but runs without this one ends the
+     * exclusive status; the digest keeps extending */
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_GetRandom);
+    PutU16BE(gCmd + cmdSz, 8); cmdSz += 2;
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_continueSession);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    /* auditReset restarts the digest and the exclusive status */
+    XMEMSET(digest, 0, sizeof(digest));
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_auditReset | TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive |
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    /* The exclusive session may require that it is */
+    AssertIntEQ(SendExclusiveGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession), TPM_RC_SUCCESS);
+
+    /* Ending the session, by a flush or without continueSession, ends its
+     * exclusive status */
+    AssertIntEQ(ctx.auditExclusive, sessH);
+    FlushHandle(&ctx, sessH);
+    AssertIntEQ(ctx.auditExclusive, 0);
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    XMEMSET(digest, 0, sizeof(digest));
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive);
+    AssertIntEQ(ctx.auditExclusive, 0);
+
+#ifndef FWTPM_NO_CONTEXT
+    /* A saved session keeps the status until it is flushed */
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    XMEMSET(digest, 0, sizeof(digest));
+    (void)RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession, digest);
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + cmdSz, sessH); cmdSz += 4;
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.auditExclusive, sessH);
+    FlushHandle(&ctx, sessH);
+    AssertIntEQ(ctx.auditExclusive, 0);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Session audit digest and exclusivity:", 0);
+}
+#endif /* !FWTPM_NO_AUDIT */
 
 static void CheckNoHandleAuditReply(TPM_CC code, int rspSize,
     const byte* nonceCaller, const byte* expectedParams, int expectedSz)
@@ -24564,6 +24729,10 @@ static void test_fwtpm_session_hmac_sweep(void)
         { TPM_CC_ContextSave,  TPM_RC_AUTH_CONTEXT, TPM_RC_AUTH_CONTEXT },
         { TPM_CC_FlushContext, TPM_RC_AUTH_CONTEXT, TPM_RC_AUTH_CONTEXT },
         { TPM_CC_GetTime,      TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+    #ifndef FWTPM_NO_AUDIT
+        { TPM_CC_GetCommandAuditDigest, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+        { TPM_CC_GetSessionAuditDigest, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+    #endif
         { TPM_CC_NV_Certify,   TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
         { TPM_CC_EventSequenceComplete, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
     #ifdef WOLFTPM_MLDSA_SIGN
@@ -24738,6 +24907,9 @@ static void test_fwtpm_session_hmac_sweep(void)
                         break;
                     case FW_HK_PCR_NULL:
                         handles[h] = PCR_FIRST;
+                        break;
+                    case FW_HK_HMAC_SESSION:
+                        handles[h] = sessionH;
                         break;
                     default:
                         break;
@@ -25666,14 +25838,14 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
     byte data[TPM2_HEADER_SIZE];
     byte digest[TPM_MAX_DIGEST_SIZE];
     int digestSz = 0;
-#ifndef FWTPM_NO_POLICY
+    byte params[2];
+    byte nonce[WC_SHA256_DIGEST_SIZE];
     UINT32 sessH;
-    int authStart;
+    int allocs;
     int pos;
     int rspSize;
     int rc;
     int i;
-#endif
 
     XMEMSET(&ctx, 0, sizeof(ctx));
     XMEMSET(&sess, 0, sizeof(sess));
@@ -25699,28 +25871,34 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
         0, NULL, NULL, 0, digest, &digestSz), TPM_RC_MEMORY);
     AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
 
-#ifndef FWTPM_NO_POLICY
+    /* A response that cannot be authenticated fails the command closed. The
+     * last allocation of an audited command is on the response side. */
     XMEMSET(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), TPM_RC_SUCCESS);
-    sessH = StartSessionHelper(&ctx, TPM_SE_POLICY);
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
     AssertIntNE(sessH, 0);
+    PutU16BE(params, 8);
+    XMEMSET(nonce, 0x5C, sizeof(nonce));
 
-    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
-        TPM_CC_PolicyGetDigest);
-    PutU32BE(gCmd + pos, sessH); pos += 4;
-    authStart = pos;
-    pos += 4;
-    PutU32BE(gCmd + pos, sessH); pos += 4;
-    PutU16BE(gCmd + pos, (UINT16)sizeof(data)); pos += 2;
-    XMEMCPY(gCmd + pos, data, sizeof(data)); pos += sizeof(data);
-    gCmd[pos++] = TPMA_SESSION_continueSession | TPMA_SESSION_audit;
-    PutU16BE(gCmd + pos, 0); pos += 2;
-    PutU32BE(gCmd + authStart, (UINT32)(pos - authStart - 4));
-    PutU32BE(gCmd + 2, (UINT32)pos);
+    pos = BuildNoHandleAuditCmd(&ctx, TPM_CC_GetRandom, sessH, params,
+        (int)sizeof(params), nonce);
+    gFwtpmTestAllocCount = 0;
+    gFwtpmTestFailAllocAt = 0;
+    AssertIntEQ(wolfSSL_SetAllocators(test_fwtpm_fail_malloc, oldFree,
+        oldRealloc), 0);
+    rspSize = FWTPM_MAX_COMMAND_SIZE;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    allocs = gFwtpmTestAllocCount;
+    AssertIntGT(allocs, 0);
 
+    pos = BuildNoHandleAuditCmd(&ctx, TPM_CC_GetRandom, sessH, params,
+        (int)sizeof(params), nonce);
     XMEMSET(gRsp, 0xA5, 64);
     gFwtpmTestAllocCount = 0;
-    gFwtpmTestFailAllocAt = 1;
+    gFwtpmTestFailAllocAt = allocs;
     AssertIntEQ(wolfSSL_SetAllocators(test_fwtpm_fail_malloc, oldFree,
         oldRealloc), 0);
     rspSize = FWTPM_MAX_COMMAND_SIZE;
@@ -25728,16 +25906,16 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
     AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
     AssertIntEQ(rc, TPM_RC_FAILURE);
     AssertIntEQ(rspSize, 0);
-    for (i = 0; i < TPM2_HEADER_SIZE + 4 + 2 + WC_SHA256_DIGEST_SIZE; i++) {
+    for (i = 0; i < TPM2_HEADER_SIZE + 4 + 2 + 8; i++) {
         AssertIntEQ(gRsp[i], 0);
     }
 
+    /* The failed command also flushed the session */
     rspSize = FWTPM_MAX_COMMAND_SIZE;
     AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
         TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_H0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_S0);
     FWTPM_Cleanup(&ctx);
-#endif
 
     fwtpm_pass("Command crypto allocation failures:", 0);
 }
@@ -36869,6 +37047,209 @@ static void test_fwtpm_set_capability_persists(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SetCapability survives reload and Clear:", 0);
 }
+
+#ifndef FWTPM_NO_AUDIT
+static int fwtpm_build_set_cc_audit(UINT16 auditAlg, UINT32 setCc,
+    UINT32 clearCc)
+{
+    int pos = 0;
+
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_SetCommandCodeAuditStatus); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, auditAlg); pos += 2;
+    PutU32BE(gCmd + pos, setCc != 0 ? 1 : 0); pos += 4;
+    if (setCc != 0) {
+        PutU32BE(gCmd + pos, setCc); pos += 4;
+    }
+    PutU32BE(gCmd + pos, clearCc != 0 ? 1 : 0); pos += 4;
+    if (clearCc != 0) {
+        PutU32BE(gCmd + pos, clearCc); pos += 4;
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+/* GetCapability(TPM_CAP_AUDIT_COMMANDS) into ccs, returns the count */
+static int fwtpm_get_audit_cmds(FWTPM_CTX* ctx, UINT32* ccs, int maxCcs)
+{
+    int cmdSz, rspSize = 0, rc, pos, count, i;
+
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_GetCapability);
+    PutU32BE(gCmd + cmdSz, TPM_CAP_AUDIT_COMMANDS); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, TPM_CC_FIRST); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, (UINT32)maxCcs); cmdSz += 4;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    if (rc != TPM_RC_SUCCESS || GetRspRC(gRsp) != TPM_RC_SUCCESS) {
+        return -1;
+    }
+    /* moreData(1) | capability(4) | count(4) | TPM_CC[] */
+    pos = TPM2_HEADER_SIZE + 1 + 4;
+    count = (int)GetU32BE(gRsp + pos);
+    pos += 4;
+    if (count > maxCcs || pos + count * 4 > rspSize) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        ccs[i] = GetU32BE(gRsp + pos + i * 4);
+    }
+    return count;
+}
+
+/* GetCommandAuditDigest with an unsigned (TPM_RH_NULL) attestation. Returns
+ * the offset of TPMS_COMMAND_AUDIT_INFO in gRsp, or -1. */
+static int fwtpm_get_cc_audit_info(FWTPM_CTX* ctx)
+{
+    int pos = 0, rspSize = 0, rc, i;
+
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_GetCommandAuditDigest); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_ENDORSEMENT); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + pos, 18); pos += 4; /* two empty password sessions */
+    for (i = 0; i < 2; i++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;             /* qualifyingData */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;  /* inScheme */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (rc != TPM_RC_SUCCESS || GetRspRC(gRsp) != TPM_RC_SUCCESS) {
+        return -1;
+    }
+    /* parameterSize(4) | TPM2B_ATTEST size(2) | magic(4) | type(2) */
+    pos = TPM2_HEADER_SIZE + 4 + 2 + 4;
+    if (GetU16BE(gRsp + pos) != TPM_ST_ATTEST_COMMAND_AUDIT) {
+        return -1;
+    }
+    pos += 2;
+    pos += 2 + GetU16BE(gRsp + pos);   /* qualifiedSigner */
+    pos += 2 + GetU16BE(gRsp + pos);   /* extraData */
+    pos += 17 + 8;                     /* clockInfo, firmwareVersion */
+    return (pos < rspSize) ? pos : -1;
+}
+
+static void fwtpm_audit_get_random(FWTPM_CTX* ctx)
+{
+    int cmdSz, rspSize = 0, rc;
+
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_GetRandom);
+    PutU16BE(gCmd + cmdSz, 8); cmdSz += 2;
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+
+/* Command audit: the audited list and its limits, the audit counter and
+ * digest, and which of them survive a TPM Reset. */
+static void test_fwtpm_command_audit(void)
+{
+    FWTPM_CTX ctx;
+    int i, rc, rspSize, cmdSz, pos;
+    UINT32 ccs[8];
+    byte ccList[8];
+    byte expected[WC_SHA256_DIGEST_SIZE];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+
+    memset(&ctx, 0, sizeof(ctx));
+    rc = fwtpm_test_startup(&ctx);
+    AssertIntEQ(rc, 0);
+
+    /* Only SetCommandCodeAuditStatus is audited by default */
+    AssertIntEQ(fwtpm_get_audit_cmds(&ctx, ccs, 8), 1);
+    AssertIntEQ(ccs[0], TPM_CC_SetCommandCodeAuditStatus);
+
+    /* Shutdown is never audited */
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_NULL, TPM_CC_GetRandom, 0);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_NULL, TPM_CC_Shutdown, 0);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    /* SetCommandCodeAuditStatus cannot be removed */
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_NULL, 0,
+        TPM_CC_SetCommandCodeAuditStatus);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(fwtpm_get_audit_cmds(&ctx, ccs, 8), 2);
+    AssertIntEQ(ccs[0], TPM_CC_SetCommandCodeAuditStatus);
+    AssertIntEQ(ccs[1], TPM_CC_GetRandom);
+
+    /* The algorithm and the list cannot change together */
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_SHA1, TPM_CC_GetTime, 0);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+
+    /* The first audited command started a new digest: counter 1 */
+    fwtpm_audit_get_random(&ctx);
+    pos = fwtpm_get_cc_audit_info(&ctx);
+    AssertIntGT(pos, 0);
+    AssertIntEQ(GetU32BE(gRsp + pos), 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + 4), 1);
+    pos += 8;
+    AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_SHA256);
+    pos += 2;
+    AssertIntEQ(GetU16BE(gRsp + pos), WC_SHA256_DIGEST_SIZE);
+    memcpy(digest, gRsp + pos + 2, sizeof(digest));
+    pos += 2 + WC_SHA256_DIGEST_SIZE;
+    /* commandDigest: the audited command codes in ascending order */
+    AssertIntEQ(GetU16BE(gRsp + pos), WC_SHA256_DIGEST_SIZE);
+    PutU32BE(ccList, TPM_CC_SetCommandCodeAuditStatus);
+    PutU32BE(ccList + 4, TPM_CC_GetRandom);
+    AssertIntEQ(wc_Sha256Hash(ccList, sizeof(ccList), expected), 0);
+    AssertIntEQ(memcmp(gRsp + pos + 2, expected, sizeof(expected)), 0);
+
+    /* An unsigned read leaves the digest running */
+    fwtpm_audit_get_random(&ctx);
+    pos = fwtpm_get_cc_audit_info(&ctx);
+    AssertIntGT(pos, 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + 4), 1);
+    AssertIntNE(memcmp(gRsp + pos + 12, digest, sizeof(digest)), 0);
+
+    /* TPM Resume and TPM Restart keep the digest, the counter with it */
+    for (i = 0; i < 2; i++) {
+        memcpy(digest, ctx.auditDigest.buffer, sizeof(digest));
+        rc = fwtpm_test_cycle(&ctx, TPM_SU_STATE,
+            (i == 0) ? TPM_SU_STATE : TPM_SU_CLEAR);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(ctx.auditDigest.size, WC_SHA256_DIGEST_SIZE);
+        AssertIntEQ(memcmp(ctx.auditDigest.buffer, digest, sizeof(digest)),
+            0);
+        fwtpm_audit_get_random(&ctx);
+        pos = fwtpm_get_cc_audit_info(&ctx);
+        AssertIntGT(pos, 0);
+        AssertIntEQ(GetU32BE(gRsp + pos + 4), 1);
+    }
+
+    /* TPM Reset clears the digest; the list and the counter persist */
+    rc = fwtpm_test_cycle(&ctx, TPM_SU_CLEAR, TPM_SU_CLEAR);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(fwtpm_get_audit_cmds(&ctx, ccs, 8), 2);
+    fwtpm_audit_get_random(&ctx);
+    pos = fwtpm_get_cc_audit_info(&ctx);
+    AssertIntGT(pos, 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + 4), 2);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Command audit list, counter and digest:", 0);
+}
+#endif /* !FWTPM_NO_AUDIT */
 #else
 /* Without an NV backend the command is not offered at all, so the dispatcher
  * must refuse it rather than report a lock it could never keep. */
@@ -43395,6 +43776,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     #ifndef FWTPM_NO_NV
         test_fwtpm_set_capability();
         test_fwtpm_set_capability_persists();
+        #ifndef FWTPM_NO_AUDIT
+        test_fwtpm_command_audit();
+        #endif
     #else
         test_fwtpm_set_capability_absent();
     #endif
@@ -43690,6 +44074,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_no_handle_session_commands();
     test_fwtpm_startauthsession_session_tagged();
+#ifndef FWTPM_NO_AUDIT
+    test_fwtpm_session_audit();
+#endif
 
     /* GetCapability */
     test_fwtpm_getcap_algorithms();

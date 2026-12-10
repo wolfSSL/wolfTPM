@@ -167,6 +167,10 @@
  *   FWTPM_NO_PP            - PolicyPhysicalPresence and physical-presence
  *                           enforcement (drops the PP HAL, latch, and
  *                           FWTPM_PP_SetHAL)
+ *   FWTPM_NO_AUDIT         - command and session audit
+ *                            (SetCommandCodeAuditStatus/GetCommandAuditDigest/
+ *                            GetSessionAuditDigest); automatically set with
+ *                            FWTPM_NO_ATTESTATION
  *
  * These flags are independent; select exactly the command groups your fTPM does
  * not need. There is intentionally no single "minimal" umbrella macro - dropping
@@ -181,7 +185,19 @@
  *                        numbered above the hash-sequence range, so removing it
  *                        would renumber them between gated and ungated builds.
  *   FWTPM_NO_CONTEXT   - ctxProtectKey/ctxProtectKeyValid, contextSeqCounter,
- *                        contextLive[]/contextLiveCount */
+ *                        contextLive[]/contextLiveCount
+ *   FWTPM_NO_AUDIT     - the command audit state and each session's audit
+ *                        digest */
+
+/* The audit digests are read only through attestation commands */
+#if defined(FWTPM_NO_ATTESTATION) && !defined(FWTPM_NO_AUDIT)
+    #define FWTPM_NO_AUDIT
+#endif
+
+#ifndef FWTPM_NO_AUDIT
+/* Audited commands: one bit per (commandCode - TPM_CC_FIRST) */
+#define FWTPM_AUDIT_CMD_BYTES ((TPM_CC_LAST - TPM_CC_FIRST) / 8 + 1)
+#endif
 
 /* ZGen_2Phase operates on secret scalars and caller-supplied points. Its
  * full-point multiplication requires the public, RNG-taking wolfCrypt API so
@@ -796,6 +812,10 @@ typedef struct FWTPM_Session {
     int nvWrittenState;             /* PolicyNvWritten writtenSet */
     UINT32 pcrUpdateCounter;        /* PCR update counter seen by PolicyPCR */
     int hasPcrUpdateCounter;        /* 1 once PolicyPCR has been evaluated */
+#ifndef FWTPM_NO_AUDIT
+    int isAudit;                    /* Session has been used for audit */
+    TPM2B_DIGEST auditDigest;       /* Session audit digest */
+#endif
 #ifdef WOLFTPM_SPDM
     int checkSecureChannel;         /* 1 once PolicyTransportSPDM has been called */
     int checkReqKey;                /* PolicyTransportSPDM bound reqKeyName */
@@ -1002,6 +1022,16 @@ typedef struct FWTPM_CTX {
      * part (Part 3 Sec.30.4). */
     byte configEnable[FWTPM_CONFIG_COUNT];
     byte configLock[FWTPM_CONFIG_COUNT];
+#ifndef FWTPM_NO_AUDIT
+    /* Command audit. The algorithm, counter and command list are
+     * persisted, and the digest over Shutdown(STATE); it is cleared by TPM
+     * Reset and the exclusive audit session by any Startup. */
+    TPMI_ALG_HASH auditHashAlg;
+    UINT64 auditCounter;
+    byte auditCmds[FWTPM_AUDIT_CMD_BYTES];
+    TPM2B_DIGEST auditDigest;
+    TPM_HANDLE auditExclusive;  /* Exclusive audit session, 0 if none */
+#endif
 #ifndef FWTPM_NO_DA
     /* Dictionary Attack protection state */
     UINT32 daFailedTries;       /* Failed auth count, persisted in NV */
@@ -1252,6 +1282,12 @@ void FwPersistentStoredKey(FWTPM_CTX* ctx, const FWTPM_Object* obj,
  * keyExpandBuf, or on the heap with WOLFTPM_SMALL_STACK. */
 TPM_RC FwPersistentExpand(FWTPM_CTX* ctx, FWTPM_Object* obj);
 void FwPersistentCollapse(FWTPM_CTX* ctx);
+
+#ifndef FWTPM_NO_AUDIT
+/* Command audit state of a new TPM: SHA-256, counter zero, and only
+ * TPM2_SetCommandCodeAuditStatus audited */
+void FwAuditDefaults(FWTPM_CTX* ctx);
+#endif
 
 #ifndef FWTPM_NO_NV
 /* Data storage of an NV index. FwNvDataAlloc gives the index zeroed data of

@@ -319,21 +319,18 @@ in wolftpm-examples for a worked selection.
 
 ### Missing Commands -- TODO
 
-#### v1.38 Baseline (8 missing commands)
+#### v1.38 Baseline (5 missing commands)
 
 ##### Medium (moderate logic, builds on existing infrastructure)
 
 | Command | Spec Section | Difficulty | Notes |
 |---------|-------------|------------|-------|
-| `TPM2_SetCommandCodeAuditStatus` | 21.2 | Medium | Manage list of commands that are audited. Needs audit bitmap in context |
 | `TPM2_PP_Commands` | 26.2 | Medium | Manage physical presence command list. Needs PP command bitmap |
 
 ##### Hard (complex crypto or new subsystems)
 
 | Command | Spec Section | Difficulty | Notes |
 |---------|-------------|------------|-------|
-| `TPM2_GetSessionAuditDigest` | 18.5 | Hard | Sign session audit digest. Requires session audit tracking (running hash of all commands in session). New subsystem |
-| `TPM2_GetCommandAuditDigest` | 18.6 | Hard | Sign command audit digest. Requires command audit log with running hash. New subsystem |
 | `TPM2_Commit` | 19.2 | Hard | DAA/anonymous attestation ephemeral key. Complex ECC point math (K,L,E generation). Needs DAA support in wolfCrypt |
 | `TPM2_SetAlgorithmSet` | 26.3 | Hard | Vendor-specific algorithm configuration. Rarely implemented, can return TPM_RC_COMMAND_CODE |
 | `TPM2_FieldUpgradeStart` | 27.2 | Hard | Firmware upgrade initiation. Vendor-specific, requires secure update infrastructure |
@@ -371,10 +368,10 @@ documented PQC-only restriction.
 
 | Spec Version | Total Commands | Implemented | Missing | Coverage |
 |-------------|---------------|-------------|---------|----------|
-| v1.38 | 113 | 105 | 8  | 93% |
-| v1.59 | 120 | 105 | 15 | 88% |
-| v1.84 | 129 | 113 | 16 | 88% |
-| v1.85 | 137 | 121 | 16 | 88% |
+| v1.38 | 113 | 108 | 5  | 96% |
+| v1.59 | 120 | 108 | 12 | 90% |
+| v1.84 | 129 | 116 | 13 | 90% |
+| v1.85 | 137 | 124 | 13 | 91% |
 
 Counts are for a default build, which has neither SPDM nor the vendor test
 command. `TPM2_PolicyTransportSPDM` is implemented whenever `WOLFTPM_SPDM` is

@@ -553,6 +553,12 @@ int FWTPM_Init(FWTPM_CTX* ctx)
     }
 #endif
 
+#ifndef FWTPM_NO_AUDIT
+    if (rc == 0) {
+        FwAuditDefaults(ctx);
+    }
+#endif
+
     /* Initialize NV storage - loads existing state or creates fresh seeds */
 #ifndef FWTPM_NO_NV
     if (rc == 0) {

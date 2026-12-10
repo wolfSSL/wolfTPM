@@ -121,7 +121,7 @@ static FWTPM_HashSeq* FwFindHashSeq(FWTPM_CTX* ctx, TPM_HANDLE handle);
 static int    FwGetCmdCount(void);
 static TPM_CC FwGetCmdCcAt(int idx);
 static UINT32 FwGetCmdAttrsAt(int idx);
-#ifndef FWTPM_NO_POLICY
+#if !defined(FWTPM_NO_POLICY) || !defined(FWTPM_NO_AUDIT)
 static int    FwCommandIsImplemented(TPM_CC cc);
 #endif
 
@@ -1109,6 +1109,201 @@ WOLFTPM_TEST_VIS int FwComputeCpHash(TPMI_ALG_HASH hashAlg, TPM_CC cmdCode,
     return rc;
 }
 
+#ifndef FWTPM_NO_AUDIT
+static int FwAuditIsSet(FWTPM_CTX* ctx, TPM_CC cc)
+{
+    word32 bit;
+
+    if (cc < TPM_CC_FIRST || cc > TPM_CC_LAST) {
+        return 0;
+    }
+    bit = cc - TPM_CC_FIRST;
+    return (ctx->auditCmds[bit / 8] & (1u << (bit % 8))) != 0;
+}
+
+void FwAuditDefaults(FWTPM_CTX* ctx)
+{
+    word32 bit = TPM_CC_SetCommandCodeAuditStatus - TPM_CC_FIRST;
+
+    ctx->auditHashAlg = TPM_ALG_SHA256;
+    ctx->auditCounter = 0;
+    XMEMSET(ctx->auditCmds, 0, sizeof(ctx->auditCmds));
+    ctx->auditCmds[bit / 8] = (byte)(1u << (bit % 8));
+    XMEMSET(&ctx->auditDigest, 0, sizeof(ctx->auditDigest));
+    ctx->auditExclusive = 0;
+}
+
+/* Add (set) or remove a command from the audit list. Returns 1 if the list
+ * changed. Shutdown is never audited and SetCommandCodeAuditStatus always
+ * is (Part 3 Sec.21.2). */
+static int FwAuditSetCmd(FWTPM_CTX* ctx, TPM_CC cc, int set)
+{
+    word32 bit;
+    byte mask;
+
+    if (cc < TPM_CC_FIRST || cc > TPM_CC_LAST ||
+            !FwCommandIsImplemented(cc)) {
+        return 0;
+    }
+    bit = cc - TPM_CC_FIRST;
+    mask = (byte)(1u << (bit % 8));
+    if (set) {
+        if (cc == TPM_CC_Shutdown || (ctx->auditCmds[bit / 8] & mask) != 0) {
+            return 0;
+        }
+        ctx->auditCmds[bit / 8] |= mask;
+    }
+    else {
+        if (cc == TPM_CC_SetCommandCodeAuditStatus ||
+                (ctx->auditCmds[bit / 8] & mask) == 0) {
+            return 0;
+        }
+        ctx->auditCmds[bit / 8] &= (byte)~mask;
+    }
+    return 1;
+}
+
+/* commandDigest: the audit hash of the audited command codes, each a
+ * big-endian UINT32, in ascending order */
+static TPM_RC FwAuditCommandDigest(FWTPM_CTX* ctx, TPM2B_DIGEST* out)
+{
+    FWTPM_DECLARE_VAR(hashCtx, wc_HashAlg);
+    enum wc_HashType wcHash = FwGetWcHashType(ctx->auditHashAlg);
+    int dSize = TPM2_GetHashDigestSize(ctx->auditHashAlg);
+    int rc = TPM_RC_SUCCESS;
+    int initOk = 0;
+    TPM_CC cc;
+    byte ccBuf[4];
+
+    if (dSize <= 0) {
+        return TPM_RC_HASH;
+    }
+
+    FWTPM_ALLOC_VAR(hashCtx, wc_HashAlg);
+
+    if (rc == 0) {
+        rc = wc_HashInit(hashCtx, wcHash);
+        initOk = (rc == 0);
+    }
+    for (cc = TPM_CC_FIRST; cc <= TPM_CC_LAST && rc == 0; cc++) {
+        if (FwAuditIsSet(ctx, cc) && FwCommandIsImplemented(cc)) {
+            FwStoreU32BE(ccBuf, cc);
+            rc = wc_HashUpdate(hashCtx, wcHash, ccBuf, sizeof(ccBuf));
+        }
+    }
+    if (rc == 0) {
+        rc = wc_HashFinal(hashCtx, wcHash, out->buffer);
+    }
+    if (rc == 0) {
+        out->size = (UINT16)dSize;
+    }
+
+    if (initOk) {
+        wc_HashFree(hashCtx, wcHash);
+    }
+    FWTPM_FREE_VAR(hashCtx);
+    return (rc == 0) ? TPM_RC_SUCCESS : TPM_RC_FAILURE;
+}
+
+/* cpHash of a command for an audit digest, over its parameters as received */
+static TPM_RC FwAuditCpHash(FWTPM_CTX* ctx, TPMI_ALG_HASH hashAlg,
+    TPM_CC cmdCode, const byte* cmdBuf, int cmdSize, int handleCnt,
+    int cpStart, byte* cpHash)
+{
+    TPM_HANDLE handles[4];
+    int cpHashSz = 0;
+    int i;
+
+    for (i = 0; i < handleCnt && i < 4; i++) {
+        handles[i] = FwLoadU32BE(cmdBuf + TPM2_HEADER_SIZE + i * 4);
+    }
+    if (FwComputeCpHash(hashAlg, cmdCode, cmdBuf, cmdSize, handles, i,
+            ctx, cpStart, cpHash, &cpHashSz) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* digest := H(digest || cpHash || rpHash) */
+static TPM_RC FwAuditExtend(TPMI_ALG_HASH hashAlg, TPM2B_DIGEST* digest,
+    const byte* cpHash, TPM_CC cmdCode, const byte* rpBytes, int rpSize)
+{
+    byte cpRp[2 * TPM_MAX_DIGEST_SIZE];
+    int dSize = TPM2_GetHashDigestSize(hashAlg);
+    int rpHashSz = 0;
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    if (dSize <= 0) {
+        return TPM_RC_HASH;
+    }
+    XMEMCPY(cpRp, cpHash, dSize);
+    if (FwComputeRpHash(hashAlg, cmdCode, rpBytes, rpSize, cpRp + dSize,
+            &rpHashSz) != 0 ||
+        FwHashOneShot(hashAlg, digest->buffer, digest->size, cpRp,
+            (word32)(2 * dSize), digest->buffer) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    digest->size = (UINT16)dSize;
+    return rc;
+}
+
+/* After a successful command, extend the digest of its audit session and
+ * update the exclusive audit session, then the command audit digest.
+ * auditAttribs is the session attributes the
+ * response returns. cmdAlg is the audit algorithm the command's cpHash was
+ * taken with: a command that changed it is not audited. */
+static TPM_RC FwAuditRecord(FWTPM_CTX* ctx, TPM_CC cmdCode,
+    int sessionsAllowed, FWTPM_Session* auditSess, UINT8* auditAttribs,
+    const byte* sessCpHash, int cmdAudited, TPMI_ALG_HASH cmdAlg,
+    const byte* cmdCpHash, const byte* rpBytes, int rpSize)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int dSize;
+
+    if (auditSess != NULL) {
+        if (!auditSess->isAudit ||
+                (*auditAttribs & TPMA_SESSION_auditReset) != 0) {
+            dSize = TPM2_GetHashDigestSize(auditSess->authHash);
+            auditSess->isAudit = 1;
+            XMEMSET(&auditSess->auditDigest, 0,
+                sizeof(auditSess->auditDigest));
+            auditSess->auditDigest.size = (UINT16)dSize;
+            ctx->auditExclusive = auditSess->handle;
+        }
+        else if (ctx->auditExclusive != auditSess->handle) {
+            ctx->auditExclusive = 0;
+        }
+        if (ctx->auditExclusive == auditSess->handle) {
+            *auditAttribs |= TPMA_SESSION_auditExclusive;
+        }
+        else {
+            *auditAttribs &= (UINT8)~TPMA_SESSION_auditExclusive;
+        }
+        rc = FwAuditExtend(auditSess->authHash, &auditSess->auditDigest,
+            sessCpHash, cmdCode, rpBytes, rpSize);
+    }
+    else if (sessionsAllowed) {
+        ctx->auditExclusive = 0;
+    }
+
+    if (rc == 0 && cmdAudited && cmdAlg == ctx->auditHashAlg) {
+        /* A new digest starts at zero and counts as a new audit */
+        if (ctx->auditDigest.size == 0) {
+            dSize = TPM2_GetHashDigestSize(ctx->auditHashAlg);
+            XMEMSET(&ctx->auditDigest, 0, sizeof(ctx->auditDigest));
+            ctx->auditDigest.size = (UINT16)dSize;
+            ctx->auditCounter++;
+            rc = (TPM_RC)FWTPM_NV_SaveAudit(ctx);
+        }
+        if (rc == 0) {
+            rc = FwAuditExtend(ctx->auditHashAlg, &ctx->auditDigest,
+                cmdCpHash, cmdCode, rpBytes, rpSize);
+        }
+    }
+    return rc;
+}
+#endif /* !FWTPM_NO_AUDIT */
+
 /** \brief Compute session HMAC for command or response authorization.
  * Command:  HMAC(key, cpHash  || nonceCaller || nonceTPM    || attrs)
  * Response: HMAC(key, rpHash  || nonceTPM    || nonceCaller || attrs)
@@ -1466,6 +1661,16 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 ctx->resetCount = oldResetCount;
                 ctx->restartCount = oldRestartCount;
             }
+        #ifndef FWTPM_NO_AUDIT
+            /* The sessions are gone, and TPM Reset clears the command audit
+             * digest */
+            if (rc == TPM_RC_SUCCESS) {
+                ctx->auditExclusive = 0;
+                if (startupType == TPM_SU_CLEAR && !stateShutdown) {
+                    ctx->auditDigest.size = 0;
+                }
+            }
+        #endif
         }
 
         if (rc == 0 && startupType == TPM_SU_CLEAR) {
@@ -2469,6 +2674,10 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 { TPM_PT_LOCKOUT_INTERVAL,  0 }, /* patched: daRecoveryTime */
                 { TPM_PT_LOCKOUT_RECOVERY,  0 }, /* patched: daLockoutRecovery */
             #endif
+            #ifndef FWTPM_NO_AUDIT
+                { TPM_PT_AUDIT_COUNTER_0,   0 }, /* patched: auditCounter high */
+                { TPM_PT_AUDIT_COUNTER_1,   0 }, /* patched: auditCounter low */
+            #endif
             };
             int totalProps = (int)(sizeof(allProps) / sizeof(allProps[0]));
             int startIdx = 0;
@@ -2624,6 +2833,12 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     val = ctx->daRecoveryTime;
                 else if (prop == TPM_PT_LOCKOUT_RECOVERY)
                     val = ctx->daLockoutRecovery;
+            #endif
+            #ifndef FWTPM_NO_AUDIT
+                else if (prop == TPM_PT_AUDIT_COUNTER_0)
+                    val = (UINT32)(ctx->auditCounter >> 32);
+                else if (prop == TPM_PT_AUDIT_COUNTER_1)
+                    val = (UINT32)ctx->auditCounter;
             #endif
                 TPM2_Packet_AppendU32(rsp, prop);
                 TPM2_Packet_AppendU32(rsp, val);
@@ -2794,9 +3009,35 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             break;
         }
         case TPM_CAP_PP_COMMANDS:
-        case TPM_CAP_AUDIT_COMMANDS:
             TPM2_Packet_AppendU32(rsp, 0);
             break;
+        case TPM_CAP_AUDIT_COMMANDS: {
+        #ifndef FWTPM_NO_AUDIT
+            UINT32 count = 0;
+            int countPos = rsp->pos;
+            TPM_CC cc;
+
+            TPM2_Packet_AppendU32(rsp, 0); /* back-patched below */
+            for (cc = (property < TPM_CC_FIRST) ?
+                    (TPM_CC)TPM_CC_FIRST : property;
+                    cc <= TPM_CC_LAST; cc++) {
+                if (FwAuditIsSet(ctx, cc) && FwCommandIsImplemented(cc)) {
+                    if (count < propertyCount) {
+                        TPM2_Packet_AppendU32(rsp, cc);
+                        count++;
+                    }
+                    else {
+                        FwPatchMoreData(rsp, moreDataPos, 1);
+                        break;
+                    }
+                }
+            }
+            FwPatchU32BE(rsp, countPos, count);
+        #else
+            TPM2_Packet_AppendU32(rsp, 0);
+        #endif
+            break;
+        }
 
         /* TPML_TAGGED_POLICY: the hierarchy policies in handle order. One
          * that is not set is reported as TPM_ALG_NULL with no digest. */
@@ -4771,9 +5012,16 @@ static FWTPM_Session* FwFindSession(FWTPM_CTX* ctx, TPM_HANDLE handle)
 }
 
 /** \brief Free a session slot, securely zeroing session key material. */
-static void FwFreeSession(FWTPM_Session* sess)
+static void FwFreeSession(FWTPM_CTX* ctx, FWTPM_Session* sess)
 {
     if (sess != NULL) {
+    #ifndef FWTPM_NO_AUDIT
+        if (ctx->auditExclusive == sess->handle) {
+            ctx->auditExclusive = 0;
+        }
+    #else
+        (void)ctx;
+    #endif
         TPM2_ForceZero(sess, sizeof(FWTPM_Session));
     }
 }
@@ -4783,7 +5031,7 @@ static void FwFlushAllSessions(FWTPM_CTX* ctx)
     int i;
     for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
         if (ctx->sessions[i].used) {
-            FwFreeSession(&ctx->sessions[i]);
+            FwFreeSession(ctx, &ctx->sessions[i]);
         }
     }
 }
@@ -4811,6 +5059,11 @@ static int FwFlushSavedSession(FWTPM_CTX* ctx, TPM_HANDLE handle)
     for (i = 0; i < ctx->contextLiveCount; i++) {
         if (ctx->contextLiveHandle[i] == handle) {
             FwRemoveSavedContext(ctx, i);
+        #ifndef FWTPM_NO_AUDIT
+            if (ctx->auditExclusive == handle) {
+                ctx->auditExclusive = 0;
+            }
+        #endif
             return 1;
         }
     }
@@ -4869,7 +5122,7 @@ void FWTPM_FlushCommandClient(FWTPM_CTX* ctx, UINT32 clientId)
     }
     for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
         if (ctx->sessions[i].used && ctx->sessions[i].clientId == clientId) {
-            FwFreeSession(&ctx->sessions[i]);
+            FwFreeSession(ctx, &ctx->sessions[i]);
         }
     }
 #ifndef FWTPM_NO_CONTEXT
@@ -5667,7 +5920,7 @@ static TPM_RC FwCmd_FlushContext(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             #endif
             }
             else if (cmdTag != TPM_ST_SESSIONS) {
-                FwFreeSession(sess);
+                FwFreeSession(ctx, sess);
             }
             /* For a sessions-tagged command, the dispatcher keeps the target
              * alive until it has generated the response authorization area. */
@@ -14229,7 +14482,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Cleanup on error: free session if it was allocated */
     if (rc != 0 && sess != NULL) {
-        FwFreeSession(sess);
+        FwFreeSession(ctx, sess);
     }
     TPM2_ForceZero(salt, sizeof(salt));
 #ifdef WOLFTPM_SMALL_STACK
@@ -20525,6 +20778,224 @@ static TPM_RC FwCmd_NV_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #endif /* !FWTPM_NO_NV */
 #endif /* !FWTPM_NO_ATTESTATION */
 
+#ifndef FWTPM_NO_AUDIT
+/* --- TPM2_SetCommandCodeAuditStatus (CC 0x0140) ---
+ * auth | auditAlg | setList | clearList
+ * Changes the audit algorithm, which clears the audit digest, or the list of
+ * audited commands, but not both (Part 3 Sec.21.2). */
+static TPM_RC FwCmd_SetCommandCodeAuditStatus(FWTPM_CTX* ctx,
+    TPM2_Packet* cmd, int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
+{
+    TPM_RC rc;
+    UINT16 auditAlg = TPM_ALG_NULL;
+    UINT32 setCnt = 0, clearCnt = 0, i;
+    int setPos = 0, clearPos = 0;
+    int changed = 0;
+    TPMI_ALG_HASH oldAlg = ctx->auditHashAlg;
+    byte oldCmds[FWTPM_AUDIT_CMD_BYTES];
+
+    (void)FwGetU32(cmd); /* auth: owner or platform, checked at dispatch */
+    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    if (rc == 0) {
+        if (cmd->pos + 2 > cmdSize) {
+            rc = TPM_RC_COMMAND_SIZE;
+        }
+        else {
+            auditAlg = FwGetU16(cmd);
+            if (auditAlg != TPM_ALG_NULL &&
+                    FwTestHashAlg(auditAlg) != TPM_RC_SUCCESS) {
+                rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_1;
+            }
+        }
+    }
+    /* TPML_CC setList, then clearList */
+    if (rc == 0) {
+        if (cmd->pos + 4 > cmdSize) {
+            rc = TPM_RC_COMMAND_SIZE;
+        }
+        else {
+            setCnt = FwGetU32(cmd);
+            setPos = cmd->pos;
+            if (setCnt > MAX_CAP_CC) {
+                rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
+            }
+            else if (setCnt * 4 + 4 > (UINT32)(cmdSize - cmd->pos)) {
+                rc = TPM_RC_COMMAND_SIZE;
+            }
+        }
+    }
+    if (rc == 0) {
+        cmd->pos += (int)(setCnt * 4);
+        clearCnt = FwGetU32(cmd);
+        clearPos = cmd->pos;
+        if (clearCnt > MAX_CAP_CC) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
+        }
+        else if (clearCnt * 4 > (UINT32)(cmdSize - cmd->pos)) {
+            rc = TPM_RC_COMMAND_SIZE;
+        }
+    }
+    if (rc == 0) {
+        cmd->pos += (int)(clearCnt * 4);
+    }
+
+    XMEMCPY(oldCmds, ctx->auditCmds, sizeof(oldCmds));
+    if (rc == 0 && auditAlg != TPM_ALG_NULL && auditAlg != ctx->auditHashAlg) {
+        if (setCnt != 0 || clearCnt != 0) {
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+        }
+        else {
+            ctx->auditHashAlg = auditAlg;
+            changed = 1;
+        }
+    }
+    else if (rc == 0) {
+        for (i = 0; i < setCnt; i++) {
+            changed |= FwAuditSetCmd(ctx,
+                FwLoadU32BE(cmd->buf + setPos + i * 4), 1);
+        }
+        for (i = 0; i < clearCnt; i++) {
+            changed |= FwAuditSetCmd(ctx,
+                FwLoadU32BE(cmd->buf + clearPos + i * 4), 0);
+        }
+    }
+
+    if (rc == 0 && changed) {
+        rc = (TPM_RC)FWTPM_NV_SaveAudit(ctx);
+        if (rc != TPM_RC_SUCCESS) {
+            ctx->auditHashAlg = oldAlg;
+            XMEMCPY(ctx->auditCmds, oldCmds, sizeof(oldCmds));
+        }
+        else if (ctx->auditHashAlg != oldAlg) {
+            ctx->auditDigest.size = 0;
+        }
+    }
+    if (rc == 0) {
+        FwRspNoParams(rsp, cmdTag);
+    }
+    return rc;
+}
+
+/* Sign a TPMS_ATTEST of type with the attested audit info, for
+ * GetCommandAuditDigest and GetSessionAuditDigest. */
+static TPM_RC FwAuditAttest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
+    TPM2_Packet* rsp, UINT16 cmdTag, UINT32 signHandle, UINT16 type,
+    const byte* info, int infoSz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    TPM2B_DATA qualifyingData;
+    UINT16 sigScheme, sigHashAlg;
+    FWTPM_Object* sigObj;
+    FWTPM_DECLARE_BUF(attestBuf, FWTPM_MAX_PUB_BUF);
+    TPM2_Packet attestPkt;
+
+    FWTPM_ALLOC_BUF(attestBuf, FWTPM_MAX_PUB_BUF);
+
+    sigObj = FwFindObject(ctx, signHandle);
+    if (rc == 0 && sigObj == NULL && signHandle != TPM_RH_NULL) {
+        rc = TPM_RC_HANDLE;
+    }
+    if (rc == 0 && FwCheckAttestKey(sigObj) != 0) {
+        rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_2;
+    }
+    if (rc == 0) {
+        rc = FwParseAttestParams(cmd, cmdSize, cmdTag, sigObj,
+            &qualifyingData, &sigScheme, &sigHashAlg);
+    }
+    if (rc == 0) {
+        XMEMSET(attestBuf, 0, FWTPM_MAX_PUB_BUF);
+        attestPkt.buf = attestBuf;
+        attestPkt.pos = 0;
+        attestPkt.size = (int)FWTPM_MAX_PUB_BUF;
+
+        rc = FwAppendAttestCommonHeader(ctx, &attestPkt, type, sigObj,
+            &qualifyingData);
+    }
+    if (rc == 0) {
+        TPM2_Packet_AppendBytes(&attestPkt, (byte*)info, infoSz);
+        rc = FwBuildAttestResponse(ctx, rsp, cmdTag, sigObj,
+            sigScheme, sigHashAlg, attestBuf, attestPkt.pos);
+    }
+    FWTPM_FREE_BUF(attestBuf);
+    return rc;
+}
+
+/* --- TPM2_GetCommandAuditDigest (CC 0x0133) ---
+ * privacyHandle, signHandle | qualifyingData | inScheme
+ * Response: TPM2B_ATTEST + TPMT_SIGNATURE. A signed digest is reset. */
+static TPM_RC FwCmd_GetCommandAuditDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
+    int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
+{
+    TPM_RC rc;
+    UINT32 signHandle;
+    TPM2B_DIGEST commandDigest;
+    byte info[8 + 2 + 2 * (2 + TPM_MAX_DIGEST_SIZE)];
+    TPM2_Packet infoPkt;
+
+    (void)FwGetU32(cmd); /* privacyHandle: the endorsement hierarchy */
+    signHandle = FwGetU32(cmd);
+
+    /* TPMS_COMMAND_AUDIT_INFO */
+    rc = FwAuditCommandDigest(ctx, &commandDigest);
+    if (rc == 0) {
+        infoPkt.buf = info;
+        infoPkt.pos = 0;
+        infoPkt.size = (int)sizeof(info);
+        TPM2_Packet_AppendU64(&infoPkt, ctx->auditCounter);
+        TPM2_Packet_AppendU16(&infoPkt, ctx->auditHashAlg);
+        TPM2_Packet_AppendU16(&infoPkt, ctx->auditDigest.size);
+        TPM2_Packet_AppendBytes(&infoPkt, ctx->auditDigest.buffer,
+            ctx->auditDigest.size);
+        TPM2_Packet_AppendU16(&infoPkt, commandDigest.size);
+        TPM2_Packet_AppendBytes(&infoPkt, commandDigest.buffer,
+            commandDigest.size);
+        rc = FwAuditAttest(ctx, cmd, cmdSize, rsp, cmdTag, signHandle,
+            TPM_ST_ATTEST_COMMAND_AUDIT, info, infoPkt.pos);
+    }
+    if (rc == 0 && signHandle != TPM_RH_NULL) {
+        ctx->auditDigest.size = 0;
+    }
+    return rc;
+}
+
+/* --- TPM2_GetSessionAuditDigest (CC 0x014D) ---
+ * privacyAdminHandle, signHandle, sessionHandle | qualifyingData | inScheme
+ * Response: TPM2B_ATTEST + TPMT_SIGNATURE */
+static TPM_RC FwCmd_GetSessionAuditDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
+    int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    UINT32 signHandle, sessHandle;
+    FWTPM_Session* sess;
+    byte info[1 + 2 + TPM_MAX_DIGEST_SIZE];
+    TPM2_Packet infoPkt;
+
+    (void)FwGetU32(cmd); /* privacyAdminHandle: the endorsement hierarchy */
+    signHandle = FwGetU32(cmd);
+    sessHandle = FwGetU32(cmd);
+
+    sess = FwFindSession(ctx, sessHandle);
+    if (sess == NULL || !sess->isAudit) {
+        rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_3;
+    }
+
+    /* TPMS_SESSION_AUDIT_INFO */
+    if (rc == 0) {
+        infoPkt.buf = info;
+        infoPkt.pos = 0;
+        infoPkt.size = (int)sizeof(info);
+        TPM2_Packet_AppendU8(&infoPkt,
+            (byte)(ctx->auditExclusive == sessHandle));
+        TPM2_Packet_AppendU16(&infoPkt, sess->auditDigest.size);
+        TPM2_Packet_AppendBytes(&infoPkt, sess->auditDigest.buffer,
+            sess->auditDigest.size);
+        rc = FwAuditAttest(ctx, cmd, cmdSize, rsp, cmdTag, signHandle,
+            TPM_ST_ATTEST_SESSION_AUDIT, info, infoPkt.pos);
+    }
+    return rc;
+}
+#endif /* !FWTPM_NO_AUDIT */
+
 #ifndef FWTPM_NO_CREDENTIAL
 
 /* AES key size (bytes) for credential wrap from a Storage key's symmetric def.
@@ -23665,6 +24136,12 @@ static const FWTPM_CMD_ENTRY fwCmdTable[] = {
     FW_CMD(TPM_CC_NV_Certify,         FwCmd_NV_Certify,           3, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
 #endif
 #endif /* !FWTPM_NO_ATTESTATION */
+    /* --- Audit --- */
+#ifndef FWTPM_NO_AUDIT
+    FW_CMD(TPM_CC_GetCommandAuditDigest, FwCmd_GetCommandAuditDigest, 2, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_GetSessionAuditDigest, FwCmd_GetSessionAuditDigest, 3, 2, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
+    FW_CMD(TPM_CC_SetCommandCodeAuditStatus, FwCmd_SetCommandCodeAuditStatus, 1, 1, 0, FW_CMD_MOD_NV | FW_CMD_RO_DENY),
+#endif /* !FWTPM_NO_AUDIT */
     /* --- Credentials --- */
 #ifndef FWTPM_NO_CREDENTIAL
     FW_CMD(TPM_CC_MakeCredential,     FwCmd_MakeCredential,       1, 0, 0, FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC),
@@ -23753,7 +24230,7 @@ static const FWTPM_CMD_ENTRY* FwFindCmdEntry(TPM_CC cc)
     return NULL;
 }
 
-#ifndef FWTPM_NO_POLICY
+#if !defined(FWTPM_NO_POLICY) || !defined(FWTPM_NO_AUDIT)
 static int FwCommandIsImplemented(TPM_CC cc)
 {
     return FwFindCmdEntry(cc) != NULL;
@@ -23811,7 +24288,15 @@ WOLFTPM_TEST_VIS int FwCmdHandleKind(TPM_CC cc, int idx)
         case TPM_CC_Rewrap:
             return FW_HK_OBJECT_NULL;
         case TPM_CC_GetTime:
+        case TPM_CC_GetCommandAuditDigest:
             return (idx == 1) ? FW_HK_OBJECT_NULL : FW_HK_ENDORSEMENT;
+        case TPM_CC_GetSessionAuditDigest:
+            if (idx == 2) {
+                return FW_HK_HMAC_SESSION;
+            }
+            return (idx == 1) ? FW_HK_OBJECT_NULL : FW_HK_ENDORSEMENT;
+        case TPM_CC_SetCommandCodeAuditStatus:
+            return FW_HK_PROVISION;
         case TPM_CC_EvictControl:
             return (idx == 1) ? FW_HK_OBJECT : FW_HK_PROVISION;
         case TPM_CC_EventSequenceComplete:
@@ -23915,6 +24400,8 @@ static int FwHandleKindValid(int kind, TPM_HANDLE handle)
             return handle == TPM_RH_ENDORSEMENT;
         case FW_HK_PCR_NULL:
             return handle <= PCR_LAST || handle == TPM_RH_NULL;
+        case FW_HK_HMAC_SESSION:
+            return range == HR_HMAC_SESSION;
         default:
             break;
     }
@@ -24409,6 +24896,13 @@ static TPM_RC FwCheckSessionAttributes(const FWTPM_CMD_ENTRY* entry,
         if ((attribs & TPMA_SESSION_audit) != 0 && ++(*auditCnt) > 1) {
             return TPM_RC_ATTRIBUTES;
         }
+    #ifndef FWTPM_NO_AUDIT
+        /* A policy session cannot be an audit session */
+        if ((attribs & TPMA_SESSION_audit) != 0 &&
+                (sessHandle & HR_RANGE_MASK) == HR_POLICY_SESSION) {
+            return TPM_RC_ATTRIBUTES;
+        }
+    #endif
     }
     if (sessIdx >= (int)entry->authHandleCnt && use == 0) {
         return TPM_RC_ATTRIBUTES;
@@ -24422,7 +24916,7 @@ static void FwFreeCreatedHandle(FWTPM_CTX* ctx, TPM_HANDLE handle)
 {
     if ((handle & 0xFF000000) == HMAC_SESSION_FIRST ||
             (handle & 0xFF000000) == POLICY_SESSION_FIRST) {
-        FwFreeSession(FwFindSession(ctx, handle));
+        FwFreeSession(ctx, FwFindSession(ctx, handle));
     }
     else {
     #ifndef FWTPM_NO_HASH_CMDS
@@ -24465,6 +24959,15 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
     int doEncRsp = 0;               /* Encrypt outgoing response param */
 #endif
     int auditCnt = 0;
+#ifndef FWTPM_NO_AUDIT
+    int cmdAudited = 0;
+    TPMI_ALG_HASH cmdAuditAlg = TPM_ALG_NULL;
+    byte cmdAuditCpHash[TPM_MAX_DIGEST_SIZE];
+    int auditSessIdx = -1;          /* Session with the audit attribute */
+    byte sessAuditCpHash[TPM_MAX_DIGEST_SIZE];
+    TPM_RC auditRc;
+    int auditRpStart;
+#endif
     int pj, hj;                     /* Loop indices for auth validation */
     int transientIdx;
     TPM_HANDLE transientHandle;
@@ -24828,6 +25331,17 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                         FWTPM_Session* sess = FwFindSession(ctx, sessHandle);
                         if (sess != NULL) {
                             cmdAuths[cmdAuthCnt].sess = sess;
+
+#ifndef FWTPM_NO_AUDIT
+                            /* An auditExclusive session must already be the
+                             * exclusive audit session, even to start or
+                             * reset its audit (Part 1 Sec.17.3) */
+                            if ((attribs & TPMA_SESSION_auditExclusive) != 0 &&
+                                    ctx->auditExclusive != sessHandle) {
+                                rc = TPM_RC_EXCLUSIVE;
+                                break;
+                            }
+#endif
 
                             /* Update session's caller nonce */
                             sess->nonceCaller.size = nonceSize;
@@ -25627,6 +26141,33 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
         }
     }
 
+#ifndef FWTPM_NO_AUDIT
+    /* The audit digests take cpHash over the parameters as received */
+    if (FwAuditIsSet(ctx, cmdCode)) {
+        cmdAudited = 1;
+        cmdAuditAlg = ctx->auditHashAlg;
+        rc = FwAuditCpHash(ctx, cmdAuditAlg, cmdCode, cmdBuf, cmdSize,
+            entry->inHandleCnt, (cmdTag == TPM_ST_SESSIONS) ? cpStart :
+                TPM2_HEADER_SIZE + entry->inHandleCnt * 4,
+            cmdAuditCpHash);
+    }
+    for (pj = 0; pj < cmdAuthCnt && rc == TPM_RC_SUCCESS; pj++) {
+        if (cmdAuths[pj].sess != NULL &&
+                (cmdAuths[pj].attributes & TPMA_SESSION_audit) != 0) {
+            auditSessIdx = pj;
+            rc = FwAuditCpHash(ctx, cmdAuths[pj].sess->authHash, cmdCode,
+                cmdBuf, cmdSize, entry->inHandleCnt, cpStart,
+                sessAuditCpHash);
+        }
+    }
+    if (rc != TPM_RC_SUCCESS) {
+        *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+            TPM_ST_NO_SESSIONS, rc);
+        TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
+        return TPM_RC_SUCCESS;
+    }
+#endif /* !FWTPM_NO_AUDIT */
+
 #ifndef FWTPM_NO_PARAM_ENC
     /* Command parameter decryption (after HMAC verification, before handler).
      * Per TPM 2.0 spec Part 1 Section 19.6.5: cpHash is computed over the encrypted
@@ -25701,6 +26242,18 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
     else if (cmdTag != TPM_ST_SESSIONS) {
         /* Non-session: handler already finalized the response */
         *rspSize = rspPkt.pos;
+    #ifndef FWTPM_NO_AUDIT
+        auditRpStart = TPM2_HEADER_SIZE + entry->outHandleCnt * 4;
+        auditRc = FwAuditRecord(ctx, cmdCode,
+            (entry->encDecFlags & FW_CMD_FLAG_NO_SESSIONS) == 0, NULL, NULL,
+            NULL, cmdAudited, cmdAuditAlg, cmdAuditCpHash,
+            rspBuf + auditRpStart, rspPkt.pos > auditRpStart ?
+                rspPkt.pos - auditRpStart : 0);
+        if (auditRc != TPM_RC_SUCCESS) {
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, auditRc);
+        }
+    #endif
     }
     else {
         /* Session response: handler wrote handles + parameterSize + params.
@@ -25783,12 +26336,31 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             rpBytes = rspBuf + rspParamStart;
             rpBytesSz = (int)rspParamSzVal;
         }
+#ifndef FWTPM_NO_AUDIT
+        /* The audit digests are extended before the response HMACs, which
+         * cover the auditExclusive attribute this updates */
+        if (!rspCryptoFailure) {
+            auditRc = FwAuditRecord(ctx, cmdCode, 1,
+                (auditSessIdx >= 0) ? cmdAuths[auditSessIdx].sess : NULL,
+                (auditSessIdx >= 0) ? &cmdAuths[auditSessIdx].attributes :
+                    NULL,
+                sessAuditCpHash, cmdAudited, cmdAuditAlg, cmdAuditCpHash,
+                rpBytes, rpBytesSz);
+            if (auditRc != TPM_RC_SUCCESS) {
+                rspCryptoFailure = 1;
+            }
+        }
+#endif
         /* Append auth area: one entry per command auth session.
          * rpHash is computed per-session using each session's authHash,
          * per TPM 2.0 Part 1 Section 19.6.5. */
         for (j = 0; j < cmdAuthCnt && !rspCryptoFailure; j++) {
             UINT8 rspAttribs = cmdAuths[j].attributes &
                 TPMA_SESSION_continueSession;
+#ifndef FWTPM_NO_AUDIT
+            rspAttribs |= cmdAuths[j].attributes & (TPMA_SESSION_audit |
+                TPMA_SESSION_auditExclusive);
+#endif
 #ifndef FWTPM_NO_PARAM_ENC
             /* Echo encrypt bit if response encryption was applied */
             if (doEncRsp && cmdAuths[j].sess == encSess) {
@@ -25895,7 +26467,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     if (cmdAuths[j].sess == pendingFlushSess) {
                         pendingFlushSess = NULL;
                     }
-                    FwFreeSession(cmdAuths[j].sess);
+                    FwFreeSession(ctx, cmdAuths[j].sess);
                     cmdAuths[j].sess = NULL;
                 }
             }
@@ -25942,13 +26514,13 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             if (cmdAuths[pj].sess == pendingFlushSess) {
                 pendingFlushSess = NULL;
             }
-            FwFreeSession(cmdAuths[pj].sess);
+            FwFreeSession(ctx, cmdAuths[pj].sess);
         }
     }
 
     /* FlushContext succeeds before response authorization is generated, but
      * its session target must not be released until that work is complete. */
-    FwFreeSession(pendingFlushSess);
+    FwFreeSession(ctx, pendingFlushSess);
 
 #ifndef FWTPM_NO_HASH_CMDS
     if (pendingFlushHashSeq != NULL) {

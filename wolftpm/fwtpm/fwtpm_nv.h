@@ -164,6 +164,15 @@ typedef struct FWTPM_NV_HEADER {
  * skips an unknown tag, so the journal stays readable both ways. */
 #define FWTPM_NV_TAG_CONFIGS           0x0039
 
+/* Command audit (value: UINT16 auditHashAlg + UINT32 auditCounter low and
+ * high words + the audited command bitmap, bit (commandCode - TPM_CC_FIRST)).
+ * A bitmap of another length is read for the bytes both sides share. */
+#define FWTPM_NV_TAG_AUDIT             0x003A
+
+/* Command audit digest (value: the digest, in the hash of the preceding
+ * FWTPM_NV_TAG_AUDIT). Written by Shutdown(STATE) when not empty. */
+#define FWTPM_NV_TAG_AUDIT_DIGEST      0x003B
+
 /* Primary cache (value: UINT32 hierarchy + byte[32] templateHash + ...) */
 #define FWTPM_NV_TAG_PRIMARY_CACHE     0x0060
 #define FWTPM_NV_TAG_PRIMARY_CACHE_DEL 0x0061
@@ -296,6 +305,7 @@ WOLFTPM_API int FWTPM_NV_SavePcrAuth(FWTPM_CTX* ctx);
 */
 WOLFTPM_API int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx);
 WOLFTPM_API int FWTPM_NV_SaveConfigs(FWTPM_CTX* ctx);
+WOLFTPM_API int FWTPM_NV_SaveAudit(FWTPM_CTX* ctx);
 
 /*!
     \ingroup wolfTPM_fwTPM_NV

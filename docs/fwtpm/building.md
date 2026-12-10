@@ -280,7 +280,8 @@ These fwTPM-specific macros disable entire groups of TPM 2.0 functionality to re
 
 | Macro | Default | Commands Excluded |
 |-------|---------|-------------------|
-| `FWTPM_NO_ATTESTATION` | not defined | `Quote`, `Certify`, `CertifyCreation`, `GetTime`, `NV_Certify` |
+| `FWTPM_NO_ATTESTATION` | not defined | `Quote`, `Certify`, `CertifyCreation`, `GetTime`, `NV_Certify`; also sets `FWTPM_NO_AUDIT` |
+| `FWTPM_NO_AUDIT` | not defined | `SetCommandCodeAuditStatus`, `GetCommandAuditDigest`, `GetSessionAuditDigest`, and command and session audit tracking, with its `FWTPM_AUDIT_CMD_BYTES` bitmap of audited commands |
 | `FWTPM_NO_NV` | not defined | `NV_DefineSpace`, `NV_UndefineSpace`, `NV_ReadPublic`, `NV_Write`, `NV_Read`, `NV_Extend`, `NV_Increment`, `NV_WriteLock`, `NV_ReadLock`, `NV_Certify`; also removes the in-memory NV index slots from `FWTPM_CTX` |
 | `FWTPM_NO_POLICY` | not defined | `PolicyGetDigest`, `PolicyRestart`, `PolicyPCR`, `PolicyPassword`, `PolicyAuthValue`, `PolicyCommandCode`, `PolicyOR`, `PolicySecret`, `PolicyAuthorize`, `PolicyNV` |
 | `FWTPM_NO_CREDENTIAL` | not defined | `MakeCredential`, `ActivateCredential` |

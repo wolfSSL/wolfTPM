@@ -178,7 +178,8 @@ FIFO とコマンドバッファの 8192 への拡大は、MLDSA-65 または ML
 
 | マクロ | 既定値 | 除外されるコマンド |
 |-------|---------|-------------------|
-| `FWTPM_NO_ATTESTATION` | 未定義 | `Quote`、`Certify`、`CertifyCreation`、`GetTime`、`NV_Certify` |
+| `FWTPM_NO_ATTESTATION` | 未定義 | `Quote`、`Certify`、`CertifyCreation`、`GetTime`、`NV_Certify`。`FWTPM_NO_AUDIT` も設定 |
+| `FWTPM_NO_AUDIT` | 未定義 | `SetCommandCodeAuditStatus`、`GetCommandAuditDigest`、`GetSessionAuditDigest`、およびコマンド監査とセッション監査の追跡 (監査対象コマンドのビットマップ `FWTPM_AUDIT_CMD_BYTES` を含む) |
 | `FWTPM_NO_NV` | 未定義 | `NV_DefineSpace`、`NV_UndefineSpace`、`NV_ReadPublic`、`NV_Write`、`NV_Read`、`NV_Extend`、`NV_Increment`、`NV_WriteLock`、`NV_ReadLock`、`NV_Certify`。また、メモリ上の NV インデックススロットを `FWTPM_CTX` から削除します |
 | `FWTPM_NO_POLICY` | 未定義 | `PolicyGetDigest`、`PolicyRestart`、`PolicyPCR`、`PolicyPassword`、`PolicyAuthValue`、`PolicyCommandCode`、`PolicyOR`、`PolicySecret`、`PolicyAuthorize`、`PolicyNV` |
 | `FWTPM_NO_CREDENTIAL` | 未定義 | `MakeCredential`、`ActivateCredential` |
