@@ -601,7 +601,7 @@ if [ "${STARTED_SERVER:-0}" -eq 1 ] && [ -x "$FWTPM_RESET" ]; then
     TPM2_SWTPM_PORT="$FWTPM_PORT" "$FWTPM_RESET" 17 -loc=4 2>&1 \
         | grep -q "TPM2_PCR_Reset success" || LOC_OK=0
     TPM2_SWTPM_PORT="$FWTPM_PORT" "$FWTPM_RESET" 17 -loc=0 2>&1 \
-        | grep -q "TPM_RC_LOCALITY" || LOC_OK=0
+        | grep -q "TPM2_PCR_Reset failed 0x907" || LOC_OK=0
     if [ $LOC_OK -eq 1 ]; then
         PASS=$((PASS + 1))
         echo "PASS: fwTPM PCR reset locality"

@@ -52,6 +52,40 @@ word32 wolfTPM2_RsaKey_Exponent(const byte* e, word32 eSz)
     #include <wolftpm/tpm2_linux.h>
 #endif
 
+/* Large locals are heap allocated with WOLFTPM_SMALL_STACK and are on the
+ * stack otherwise. Both forms are used as a pointer. The ALLOC macros set
+ * rc = MEMORY_E on failure and the FREE macros accept NULL. */
+#if defined(WOLFTPM_SMALL_STACK) && !defined(WOLFTPM2_NO_HEAP)
+    #define WOLFTPM2_DECLARE_VAR(name, type) \
+        type* name = NULL
+    #define WOLFTPM2_ALLOC_VAR(name, type) \
+        do { \
+            (name) = (type*)XMALLOC(sizeof(type), NULL, \
+                DYNAMIC_TYPE_TMP_BUFFER); \
+            if ((name) == NULL) { rc = MEMORY_E; } \
+        } while (0)
+    #define WOLFTPM2_FREE_VAR(name) \
+        XFREE(name, NULL, DYNAMIC_TYPE_TMP_BUFFER)
+    #define WOLFTPM2_DECLARE_BUF(name, sz) \
+        byte* name = NULL
+    #define WOLFTPM2_ALLOC_BUF(name, sz) \
+        do { \
+            (name) = (byte*)XMALLOC((sz), NULL, DYNAMIC_TYPE_TMP_BUFFER); \
+            if ((name) == NULL) { rc = MEMORY_E; } \
+        } while (0)
+    #define WOLFTPM2_FREE_BUF(name) \
+        XFREE(name, NULL, DYNAMIC_TYPE_TMP_BUFFER)
+#else
+    #define WOLFTPM2_DECLARE_VAR(name, type) \
+        type name[1]
+    #define WOLFTPM2_ALLOC_VAR(name, type) do { } while (0)
+    #define WOLFTPM2_FREE_VAR(name) do { } while (0)
+    #define WOLFTPM2_DECLARE_BUF(name, sz) \
+        byte name[(sz)]
+    #define WOLFTPM2_ALLOC_BUF(name, sz) do { } while (0)
+    #define WOLFTPM2_FREE_BUF(name) do { } while (0)
+#endif
+
 /* Local Functions */
 static int wolfTPM2_GetCapabilities_NoDev(WOLFTPM2_CAPS* cap);
 static void wolfTPM2_CopySymmetric(TPMT_SYM_DEF* out, const TPMT_SYM_DEF* in);
@@ -2486,46 +2520,55 @@ static int wolfTPM2_EncryptSecret_ECC(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
 {
     int rc;
     WC_RNG rng;
-    ecc_key eccKeyPriv, eccKeyPub;
+    WOLFTPM2_DECLARE_VAR(eccKeyPriv, ecc_key);
+    WOLFTPM2_DECLARE_VAR(eccKeyPub, ecc_key);
     const TPMT_PUBLIC *publicArea;
     TPM2B_ECC_POINT pubPoint, secretPoint;
     word32 keySz = 0;
     word32 xSz = sizeof(secretPoint.point.x.buffer);
 
     publicArea = &tpmKey->pub.publicArea;
+
+    rc = 0;
+    WOLFTPM2_ALLOC_VAR(eccKeyPriv, ecc_key);
+    WOLFTPM2_ALLOC_VAR(eccKeyPub, ecc_key);
+    if (rc != 0) {
+        goto exit;
+    }
+
     XMEMSET(&rng, 0, sizeof(rng));
-    XMEMSET(&eccKeyPub, 0, sizeof(eccKeyPub));
-    XMEMSET(&eccKeyPriv, 0, sizeof(eccKeyPriv));
+    XMEMSET(eccKeyPub, 0, sizeof(*eccKeyPub));
+    XMEMSET(eccKeyPriv, 0, sizeof(*eccKeyPriv));
     XMEMSET(&pubPoint, 0, sizeof(pubPoint));
     XMEMSET(&secretPoint, 0, sizeof(secretPoint));
 
     rc = wc_InitRng_ex(&rng, NULL, INVALID_DEVID);
     if (rc == 0) {
-        rc = wc_ecc_init_ex(&eccKeyPub, NULL, INVALID_DEVID);
+        rc = wc_ecc_init_ex(eccKeyPub, NULL, INVALID_DEVID);
     }
     if (rc == 0) {
-        rc = wc_ecc_init_ex(&eccKeyPriv, NULL, INVALID_DEVID);
+        rc = wc_ecc_init_ex(eccKeyPriv, NULL, INVALID_DEVID);
     }
 #ifdef ECC_TIMING_RESISTANT
     if (rc == 0) {
-        wc_ecc_set_rng(&eccKeyPriv, &rng);
-        wc_ecc_set_rng(&eccKeyPub, &rng);
+        wc_ecc_set_rng(eccKeyPriv, &rng);
+        wc_ecc_set_rng(eccKeyPub, &rng);
     }
 #endif
     if (rc == 0) {
         /* import peer public key */
-        rc = wolfTPM2_EccKey_TpmToWolf(dev, (WOLFTPM2_KEY*)tpmKey, &eccKeyPub);
+        rc = wolfTPM2_EccKey_TpmToWolf(dev, (WOLFTPM2_KEY*)tpmKey, eccKeyPub);
     }
     if (rc == 0) {
         /* create local private key */
-        rc = wc_ecc_make_key_ex(&rng, 0, &eccKeyPriv,
+        rc = wc_ecc_make_key_ex(&rng, 0, eccKeyPriv,
             TPM2_GetWolfCurve(publicArea->parameters.eccDetail.curveID));
     }
     if (rc == 0) {
-        keySz = wc_ecc_size(&eccKeyPriv);
+        keySz = wc_ecc_size(eccKeyPriv);
 
         /* export private's public point as data */
-        rc = wolfTPM2_EccKey_WolfToPubPoint(dev, &eccKeyPriv, &pubPoint);
+        rc = wolfTPM2_EccKey_WolfToPubPoint(dev, eccKeyPriv, &pubPoint);
     }
     if (rc == 0) {
         /* Export public point x/y into secret buffer for peer */
@@ -2537,7 +2580,7 @@ static int wolfTPM2_EncryptSecret_ECC(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
         secret->size = packet.pos;
     }
     if (rc == 0) {
-        rc = wc_ecc_shared_secret(&eccKeyPriv, &eccKeyPub,
+        rc = wc_ecc_shared_secret(eccKeyPriv, eccKeyPub,
             secretPoint.point.x.buffer, &xSz);
     }
     if (rc == 0) {
@@ -2570,14 +2613,17 @@ static int wolfTPM2_EncryptSecret_ECC(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
         );
     }
 
-    wc_ecc_free(&eccKeyPub);
-    wc_ecc_free(&eccKeyPriv);
+    wc_ecc_free(eccKeyPub);
+    wc_ecc_free(eccKeyPriv);
     wc_FreeRng(&rng);
-    TPM2_ForceZero(&eccKeyPub, sizeof(eccKeyPub));
-    TPM2_ForceZero(&eccKeyPriv, sizeof(eccKeyPriv));
+    TPM2_ForceZero(eccKeyPub, sizeof(*eccKeyPub));
+    TPM2_ForceZero(eccKeyPriv, sizeof(*eccKeyPriv));
     TPM2_ForceZero(&rng, sizeof(rng));
     TPM2_ForceZero(&secretPoint, sizeof(secretPoint));
 
+exit:
+    WOLFTPM2_FREE_VAR(eccKeyPriv);
+    WOLFTPM2_FREE_VAR(eccKeyPub);
     if (rc >= 0) {
         rc = (rc == data->size) ? 0 /* success */ : BUFFER_E /* fail */;
     }
@@ -2600,7 +2646,7 @@ static int wolfTPM2_EncryptSecret_RSA(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
     int rc, mgf;
     enum wc_HashType hashType;
     WC_RNG rng;
-    RsaKey rsaKey;
+    WOLFTPM2_DECLARE_VAR(rsaKey, RsaKey);
     const TPMT_PUBLIC *publicArea;
 
     publicArea = &tpmKey->pub.publicArea;
@@ -2622,16 +2668,22 @@ static int wolfTPM2_EncryptSecret_RSA(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
         return NOT_COMPILED_IN;
     }
 
+    rc = 0;
+    WOLFTPM2_ALLOC_VAR(rsaKey, RsaKey);
+    if (rc != 0) {
+        goto exit;
+    }
+
     XMEMSET(&rng, 0, sizeof(rng));
-    XMEMSET(&rsaKey, 0, sizeof(rsaKey));
+    XMEMSET(rsaKey, 0, sizeof(*rsaKey));
 
     rc = wc_InitRng_ex(&rng, NULL, INVALID_DEVID);
     if (rc == 0) {
-        rc = wc_InitRsaKey_ex(&rsaKey, NULL, INVALID_DEVID);
+        rc = wc_InitRsaKey_ex(rsaKey, NULL, INVALID_DEVID);
     }
 #ifdef WC_RSA_BLINDING
     if (rc == 0) {
-        wc_RsaSetRNG(&rsaKey, &rng);
+        wc_RsaSetRNG(rsaKey, &rng);
     }
 #endif
     if (rc == 0 && data->size == 0) {
@@ -2648,7 +2700,7 @@ static int wolfTPM2_EncryptSecret_RSA(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
         rc = wc_RNG_GenerateBlock(&rng, data->buffer, data->size);
     }
     if (rc == 0) {
-        rc = wolfTPM2_RsaKey_TpmToWolf(dev, (WOLFTPM2_KEY*)tpmKey, &rsaKey);
+        rc = wolfTPM2_RsaKey_TpmToWolf(dev, (WOLFTPM2_KEY*)tpmKey, rsaKey);
     }
     if (rc == 0) {
         secret->size = publicArea->unique.rsa.size;
@@ -2657,7 +2709,7 @@ static int wolfTPM2_EncryptSecret_RSA(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
             data->size,      /* inLen length of in parameter */
             secret->secret,  /* out encrypted msg created */
             secret->size,    /* outLen length of buffer available to hold encrypted msg */
-            &rsaKey,         /* key initialized RSA key struct */
+            rsaKey,         /* key initialized RSA key struct */
             &rng,            /* rng initialized WC_RNG struct */
             WC_RSA_OAEP_PAD, /* type type of padding to use (WC_RSA_OAEP_PAD or WC_RSA_PKCSV15_PAD) */
             hashType,        /* hash type of hash to use (choices can be found in hash.h) */
@@ -2667,11 +2719,13 @@ static int wolfTPM2_EncryptSecret_RSA(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
         );
     }
 
-    wc_FreeRsaKey(&rsaKey);
-    TPM2_ForceZero(&rsaKey, sizeof(rsaKey));
+    wc_FreeRsaKey(rsaKey);
+    TPM2_ForceZero(rsaKey, sizeof(*rsaKey));
     wc_FreeRng(&rng);
     TPM2_ForceZero(&rng, sizeof(rng));
 
+exit:
+    WOLFTPM2_FREE_VAR(rsaKey);
     if (rc > 0) {
         rc = (rc == secret->size) ? 0 /* success */ : BUFFER_E /* fail */;
     }
@@ -3162,12 +3216,19 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
     const byte* auth, int authSz)
 {
     int rc;
-    CreatePrimary_In  createPriIn;
-    CreatePrimary_Out createPriOut;
+    WOLFTPM2_DECLARE_VAR(createPriIn, CreatePrimary_In);
+    WOLFTPM2_DECLARE_VAR(createPriOut, CreatePrimary_Out);
     TPMT_TK_CREATION* ticket;
 
     if (dev == NULL || pkey == NULL || publicTemplate == NULL)
         return BAD_FUNC_ARG;
+
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(createPriIn, CreatePrimary_In);
+    WOLFTPM2_ALLOC_VAR(createPriOut, CreatePrimary_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
 
     /* set session auth to blank */
     wolfTPM2_SetAuthPassword(dev, 0, NULL);
@@ -3176,12 +3237,13 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
     XMEMSET(pkey, 0, sizeof(*pkey));
 
     /* setup create primary command */
-    XMEMSET(&createPriIn, 0, sizeof(createPriIn));
-    XMEMSET(&createPriOut, 0, sizeof(createPriOut));
+    XMEMSET(createPriIn, 0, sizeof(*createPriIn));
+    XMEMSET(createPriOut, 0, sizeof(*createPriOut));
     /* TPM_RH_OWNER, TPM_RH_ENDORSEMENT, TPM_RH_PLATFORM or TPM_RH_NULL */
-    createPriIn.primaryHandle = primaryHandle;
+    createPriIn->primaryHandle = primaryHandle;
     if (auth && authSz > 0) {
-        TPM2B_AUTH* createPriAuth = &createPriIn.inSensitive.sensitive.userAuth;
+        TPM2B_AUTH* createPriAuth =
+            &createPriIn->inSensitive.sensitive.userAuth;
         int nameAlgDigestSz = TPM2_GetHashDigestSize(publicTemplate->nameAlg);
         /* Ensure auth size matches the name algorithm digest size.
          * Note: Auth values shorter than the digest size are zero-padded
@@ -3192,7 +3254,8 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
             /* Reject oversized auth rather than silently truncating it,
              * consistent with wolfTPM2_CreateKey */
             if (authSz > nameAlgDigestSz) {
-                return BUFFER_E;
+                rc = BUFFER_E;
+                goto exit;
             }
             XMEMCPY(createPriAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
@@ -3203,47 +3266,48 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
         }
         else {
             if (authSz > (int)sizeof(createPriAuth->buffer)) {
-                return BUFFER_E;
+                rc = BUFFER_E;
+                goto exit;
             }
             XMEMCPY(createPriAuth->buffer, auth, authSz);
         }
         createPriAuth->size = authSz;
     }
-    XMEMCPY(&createPriIn.inPublic.publicArea, publicTemplate,
+    XMEMCPY(&createPriIn->inPublic.publicArea, publicTemplate,
         sizeof(TPMT_PUBLIC));
-    rc = TPM2_CreatePrimary(&createPriIn, &createPriOut);
+    rc = TPM2_CreatePrimary(createPriIn, createPriOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_CreatePrimary: failed %d: %s\n", rc,
             wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&createPriIn.inSensitive,
-            sizeof(createPriIn.inSensitive));
-        return rc;
+        TPM2_ForceZero(&createPriIn->inSensitive,
+            sizeof(createPriIn->inSensitive));
+        goto exit;
     }
-    pkey->handle.hndl = createPriOut.objectHandle;
+    pkey->handle.hndl = createPriOut->objectHandle;
     wolfTPM2_CopyAuth(&pkey->handle.auth,
-        &createPriIn.inSensitive.sensitive.userAuth);
-    wolfTPM2_CopyName(&pkey->handle.name, &createPriOut.name);
+        &createPriIn->inSensitive.sensitive.userAuth);
+    wolfTPM2_CopyName(&pkey->handle.name, &createPriOut->name);
     wolfTPM2_CopySymmetric(&pkey->handle.symmetric,
-        &createPriOut.outPublic.publicArea.parameters.asymDetail.symmetric);
-    wolfTPM2_CopyPub(&pkey->pub, &createPriOut.outPublic);
+        &createPriOut->outPublic.publicArea.parameters.asymDetail.symmetric);
+    wolfTPM2_CopyPub(&pkey->pub, &createPriOut->outPublic);
 
-    pkey->creationHash.size = createPriOut.creationHash.size;
+    pkey->creationHash.size = createPriOut->creationHash.size;
     if (pkey->creationHash.size > sizeof(pkey->creationHash.buffer)) {
         pkey->creationHash.size = sizeof(pkey->creationHash.buffer);
     }
-    XMEMCPY(pkey->creationHash.buffer, createPriOut.creationHash.buffer,
+    XMEMCPY(pkey->creationHash.buffer, createPriOut->creationHash.buffer,
         pkey->creationHash.size);
 
     ticket = &pkey->creationTicket;
-    ticket->tag = createPriOut.creationTicket.tag;
-    ticket->hierarchy = createPriOut.creationTicket.hierarchy;
-    ticket->digest.size = createPriOut.creationTicket.digest.size;
+    ticket->tag = createPriOut->creationTicket.tag;
+    ticket->hierarchy = createPriOut->creationTicket.hierarchy;
+    ticket->digest.size = createPriOut->creationTicket.digest.size;
     if (ticket->digest.size > sizeof(ticket->digest.buffer)) {
         ticket->digest.size = sizeof(ticket->digest.buffer);
     }
-    XMEMCPY(ticket->digest.buffer, createPriOut.creationTicket.digest.buffer,
+    XMEMCPY(ticket->digest.buffer, createPriOut->creationTicket.digest.buffer,
             ticket->digest.size);
 
 #ifdef DEBUG_WOLFTPM
@@ -3251,7 +3315,11 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
         (word32)pkey->handle.hndl, pkey->pub.size);
 #endif
 
-    TPM2_ForceZero(&createPriIn.inSensitive, sizeof(createPriIn.inSensitive));
+    TPM2_ForceZero(&createPriIn->inSensitive, sizeof(createPriIn->inSensitive));
+
+exit:
+    WOLFTPM2_FREE_VAR(createPriIn);
+    WOLFTPM2_FREE_VAR(createPriOut);
     return rc;
 }
 
@@ -3280,12 +3348,19 @@ int wolfTPM2_ChangeAuthKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 {
     int rc;
     ObjectChangeAuth_In changeIn;
-    ObjectChangeAuth_Out changeOut;
-    Load_In  loadIn;
+    WOLFTPM2_DECLARE_VAR(changeOut, ObjectChangeAuth_Out);
+    WOLFTPM2_DECLARE_VAR(loadIn, Load_In);
     Load_Out loadOut;
 
     if (dev == NULL || key == NULL || parent == NULL)
         return BAD_FUNC_ARG;
+
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(changeOut, ObjectChangeAuth_Out);
+    WOLFTPM2_ALLOC_VAR(loadIn, Load_In);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
 
     /* set session auth for key */
     wolfTPM2_SetAuthHandle(dev, 0, &key->handle);
@@ -3299,24 +3374,26 @@ int wolfTPM2_ChangeAuthKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     changeIn.parentHandle = parent->hndl;
     if (auth) {
         if (authSz < 0) {
-            return BAD_FUNC_ARG;
+            rc = BAD_FUNC_ARG;
+            goto exit;
         }
         /* Note: returns error instead of truncating for security (v3.11+) */
         if (authSz > (int)sizeof(changeIn.newAuth.buffer)) {
-            return BUFFER_E;
+            rc = BUFFER_E;
+            goto exit;
         }
         changeIn.newAuth.size = (UINT16)authSz;
         XMEMCPY(changeIn.newAuth.buffer, auth, authSz);
     }
 
-    rc = TPM2_ObjectChangeAuth(&changeIn, &changeOut);
+    rc = TPM2_ObjectChangeAuth(&changeIn, changeOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_ObjectChangeAuth failed %d: %s\n", rc,
                 wolfTPM2_GetRCString(rc));
     #endif
         TPM2_ForceZero(&changeIn, sizeof(changeIn));
-        return rc;
+        goto exit;
     }
 
     /* unload old key */
@@ -3326,11 +3403,11 @@ int wolfTPM2_ChangeAuthKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     wolfTPM2_SetAuthHandle(dev, 0, parent);
 
     /* Load new key */
-    XMEMSET(&loadIn, 0, sizeof(loadIn));
-    loadIn.parentHandle = parent->hndl;
-    wolfTPM2_CopyPriv(&loadIn.inPrivate, &changeOut.outPrivate);
-    wolfTPM2_CopyPub(&loadIn.inPublic, &key->pub);
-    rc = TPM2_Load(&loadIn, &loadOut);
+    XMEMSET(loadIn, 0, sizeof(*loadIn));
+    loadIn->parentHandle = parent->hndl;
+    wolfTPM2_CopyPriv(&loadIn->inPrivate, &changeOut->outPrivate);
+    wolfTPM2_CopyPub(&loadIn->inPublic, &key->pub);
+    rc = TPM2_Load(loadIn, &loadOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_Load key failed %d: %s\n", rc, wolfTPM2_GetRCString(rc));
@@ -3341,9 +3418,9 @@ int wolfTPM2_ChangeAuthKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
                 sizeof(key->handle.auth));
         }
         TPM2_ForceZero(&changeIn, sizeof(changeIn));
-        TPM2_ForceZero(&changeOut, sizeof(changeOut));
-        TPM2_ForceZero(&loadIn, sizeof(loadIn));
-        return rc;
+        TPM2_ForceZero(changeOut, sizeof(*changeOut));
+        TPM2_ForceZero(loadIn, sizeof(*loadIn));
+        goto exit;
     }
     key->handle.hndl = loadOut.objectHandle;
     wolfTPM2_CopyAuth(&key->handle.auth, &changeIn.newAuth);
@@ -3355,9 +3432,12 @@ int wolfTPM2_ChangeAuthKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 #endif
 
     TPM2_ForceZero(&changeIn, sizeof(changeIn));
-    TPM2_ForceZero(&changeOut, sizeof(changeOut));
-    TPM2_ForceZero(&loadIn, sizeof(loadIn));
+    TPM2_ForceZero(changeOut, sizeof(*changeOut));
+    TPM2_ForceZero(loadIn, sizeof(*loadIn));
 
+exit:
+    WOLFTPM2_FREE_VAR(changeOut);
+    WOLFTPM2_FREE_VAR(loadIn);
     return rc;
 }
 
@@ -3366,30 +3446,38 @@ int wolfTPM2_CreateKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
     const byte* auth, int authSz)
 {
     int rc;
-    Create_In  createIn;
-    Create_Out createOut;
+    WOLFTPM2_DECLARE_VAR(createIn, Create_In);
+    WOLFTPM2_DECLARE_VAR(createOut, Create_Out);
 
     if (dev == NULL || keyBlob == NULL || parent == NULL ||
             publicTemplate == NULL || authSz < 0) {
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(createIn, Create_In);
+    WOLFTPM2_ALLOC_VAR(createOut, Create_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* clear output key buffer */
     XMEMSET(keyBlob, 0, sizeof(WOLFTPM2_KEYBLOB));
-    XMEMSET(&createOut, 0, sizeof(createOut)); /* make sure pub struct is zero init */
+    XMEMSET(createOut, 0, sizeof(*createOut)); /* make sure pub struct is zero init */
 
     /* set session auth for parent key */
     wolfTPM2_SetAuthHandle(dev, 0, parent);
 
-    XMEMSET(&createIn, 0, sizeof(createIn));
-    createIn.parentHandle = parent->hndl;
+    XMEMSET(createIn, 0, sizeof(*createIn));
+    createIn->parentHandle = parent->hndl;
     if (auth) {
-        TPM2B_AUTH* pAuth = &createIn.inSensitive.sensitive.userAuth;
+        TPM2B_AUTH* pAuth = &createIn->inSensitive.sensitive.userAuth;
         int nameAlgDigestSz = TPM2_GetHashDigestSize(publicTemplate->nameAlg);
         if (nameAlgDigestSz > 0) {
             /* Reject oversized auth rather than silently truncating it */
             if (authSz > nameAlgDigestSz) {
-                return BUFFER_E;
+                rc = BUFFER_E;
+                goto exit;
             }
             XMEMCPY(pAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
@@ -3400,44 +3488,49 @@ int wolfTPM2_CreateKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
         }
         else {
             if (authSz > (int)sizeof(pAuth->buffer)) {
-                return BUFFER_E;
+                rc = BUFFER_E;
+                goto exit;
             }
             XMEMCPY(pAuth->buffer, auth, authSz);
         }
         pAuth->size = (UINT16)authSz;
     }
-    wolfTPM2_CopyPubT(&createIn.inPublic.publicArea, publicTemplate);
+    wolfTPM2_CopyPubT(&createIn->inPublic.publicArea, publicTemplate);
 
 #if 0
     /* Optional creation nonce */
-    createIn.outsideInfo.size = createNoneSz;
-    XMEMCPY(createIn.outsideInfo.buffer, createNonce, createIn.outsideInfo.size);
+    createIn->outsideInfo.size = createNoneSz;
+    XMEMCPY(createIn->outsideInfo.buffer, createNonce, createIn->outsideInfo.size);
 #endif
 
-    rc = TPM2_Create(&createIn, &createOut);
+    rc = TPM2_Create(createIn, createOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_Create key failed %d: %s\n", rc, wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-        return rc;
+        TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+        goto exit;
     }
 
 #ifdef DEBUG_WOLFTPM
     printf("TPM2_Create key: pub %d, priv %d\n",
-        createOut.outPublic.size, createOut.outPrivate.size);
-    TPM2_PrintPublicArea(&createOut.outPublic);
+        createOut->outPublic.size, createOut->outPrivate.size);
+    TPM2_PrintPublicArea(&createOut->outPublic);
 #endif
 
     wolfTPM2_CopyAuth(&keyBlob->handle.auth,
-        &createIn.inSensitive.sensitive.userAuth);
+        &createIn->inSensitive.sensitive.userAuth);
     wolfTPM2_CopySymmetric(&keyBlob->handle.symmetric,
-            &createOut.outPublic.publicArea.parameters.asymDetail.symmetric);
-    wolfTPM2_CopyPub(&keyBlob->pub, &createOut.outPublic);
-    wolfTPM2_CopyPriv(&keyBlob->priv, &createOut.outPrivate);
+            &createOut->outPublic.publicArea.parameters.asymDetail.symmetric);
+    wolfTPM2_CopyPub(&keyBlob->pub, &createOut->outPublic);
+    wolfTPM2_CopyPriv(&keyBlob->priv, &createOut->outPrivate);
 
-    TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-    TPM2_ForceZero(&createOut.outPrivate, sizeof(createOut.outPrivate));
+    TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+    TPM2_ForceZero(&createOut->outPrivate, sizeof(createOut->outPrivate));
+
+exit:
+    WOLFTPM2_FREE_VAR(createIn);
+    WOLFTPM2_FREE_VAR(createOut);
     return rc;
 }
 
@@ -3445,27 +3538,33 @@ int wolfTPM2_LoadKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
     WOLFTPM2_HANDLE* parent)
 {
     int rc;
-    Load_In loadIn;
+    WOLFTPM2_DECLARE_VAR(loadIn, Load_In);
     Load_Out loadOut;
 
     if (dev == NULL || keyBlob == NULL || parent == NULL)
         return BAD_FUNC_ARG;
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(loadIn, Load_In);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* set session auth for parent key */
     wolfTPM2_SetAuthHandle(dev, 0, parent);
 
     /* Load new key */
-    XMEMSET(&loadIn, 0, sizeof(loadIn));
-    loadIn.parentHandle = parent->hndl;
-    wolfTPM2_CopyPriv(&loadIn.inPrivate, &keyBlob->priv);
-    wolfTPM2_CopyPub(&loadIn.inPublic, &keyBlob->pub);
-    rc = TPM2_Load(&loadIn, &loadOut);
+    XMEMSET(loadIn, 0, sizeof(*loadIn));
+    loadIn->parentHandle = parent->hndl;
+    wolfTPM2_CopyPriv(&loadIn->inPrivate, &keyBlob->priv);
+    wolfTPM2_CopyPub(&loadIn->inPublic, &keyBlob->pub);
+    rc = TPM2_Load(loadIn, &loadOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_Load key failed %d: %s\n", rc, wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&loadIn, sizeof(loadIn));
-        return rc;
+        TPM2_ForceZero(loadIn, sizeof(*loadIn));
+        goto exit;
     }
     keyBlob->handle.hndl = loadOut.objectHandle;
     wolfTPM2_CopyName(&keyBlob->handle.name, &loadOut.name);
@@ -3474,7 +3573,10 @@ int wolfTPM2_LoadKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
     printf("TPM2_Load Key Handle 0x%x\n", (word32)keyBlob->handle.hndl);
 #endif
 
-    TPM2_ForceZero(&loadIn, sizeof(loadIn));
+    TPM2_ForceZero(loadIn, sizeof(*loadIn));
+
+exit:
+    WOLFTPM2_FREE_VAR(loadIn);
     return rc;
 }
 
@@ -3483,26 +3585,35 @@ int wolfTPM2_CreateAndLoadKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     const byte* auth, int authSz)
 {
     int rc;
-    WOLFTPM2_KEYBLOB keyBlob;
+    WOLFTPM2_DECLARE_VAR(keyBlob, WOLFTPM2_KEYBLOB);
 
     if (dev == NULL || key == NULL)
         return BAD_FUNC_ARG;
 
-    XMEMSET(key, 0, sizeof(WOLFTPM2_KEY));
-    XMEMSET(&keyBlob, 0, sizeof(keyBlob));
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(keyBlob, WOLFTPM2_KEYBLOB);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
 
-    rc = wolfTPM2_CreateKey(dev, &keyBlob, parent, publicTemplate,
+    XMEMSET(key, 0, sizeof(WOLFTPM2_KEY));
+    XMEMSET(keyBlob, 0, sizeof(*keyBlob));
+
+    rc = wolfTPM2_CreateKey(dev, keyBlob, parent, publicTemplate,
         auth, authSz);
     if (rc == TPM_RC_SUCCESS) {
-        rc = wolfTPM2_LoadKey(dev, &keyBlob, parent);
+        rc = wolfTPM2_LoadKey(dev, keyBlob, parent);
     }
 
     if (rc == TPM_RC_SUCCESS) {
         /* return loaded key */
-        XMEMCPY(key, &keyBlob, sizeof(WOLFTPM2_KEY));
+        XMEMCPY(key, keyBlob, sizeof(WOLFTPM2_KEY));
     }
 
-    TPM2_ForceZero(&keyBlob, sizeof(keyBlob));
+    TPM2_ForceZero(keyBlob, sizeof(*keyBlob));
+
+exit:
+    WOLFTPM2_FREE_VAR(keyBlob);
     return rc;
 }
 
@@ -3511,34 +3622,43 @@ int wolfTPM2_CreateLoadedKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
     const byte* auth, int authSz)
 {
     int rc;
-    CreateLoaded_In  createLoadedIn;
-    CreateLoaded_Out createLoadedOut;
+    WOLFTPM2_DECLARE_VAR(createLoadedIn, CreateLoaded_In);
+    WOLFTPM2_DECLARE_VAR(createLoadedOut, CreateLoaded_Out);
 
     if (dev == NULL || keyBlob == NULL || parent == NULL ||
             publicTemplate == NULL) {
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(createLoadedIn, CreateLoaded_In);
+    WOLFTPM2_ALLOC_VAR(createLoadedOut, CreateLoaded_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* clear output key buffer */
     XMEMSET(keyBlob, 0, sizeof(WOLFTPM2_KEYBLOB));
-    XMEMSET(&createLoadedOut, 0, sizeof(createLoadedOut)); /* make sure pub struct is zero init */
+    XMEMSET(createLoadedOut, 0, sizeof(*createLoadedOut)); /* make sure pub struct is zero init */
 
     /* set session auth for parent key */
     wolfTPM2_SetAuthHandle(dev, 0, parent);
 
-    XMEMSET(&createLoadedIn, 0, sizeof(createLoadedIn));
-    createLoadedIn.parentHandle = parent->hndl;
+    XMEMSET(createLoadedIn, 0, sizeof(*createLoadedIn));
+    createLoadedIn->parentHandle = parent->hndl;
     if (auth) {
-        TPM2B_AUTH* pAuth = &createLoadedIn.inSensitive.sensitive.userAuth;
+        TPM2B_AUTH* pAuth = &createLoadedIn->inSensitive.sensitive.userAuth;
         int nameAlgDigestSz = TPM2_GetHashDigestSize(publicTemplate->nameAlg);
         if (authSz < 0) {
-            return BAD_FUNC_ARG;
+            rc = BAD_FUNC_ARG;
+            goto exit;
         }
         if (nameAlgDigestSz > 0) {
             /* Reject oversized auth rather than silently truncating it,
              * consistent with wolfTPM2_CreateKey */
             if (authSz > nameAlgDigestSz) {
-                return BUFFER_E;
+                rc = BUFFER_E;
+                goto exit;
             }
             XMEMCPY(pAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
@@ -3549,47 +3669,52 @@ int wolfTPM2_CreateLoadedKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
         }
         else {
             if (authSz > (int)sizeof(pAuth->buffer)) {
-                return BUFFER_E;
+                rc = BUFFER_E;
+                goto exit;
             }
             XMEMCPY(pAuth->buffer, auth, authSz);
         }
         pAuth->size = (UINT16)authSz;
     }
-    XMEMCPY(&createLoadedIn.inPublic.publicArea, publicTemplate,
+    XMEMCPY(&createLoadedIn->inPublic.publicArea, publicTemplate,
         sizeof(TPMT_PUBLIC));
 
-    rc = TPM2_CreateLoaded(&createLoadedIn, &createLoadedOut);
+    rc = TPM2_CreateLoaded(createLoadedIn, createLoadedOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_CreateLoaded key failed %d: %s\n",
             rc, wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&createLoadedIn.inSensitive,
-            sizeof(createLoadedIn.inSensitive));
-        return rc;
+        TPM2_ForceZero(&createLoadedIn->inSensitive,
+            sizeof(createLoadedIn->inSensitive));
+        goto exit;
     }
 
 #ifdef DEBUG_WOLFTPM
     printf("TPM2_CreateLoaded key: pub %d, priv %d\n",
-        createLoadedOut.outPublic.size, createLoadedOut.outPrivate.size);
-    TPM2_PrintPublicArea(&createLoadedOut.outPublic);
+        createLoadedOut->outPublic.size, createLoadedOut->outPrivate.size);
+    TPM2_PrintPublicArea(&createLoadedOut->outPublic);
 #endif
 
-    keyBlob->handle.hndl = createLoadedOut.objectHandle;
+    keyBlob->handle.hndl = createLoadedOut->objectHandle;
 
     wolfTPM2_CopyAuth(&keyBlob->handle.auth,
-        &createLoadedIn.inSensitive.sensitive.userAuth);
+        &createLoadedIn->inSensitive.sensitive.userAuth);
     wolfTPM2_CopySymmetric(&keyBlob->handle.symmetric,
-      &createLoadedOut.outPublic.publicArea.parameters.asymDetail.symmetric);
+      &createLoadedOut->outPublic.publicArea.parameters.asymDetail.symmetric);
 
-    wolfTPM2_CopyPub(&keyBlob->pub, &createLoadedOut.outPublic);
-    wolfTPM2_CopyPriv(&keyBlob->priv, &createLoadedOut.outPrivate);
-    wolfTPM2_CopyName(&keyBlob->handle.name, &createLoadedOut.name);
+    wolfTPM2_CopyPub(&keyBlob->pub, &createLoadedOut->outPublic);
+    wolfTPM2_CopyPriv(&keyBlob->priv, &createLoadedOut->outPrivate);
+    wolfTPM2_CopyName(&keyBlob->handle.name, &createLoadedOut->name);
 
-    TPM2_ForceZero(&createLoadedIn.inSensitive,
-        sizeof(createLoadedIn.inSensitive));
-    TPM2_ForceZero(&createLoadedOut.outPrivate,
-        sizeof(createLoadedOut.outPrivate));
+    TPM2_ForceZero(&createLoadedIn->inSensitive,
+        sizeof(createLoadedIn->inSensitive));
+    TPM2_ForceZero(&createLoadedOut->outPrivate,
+        sizeof(createLoadedOut->outPrivate));
+
+exit:
+    WOLFTPM2_FREE_VAR(createLoadedIn);
+    WOLFTPM2_FREE_VAR(createLoadedOut);
     return rc;
 }
 
@@ -3597,34 +3722,42 @@ int wolfTPM2_LoadPublicKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     const TPM2B_PUBLIC* pub, TPM_HANDLE hierarchy)
 {
     int rc;
-    LoadExternal_In  loadExtIn;
+    WOLFTPM2_DECLARE_VAR(loadExtIn, LoadExternal_In);
     LoadExternal_Out loadExtOut;
 
     if (dev == NULL || key == NULL || pub == NULL)
         return BAD_FUNC_ARG;
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(loadExtIn, LoadExternal_In);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* Loading public key */
-    XMEMSET(&loadExtIn, 0, sizeof(loadExtIn));
-    wolfTPM2_CopyPub(&loadExtIn.inPublic, pub);
-    loadExtIn.hierarchy = hierarchy;
-    rc = TPM2_LoadExternal(&loadExtIn, &loadExtOut);
+    XMEMSET(loadExtIn, 0, sizeof(*loadExtIn));
+    wolfTPM2_CopyPub(&loadExtIn->inPublic, pub);
+    loadExtIn->hierarchy = hierarchy;
+    rc = TPM2_LoadExternal(loadExtIn, &loadExtOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_LoadExternal: failed %d: %s\n", rc,
             wolfTPM2_GetRCString(rc));
     #endif
-        return rc;
+        goto exit;
     }
     key->handle.hndl = loadExtOut.objectHandle;
     wolfTPM2_CopySymmetric(&key->handle.symmetric,
-            &loadExtIn.inPublic.publicArea.parameters.asymDetail.symmetric);
+            &loadExtIn->inPublic.publicArea.parameters.asymDetail.symmetric);
     wolfTPM2_CopyName(&key->handle.name, &loadExtOut.name);
-    wolfTPM2_CopyPub(&key->pub, &loadExtIn.inPublic);
+    wolfTPM2_CopyPub(&key->pub, &loadExtIn->inPublic);
 
 #ifdef DEBUG_WOLFTPM
     printf("TPM2_LoadExternal: 0x%x\n", (word32)loadExtOut.objectHandle);
 #endif
 
+exit:
+    WOLFTPM2_FREE_VAR(loadExtIn);
     return rc;
 }
 int wolfTPM2_LoadPublicKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
@@ -3925,8 +4058,8 @@ int wolfTPM2_ImportPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     WOLFTPM2_KEYBLOB* keyBlob, const TPM2B_PUBLIC* pub, TPM2B_SENSITIVE* sens)
 {
     int rc;
-    Import_In  importIn;
-    Import_Out importOut;
+    WOLFTPM2_DECLARE_VAR(importIn, Import_In);
+    WOLFTPM2_DECLARE_VAR(importOut, Import_Out);
     TPM2B_NAME name;
     TPM_HANDLE parentHandle;
     TPM2B_DATA symSeed;
@@ -3938,27 +4071,34 @@ int wolfTPM2_ImportPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(importIn, Import_In);
+    WOLFTPM2_ALLOC_VAR(importOut, Import_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* set session auth for parent key */
     wolfTPM2_SetAuthHandle(dev, 0, &parentKey->handle);
     parentHandle = parentKey->handle.hndl;
 
     /* Import private key */
-    XMEMSET(&importIn, 0, sizeof(importIn));
-    importIn.parentHandle = parentHandle;
-    wolfTPM2_CopyPub(&importIn.objectPublic, pub);
-    importIn.symmetricAlg.algorithm = TPM_ALG_NULL;
+    XMEMSET(importIn, 0, sizeof(*importIn));
+    importIn->parentHandle = parentHandle;
+    wolfTPM2_CopyPub(&importIn->objectPublic, pub);
+    importIn->symmetricAlg.algorithm = TPM_ALG_NULL;
     rc = wolfTPM2_ComputeName(pub, &name);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("wolfTPM2_ComputeName: failed %d: %s\n", rc,
             wolfTPM2_GetRCString(rc));
     #endif
-        return rc;
+        goto exit;
     }
 
     /* Get symmetric seed for KDFa */
     XMEMSET(&symSeed, 0, sizeof(symSeed));
-    rc = wolfTPM2_EncryptSecret(dev, parentKey, &symSeed, &importIn.inSymSeed,
+    rc = wolfTPM2_EncryptSecret(dev, parentKey, &symSeed, &importIn->inSymSeed,
         "DUPLICATE");
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
@@ -3969,8 +4109,8 @@ int wolfTPM2_ImportPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     }
 
     /* Encrypt sensitive */
-    rc = wolfTPM2_SensitiveToPrivate(sens, &importIn.duplicate,
-        pub->publicArea.nameAlg, &name, parentKey, &importIn.symmetricAlg,
+    rc = wolfTPM2_SensitiveToPrivate(sens, &importIn->duplicate,
+        pub->publicArea.nameAlg, &name, parentKey, &importIn->symmetricAlg,
         &symSeed);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
@@ -3979,7 +4119,7 @@ int wolfTPM2_ImportPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     #endif
         goto exit_import;
     }
-    rc = TPM2_Import(&importIn, &importOut);
+    rc = TPM2_Import(importIn, importOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_Import: failed %d: %s\n", rc,
@@ -3989,14 +4129,18 @@ int wolfTPM2_ImportPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     }
 
     wolfTPM2_CopySymmetric(&keyBlob->handle.symmetric,
-            &importIn.objectPublic.publicArea.parameters.asymDetail.symmetric);
-    wolfTPM2_CopyPub(&keyBlob->pub, &importIn.objectPublic);
-    wolfTPM2_CopyPriv(&keyBlob->priv, &importOut.outPrivate);
+            &importIn->objectPublic.publicArea.parameters.asymDetail.symmetric);
+    wolfTPM2_CopyPub(&keyBlob->pub, &importIn->objectPublic);
+    wolfTPM2_CopyPriv(&keyBlob->priv, &importOut->outPrivate);
 
 exit_import:
     TPM2_ForceZero(&symSeed, sizeof(symSeed));
-    TPM2_ForceZero(&importIn, sizeof(importIn));
-    TPM2_ForceZero(&importOut, sizeof(importOut));
+    TPM2_ForceZero(importIn, sizeof(*importIn));
+    TPM2_ForceZero(importOut, sizeof(*importOut));
+
+exit:
+    WOLFTPM2_FREE_VAR(importIn);
+    WOLFTPM2_FREE_VAR(importOut);
     return rc;
 }
 
@@ -4005,28 +4149,36 @@ int wolfTPM2_LoadPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     WOLFTPM2_KEY* key, const TPM2B_PUBLIC* pub, TPM2B_SENSITIVE* sens)
 {
     int rc;
-    WOLFTPM2_KEYBLOB keyBlob;
+    WOLFTPM2_DECLARE_VAR(keyBlob, WOLFTPM2_KEYBLOB);
 
     if (dev == NULL || key == NULL || pub == NULL || sens == NULL) {
         return BAD_FUNC_ARG;
     }
 
-    XMEMCPY(&keyBlob, key, sizeof(WOLFTPM2_KEY));
-    rc = wolfTPM2_ImportPrivateKey(dev, parentKey, &keyBlob, pub, sens);
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(keyBlob, WOLFTPM2_KEYBLOB);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
+    XMEMCPY(keyBlob, key, sizeof(WOLFTPM2_KEY));
+    rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, pub, sens);
     if (rc == 0) {
-        rc = wolfTPM2_LoadKey(dev, &keyBlob,
+        rc = wolfTPM2_LoadKey(dev, keyBlob,
             (WOLFTPM2_HANDLE*)&parentKey->handle);
     }
 
     /* return loaded key */
-    key->handle.hndl = keyBlob.handle.hndl;
-    wolfTPM2_CopyName(&key->handle.name, &keyBlob.handle.name);
-    wolfTPM2_CopySymmetric(&key->handle.symmetric, &keyBlob.handle.symmetric);
-    wolfTPM2_CopyPub(&key->pub, &keyBlob.pub);
+    key->handle.hndl = keyBlob->handle.hndl;
+    wolfTPM2_CopyName(&key->handle.name, &keyBlob->handle.name);
+    wolfTPM2_CopySymmetric(&key->handle.symmetric, &keyBlob->handle.symmetric);
+    wolfTPM2_CopyPub(&key->pub, &keyBlob->pub);
     wolfTPM2_CopyAuth(&key->handle.auth, &sens->sensitiveArea.authValue);
 
-    TPM2_ForceZero(&keyBlob, sizeof(keyBlob));
+    TPM2_ForceZero(keyBlob, sizeof(*keyBlob));
 
+exit:
+    WOLFTPM2_FREE_VAR(keyBlob);
     return rc;
 }
 
@@ -4087,62 +4239,69 @@ int wolfTPM2_ImportRsaPrivateKeySeed(WOLFTPM2_DEV* dev,
     byte* seed, word32 seedSz)
 {
     int rc = TPM_RC_SUCCESS;
-    TPM2B_PUBLIC pub;
-    TPM2B_SENSITIVE sens;
+    WOLFTPM2_DECLARE_VAR(pub, TPM2B_PUBLIC);
+    WOLFTPM2_DECLARE_VAR(sens, TPM2B_SENSITIVE);
     word32 digestSz;
 
     if (dev == NULL || keyBlob == NULL || rsaPub == NULL || rsaPriv == NULL)
         return BAD_FUNC_ARG;
-    if (rsaPubSz > sizeof(pub.publicArea.unique.rsa.buffer))
+    if (rsaPubSz > sizeof(pub->publicArea.unique.rsa.buffer))
         return BUFFER_E;
-    if (rsaPrivSz > sizeof(sens.sensitiveArea.sensitive.rsa.buffer))
+    if (rsaPrivSz > sizeof(sens->sensitiveArea.sensitive.rsa.buffer))
         return BUFFER_E;
 
+    WOLFTPM2_ALLOC_VAR(pub, TPM2B_PUBLIC);
+    WOLFTPM2_ALLOC_VAR(sens, TPM2B_SENSITIVE);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* Set up public key */
-    XMEMSET(&pub, 0, sizeof(pub));
-    pub.publicArea.type = TPM_ALG_RSA;
-    pub.publicArea.nameAlg = WOLFTPM2_WRAP_DIGEST;
-    pub.publicArea.objectAttributes = attributes;
-    pub.publicArea.parameters.rsaDetail.keyBits = rsaPubSz * 8;
-    pub.publicArea.parameters.rsaDetail.exponent = exponent;
-    pub.publicArea.parameters.rsaDetail.scheme.scheme = scheme;
-    pub.publicArea.parameters.rsaDetail.scheme.details.anySig.hashAlg = hashAlg;
-    pub.publicArea.unique.rsa.size = rsaPubSz;
-    XMEMCPY(pub.publicArea.unique.rsa.buffer, rsaPub, rsaPubSz);
+    XMEMSET(pub, 0, sizeof(*pub));
+    pub->publicArea.type = TPM_ALG_RSA;
+    pub->publicArea.nameAlg = WOLFTPM2_WRAP_DIGEST;
+    pub->publicArea.objectAttributes = attributes;
+    pub->publicArea.parameters.rsaDetail.keyBits = rsaPubSz * 8;
+    pub->publicArea.parameters.rsaDetail.exponent = exponent;
+    pub->publicArea.parameters.rsaDetail.scheme.scheme = scheme;
+    pub->publicArea.parameters.rsaDetail.scheme.details.anySig.hashAlg =
+        hashAlg;
+    pub->publicArea.unique.rsa.size = rsaPubSz;
+    XMEMCPY(pub->publicArea.unique.rsa.buffer, rsaPub, rsaPubSz);
 
     /* For fixedParent or (decrypt and restricted) enable symmetric */
     if ((attributes & TPMA_OBJECT_fixedParent) ||
            ((attributes & TPMA_OBJECT_decrypt) &&
             (attributes & TPMA_OBJECT_restricted))) {
-        pub.publicArea.parameters.rsaDetail.symmetric.algorithm = TPM_ALG_AES;
+        pub->publicArea.parameters.rsaDetail.symmetric.algorithm = TPM_ALG_AES;
         /* Scale AES key size to match RSA key strength (matches
          * GetKeyTemplateRSA pattern) */
-        pub.publicArea.parameters.rsaDetail.symmetric.keyBits.aes =
+        pub->publicArea.parameters.rsaDetail.symmetric.keyBits.aes =
             (rsaPubSz * 8 > 2048) ? 256 : 128;
-        pub.publicArea.parameters.rsaDetail.symmetric.mode.aes = TPM_ALG_CFB;
+        pub->publicArea.parameters.rsaDetail.symmetric.mode.aes = TPM_ALG_CFB;
     }
     else {
-        pub.publicArea.parameters.rsaDetail.symmetric.algorithm = TPM_ALG_NULL;
+        pub->publicArea.parameters.rsaDetail.symmetric.algorithm = TPM_ALG_NULL;
     }
 
     /* Set up private key */
-    XMEMSET(&sens, 0, sizeof(sens));
-    sens.sensitiveArea.sensitiveType = TPM_ALG_RSA;
+    XMEMSET(sens, 0, sizeof(*sens));
+    sens->sensitiveArea.sensitiveType = TPM_ALG_RSA;
     if (keyBlob->handle.auth.size > 0) {
-        TPM2B_AUTH* auth = &sens.sensitiveArea.authValue;
+        TPM2B_AUTH* auth = &sens->sensitiveArea.authValue;
         auth->size = keyBlob->handle.auth.size;
         if (auth->size > sizeof(auth->buffer)) {
             auth->size = sizeof(auth->buffer);
         }
         XMEMCPY(auth->buffer, keyBlob->handle.auth.buffer, auth->size);
     }
-    sens.sensitiveArea.sensitive.rsa.size = rsaPrivSz;
-    XMEMCPY(sens.sensitiveArea.sensitive.rsa.buffer, rsaPriv, rsaPrivSz);
+    sens->sensitiveArea.sensitive.rsa.size = rsaPrivSz;
+    XMEMCPY(sens->sensitiveArea.sensitive.rsa.buffer, rsaPriv, rsaPrivSz);
 
     /* Use Seed */
-    digestSz = (word32)TPM2_GetHashDigestSize(pub.publicArea.nameAlg);
+    digestSz = (word32)TPM2_GetHashDigestSize(pub->publicArea.nameAlg);
     if (digestSz == 0 ||
-        digestSz > sizeof(sens.sensitiveArea.seedValue.buffer)) {
+        digestSz > sizeof(sens->sensitiveArea.seedValue.buffer)) {
     #ifdef DEBUG_WOLFTPM
         printf("Import RSA name alg size invalid! %d\n", digestSz);
     #endif
@@ -4160,22 +4319,26 @@ int wolfTPM2_ImportRsaPrivateKeySeed(WOLFTPM2_DEV* dev,
                 rc = BAD_FUNC_ARG;
             }
             else {
-                sens.sensitiveArea.seedValue.size = seedSz;
-                XMEMCPY(sens.sensitiveArea.seedValue.buffer, seed, seedSz);
+                sens->sensitiveArea.seedValue.size = seedSz;
+                XMEMCPY(sens->sensitiveArea.seedValue.buffer, seed, seedSz);
             }
         }
         else {
             /* assign random seed */
-            sens.sensitiveArea.seedValue.size = digestSz;
-            rc = TPM2_GetNonceNoLock(sens.sensitiveArea.seedValue.buffer,
-                sens.sensitiveArea.seedValue.size);
+            sens->sensitiveArea.seedValue.size = digestSz;
+            rc = TPM2_GetNonceNoLock(sens->sensitiveArea.seedValue.buffer,
+                sens->sensitiveArea.seedValue.size);
         }
     }
     if (rc == TPM_RC_SUCCESS) {
-        rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, &pub, &sens);
+        rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, pub, sens);
     }
 
-    TPM2_ForceZero(&sens, sizeof(sens));
+    TPM2_ForceZero(sens, sizeof(*sens));
+
+exit:
+    WOLFTPM2_FREE_VAR(pub);
+    WOLFTPM2_FREE_VAR(sens);
     return rc;
 }
 int wolfTPM2_ImportRsaPrivateKey(WOLFTPM2_DEV* dev,
@@ -4196,23 +4359,32 @@ int wolfTPM2_LoadRsaPrivateKey_ex(WOLFTPM2_DEV* dev,
     TPMI_ALG_RSA_SCHEME scheme, TPMI_ALG_HASH hashAlg)
 {
     int rc;
-    WOLFTPM2_KEYBLOB keyBlob;
+    WOLFTPM2_DECLARE_VAR(keyBlob, WOLFTPM2_KEYBLOB);
 
     if (dev == NULL || key == NULL || rsaPub == NULL || rsaPriv == NULL)
         return BAD_FUNC_ARG;
 
-    XMEMCPY(&keyBlob, key, sizeof(WOLFTPM2_KEY));
-    rc = wolfTPM2_ImportRsaPrivateKey(dev, parentKey, &keyBlob, rsaPub, rsaPubSz,
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(keyBlob, WOLFTPM2_KEYBLOB);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
+    XMEMCPY(keyBlob, key, sizeof(WOLFTPM2_KEY));
+    rc = wolfTPM2_ImportRsaPrivateKey(dev, parentKey, keyBlob, rsaPub, rsaPubSz,
         exponent, rsaPriv, rsaPrivSz, scheme, hashAlg);
     if (rc == 0) {
-        rc = wolfTPM2_LoadKey(dev, &keyBlob,
+        rc = wolfTPM2_LoadKey(dev, keyBlob,
             (WOLFTPM2_HANDLE*)&parentKey->handle);
     }
 
     /* return loaded key */
-    wolfTPM2_CopyKeyFromBlob(key, &keyBlob);
+    wolfTPM2_CopyKeyFromBlob(key, keyBlob);
 
-    TPM2_ForceZero(&keyBlob, sizeof(keyBlob));
+    TPM2_ForceZero(keyBlob, sizeof(*keyBlob));
+
+exit:
+    WOLFTPM2_FREE_VAR(keyBlob);
     return rc;
 }
 
@@ -4282,59 +4454,65 @@ int wolfTPM2_ImportEccPrivateKeySeed(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* pare
     TPMA_OBJECT attributes, byte* seed, word32 seedSz)
 {
     int rc = 0;
-    TPM2B_PUBLIC pub;
-    TPM2B_SENSITIVE sens;
+    WOLFTPM2_DECLARE_VAR(pub, TPM2B_PUBLIC);
+    WOLFTPM2_DECLARE_VAR(sens, TPM2B_SENSITIVE);
     word32 digestSz;
 
     if (dev == NULL || keyBlob == NULL || eccPubX == NULL || eccPubY == NULL ||
         eccPriv == NULL) {
         return BAD_FUNC_ARG;
     }
-    if (eccPubXSz > sizeof(pub.publicArea.unique.ecc.x.buffer))
+    if (eccPubXSz > sizeof(pub->publicArea.unique.ecc.x.buffer))
         return BUFFER_E;
-    if (eccPubYSz > sizeof(pub.publicArea.unique.ecc.y.buffer))
+    if (eccPubYSz > sizeof(pub->publicArea.unique.ecc.y.buffer))
         return BUFFER_E;
-    if (eccPrivSz > sizeof(sens.sensitiveArea.sensitive.ecc.buffer))
+    if (eccPrivSz > sizeof(sens->sensitiveArea.sensitive.ecc.buffer))
         return BUFFER_E;
 
+    WOLFTPM2_ALLOC_VAR(pub, TPM2B_PUBLIC);
+    WOLFTPM2_ALLOC_VAR(sens, TPM2B_SENSITIVE);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* Set up public key */
-    XMEMSET(&pub, 0, sizeof(pub));
-    pub.publicArea.type = TPM_ALG_ECC;
-    pub.publicArea.nameAlg = WOLFTPM2_WRAP_DIGEST;
-    pub.publicArea.objectAttributes = attributes;
-    pub.publicArea.parameters.eccDetail.symmetric.algorithm = TPM_ALG_NULL;
+    XMEMSET(pub, 0, sizeof(*pub));
+    pub->publicArea.type = TPM_ALG_ECC;
+    pub->publicArea.nameAlg = WOLFTPM2_WRAP_DIGEST;
+    pub->publicArea.objectAttributes = attributes;
+    pub->publicArea.parameters.eccDetail.symmetric.algorithm = TPM_ALG_NULL;
     /* if both sign and decrypt are set then must use NULL algorithm */
-    pub.publicArea.parameters.eccDetail.scheme.scheme =
+    pub->publicArea.parameters.eccDetail.scheme.scheme =
         ((attributes & TPMA_OBJECT_sign) &&
          (attributes & TPMA_OBJECT_decrypt)) ?
             TPM_ALG_NULL : TPM_ALG_ECDSA;
-    pub.publicArea.parameters.eccDetail.scheme.details.ecdsa.hashAlg =
+    pub->publicArea.parameters.eccDetail.scheme.details.ecdsa.hashAlg =
         WOLFTPM2_WRAP_DIGEST;
-    pub.publicArea.parameters.eccDetail.curveID = curveId;
-    pub.publicArea.parameters.eccDetail.kdf.scheme = TPM_ALG_NULL;
-    pub.publicArea.unique.ecc.x.size = eccPubXSz;
-    XMEMCPY(pub.publicArea.unique.ecc.x.buffer, eccPubX, eccPubXSz);
-    pub.publicArea.unique.ecc.y.size = eccPubYSz;
-    XMEMCPY(pub.publicArea.unique.ecc.y.buffer, eccPubY, eccPubYSz);
+    pub->publicArea.parameters.eccDetail.curveID = curveId;
+    pub->publicArea.parameters.eccDetail.kdf.scheme = TPM_ALG_NULL;
+    pub->publicArea.unique.ecc.x.size = eccPubXSz;
+    XMEMCPY(pub->publicArea.unique.ecc.x.buffer, eccPubX, eccPubXSz);
+    pub->publicArea.unique.ecc.y.size = eccPubYSz;
+    XMEMCPY(pub->publicArea.unique.ecc.y.buffer, eccPubY, eccPubYSz);
 
     /* Set up private key */
-    XMEMSET(&sens, 0, sizeof(sens));
-    sens.sensitiveArea.sensitiveType = TPM_ALG_ECC;
+    XMEMSET(sens, 0, sizeof(*sens));
+    sens->sensitiveArea.sensitiveType = TPM_ALG_ECC;
     if (keyBlob->handle.auth.size > 0) {
-        TPM2B_AUTH* auth = &sens.sensitiveArea.authValue;
+        TPM2B_AUTH* auth = &sens->sensitiveArea.authValue;
         auth->size = keyBlob->handle.auth.size;
         if (auth->size > sizeof(auth->buffer)) {
             auth->size = sizeof(auth->buffer);
         }
         XMEMCPY(auth->buffer, keyBlob->handle.auth.buffer, auth->size);
     }
-    sens.sensitiveArea.sensitive.ecc.size = eccPrivSz;
-    XMEMCPY(sens.sensitiveArea.sensitive.ecc.buffer, eccPriv, eccPrivSz);
+    sens->sensitiveArea.sensitive.ecc.size = eccPrivSz;
+    XMEMCPY(sens->sensitiveArea.sensitive.ecc.buffer, eccPriv, eccPrivSz);
 
     /* Use Seed */
-    digestSz = (word32)TPM2_GetHashDigestSize(pub.publicArea.nameAlg);
+    digestSz = (word32)TPM2_GetHashDigestSize(pub->publicArea.nameAlg);
     if (digestSz == 0 ||
-        digestSz > sizeof(sens.sensitiveArea.seedValue.buffer)) {
+        digestSz > sizeof(sens->sensitiveArea.seedValue.buffer)) {
     #ifdef DEBUG_WOLFTPM
         printf("Import ECC name alg size invalid! %d\n", digestSz);
     #endif
@@ -4352,22 +4530,26 @@ int wolfTPM2_ImportEccPrivateKeySeed(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* pare
                 rc = BAD_FUNC_ARG;
             }
             else {
-                sens.sensitiveArea.seedValue.size = seedSz;
-                XMEMCPY(sens.sensitiveArea.seedValue.buffer, seed, seedSz);
+                sens->sensitiveArea.seedValue.size = seedSz;
+                XMEMCPY(sens->sensitiveArea.seedValue.buffer, seed, seedSz);
             }
         }
         else {
             /* assign random seed */
-            sens.sensitiveArea.seedValue.size = digestSz;
-            rc = TPM2_GetNonceNoLock(sens.sensitiveArea.seedValue.buffer,
-                sens.sensitiveArea.seedValue.size);
+            sens->sensitiveArea.seedValue.size = digestSz;
+            rc = TPM2_GetNonceNoLock(sens->sensitiveArea.seedValue.buffer,
+                sens->sensitiveArea.seedValue.size);
         }
     }
 
     if (rc == 0) {
-        rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, &pub, &sens);
+        rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, pub, sens);
     }
-    TPM2_ForceZero(&sens, sizeof(sens));
+    TPM2_ForceZero(sens, sizeof(*sens));
+
+exit:
+    WOLFTPM2_FREE_VAR(pub);
+    WOLFTPM2_FREE_VAR(sens);
     return rc;
 }
 
@@ -4391,25 +4573,34 @@ int wolfTPM2_LoadEccPrivateKey(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     const byte* eccPriv, word32 eccPrivSz)
 {
     int rc;
-    WOLFTPM2_KEYBLOB keyBlob;
+    WOLFTPM2_DECLARE_VAR(keyBlob, WOLFTPM2_KEYBLOB);
 
     if (dev == NULL || key == NULL || eccPubX == NULL || eccPubY == NULL ||
         eccPriv == NULL) {
         return BAD_FUNC_ARG;
     }
 
-    XMEMCPY(&keyBlob, key, sizeof(WOLFTPM2_KEY));
-    rc = wolfTPM2_ImportEccPrivateKey(dev, parentKey, &keyBlob, curveId,
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(keyBlob, WOLFTPM2_KEYBLOB);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
+    XMEMCPY(keyBlob, key, sizeof(WOLFTPM2_KEY));
+    rc = wolfTPM2_ImportEccPrivateKey(dev, parentKey, keyBlob, curveId,
         eccPubX, eccPubXSz, eccPubY, eccPubYSz, eccPriv, eccPrivSz);
     if (rc == 0) {
-        rc = wolfTPM2_LoadKey(dev, &keyBlob,
+        rc = wolfTPM2_LoadKey(dev, keyBlob,
             (WOLFTPM2_HANDLE*)&parentKey->handle);
     }
 
     /* return loaded key */
-    wolfTPM2_CopyKeyFromBlob(key, &keyBlob);
+    wolfTPM2_CopyKeyFromBlob(key, keyBlob);
 
-    TPM2_ForceZero(&keyBlob, sizeof(keyBlob));
+    TPM2_ForceZero(keyBlob, sizeof(*keyBlob));
+
+exit:
+    WOLFTPM2_FREE_VAR(keyBlob);
     return rc;
 }
 
@@ -4458,24 +4649,33 @@ int wolfTPM2_DecodeRsaDer(const byte* der, word32 derSz,
     TPM2B_PUBLIC* pub, TPM2B_SENSITIVE* sens, TPMA_OBJECT attributes)
 {
     int rc = 0;
-    RsaKey key[1];
+    WOLFTPM2_DECLARE_VAR(key, RsaKey);
     word32 idx = 0;
     byte e[sizeof(word32)];
-    byte n[RSA_MAX_SIZE / 8];
-    byte d[RSA_MAX_SIZE / 8];
-    byte p[RSA_MAX_SIZE / 8];
-    byte q[RSA_MAX_SIZE / 8];
+    WOLFTPM2_DECLARE_BUF(n, RSA_MAX_SIZE / 8);
+    WOLFTPM2_DECLARE_BUF(d, RSA_MAX_SIZE / 8);
+    WOLFTPM2_DECLARE_BUF(p, RSA_MAX_SIZE / 8);
+    WOLFTPM2_DECLARE_BUF(q, RSA_MAX_SIZE / 8);
     word32  eSz = (word32)sizeof(e);
-    word32  nSz = (word32)sizeof(n);
-    word32  dSz = (word32)sizeof(d);
-    word32  pSz = (word32)sizeof(p);
-    word32  qSz = (word32)sizeof(q);
+    word32  nSz = (word32)(RSA_MAX_SIZE / 8);
+    word32  dSz = (word32)(RSA_MAX_SIZE / 8);
+    word32  pSz = (word32)(RSA_MAX_SIZE / 8);
+    word32  qSz = (word32)(RSA_MAX_SIZE / 8);
     int isPrivateKey = 0;
 
-    XMEMSET(n, 0, sizeof(n));
-    XMEMSET(d, 0, sizeof(d));
-    XMEMSET(p, 0, sizeof(p));
-    XMEMSET(q, 0, sizeof(q));
+    WOLFTPM2_ALLOC_VAR(key, RsaKey);
+    WOLFTPM2_ALLOC_BUF(n, RSA_MAX_SIZE / 8);
+    WOLFTPM2_ALLOC_BUF(d, RSA_MAX_SIZE / 8);
+    WOLFTPM2_ALLOC_BUF(p, RSA_MAX_SIZE / 8);
+    WOLFTPM2_ALLOC_BUF(q, RSA_MAX_SIZE / 8);
+    if (rc != 0) {
+        goto exit;
+    }
+
+    XMEMSET(n, 0, RSA_MAX_SIZE / 8);
+    XMEMSET(d, 0, RSA_MAX_SIZE / 8);
+    XMEMSET(p, 0, RSA_MAX_SIZE / 8);
+    XMEMSET(q, 0, RSA_MAX_SIZE / 8);
 
     if (attributes == 0) {
         if (sens != NULL) {
@@ -4573,10 +4773,16 @@ int wolfTPM2_DecodeRsaDer(const byte* der, word32 derSz,
         TPM2_ForceZero(key, sizeof(RsaKey));
     }
 
-    TPM2_ForceZero(d, sizeof(d));
-    TPM2_ForceZero(p, sizeof(p));
-    TPM2_ForceZero(q, sizeof(q));
+    TPM2_ForceZero(d, RSA_MAX_SIZE / 8);
+    TPM2_ForceZero(p, RSA_MAX_SIZE / 8);
+    TPM2_ForceZero(q, RSA_MAX_SIZE / 8);
 
+exit:
+    WOLFTPM2_FREE_VAR(key);
+    WOLFTPM2_FREE_BUF(n);
+    WOLFTPM2_FREE_BUF(d);
+    WOLFTPM2_FREE_BUF(p);
+    WOLFTPM2_FREE_BUF(q);
     return rc;
 }
 #endif /* !NO_RSA */
@@ -4587,7 +4793,7 @@ int wolfTPM2_DecodeEccDer(const byte* der, word32 derSz, TPM2B_PUBLIC* pub,
     int rc;
     int curveId = 0;
     word32 idx;
-    ecc_key key[1];
+    WOLFTPM2_DECLARE_VAR(key, ecc_key);
     byte    d[WOLFTPM2_WRAP_ECC_KEY_BITS / 8];
     byte    qx[WOLFTPM2_WRAP_ECC_KEY_BITS / 8];
     byte    qy[WOLFTPM2_WRAP_ECC_KEY_BITS / 8];
@@ -4599,6 +4805,12 @@ int wolfTPM2_DecodeEccDer(const byte* der, word32 derSz, TPM2B_PUBLIC* pub,
     XMEMSET(d, 0, sizeof(d));
     XMEMSET(qx, 0, sizeof(qx));
     XMEMSET(qy, 0, sizeof(qy));
+
+    rc = 0;
+    WOLFTPM2_ALLOC_VAR(key, ecc_key);
+    if (rc != 0) {
+        goto exit;
+    }
 
     if (attributes == 0) {
         if (sens != NULL) {
@@ -4701,6 +4913,8 @@ int wolfTPM2_DecodeEccDer(const byte* der, word32 derSz, TPM2B_PUBLIC* pub,
 
     TPM2_ForceZero(d, sizeof(d));
 
+exit:
+    WOLFTPM2_FREE_VAR(key);
     return rc;
 }
 #endif /* HAVE_ECC */
@@ -4717,24 +4931,34 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
     #ifdef HAVE_ECC
         ecc_key ecc;
     #endif
-    } key;
+    };
+    WOLFTPM2_DECLARE_VAR(key, union keyUnion);
+#ifdef WOLFSSL_DER_TO_PEM
+    WOLFTPM2_DECLARE_BUF(tmp, MAX_CONTEXT_SIZE);
+#endif
 
     if (dev == NULL || tpmKey == NULL || outSz == NULL) {
         return BAD_FUNC_ARG;
     }
 
-    XMEMSET(&key, 0, sizeof(key));
+    rc = 0;
+    WOLFTPM2_ALLOC_VAR(key, union keyUnion);
+    if (rc != 0) {
+        return rc;
+    }
+
+    XMEMSET(key, 0, sizeof(*key));
 
     /* determine the type of key in WOLFTPM2_KEY */
     if (tpmKey->pub.publicArea.type == TPM_ALG_ECC) {
     #if defined(HAVE_ECC) && \
         defined(HAVE_ECC_KEY_IMPORT) && defined(HAVE_ECC_KEY_EXPORT)
-        rc = wc_ecc_init(&key.ecc);
+        rc = wc_ecc_init(&key->ecc);
         if (rc == 0) {
             /* load public portion of key into wolf ECC Key */
-            rc = wolfTPM2_EccKey_TpmToWolf(dev, tpmKey, &key.ecc);
+            rc = wolfTPM2_EccKey_TpmToWolf(dev, tpmKey, &key->ecc);
             if (rc == 0) {
-                rc = wc_EccPublicKeyToDer(&key.ecc, out, *outSz, 1);
+                rc = wc_EccPublicKeyToDer(&key->ecc, out, *outSz, 1);
                 if (rc > 0) {
                     derSz = rc;
                     rc = 0;
@@ -4743,7 +4967,7 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
                     rc = BUFFER_E;
                 }
             }
-            wc_ecc_free(&key.ecc);
+            wc_ecc_free(&key->ecc);
         }
     #else
         (void)out;
@@ -4756,12 +4980,12 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
     #if !defined(NO_RSA) && \
         (defined(WOLFSSL_CERT_GEN) || defined(OPENSSL_EXTRA) || \
          defined(WOLFSSL_KEY_GEN))
-        rc = wc_InitRsaKey(&key.rsa, NULL);
+        rc = wc_InitRsaKey(&key->rsa, NULL);
         if (rc == 0) {
             /* load public portion of key into wolf RSA Key */
-            rc = wolfTPM2_RsaKey_TpmToWolf(dev, tpmKey, &key.rsa);
+            rc = wolfTPM2_RsaKey_TpmToWolf(dev, tpmKey, &key->rsa);
             if (rc == 0) {
-                rc = wc_RsaKeyToPublicDer(&key.rsa, out, *outSz);
+                rc = wc_RsaKeyToPublicDer(&key->rsa, out, *outSz);
                 if (rc > 0) {
                     derSz = rc;
                     rc = 0;
@@ -4770,7 +4994,7 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
                     rc = BUFFER_E;
                 }
             }
-            wc_FreeRsaKey(&key.rsa);
+            wc_FreeRsaKey(&key->rsa);
         }
     #else
         (void)out;
@@ -4787,11 +5011,11 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
     /* Optionally convert to PEM */
     if (rc == 0 && encodingType == ENCODING_TYPE_PEM) {
     #ifdef WOLFSSL_DER_TO_PEM
-        byte tmp[MAX_CONTEXT_SIZE];
-        if (derSz > (word32)sizeof(tmp)) {
+        WOLFTPM2_ALLOC_BUF(tmp, MAX_CONTEXT_SIZE);
+        if (rc == 0 && derSz > (word32)MAX_CONTEXT_SIZE) {
             rc = BUFFER_E;
         }
-        else {
+        if (rc == 0) {
             /* move DER to temp variable */
             XMEMCPY(tmp, out, derSz);
             XMEMSET(out, 0, *outSz);
@@ -4804,6 +5028,7 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
                 rc = BUFFER_E;
             }
         }
+        WOLFTPM2_FREE_BUF(tmp);
     #else
         (void)out;
         rc = NOT_COMPILED_IN;
@@ -4812,6 +5037,7 @@ int wolfTPM2_ExportPublicKeyBuffer(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* tpmKey,
     else if (rc == 0) {
         *outSz = derSz;
     }
+    WOLFTPM2_FREE_VAR(key);
     return rc;
 }
 
@@ -4893,7 +5119,7 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
     word32 derBufSz = 0;
 #endif
     TPM2B_PUBLIC* pub;
-    TPM2B_SENSITIVE sens;
+    WOLFTPM2_DECLARE_VAR(sens, TPM2B_SENSITIVE);
     word32 digestSz;
 
     if (dev == NULL || keyBlob == NULL || input == NULL || inSz == 0) {
@@ -4904,20 +5130,29 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
         return BAD_FUNC_ARG;
     }
 
+    WOLFTPM2_ALLOC_VAR(sens, TPM2B_SENSITIVE);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     pub = &keyBlob->pub;
     XMEMSET(pub, 0, sizeof(*pub));
-    XMEMSET(&sens, 0, sizeof(sens));
+    XMEMSET(sens, 0, sizeof(*sens));
 
     if (encodingType == ENCODING_TYPE_PEM) {
     #ifdef WOLFTPM2_PEM_DECODE
         /* der size is base 64 decode length */
-        if (inSz > (0xFFFFFFFFU / 3))
-            return BAD_FUNC_ARG;
+        if (inSz > (0xFFFFFFFFU / 3)) {
+            rc = BAD_FUNC_ARG;
+            goto exit;
+        }
         derSz = inSz * 3 / 4 + 1;
         derBufSz = derSz;
         derBuf = (byte*)XMALLOC(derSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        if (derBuf == NULL)
-            return MEMORY_E;
+        if (derBuf == NULL) {
+            rc = MEMORY_E;
+            goto exit;
+        }
         rc = wc_KeyPemToDer((byte*)input, inSz, derBuf, derSz, pass);
         if (rc >= 0) {
             derSz = rc;
@@ -4925,7 +5160,8 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
         }
     #else
         (void)pass;
-        return NOT_COMPILED_IN;
+        rc = NOT_COMPILED_IN;
+        goto exit;
     #endif
     }
     else { /* ASN.1 (DER) */
@@ -4936,14 +5172,14 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
     /* Handle DER Import (skip if PEM-to-DER conversion above failed) */
     if (rc == 0 && keyType == TPM_ALG_RSA) {
     #ifndef NO_RSA
-        rc = wolfTPM2_DecodeRsaDer(derBuf, derSz, pub, &sens, objectAttributes);
+        rc = wolfTPM2_DecodeRsaDer(derBuf, derSz, pub, sens, objectAttributes);
     #else
         rc = NOT_COMPILED_IN;
     #endif
     }
     else if (rc == 0 && keyType == TPM_ALG_ECC) {
     #ifdef HAVE_ECC
-        rc = wolfTPM2_DecodeEccDer(derBuf, derSz, pub, &sens, objectAttributes);
+        rc = wolfTPM2_DecodeEccDer(derBuf, derSz, pub, sens, objectAttributes);
     #else
         rc = NOT_COMPILED_IN;
     #endif
@@ -4952,7 +5188,7 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
     if (rc == 0 && parentKey != NULL) {
         /* Setup private key */
         if (keyBlob->handle.auth.size > 0) {
-            TPM2B_AUTH* auth = &sens.sensitiveArea.authValue;
+            TPM2B_AUTH* auth = &sens->sensitiveArea.authValue;
             auth->size = keyBlob->handle.auth.size;
             if (auth->size > sizeof(auth->buffer)) {
                 auth->size = sizeof(auth->buffer);
@@ -4963,7 +5199,7 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
         /* Use Seed */
         digestSz = (word32)TPM2_GetHashDigestSize(pub->publicArea.nameAlg);
         if (digestSz == 0 ||
-            digestSz > sizeof(sens.sensitiveArea.seedValue.buffer)) {
+            digestSz > sizeof(sens->sensitiveArea.seedValue.buffer)) {
         #ifdef DEBUG_WOLFTPM
             printf("Import %s name alg size invalid! %d\n",
                 TPM2_GetAlgName((TPM_ALG_ID)keyType), digestSz);
@@ -4980,20 +5216,20 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
                 rc = BAD_FUNC_ARG;
             }
             if (rc == 0) {
-                sens.sensitiveArea.seedValue.size = seedSz;
-                XMEMCPY(sens.sensitiveArea.seedValue.buffer, seed, seedSz);
+                sens->sensitiveArea.seedValue.size = seedSz;
+                XMEMCPY(sens->sensitiveArea.seedValue.buffer, seed, seedSz);
             }
         }
         else if (rc == 0) {
             /* assign random seed */
-            sens.sensitiveArea.seedValue.size = digestSz;
-            rc = TPM2_GetNonceNoLock(sens.sensitiveArea.seedValue.buffer,
-                sens.sensitiveArea.seedValue.size);
+            sens->sensitiveArea.seedValue.size = digestSz;
+            rc = TPM2_GetNonceNoLock(sens->sensitiveArea.seedValue.buffer,
+                sens->sensitiveArea.seedValue.size);
         }
 
         if (rc == 0) {
             /* Import Private Key */
-            rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, pub, &sens);
+            rc = wolfTPM2_ImportPrivateKey(dev, parentKey, keyBlob, pub, sens);
         }
     }
 
@@ -5004,8 +5240,10 @@ int wolfTPM2_ImportPrivateKeyBuffer(WOLFTPM2_DEV* dev,
     }
 #endif
 
-    TPM2_ForceZero(&sens, sizeof(sens));
+    TPM2_ForceZero(sens, sizeof(*sens));
 
+exit:
+    WOLFTPM2_FREE_VAR(sens);
     return rc;
 }
 
@@ -5016,22 +5254,31 @@ int wolfTPM2_RsaPrivateKeyImportDer(WOLFTPM2_DEV* dev,
 {
     int rc = 0;
     int initRc = -1;
-    RsaKey key[1];
+    WOLFTPM2_DECLARE_VAR(key, RsaKey);
     word32 idx = 0;
     byte e[sizeof(word32)];
-    byte n[RSA_MAX_SIZE / 8];
-    byte d[RSA_MAX_SIZE / 8];
-    byte p[RSA_MAX_SIZE / 8];
-    byte q[RSA_MAX_SIZE / 8];
+    WOLFTPM2_DECLARE_BUF(n, RSA_MAX_SIZE / 8);
+    WOLFTPM2_DECLARE_BUF(d, RSA_MAX_SIZE / 8);
+    WOLFTPM2_DECLARE_BUF(p, RSA_MAX_SIZE / 8);
+    WOLFTPM2_DECLARE_BUF(q, RSA_MAX_SIZE / 8);
     word32  eSz = (word32)sizeof(e);
-    word32  nSz = (word32)sizeof(n);
-    word32  dSz = (word32)sizeof(d);
-    word32  pSz = (word32)sizeof(p);
-    word32  qSz = (word32)sizeof(q);
+    word32  nSz = (word32)(RSA_MAX_SIZE / 8);
+    word32  dSz = (word32)(RSA_MAX_SIZE / 8);
+    word32  pSz = (word32)(RSA_MAX_SIZE / 8);
+    word32  qSz = (word32)(RSA_MAX_SIZE / 8);
 
     if (dev == NULL || parentKey == NULL || keyBlob == NULL || input == NULL ||
         inSz == 0) {
-        rc = BAD_FUNC_ARG;
+        return BAD_FUNC_ARG;
+    }
+
+    WOLFTPM2_ALLOC_VAR(key, RsaKey);
+    WOLFTPM2_ALLOC_BUF(n, RSA_MAX_SIZE / 8);
+    WOLFTPM2_ALLOC_BUF(d, RSA_MAX_SIZE / 8);
+    WOLFTPM2_ALLOC_BUF(p, RSA_MAX_SIZE / 8);
+    WOLFTPM2_ALLOC_BUF(q, RSA_MAX_SIZE / 8);
+    if (rc != 0) {
+        goto exit;
     }
 
     if (rc == 0)
@@ -5062,10 +5309,16 @@ int wolfTPM2_RsaPrivateKeyImportDer(WOLFTPM2_DEV* dev,
         TPM2_ForceZero(key, sizeof(RsaKey));
     }
 
-    TPM2_ForceZero(d, sizeof(d));
-    TPM2_ForceZero(p, sizeof(p));
-    TPM2_ForceZero(q, sizeof(q));
+    TPM2_ForceZero(d, RSA_MAX_SIZE / 8);
+    TPM2_ForceZero(p, RSA_MAX_SIZE / 8);
+    TPM2_ForceZero(q, RSA_MAX_SIZE / 8);
 
+exit:
+    WOLFTPM2_FREE_VAR(key);
+    WOLFTPM2_FREE_BUF(n);
+    WOLFTPM2_FREE_BUF(d);
+    WOLFTPM2_FREE_BUF(p);
+    WOLFTPM2_FREE_BUF(q);
     return rc;
 }
 
@@ -5166,26 +5419,35 @@ int wolfTPM2_CreateRsaKeyBlob(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     int rc;
     word32  exponent;
     byte    e[sizeof(exponent)];
-    byte    n[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-    byte    d[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-    byte    p[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-    byte    q[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
+    WOLFTPM2_DECLARE_BUF(n, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_DECLARE_BUF(d, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_DECLARE_BUF(p, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_DECLARE_BUF(q, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
     word32  eSz = sizeof(e);
-    word32  nSz = sizeof(n);
-    word32  dSz = sizeof(d);
-    word32  pSz = sizeof(p);
-    word32  qSz = sizeof(q);
+    word32  nSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
+    word32  dSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
+    word32  pSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
+    word32  qSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
 
     if (dev == NULL || tpmKey == NULL || wolfKey == NULL || parentKey == NULL ||
         wolfKey->type != RSA_PRIVATE) {
         return BAD_FUNC_ARG;
     }
 
+    rc = 0;
+    WOLFTPM2_ALLOC_BUF(n, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_ALLOC_BUF(d, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_ALLOC_BUF(p, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_ALLOC_BUF(q, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    if (rc != 0) {
+        goto exit;
+    }
+
     XMEMSET(e, 0, sizeof(e));
-    XMEMSET(n, 0, sizeof(n));
-    XMEMSET(d, 0, sizeof(d));
-    XMEMSET(p, 0, sizeof(p));
-    XMEMSET(q, 0, sizeof(q));
+    XMEMSET(n, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    XMEMSET(d, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    XMEMSET(p, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    XMEMSET(q, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
 
     /* export the raw private and public RSA as unsigned binary */
     PRIVATE_KEY_UNLOCK();
@@ -5202,9 +5464,15 @@ int wolfTPM2_CreateRsaKeyBlob(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKey,
     /* not used */
     (void)p;
 
-    TPM2_ForceZero(d, sizeof(d));
-    TPM2_ForceZero(p, sizeof(p));
-    TPM2_ForceZero(q, sizeof(q));
+    TPM2_ForceZero(d, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    TPM2_ForceZero(p, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    TPM2_ForceZero(q, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+
+exit:
+    WOLFTPM2_FREE_BUF(n);
+    WOLFTPM2_FREE_BUF(d);
+    WOLFTPM2_FREE_BUF(p);
+    WOLFTPM2_FREE_BUF(q);
     return rc;
 }
 
@@ -5214,27 +5482,35 @@ int wolfTPM2_RsaKey_WolfToTpm_ex(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKe
     int rc;
     word32  exponent;
     byte    e[sizeof(exponent)];
-    byte    n[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
+    WOLFTPM2_DECLARE_BUF(n, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_DECLARE_BUF(d, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_DECLARE_BUF(p, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_DECLARE_BUF(q, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
     word32  eSz = sizeof(e);
-    word32  nSz = sizeof(n);
+    word32  nSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
+    word32  dSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
+    word32  pSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
+    word32  qSz = WOLFTPM2_WRAP_RSA_KEY_BITS / 8;
 
     if (dev == NULL || tpmKey == NULL || wolfKey == NULL)
         return BAD_FUNC_ARG;
 
+    rc = 0;
+    WOLFTPM2_ALLOC_BUF(n, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_ALLOC_BUF(d, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_ALLOC_BUF(p, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    WOLFTPM2_ALLOC_BUF(q, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+    if (rc != 0) {
+        goto exit;
+    }
+
     XMEMSET(e, 0, sizeof(e));
-    XMEMSET(n, 0, sizeof(n));
+    XMEMSET(n, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
 
     if (parentKey && wolfKey->type == RSA_PRIVATE) {
-        byte    d[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-        byte    p[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-        byte    q[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-        word32  dSz = sizeof(d);
-        word32  pSz = sizeof(p);
-        word32  qSz = sizeof(q);
-
-        XMEMSET(d, 0, sizeof(d));
-        XMEMSET(p, 0, sizeof(p));
-        XMEMSET(q, 0, sizeof(q));
+        XMEMSET(d, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+        XMEMSET(p, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+        XMEMSET(q, 0, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
 
         /* export the raw private and public RSA as unsigned binary */
         PRIVATE_KEY_UNLOCK();
@@ -5250,9 +5526,9 @@ int wolfTPM2_RsaKey_WolfToTpm_ex(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKe
         /* not used */
         (void)p;
 
-        TPM2_ForceZero(d, sizeof(d));
-        TPM2_ForceZero(p, sizeof(p));
-        TPM2_ForceZero(q, sizeof(q));
+        TPM2_ForceZero(d, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+        TPM2_ForceZero(p, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
+        TPM2_ForceZero(q, WOLFTPM2_WRAP_RSA_KEY_BITS / 8);
     }
     else {
         /* export the raw public RSA portion */
@@ -5263,6 +5539,11 @@ int wolfTPM2_RsaKey_WolfToTpm_ex(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* parentKe
         }
     }
 
+exit:
+    WOLFTPM2_FREE_BUF(n);
+    WOLFTPM2_FREE_BUF(d);
+    WOLFTPM2_FREE_BUF(p);
+    WOLFTPM2_FREE_BUF(q);
     return rc;
 }
 int wolfTPM2_RsaKey_WolfToTpm(WOLFTPM2_DEV* dev, RsaKey* wolfKey,
@@ -7425,8 +7706,8 @@ int wolfTPM2_RsaEncrypt_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     TPMI_ALG_HASH hashAlg)
 {
     int rc;
-    RSA_Encrypt_In  rsaEncIn;
-    RSA_Encrypt_Out rsaEncOut;
+    WOLFTPM2_DECLARE_VAR(rsaEncIn, RSA_Encrypt_In);
+    WOLFTPM2_DECLARE_VAR(rsaEncOut, RSA_Encrypt_Out);
 
     if (dev == NULL || key == NULL || msg == NULL || out == NULL ||
                                                                 outSz == NULL) {
@@ -7443,42 +7724,50 @@ int wolfTPM2_RsaEncrypt_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(rsaEncIn, RSA_Encrypt_In);
+    WOLFTPM2_ALLOC_VAR(rsaEncOut, RSA_Encrypt_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* set session auth for key */
     wolfTPM2_SetAuthHandle(dev, 0, &key->handle);
 
     /* RSA Encrypt */
-    XMEMSET(&rsaEncIn, 0, sizeof(rsaEncIn));
-    rsaEncIn.keyHandle = key->handle.hndl;
-    if (msgSz < 0 || (size_t)msgSz > sizeof(rsaEncIn.message.buffer)) {
-        return BUFFER_E;
+    XMEMSET(rsaEncIn, 0, sizeof(*rsaEncIn));
+    rsaEncIn->keyHandle = key->handle.hndl;
+    if (msgSz < 0 || (size_t)msgSz > sizeof(rsaEncIn->message.buffer)) {
+        rc = BUFFER_E;
+        goto exit;
     }
-    rsaEncIn.message.size = (UINT16)msgSz;
-    XMEMCPY(rsaEncIn.message.buffer, msg, rsaEncIn.message.size);
+    rsaEncIn->message.size = (UINT16)msgSz;
+    XMEMCPY(rsaEncIn->message.buffer, msg, rsaEncIn->message.size);
     /* TPM_ALG_NULL, TPM_ALG_OAEP, TPM_ALG_RSASSA or TPM_ALG_RSAPSS */
-    rsaEncIn.inScheme.scheme = padScheme;
-    rsaEncIn.inScheme.details.anySig.hashAlg = hashAlg;
+    rsaEncIn->inScheme.scheme = padScheme;
+    rsaEncIn->inScheme.details.anySig.hashAlg = hashAlg;
 
 #if 0
     /* Optional label */
-    rsaEncIn.label.size = sizeof(label); /* Null term required */
-    XMEMCPY(rsaEncIn.label.buffer, label, rsaEncIn.label.size);
+    rsaEncIn->label.size = sizeof(label); /* Null term required */
+    XMEMCPY(rsaEncIn->label.buffer, label, rsaEncIn->label.size);
 #endif
 
-    rc = TPM2_RSA_Encrypt(&rsaEncIn, &rsaEncOut);
+    rc = TPM2_RSA_Encrypt(rsaEncIn, rsaEncOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_RSA_Encrypt failed %d: %s\n", rc,
             wolfTPM2_GetRCString(rc));
     #endif
     }
-    else if (*outSz < rsaEncOut.outData.size) {
+    else if (*outSz < rsaEncOut->outData.size) {
         rc = BUFFER_E;
     }
     else {
-        *outSz = rsaEncOut.outData.size;
-        XMEMCPY(out, rsaEncOut.outData.buffer, *outSz);
+        *outSz = rsaEncOut->outData.size;
+        XMEMCPY(out, rsaEncOut->outData.buffer, *outSz);
     #ifdef DEBUG_WOLFTPM
-        printf("TPM2_RSA_Encrypt: %d\n", rsaEncOut.outData.size);
+        printf("TPM2_RSA_Encrypt: %d\n", rsaEncOut->outData.size);
     #endif
     }
 
@@ -7486,7 +7775,11 @@ int wolfTPM2_RsaEncrypt_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
      * before returning so the stack frame doesn't leak it. The early
      * BUFFER_E returns above happen before the XMEMCPY so they don't
      * need this path. */
-    TPM2_ForceZero(&rsaEncIn, sizeof(rsaEncIn));
+    TPM2_ForceZero(rsaEncIn, sizeof(*rsaEncIn));
+
+exit:
+    WOLFTPM2_FREE_VAR(rsaEncIn);
+    WOLFTPM2_FREE_VAR(rsaEncOut);
     return rc;
 }
 
@@ -7502,8 +7795,8 @@ int wolfTPM2_RsaDecrypt_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     TPMI_ALG_HASH hashAlg)
 {
     int rc;
-    RSA_Decrypt_In  rsaDecIn;
-    RSA_Decrypt_Out rsaDecOut;
+    WOLFTPM2_DECLARE_VAR(rsaDecIn, RSA_Decrypt_In);
+    WOLFTPM2_DECLARE_VAR(rsaDecOut, RSA_Decrypt_Out);
 
     if (dev == NULL || key == NULL || in == NULL || msg == NULL ||
                                                                 msgSz == NULL) {
@@ -7520,50 +7813,62 @@ int wolfTPM2_RsaDecrypt_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(rsaDecIn, RSA_Decrypt_In);
+    WOLFTPM2_ALLOC_VAR(rsaDecOut, RSA_Decrypt_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* set session auth and name for key */
     wolfTPM2_SetAuthHandle(dev, 0, &key->handle);
 
     /* RSA Decrypt */
-    XMEMSET(&rsaDecIn, 0, sizeof(rsaDecIn));
-    rsaDecIn.keyHandle = key->handle.hndl;
-    if (inSz < 0 || (size_t)inSz > sizeof(rsaDecIn.cipherText.buffer)) {
-        return BUFFER_E;
+    XMEMSET(rsaDecIn, 0, sizeof(*rsaDecIn));
+    rsaDecIn->keyHandle = key->handle.hndl;
+    if (inSz < 0 || (size_t)inSz > sizeof(rsaDecIn->cipherText.buffer)) {
+        rc = BUFFER_E;
+        goto exit;
     }
-    rsaDecIn.cipherText.size = (UINT16)inSz;
-    XMEMCPY(rsaDecIn.cipherText.buffer, in, inSz);
+    rsaDecIn->cipherText.size = (UINT16)inSz;
+    XMEMCPY(rsaDecIn->cipherText.buffer, in, inSz);
     /* TPM_ALG_NULL, TPM_ALG_OAEP, TPM_ALG_RSASSA or TPM_ALG_RSAPSS */
-    rsaDecIn.inScheme.scheme = padScheme;
-    rsaDecIn.inScheme.details.anySig.hashAlg = hashAlg;
+    rsaDecIn->inScheme.scheme = padScheme;
+    rsaDecIn->inScheme.details.anySig.hashAlg = hashAlg;
 
 #if 0
     /* Optional label */
-    rsaDecIn.label.size = sizeof(label); /* Null term required */
-    XMEMCPY(rsaDecIn.label.buffer, label, rsaEncIn.label.size);
+    rsaDecIn->label.size = sizeof(label); /* Null term required */
+    XMEMCPY(rsaDecIn->label.buffer, label, rsaEncIn.label.size);
 #endif
 
-    rc = TPM2_RSA_Decrypt(&rsaDecIn, &rsaDecOut);
+    rc = TPM2_RSA_Decrypt(rsaDecIn, rsaDecOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_RSA_Decrypt failed %d: %s\n", rc,
             wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&rsaDecOut, sizeof(rsaDecOut));
-        return rc;
+        TPM2_ForceZero(rsaDecOut, sizeof(*rsaDecOut));
+        goto exit;
     }
 
-    if (*msgSz < rsaDecOut.message.size) {
-        TPM2_ForceZero(&rsaDecOut, sizeof(rsaDecOut));
-        return BUFFER_E;
+    if (*msgSz < rsaDecOut->message.size) {
+        TPM2_ForceZero(rsaDecOut, sizeof(*rsaDecOut));
+        rc = BUFFER_E;
+        goto exit;
     }
-    *msgSz = rsaDecOut.message.size;
-    XMEMCPY(msg, rsaDecOut.message.buffer, *msgSz);
+    *msgSz = rsaDecOut->message.size;
+    XMEMCPY(msg, rsaDecOut->message.buffer, *msgSz);
 
 #ifdef DEBUG_WOLFTPM
-    printf("TPM2_RSA_Decrypt: %d\n", rsaDecOut.message.size);
+    printf("TPM2_RSA_Decrypt: %d\n", rsaDecOut->message.size);
 #endif
 
-    TPM2_ForceZero(&rsaDecOut, sizeof(rsaDecOut));
+    TPM2_ForceZero(rsaDecOut, sizeof(*rsaDecOut));
 
+exit:
+    WOLFTPM2_FREE_VAR(rsaDecIn);
+    WOLFTPM2_FREE_VAR(rsaDecOut);
     return rc;
 }
 
@@ -9174,7 +9479,7 @@ int wolfTPM2_LoadSymmetricKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key, int alg,
     const byte* keyBuf, word32 keySz)
 {
     int rc;
-    LoadExternal_In  loadExtIn;
+    WOLFTPM2_DECLARE_VAR(loadExtIn, LoadExternal_In);
     LoadExternal_Out loadExtOut;
     int hashAlg, hashAlgDigSz;
 
@@ -9182,61 +9487,68 @@ int wolfTPM2_LoadSymmetricKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key, int alg,
             (keySz != 16 && keySz != 32)) {
         return BAD_FUNC_ARG;
     }
-    if (keySz > sizeof(loadExtIn.inPrivate.sensitiveArea.sensitive.sym.buffer)) {
+    if (keySz >
+            sizeof(loadExtIn->inPrivate.sensitiveArea.sensitive.sym.buffer)) {
         return BUFFER_E;
     }
 
     hashAlg = WOLFTPM2_WRAP_DIGEST;
     hashAlgDigSz = TPM2_GetHashDigestSize(hashAlg);
     if (hashAlgDigSz <= 0 ||
-        hashAlgDigSz > (int)sizeof(loadExtIn.inPrivate.sensitiveArea.seedValue.buffer)) {
+        hashAlgDigSz > (int)sizeof(loadExtIn->inPrivate.sensitiveArea.seedValue.buffer)) {
         return BUFFER_E;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(loadExtIn, LoadExternal_In);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit_free;
+    }
+
     /* Setup load command */
-    XMEMSET(&loadExtIn, 0, sizeof(loadExtIn));
-    loadExtIn.hierarchy = TPM_RH_NULL;
+    XMEMSET(loadExtIn, 0, sizeof(*loadExtIn));
+    loadExtIn->hierarchy = TPM_RH_NULL;
 
     /* Setup private key */
-    loadExtIn.inPrivate.sensitiveArea.sensitiveType = TPM_ALG_SYMCIPHER;
+    loadExtIn->inPrivate.sensitiveArea.sensitiveType = TPM_ALG_SYMCIPHER;
     if (key->handle.auth.size > 0) {
-        TPM2B_AUTH* auth = &loadExtIn.inPrivate.sensitiveArea.authValue;
+        TPM2B_AUTH* auth = &loadExtIn->inPrivate.sensitiveArea.authValue;
         auth->size = key->handle.auth.size;
         if (auth->size > sizeof(auth->buffer))
             auth->size = sizeof(auth->buffer);
         XMEMCPY(auth->buffer, key->handle.auth.buffer, auth->size);
     }
-    loadExtIn.inPrivate.sensitiveArea.seedValue.size = hashAlgDigSz;
+    loadExtIn->inPrivate.sensitiveArea.seedValue.size = hashAlgDigSz;
     rc = wolfTPM2_GetRandom(dev,
-        loadExtIn.inPrivate.sensitiveArea.seedValue.buffer,
-        loadExtIn.inPrivate.sensitiveArea.seedValue.size);
+        loadExtIn->inPrivate.sensitiveArea.seedValue.buffer,
+        loadExtIn->inPrivate.sensitiveArea.seedValue.size);
     if (rc != 0)
         goto exit;
 
-    loadExtIn.inPrivate.sensitiveArea.sensitive.sym.size = keySz;
-    XMEMCPY(loadExtIn.inPrivate.sensitiveArea.sensitive.sym.buffer,
+    loadExtIn->inPrivate.sensitiveArea.sensitive.sym.size = keySz;
+    XMEMCPY(loadExtIn->inPrivate.sensitiveArea.sensitive.sym.buffer,
         keyBuf, keySz);
 
     /* Setup public key */
-    rc = wolfTPM2_GetKeyTemplate_Symmetric(&loadExtIn.inPublic.publicArea,
+    rc = wolfTPM2_GetKeyTemplate_Symmetric(&loadExtIn->inPublic.publicArea,
         keySz * 8, alg, YES, YES);
     if (rc != 0)
         goto exit;
-    loadExtIn.inPublic.publicArea.nameAlg = hashAlg;
-    loadExtIn.inPublic.publicArea.unique.sym.size = hashAlgDigSz;
+    loadExtIn->inPublic.publicArea.nameAlg = hashAlg;
+    loadExtIn->inPublic.publicArea.unique.sym.size = hashAlgDigSz;
     rc = wolfTPM2_ComputeSymmetricUnique(dev, hashAlg,
-        &loadExtIn.inPrivate.sensitiveArea,
-        &loadExtIn.inPublic.publicArea.unique.sym);
+        &loadExtIn->inPrivate.sensitiveArea,
+        &loadExtIn->inPublic.publicArea.unique.sym);
     if (rc != 0)
         goto exit;
 
     /* Load private key */
-    rc = TPM2_LoadExternal(&loadExtIn, &loadExtOut);
+    rc = TPM2_LoadExternal(loadExtIn, &loadExtOut);
     if (rc == TPM_RC_SUCCESS) {
         key->handle.hndl = loadExtOut.objectHandle;
         wolfTPM2_CopySymmetric(&key->handle.symmetric,
-                &loadExtIn.inPublic.publicArea.parameters.asymDetail.symmetric);
-        wolfTPM2_CopyPub(&key->pub, &loadExtIn.inPublic);
+            &loadExtIn->inPublic.publicArea.parameters.asymDetail.symmetric);
+        wolfTPM2_CopyPub(&key->pub, &loadExtIn->inPublic);
 
     #ifdef DEBUG_WOLFTPM
         printf("wolfTPM2_LoadSymmetricKey: 0x%x\n",
@@ -9246,7 +9558,7 @@ int wolfTPM2_LoadSymmetricKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key, int alg,
 
 exit:
 
-    TPM2_ForceZero(&loadExtIn.inPrivate, sizeof(loadExtIn.inPrivate));
+    TPM2_ForceZero(&loadExtIn->inPrivate, sizeof(loadExtIn->inPrivate));
 
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
@@ -9255,6 +9567,8 @@ exit:
     #endif
     }
 
+exit_free:
+    WOLFTPM2_FREE_VAR(loadExtIn);
     return rc;
 }
 
@@ -9264,57 +9578,67 @@ int wolfTPM2_EncryptDecryptBlock(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     int isDecrypt)
 {
     int rc;
-    EncryptDecrypt2_In encDecIn;
-    EncryptDecrypt2_Out encDecOut;
+    WOLFTPM2_DECLARE_VAR(encDecIn, EncryptDecrypt2_In);
+    WOLFTPM2_DECLARE_VAR(encDecOut, EncryptDecrypt2_Out);
 
     if (dev == NULL || key == NULL || in == NULL || out == NULL ||
             inOutSz == 0) {
         return BAD_FUNC_ARG;
     }
-    if (inOutSz > sizeof(encDecIn.inData.buffer)) {
+    if (inOutSz > sizeof(encDecIn->inData.buffer)) {
         return BUFFER_E;
+    }
+
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(encDecIn, EncryptDecrypt2_In);
+    WOLFTPM2_ALLOC_VAR(encDecOut, EncryptDecrypt2_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
     }
 
     /* Validate IV vs mode before mutating dev->session[0] so argument
      * errors don't leave the session with the key's auth. */
-    XMEMSET(&encDecIn, 0, sizeof(encDecIn));
-    encDecIn.mode = key->pub.publicArea.parameters.symDetail.sym.mode.aes;
+    XMEMSET(encDecIn, 0, sizeof(*encDecIn));
+    encDecIn->mode = key->pub.publicArea.parameters.symDetail.sym.mode.aes;
     if (iv == NULL || ivSz == 0) {
         /* Modes other than ECB and NULL require an explicit IV */
-        if (encDecIn.mode != TPM_ALG_ECB && encDecIn.mode != TPM_ALG_NULL) {
-            return BAD_FUNC_ARG;
+        if (encDecIn->mode != TPM_ALG_ECB && encDecIn->mode != TPM_ALG_NULL) {
+            rc = BAD_FUNC_ARG;
+            goto exit;
         }
     }
-    else if (ivSz > sizeof(encDecIn.ivIn.buffer)) {
-        return BUFFER_E;
+    else if (ivSz > sizeof(encDecIn->ivIn.buffer)) {
+        rc = BUFFER_E;
+        goto exit;
     }
 
     /* Block modes require a whole-block input. Stream-style modes (CFB,
      * OFB, CTR) accept any length and silently rounding up would advance
      * the TPM-returned IV past the bytes the caller consumed, breaking
      * chained-mode encryption. */
-    if (encDecIn.mode == TPM_ALG_CBC || encDecIn.mode == TPM_ALG_ECB) {
+    if (encDecIn->mode == TPM_ALG_CBC || encDecIn->mode == TPM_ALG_ECB) {
         if ((inOutSz % MAX_AES_BLOCK_SIZE_BYTES) != 0) {
-            return BAD_FUNC_ARG;
+            rc = BAD_FUNC_ARG;
+            goto exit;
         }
     }
 
     /* set session auth for key */
     wolfTPM2_SetAuthHandle(dev, 0, &key->handle);
 
-    encDecIn.keyHandle = key->handle.hndl;
+    encDecIn->keyHandle = key->handle.hndl;
     if (iv == NULL || ivSz == 0) {
-        encDecIn.ivIn.size = encDecIn.mode == TPM_ALG_ECB ? 0 :
+        encDecIn->ivIn.size = encDecIn->mode == TPM_ALG_ECB ? 0 :
             MAX_AES_BLOCK_SIZE_BYTES; /* zeros */
     }
     else {
-        encDecIn.ivIn.size = ivSz;
-        XMEMCPY(encDecIn.ivIn.buffer, iv, encDecIn.ivIn.size);
+        encDecIn->ivIn.size = ivSz;
+        XMEMCPY(encDecIn->ivIn.buffer, iv, encDecIn->ivIn.size);
     }
-    encDecIn.decrypt = isDecrypt;
+    encDecIn->decrypt = isDecrypt;
 
-    encDecIn.inData.size = inOutSz;
-    XMEMCPY(encDecIn.inData.buffer, in, inOutSz);
+    encDecIn->inData.size = inOutSz;
+    XMEMCPY(encDecIn->inData.buffer, in, inOutSz);
 
     /* CBC/ECB sizes are validated above as block-aligned. Stream modes
      * (CFB/OFB/CTR) pass through the caller's length unchanged so the
@@ -9322,7 +9646,7 @@ int wolfTPM2_EncryptDecryptBlock(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
      * (no symmetric algorithm) is forwarded to the TPM, which rejects
      * it with TPM_RC_VALUE / TPM_RC_KEY per TPM 2.0 Part 3. */
 
-    rc = TPM2_EncryptDecrypt2(&encDecIn, &encDecOut);
+    rc = TPM2_EncryptDecrypt2(encDecIn, encDecOut);
     if (WOLFTPM_IS_COMMAND_UNAVAILABLE(rc)) { /* some TPM's lack the command */
         /* try to enable support */
         rc = wolfTPM2_SetCommand(dev, TPM_CC_EncryptDecrypt2, YES);
@@ -9331,7 +9655,7 @@ int wolfTPM2_EncryptDecryptBlock(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
             wolfTPM2_SetAuthHandle(dev, 0, &key->handle);
 
             /* try command again */
-            rc = TPM2_EncryptDecrypt2(&encDecIn, &encDecOut);
+            rc = TPM2_EncryptDecrypt2(encDecIn, encDecOut);
         }
     }
 
@@ -9340,25 +9664,29 @@ int wolfTPM2_EncryptDecryptBlock(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         printf("TPM2_EncryptDecrypt2 failed 0x%x: %s\n", rc,
             TPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&encDecIn, sizeof(encDecIn));
-        TPM2_ForceZero(&encDecOut, sizeof(encDecOut));
-        return rc;
+        TPM2_ForceZero(encDecIn, sizeof(*encDecIn));
+        TPM2_ForceZero(encDecOut, sizeof(*encDecOut));
+        goto exit;
     }
 
     /* update IV */
     if (iv) {
-        if (ivSz > encDecOut.ivOut.size)
-            ivSz = encDecOut.ivOut.size;
-        XMEMCPY(iv, encDecOut.ivOut.buffer, ivSz);
+        if (ivSz > encDecOut->ivOut.size)
+            ivSz = encDecOut->ivOut.size;
+        XMEMCPY(iv, encDecOut->ivOut.buffer, ivSz);
     }
 
     /* return block */
-    if (inOutSz > encDecOut.outData.size)
-        inOutSz = encDecOut.outData.size;
-    XMEMCPY(out, encDecOut.outData.buffer, inOutSz);
+    if (inOutSz > encDecOut->outData.size)
+        inOutSz = encDecOut->outData.size;
+    XMEMCPY(out, encDecOut->outData.buffer, inOutSz);
 
-    TPM2_ForceZero(&encDecIn, sizeof(encDecIn));
-    TPM2_ForceZero(&encDecOut, sizeof(encDecOut));
+    TPM2_ForceZero(encDecIn, sizeof(*encDecIn));
+    TPM2_ForceZero(encDecOut, sizeof(*encDecOut));
+
+exit:
+    WOLFTPM2_FREE_VAR(encDecIn);
+    WOLFTPM2_FREE_VAR(encDecOut);
     return rc;
 }
 
@@ -9434,9 +9762,9 @@ int wolfTPM2_LoadKeyedHashKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     const byte* usageAuth, word32 usageAuthSz)
 {
     int rc;
-    Create_In  createIn;
-    Create_Out createOut;
-    Load_In  loadIn;
+    WOLFTPM2_DECLARE_VAR(createIn, Create_In);
+    WOLFTPM2_DECLARE_VAR(createOut, Create_Out);
+    WOLFTPM2_DECLARE_VAR(loadIn, Load_In);
     Load_Out loadOut;
     int hashAlgDigSz;
 
@@ -9447,7 +9775,7 @@ int wolfTPM2_LoadKeyedHashKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         return BUFFER_E;
     }
     if (usageAuth != NULL && usageAuthSz >
-            sizeof(createIn.inSensitive.sensitive.userAuth.buffer)) {
+            sizeof(createIn->inSensitive.sensitive.userAuth.buffer)) {
         return BUFFER_E;
     }
 
@@ -9456,66 +9784,74 @@ int wolfTPM2_LoadKeyedHashKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(createIn, Create_In);
+    WOLFTPM2_ALLOC_VAR(createOut, Create_Out);
+    WOLFTPM2_ALLOC_VAR(loadIn, Load_In);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* clear output key buffer */
     XMEMSET(key, 0, sizeof(WOLFTPM2_KEY));
 
     /* set session auth for parent key */
     wolfTPM2_SetAuthHandle(dev, 0, parent);
 
-    XMEMSET(&createIn, 0, sizeof(createIn));
-    createIn.parentHandle = parent->hndl;
+    XMEMSET(createIn, 0, sizeof(*createIn));
+    createIn->parentHandle = parent->hndl;
     if (usageAuth) {
-        createIn.inSensitive.sensitive.userAuth.size = usageAuthSz;
-        XMEMCPY(createIn.inSensitive.sensitive.userAuth.buffer, usageAuth,
+        createIn->inSensitive.sensitive.userAuth.size = usageAuthSz;
+        XMEMCPY(createIn->inSensitive.sensitive.userAuth.buffer, usageAuth,
             usageAuthSz);
     }
-    createIn.inSensitive.sensitive.data.size = keySz;
-    XMEMCPY(createIn.inSensitive.sensitive.data.buffer, keyBuf, keySz);
+    createIn->inSensitive.sensitive.data.size = keySz;
+    XMEMCPY(createIn->inSensitive.sensitive.data.buffer, keyBuf, keySz);
 
-    rc = wolfTPM2_GetKeyTemplate_KeyedHash(&createIn.inPublic.publicArea,
+    rc = wolfTPM2_GetKeyTemplate_KeyedHash(&createIn->inPublic.publicArea,
         hashAlg, YES, NO);
     if (rc != 0) {
-        TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-        return rc;
+        TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+        goto exit;
     }
 
-    rc = TPM2_Create(&createIn, &createOut);
+    rc = TPM2_Create(createIn, createOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_Create key failed %d: %s\n", rc, wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-        return rc;
+        TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+        goto exit;
     }
 
 #ifdef DEBUG_WOLFTPM
-    printf("TPM2_Create key: pub %d, priv %d\n", createOut.outPublic.size,
-        createOut.outPrivate.size);
-    TPM2_PrintPublicArea(&createOut.outPublic);
+    printf("TPM2_Create key: pub %d, priv %d\n", createOut->outPublic.size,
+        createOut->outPrivate.size);
+    TPM2_PrintPublicArea(&createOut->outPublic);
 #endif
     wolfTPM2_CopySymmetric(&key->handle.symmetric,
-            &createOut.outPublic.publicArea.parameters.asymDetail.symmetric);
-    wolfTPM2_CopyPub(&key->pub, &createOut.outPublic);
+            &createOut->outPublic.publicArea.parameters.asymDetail.symmetric);
+    wolfTPM2_CopyPub(&key->pub, &createOut->outPublic);
 
     /* Load new key */
-    XMEMSET(&loadIn, 0, sizeof(loadIn));
-    loadIn.parentHandle = parent->hndl;
-    wolfTPM2_CopyPriv(&loadIn.inPrivate, &createOut.outPrivate);
-    wolfTPM2_CopyPub(&loadIn.inPublic, &key->pub);
-    rc = TPM2_Load(&loadIn, &loadOut);
+    XMEMSET(loadIn, 0, sizeof(*loadIn));
+    loadIn->parentHandle = parent->hndl;
+    wolfTPM2_CopyPriv(&loadIn->inPrivate, &createOut->outPrivate);
+    wolfTPM2_CopyPub(&loadIn->inPublic, &key->pub);
+    rc = TPM2_Load(loadIn, &loadOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TPM2_Load key failed %d: %s\n", rc, wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&createIn.inSensitive,
-            sizeof(createIn.inSensitive));
-        TPM2_ForceZero(&createOut, sizeof(createOut));
-        TPM2_ForceZero(&loadIn, sizeof(loadIn));
-        return rc;
+        TPM2_ForceZero(&createIn->inSensitive,
+            sizeof(createIn->inSensitive));
+        TPM2_ForceZero(createOut, sizeof(*createOut));
+        TPM2_ForceZero(loadIn, sizeof(*loadIn));
+        goto exit;
     }
     key->handle.hndl = loadOut.objectHandle;
     wolfTPM2_CopyAuth(&key->handle.auth,
-        &createIn.inSensitive.sensitive.userAuth);
+        &createIn->inSensitive.sensitive.userAuth);
     wolfTPM2_CopyName(&key->handle.name, &loadOut.name);
 
 #ifdef DEBUG_WOLFTPM
@@ -9523,10 +9859,14 @@ int wolfTPM2_LoadKeyedHashKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         (word32)key->handle.hndl);
 #endif
 
-    TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-    TPM2_ForceZero(&createOut, sizeof(createOut));
-    TPM2_ForceZero(&loadIn, sizeof(loadIn));
+    TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+    TPM2_ForceZero(createOut, sizeof(*createOut));
+    TPM2_ForceZero(loadIn, sizeof(*loadIn));
 
+exit:
+    WOLFTPM2_FREE_VAR(createIn);
+    WOLFTPM2_FREE_VAR(createOut);
+    WOLFTPM2_FREE_VAR(loadIn);
     return rc;
 }
 
@@ -10787,8 +11127,8 @@ int wolfTPM2_CreateKeySeal_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
     word32 pcrArraySz, const byte* sealData, int sealSize)
 {
     int rc;
-    Create_In  createIn;
-    Create_Out createOut;
+    WOLFTPM2_DECLARE_VAR(createIn, Create_In);
+    WOLFTPM2_DECLARE_VAR(createOut, Create_Out);
 
     if (dev == NULL || keyBlob == NULL || parent == NULL ||
             publicTemplate == NULL) {
@@ -10813,65 +11153,77 @@ int wolfTPM2_CreateKeySeal_ex(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
         return BAD_FUNC_ARG;
     }
 
+    rc = TPM_RC_SUCCESS;
+    WOLFTPM2_ALLOC_VAR(createIn, Create_In);
+    WOLFTPM2_ALLOC_VAR(createOut, Create_Out);
+    if (rc != TPM_RC_SUCCESS) {
+        goto exit;
+    }
+
     /* clear output key buffer */
     XMEMSET(keyBlob, 0, sizeof(WOLFTPM2_KEYBLOB));
-    XMEMSET(&createOut, 0, sizeof(createOut)); /* make sure pub struct is zero init */
+    XMEMSET(createOut, 0, sizeof(*createOut)); /* make sure pub struct is zero init */
 
     /* set session auth for parent key */
     wolfTPM2_SetAuthHandle(dev, 0, parent);
 
-    XMEMSET(&createIn, 0, sizeof(createIn));
-    createIn.parentHandle = parent->hndl;
+    XMEMSET(createIn, 0, sizeof(*createIn));
+    createIn->parentHandle = parent->hndl;
     if (auth) {
-        TPM2B_AUTH* pAuth = &createIn.inSensitive.sensitive.userAuth;
+        TPM2B_AUTH* pAuth = &createIn->inSensitive.sensitive.userAuth;
         if (authSz < 0) {
-            return BAD_FUNC_ARG;
+            rc = BAD_FUNC_ARG;
+            goto exit;
         }
         if (authSz > (int)sizeof(pAuth->buffer)) {
-            return BUFFER_E;
+            rc = BUFFER_E;
+            goto exit;
         }
         pAuth->size = authSz;
         XMEMCPY(pAuth->buffer, auth, authSz);
     }
-    wolfTPM2_CopyPubT(&createIn.inPublic.publicArea, publicTemplate);
+    wolfTPM2_CopyPubT(&createIn->inPublic.publicArea, publicTemplate);
 
     /* Seal user (arbitrary) data in the newly generated TPM key */
-    createIn.inSensitive.sensitive.data.size = sealSize;
-    XMEMCPY(createIn.inSensitive.sensitive.data.buffer, sealData, sealSize);
+    createIn->inSensitive.sensitive.data.size = sealSize;
+    XMEMCPY(createIn->inSensitive.sensitive.data.buffer, sealData, sealSize);
 
     /* set the pcr selection if passed in */
     if (pcrArray != NULL) {
-        TPM2_SetupPCRSelArray(&createIn.creationPCR, pcrAlg, pcrArray,
+        TPM2_SetupPCRSelArray(&createIn->creationPCR, pcrAlg, pcrArray,
             pcrArraySz);
     }
 
-    rc = TPM2_Create(&createIn, &createOut);
+    rc = TPM2_Create(createIn, createOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("wolfTPM2_CreateKeySeal failed %d: %s\n",
             rc, wolfTPM2_GetRCString(rc));
     #endif
-        TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-        return rc;
+        TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+        goto exit;
     }
 
 #ifdef DEBUG_WOLFTPM
     printf("wolfTPM2_CreateKeySeal generated key with: pub %d, priv %d\n",
-        createOut.outPublic.size, createOut.outPrivate.size);
-    TPM2_PrintPublicArea(&createOut.outPublic);
+        createOut->outPublic.size, createOut->outPrivate.size);
+    TPM2_PrintPublicArea(&createOut->outPublic);
 #endif
 
     wolfTPM2_CopyAuth(&keyBlob->handle.auth,
-        &createIn.inSensitive.sensitive.userAuth);
+        &createIn->inSensitive.sensitive.userAuth);
     wolfTPM2_CopySymmetric(&keyBlob->handle.symmetric,
-        &createOut.outPublic.publicArea.parameters.asymDetail.symmetric);
+        &createOut->outPublic.publicArea.parameters.asymDetail.symmetric);
 
-    wolfTPM2_CopyPub(&keyBlob->pub, &createOut.outPublic);
-    wolfTPM2_CopyPriv(&keyBlob->priv, &createOut.outPrivate);
+    wolfTPM2_CopyPub(&keyBlob->pub, &createOut->outPublic);
+    wolfTPM2_CopyPriv(&keyBlob->priv, &createOut->outPrivate);
 
-    TPM2_ForceZero(&createIn.inSensitive, sizeof(createIn.inSensitive));
-    TPM2_ForceZero(&createOut.outPrivate, sizeof(createOut.outPrivate));
+    TPM2_ForceZero(&createIn->inSensitive, sizeof(createIn->inSensitive));
+    TPM2_ForceZero(&createOut->outPrivate, sizeof(createOut->outPrivate));
 
+exit:
+    WOLFTPM2_FREE_VAR(createIn);
+    WOLFTPM2_FREE_VAR(createOut);
     return rc;
 }
 
