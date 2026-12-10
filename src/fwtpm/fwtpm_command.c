@@ -2155,10 +2155,14 @@ static int FwSelectCapabilityHandle(const FWTPM_CTX* ctx, UINT32 handleClass,
         slotCount = FWTPM_MAX_NV_INDICES;
     }
     #endif
-    else if (handleClass == HR_HMAC_SESSION ||
-             handleClass == HR_POLICY_SESSION) {
+    else if (handleClass == HR_HMAC_SESSION) {
         slotCount = FWTPM_MAX_SESSIONS;
     }
+#ifndef FWTPM_NO_CONTEXT
+    else if (handleClass == HR_POLICY_SESSION) {
+        slotCount = ctx->contextLiveCount;
+    }
+#endif
 
     for (idx = 0; idx < slotCount; idx++) {
         used = 0;
@@ -2203,17 +2207,22 @@ static int FwSelectCapabilityHandle(const FWTPM_CTX* ctx, UINT32 handleClass,
             candidate = ctx->nvIndices[idx].nvPublic.nvIndex;
         }
     #endif
-        else if (handleClass == HR_HMAC_SESSION ||
-                handleClass == HR_POLICY_SESSION) {
+        else if (handleClass == HR_HMAC_SESSION) {
             used = ctx->sessions[idx].used;
             candidate = ctx->sessions[idx].handle;
         }
+    #ifndef FWTPM_NO_CONTEXT
+        else if (handleClass == HR_POLICY_SESSION) {
+            used = 1;
+            candidate = (UINT32)(HR_POLICY_SESSION |
+                (ctx->contextLiveHandle[idx] & HR_HANDLE_MASK));
+        }
+    #endif
 
-        /* TPM_HT_LOADED_SESSION (0x02) covers both HMAC and policy sessions.
-         * Preserve each real 0x02/0x03 handle prefix so the reported handle
-         * remains directly usable instead of normalizing it to 0x02. A 0x03
-         * query is deliberately limited to loaded policy sessions because
-         * fwTPM has no saved-session list. */
+        /* TPM_HT_LOADED_SESSION (0x02) covers both HMAC and policy sessions,
+         * each under its real 0x02/0x03 prefix so the handle stays directly
+         * usable. TPM_HT_SAVED_SESSION (0x03) lists saved sessions of both
+         * types; the caller reports them in the HMAC session range. */
         if (used && (handleClass == HR_HMAC_SESSION ||
                 (candidate & HR_RANGE_MASK) == handleClass) &&
             candidate >= property &&
@@ -2965,7 +2974,10 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             while ((UINT32)emitted < propertyCount &&
                    FwSelectCapabilityHandle(ctx, handleClass, property,
                        previous, havePrevious, &selected)) {
-                TPM2_Packet_AppendU32(rsp, selected);
+                TPM2_Packet_AppendU32(rsp,
+                    (handleClass == HR_POLICY_SESSION) ? (UINT32)(
+                        HR_HMAC_SESSION | (selected & HR_HANDLE_MASK)) :
+                        selected);
                 previous = selected;
                 havePrevious = 1;
                 emitted++;
@@ -4954,18 +4966,22 @@ static void FwFlushAllObjects(FWTPM_CTX* ctx)
 
 /* --- Session management helpers --- */
 
-/* Saved sessions retain their handles even after their RAM slots are free. */
+/* Saved sessions retain their handles even after their RAM slots are free.
+ * HMAC and policy sessions share one index space, as TPM_CAP_HANDLES reports
+ * saved sessions of both types under the HMAC session range. */
 static int FwSessionHandleInUse(const FWTPM_CTX* ctx, TPM_HANDLE handle)
 {
     int i;
     for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
-        if (ctx->sessions[i].used && ctx->sessions[i].handle == handle) {
+        if (ctx->sessions[i].used && (ctx->sessions[i].handle &
+                HR_HANDLE_MASK) == (handle & HR_HANDLE_MASK)) {
             return 1;
         }
     }
 #ifndef FWTPM_NO_CONTEXT
     for (i = 0; i < ctx->contextLiveCount; i++) {
-        if (ctx->contextLiveHandle[i] == handle) {
+        if ((ctx->contextLiveHandle[i] & HR_HANDLE_MASK) ==
+                (handle & HR_HANDLE_MASK)) {
             return 1;
         }
     }

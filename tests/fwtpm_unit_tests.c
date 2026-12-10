@@ -1841,6 +1841,19 @@ static UINT32 getcap_handle_page(FWTPM_CTX* ctx, UINT32 property,
     return handle;
 }
 
+#if FWTPM_MAX_SESSIONS >= 2
+static void check_empty_saved_sessions(FWTPM_CTX* ctx)
+{
+    UINT32 handleCount;
+    byte moreData;
+
+    (void)getcap_handle_page_ex(ctx, POLICY_SESSION_FIRST, 1, &moreData,
+        &handleCount);
+    AssertIntEQ(handleCount, 0);
+    AssertIntEQ(moreData, 0);
+}
+#endif
+
 static void check_handle_zero_count(FWTPM_CTX* ctx, UINT32 property)
 {
     UINT32 handleCount;
@@ -1888,9 +1901,6 @@ static void test_fwtpm_getcap_handles_ordered(void)
     UINT32 lowHandle;
     UINT32 highHandle;
     byte moreDataFixed;
-#if FWTPM_MAX_SESSIONS >= 2
-    byte moreData;
-#endif
 
     (void)remove(FWTPM_NV_FILE);
     XMEMSET(&ctx, 0, sizeof(ctx));
@@ -1955,13 +1965,27 @@ static void test_fwtpm_getcap_handles_ordered(void)
     check_handle_zero_count(&ctx, HMAC_SESSION_FIRST);
     check_handle_paging(&ctx, HMAC_SESSION_FIRST, lowHandle, highHandle);
 
-    /* A policy-session query must exclude the lower HMAC session and return
-     * the policy handle without claiming another page. */
-    highHandle = getcap_handle_page(&ctx, POLICY_SESSION_FIRST, &moreData);
-    AssertIntEQ(highHandle, POLICY_SESSION_FIRST + 0x20u);
-    AssertIntEQ(moreData, 0);
+    /* 0x03 is TPM_HT_SAVED_SESSION in a handle query, so loaded sessions of
+     * either type are not listed there. */
+    check_empty_saved_sessions(&ctx);
     XMEMSET(ctx.sessions, 0, sizeof(ctx.sessions));
 #endif /* FWTPM_MAX_SESSIONS >= 2 */
+
+#ifndef FWTPM_NO_CONTEXT
+    /* Saved sessions of both types are reported in the HMAC session range */
+    ctx.contextLiveHandle[0] = POLICY_SESSION_FIRST + 0x20u;
+    ctx.contextLiveHandle[1] = HMAC_SESSION_FIRST + 0x10u;
+    ctx.contextLiveCount = 2;
+    lowHandle = getcap_handle_page(&ctx, POLICY_SESSION_FIRST,
+        &moreDataFixed);
+    AssertIntEQ(lowHandle, HMAC_SESSION_FIRST + 0x10u);
+    AssertIntEQ(moreDataFixed, 1);
+    highHandle = getcap_handle_page(&ctx, POLICY_SESSION_FIRST + 0x11u,
+        &moreDataFixed);
+    AssertIntEQ(highHandle, HMAC_SESSION_FIRST + 0x20u);
+    AssertIntEQ(moreDataFixed, 0);
+    ctx.contextLiveCount = 0;
+#endif /* !FWTPM_NO_CONTEXT */
 
     FWTPM_Cleanup(&ctx);
     (void)remove(FWTPM_NV_FILE);
