@@ -413,6 +413,15 @@ if(WOLFTPM_SMALL_STACK)
     endif()
 endif()
 
+# wolfTPM 4.2.0 compatibility
+set(WOLFTPM_COMPAT_4_2 "no" CACHE STRING
+    "Keep the RSA structure sizes and the fwTPM NV state of wolfTPM 4.2.0 (default: disabled)")
+set_property(CACHE WOLFTPM_COMPAT_4_2
+    PROPERTY STRINGS "yes;no")
+if(WOLFTPM_COMPAT_4_2)
+    list(APPEND WOLFTPM_DEFINITIONS "-DWOLFTPM_COMPAT_4_2")
+endif()
+
 # Example HAL
 set(WOLFTPM_HAL "yes" CACHE STRING
     "Enable example HAL interfaces (default: enabled)")

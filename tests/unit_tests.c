@@ -512,6 +512,26 @@ static void test_wolfTPM2_SpdmConnectInfineonTcg(void)
 }
 #endif
 
+static void test_wolfTPM2_CheckAbi(void)
+{
+    word32 sz[6];
+    int i;
+
+    AssertIntEQ(wolfTPM2_CheckAbi(), 0);
+    for (i = 0; i < 6; i++) {
+        sz[0] = (word32)sizeof(WOLFTPM2_DEV);
+        sz[1] = (word32)sizeof(WOLFTPM2_KEY);
+        sz[2] = (word32)sizeof(WOLFTPM2_KEYBLOB);
+        sz[3] = (word32)sizeof(TPMT_SIGNATURE);
+        sz[4] = (word32)sizeof(WOLFTPM2_BUFFER);
+        sz[5] = (word32)sizeof(WOLFTPM2_CAPS);
+        sz[i]++;
+        AssertIntEQ(wolfTPM2_CheckAbi_ex(sz[0], sz[1], sz[2], sz[3], sz[4],
+            sz[5]), BAD_FUNC_ARG);
+    }
+    printf("Test TPM Wrapper:\tCheck ABI:\tPassed\n");
+}
+
 static void test_wolfTPM2_Init(void)
 {
     int rc;
@@ -16129,6 +16149,7 @@ int unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_SPDM) && defined(WOLFSPDM_INFINEON)
     test_wolfTPM2_SpdmConnectInfineonTcg();
 #endif
+    test_wolfTPM2_CheckAbi();
     test_wolfTPM2_Init();
     test_wolfTPM2_OpenExisting();
     test_wolfTPM2_GetCapabilities();

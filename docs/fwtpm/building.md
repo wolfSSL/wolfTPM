@@ -80,10 +80,22 @@ make
 | `WOLFTPM_FWTPM_NV_APPEND_ONLY` | `--enable-fwtpm-nv-appendonly` (CMake `WOLFTPM_FWTPM_NV_APPEND_ONLY=yes`) |
 | `WOLFTPM_FWTPM_TCG_TEST` | Manually (`CFLAGS=-DWOLFTPM_FWTPM_TCG_TEST`); off by default |
 | `FWTPM_NV_FORMAT4` | Manually (`CFLAGS=-DFWTPM_NV_FORMAT4`); off by default. Keeps the NV journal of a custom NV HAL in format 4 and leaves the format 5 code out (see [HAL and Porting](hal-and-porting.md#journal-format-5)) |
+| `FWTPM_NV_COMPAT_4_2` | `--enable-compat42` (CMake `WOLFTPM_COMPAT_4_2=yes`), or manually; off by default. NV state and private blobs that wolfTPM 4.2.0 reads, see [below](#compatibility-with-wolftpm-420) |
 | `FWTPM_NV_FILE_NO_ATOMIC` | Manually (`CFLAGS=-DFWTPM_NV_FILE_NO_ATOMIC`); off by default. Writes the NV journal file in place instead of replacing it atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 | `FWTPM_NV_PATH_MAX` | Manually (`CFLAGS=-DFWTPM_NV_PATH_MAX=n`); default 256. Longest path of the NV journal file with its terminator, when the file is replaced atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 
 No vendor commands are registered by default. Define `WOLFTPM_FWTPM_TCG_TEST` to compile in the optional `TPM2_Vendor_TCG_Test` (`0x20000000`) echo command.
+
+### Compatibility with wolfTPM 4.2.0
+
+wolfTPM 4.2.0 does not read the state a default build writes: it drops RSA keys that are stored as one prime, and starts with fresh seeds over a format 5 journal. A build with `FWTPM_NV_COMPAT_4_2` writes what 4.2.0 reads, so a device can go back to it:
+
+- It sets `FWTPM_NV_FORMAT4`, so a custom NV HAL has none of the power-loss safety, the commit seal and the rollback counter of format 5.
+- It sets `FWTPM_FULL_POOLS` and keeps RSA private keys whole, in NV and in private blobs. Keys that are stored as primes are stored whole at the next save.
+
+As in 4.2.0, a whole RSA key does not fit the 1350 byte responses of `--enable-smallstack`, so creating an RSA child key fails with `TPM_RC_FAILURE`. Add `-DMAX_RESPONSE_SIZE=4096` to `CFLAGS` for such a build.
+
+Choose it before the upgrade from 4.2.0. A custom HAL that a default build has already converted to format 5 is not converted back: the start fails and the journal is kept. NV state in a file can still be taken back: start a compat build on it, and let it save. Private blobs a default build has created do not load in 4.2.0.
 
 ## Command-Code Enforcement
 

@@ -189,7 +189,9 @@ A HAL with one region that holds a format 4 journal from an earlier release is c
 
 When the region has no room for the image behind the format 4 journal, a HAL with commit boundaries rewrites the region as one commit. Any other HAL keeps using the format 4 journal, in format 4, until its next full save, which writes format 5.
 
-A build with `FWTPM_NV_FORMAT4` keeps every HAL on format 4. It does not read format 5: a HAL that holds a format 5 journal starts with fresh seeds under such a build, and under any release before format 5. Do not downgrade a device that must keep its TPM state.
+A build with `FWTPM_NV_FORMAT4` keeps every HAL on format 4. It does not read format 5: on a HAL that holds a format 5 journal the start fails and the journal is kept as it is. An image behind a format 4 journal is found on a HAL with an `erase` callback only; without one, the start goes on from the format 4 journal.
+
+A release before format 5 starts with fresh seeds on such a HAL. To be able to go back to wolfTPM 4.2.0, build with `--enable-compat42` from the first start of the new release on (see [Compatibility with wolfTPM 4.2.0](building.md#compatibility-with-wolftpm-420)).
 
 ### Power loss
 

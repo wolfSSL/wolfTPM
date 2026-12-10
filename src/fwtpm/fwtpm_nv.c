@@ -2412,6 +2412,92 @@ void FWTPM_NV_TestFormat4(int on)
 }
 #endif /* !FWTPM_NV_FORMAT4 */
 
+#if defined(FWTPM_NV_FORMAT4) || defined(WOLFTPM_FWTPM_UNIT_TEST)
+#define FW_NV_REFUSE_FORMAT5
+
+/* Custom HALs, which another build may have left a format 5 journal on */
+static int FwNvKeepsFormat4(const FWTPM_NV_HAL* hal)
+{
+#ifndef NO_FILESYSTEM
+    if (hal->read == FwNvFileRead) {
+        return 0;
+    }
+#endif
+    (void)hal;
+#ifdef FWTPM_NV_FORMAT4
+    return 1;
+#else
+    return fwNvTestFormat4;
+#endif
+}
+
+static int FwNvIsFormat5(const byte* hdr)
+{
+    return FwLoadU32LE(hdr) == FWTPM_NV5_MAGIC &&
+        FwLoadU32LE(hdr + 4) == FWTPM_NV5_VERSION;
+}
+
+static int FwNvFormat5Found(void)
+{
+    static const char msg[] = "fwTPM NV journal is format 5, which this "
+        "build does not read, and is kept as it is.\n";
+
+#ifdef WOLFSSL_OPTEE
+    printf("%s", msg);
+#else
+    fprintf(stderr, "%s", msg);
+#endif
+    return TPM_RC_FAILURE;
+}
+
+/* Fail the start over a format 5 journal in place of replacing it */
+static int FwNvRefuseFormat5(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte hdr[FWTPM_NV5_HDR_SIZE];
+    int i;
+
+    if (!FwNvKeepsFormat4(hal)) {
+        return TPM_RC_SUCCESS;
+    }
+    for (i = 0; i < (hal->twoRegions ? 2 : 1); i++) {
+        if (hal->read(hal->ctx, (word32)i * (hal->maxSize / 2), hdr,
+                (word32)sizeof(hdr)) != TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        if (FwNvIsFormat5(hdr)) {
+            return FwNvFormat5Found();
+        }
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* The same for the image a conversion wrote behind the format 4 journal that
+ * ends at from. Without an erase what is there may be left over from an
+ * earlier journal, so it is not looked at. */
+static int FwNvRefuseStaged5(FWTPM_CTX* ctx, word32 from)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+    byte hdr[FWTPM_NV5_HDR_SIZE];
+    word32 pos;
+
+    if (!FwNvKeepsFormat4(hal) || hal->erase == NULL) {
+        return TPM_RC_SUCCESS;
+    }
+    for (pos = (from + 15) & ~(word32)15;
+            pos + (word32)sizeof(hdr) <= hal->maxSize; pos += 16) {
+        if (hal->read(hal->ctx, pos, hdr, (word32)sizeof(hdr)) !=
+                TPM_RC_SUCCESS) {
+            return TPM_RC_FAILURE;
+        }
+        if (FwNvIsFormat5(hdr) && FwLoadU32LE(hdr + 20) == pos) {
+            return FwNvFormat5Found();
+        }
+    }
+    return TPM_RC_SUCCESS;
+}
+#endif /* FWTPM_NV_FORMAT4 || WOLFTPM_FWTPM_UNIT_TEST */
+
 /* Append a single TLV entry to the journal */
 /* compacted (optional) is set when the entry was committed by a compaction
  * of the live context instead of being appended. */
@@ -3626,6 +3712,15 @@ static int FwNvInitAppendOnly(FWTPM_CTX* ctx, byte** valueBufP,
         return rc;
     }
 
+#ifdef FW_NV_REFUSE_FORMAT5
+    if (lastMacEnd != 0) {
+        rc = FwNvRefuseStaged5(ctx, lastMacEnd);
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
+        }
+    }
+#endif
+
     if (tamper || lastMacEnd == 0) {
         /* Detected tamper, or no authenticated checkpoint at all. A valid save
          * always ends with a checkpoint (keyed or not), so an uncheckpointed
@@ -4623,6 +4718,12 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         hdr.writePos = FwLoadU32LE(hdrBuf + 8);
         hdr.maxSize  = FwLoadU32LE(hdrBuf + 12);
     }
+#ifdef FW_NV_REFUSE_FORMAT5
+    if (rc == TPM_RC_SUCCESS && (hdr.magic != FWTPM_NV_MAGIC ||
+            hdr.version != FWTPM_NV_VERSION)) {
+        rc = FwNvRefuseFormat5(ctx);
+    }
+#endif
 
     if (rc == TPM_RC_SUCCESS && !FW_NV_APPEND_ONLY(hal) &&
         hdr.magic == FWTPM_NV_MAGIC &&
@@ -4719,7 +4820,10 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         ctx->nvWritePos = hdr.writePos;
 
         pos = (word32)sizeof(FWTPM_NV_HEADER);
-        while (pos + TLV_HDR_SIZE <= ctx->nvWritePos) {
+    #ifdef FW_NV_REFUSE_FORMAT5
+        rc = FwNvRefuseStaged5(ctx, hdr.writePos);
+    #endif
+        while (rc == TPM_RC_SUCCESS && pos + TLV_HDR_SIZE <= ctx->nvWritePos) {
             UINT16 tag, len;
 
             rc = hal->read(hal->ctx, pos, tlvHdr, TLV_HDR_SIZE);

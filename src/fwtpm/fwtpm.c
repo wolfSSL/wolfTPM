@@ -207,7 +207,21 @@ int FwKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
     int srcIsPrime)
 {
     int rc = TPM_RC_SUCCESS;
-#ifndef NO_RSA
+#if !defined(NO_RSA) && defined(FWTPM_NV_COMPAT_4_2)
+    FWTPM_DECLARE_BUF(der, FWTPM_MAX_PRIVKEY_DER);
+    int derSz = 0;
+
+    if (srcIsPrime) {
+        FWTPM_ALLOC_BUF(der, FWTPM_MAX_PRIVKEY_DER);
+        if (rc == TPM_RC_SUCCESS) {
+            rc = FwKeyStoredToDer(ctx, pub, src, sz, srcIsPrime, der,
+                FWTPM_MAX_PRIVKEY_DER, &derSz);
+        }
+        src = der;
+        sz = derSz;
+        srcIsPrime = 0;
+    }
+#elif !defined(NO_RSA)
     FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
     int primeSz = 0;
 
@@ -232,7 +246,10 @@ int FwKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
     if (rc == TPM_RC_SUCCESS) {
         *isPrime = (srcIsPrime != 0);
     }
-#ifndef NO_RSA
+#if !defined(NO_RSA) && defined(FWTPM_NV_COMPAT_4_2)
+    TPM2_ForceZero(der, FWTPM_MAX_PRIVKEY_DER);
+    FWTPM_FREE_BUF(der);
+#elif !defined(NO_RSA)
     TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
     FWTPM_FREE_BUF(prime);
 #endif

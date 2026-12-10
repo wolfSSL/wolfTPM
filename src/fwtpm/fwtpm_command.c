@@ -10423,7 +10423,7 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         int keyOutSz = privKeyDerSz;
         XMEMSET(outPrivate, 0, sizeof(*outPrivate));
         rc = FwComputePublicName(&objectPublic->publicArea, &childName);
-    #ifndef NO_RSA
+    #if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
         /* The key was built from this prime, so the blob can keep it */
         if (sensType == TPM_ALG_RSA && primeSz > 0 &&
                 primeSz <= MAX_RSA_KEY_BYTES / 2) {

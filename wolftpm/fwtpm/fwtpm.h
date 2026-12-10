@@ -44,6 +44,20 @@
 #include <wolftpm/fwtpm/fwtpm_tis.h>
 #endif
 
+/* Write NV state and private blobs that wolfTPM 4.2.0 can read: no format 5
+ * journal, whole RSA keys, and pools that hold them */
+#if defined(WOLFTPM_COMPAT_4_2) && !defined(FWTPM_NV_COMPAT_4_2)
+    #define FWTPM_NV_COMPAT_4_2
+#endif
+#ifdef FWTPM_NV_COMPAT_4_2
+    #ifndef FWTPM_NV_FORMAT4
+        #define FWTPM_NV_FORMAT4
+    #endif
+    #ifndef FWTPM_FULL_POOLS
+        #define FWTPM_FULL_POOLS
+    #endif
+#endif
+
 /* P-521 needs both wolfCrypt curve support and 66-byte TPM ECC fields. */
 #if defined(HAVE_ECC) && \
     (defined(HAVE_ECC521) || defined(HAVE_ALL_CURVES)) && \

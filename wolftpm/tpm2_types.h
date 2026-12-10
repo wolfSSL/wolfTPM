@@ -732,7 +732,10 @@ typedef int64_t  INT64;
 /* largest RSA public key, signature or ciphertext the structures carry;
  * MAX_RSA_KEY_BITS is the largest key that is created, loaded or stored */
 #ifndef MAX_RSA_PUB_KEY_BITS
-    #if MAX_RSA_KEY_BITS > 4096
+    #ifdef WOLFTPM_COMPAT_4_2
+        /* the structure sizes of wolfTPM 4.2.0 */
+        #define MAX_RSA_PUB_KEY_BITS (2 * MAX_RSA_KEY_BITS)
+    #elif MAX_RSA_KEY_BITS > 4096
         #define MAX_RSA_PUB_KEY_BITS MAX_RSA_KEY_BITS
     #else
         #define MAX_RSA_PUB_KEY_BITS 4096

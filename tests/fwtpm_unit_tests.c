@@ -15130,6 +15130,12 @@ static void AssertRsaKeyOk(FWTPM_CTX* ctx, const FWTPM_Object* obj)
     wc_FreeRsaKey(&key);
 }
 
+#ifdef FWTPM_NV_COMPAT_4_2
+#define AssertRsaBlobSz(sz)  AssertIntGT((sz), 1024) /* the whole key */
+#else
+#define AssertRsaBlobSz(sz)  AssertIntLE((sz), 255)  /* one prime */
+#endif
+
 /* The private blob of an RSA key keeps one prime, and Load makes the same
  * key of it each time, so the children of a storage key stay loadable. A
  * blob that keeps the whole key still loads, and is not rewritten to a key
@@ -15155,8 +15161,10 @@ static void test_fwtpm_rsa_private_prime(void)
 
     /* Create: one prime, and a response a small-stack client holds */
     CreateChildBlobs(&ctx, srk, priv, &privSz, pub, &pubSz);
-    AssertIntLE(privSz, 255);
+    AssertRsaBlobSz(privSz);
+#ifndef FWTPM_NV_COMPAT_4_2
     AssertIntLE(GetU32BE(gRsp + 2), 1350);
+#endif
     child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
     obj = TransientObj(&ctx, child);
     AssertRsaKeyOk(&ctx, obj);
@@ -15171,7 +15179,7 @@ static void test_fwtpm_rsa_private_prime(void)
     /* its child loads under each load of it, also after ObjectChangeAuth */
     CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
     ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
-    AssertIntLE(privSz, 255);
+    AssertRsaBlobSz(privSz);
     FlushHandle(&ctx, child);
     child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
     grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
@@ -15190,7 +15198,7 @@ static void test_fwtpm_rsa_private_prime(void)
     child = GetU32BE(gRsp + TPM2_HEADER_SIZE);
     pos = TPM2_HEADER_SIZE + 4 + 4;
     privSz = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntLE(privSz, 255);
+    AssertRsaBlobSz(privSz);
     memcpy(priv, gRsp + pos, privSz); pos += privSz;
     pubSz = GetU16BE(gRsp + pos);
     memcpy(pub, gRsp + pos, (size_t)(2 + pubSz));
@@ -15214,7 +15222,7 @@ static void test_fwtpm_rsa_private_prime(void)
     derSz = obj->privKeySize;
     memcpy(der, obj->privKey, (size_t)derSz);
     ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
-    AssertIntLE(privSz, 255);
+    AssertRsaBlobSz(privSz);
     FlushHandle(&ctx, child);
     child = LoadChild(&ctx, srk, priv, privSz, gFwRsaWholePub, pubSz);
     obj = TransientObj(&ctx, child);
@@ -15232,7 +15240,7 @@ static void test_fwtpm_rsa_private_prime(void)
     derSz = obj->privKeySize;
     memcpy(der, obj->privKey, (size_t)derSz);
     CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
-    AssertIntLE(gprivSz, 255);
+    AssertRsaBlobSz(gprivSz);
     ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
     AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv));
     FlushHandle(&ctx, child);
@@ -31243,16 +31251,16 @@ static void test_fwtpm_nv_format5_layout(void)
     AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
     RnDrop(ctx);
 
-    /* The same HAL kept on format 4, which is also what an earlier release
-     * does: it does not read a format 5 journal */
+    /* The same HAL kept on format 4 does not read the journal, and keeps it */
     FWTPM_NV_TestFormat4(1);
     memcpy(gRn.img, before, sizeof(before));
-    AssertIntEQ(RnStart(ctx, 0), 0);
-    AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
-    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV_MAGIC);
-    AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV_VERSION);
+    AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+    AssertIntEQ(memcmp(before, gRn.img, sizeof(before)), 0);
     RnDrop(ctx);
     FWTPM_NV_TestFormat4(0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    RnDrop(ctx);
     fwtpm_pass("NV format 5 journal layout:", 0);
 #else
     printf("Test fwTPM: %-6s %-42s Skipped\n", "",
@@ -31748,6 +31756,55 @@ static void test_fwtpm_nv_rollback_counter(void)
 #endif
 }
 
+#ifndef FWTPM_NV_FORMAT4
+/* An image that a conversion wrote behind a format 4 journal */
+static void RnRefuseStaged(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    RnMakeBase4(flags, align, 0);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    RnDrop(ctx);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV_VERSION);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+    FWTPM_NV_TestFormat4(1);
+    AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+    RnDrop(ctx);
+    FWTPM_NV_TestFormat4(0);
+    AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+}
+#endif
+
+/* A build that keeps format 4 fails the start over a format 5 journal and
+ * leaves it as it is */
+static void test_fwtpm_nv_format5_refused(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    RnRefuseStaged(RN_F_KEY, 0);
+    RnRefuseStaged(0, 0);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnRefuseStaged(RN_F_KEY | RN_F_APPEND, 16);
+#endif
+#else
+    static const byte hdr[8] = { 0x66, 0x57, 0x54, 0x35, 5, 0, 0, 0 };
+    FWTPM_CTX* ctx = &gPlRun;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        memset(&gRn, 0, sizeof(gRn));
+        gRn.flags = RN_F_KEY | RN_F_TWO;
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        memcpy(gRn.img + i * (RN_SIZE / 2), hdr, sizeof(hdr));
+        memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+        AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+        RnDrop(ctx);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+    }
+#endif
+    fwtpm_pass("NV format 5 journal in a format 4 build:", 0);
+}
+
 /* A HAL with two regions: a full save writes the region that is not in use
  * and then retires the other, so a power loss in it keeps the state. A
  * journal that no power loss leaves behind is not replaced. */
@@ -32159,8 +32216,14 @@ static FWTPM_Object* PrFind(FWTPM_CTX* ctx, UINT32 handle)
     return NULL;
 }
 
-/* The keys as a start leaves them: one prime in the pool, the key with the
- * other d whole */
+#ifdef FWTPM_NV_COMPAT_4_2
+#define PR_WHOLE  1
+#else
+#define PR_WHOLE  0
+#endif
+
+/* The keys as a start leaves them: in the pool, whole or one prime, and the
+ * key with the other d always whole */
 static void PrCheckKeys(FWTPM_CTX* ctx, int first)
 {
     FWTPM_Object* obj;
@@ -32171,11 +32234,11 @@ static void PrCheckKeys(FWTPM_CTX* ctx, int first)
         AssertNotNull(obj);
         AssertTrue((uintptr_t)obj->privKey - (uintptr_t)ctx->privKeyPool <
             sizeof(ctx->privKeyPool));
-        if (i == 1) {
+        if (i == 1 || PR_WHOLE) {
             AssertIntEQ(obj->privKeyPrime, 0);
-            AssertIntEQ(obj->privKeySize, gPrDerSz[1]);
-            AssertIntEQ(memcmp(obj->privKey, gPrDer[1],
-                (size_t)gPrDerSz[1]), 0);
+            AssertIntEQ(obj->privKeySize, gPrDerSz[i == 1]);
+            AssertIntEQ(memcmp(obj->privKey, gPrDer[i == 1],
+                (size_t)gPrDerSz[i == 1]), 0);
         }
         else {
             AssertIntEQ(obj->privKeyPrime, 1);
@@ -32206,6 +32269,7 @@ static void PrCheckChildren(FWTPM_CTX* ctx)
     }
 }
 
+#ifndef FWTPM_NV_COMPAT_4_2
 static void PrMakeBase(int flags, word32 align)
 {
     FWTPM_CTX* ctx = &gPlRun;
@@ -32224,7 +32288,83 @@ static void PrMakeBase(int flags, word32 align)
     RnDrop(ctx);
     memcpy(gRnBase, gRn.img, sizeof(gRnBase));
 }
+#endif
 
+#ifdef FWTPM_NV_COMPAT_4_2
+/* How often the journal has the key as one prime */
+static int PrCountPrimes(const byte* prime, int primeSz)
+{
+    int count = 0;
+    int i;
+
+    for (i = 0; i + 2 + primeSz <= RN_SIZE; i++) {
+        if (FwLoadU16LE(gRn.img + i) == (0x8000 | primeSz) &&
+                memcmp(gRn.img + i + 2, prime, (size_t)primeSz) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Keys that a journal has as primes load whole, and are whole in the next
+ * journal and in private blobs, as wolfTPM 4.2.0 reads them */
+static void test_fwtpm_compat42_keys(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_Object* obj;
+    TPM2B_PRIVATE blob;
+    TPM2B_AUTH auth;
+    TPM2B_DIGEST seed;
+    TPM2B_NAME name;
+    byte prime[MAX_RSA_KEY_BYTES / 2];
+    int primeSz = 0;
+    int i;
+
+    PrMakeKeys();
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    PrFillWhole(ctx);
+    AssertIntEQ(FwRsaDerToPrime(gPrDer[0], gPrDerSz[0], &ctx->rng, prime,
+        &primeSz), 0);
+    AssertIntGT(primeSz, 0);
+    for (i = 0; i < PR_KEYS; i++) {
+        if (i != 1) {
+            obj = PrFind(ctx, PERSISTENT_FIRST + (UINT32)i);
+            obj->privKey = prime;
+            obj->privKeySize = primeSz;
+            obj->privKeyPrime = 1;
+        }
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PrDropWhole(ctx);
+    RnDrop(ctx);
+    AssertIntEQ(PrCountPrimes(prime, primeSz), PR_KEYS - 1);
+
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    RnDrop(ctx);
+    AssertIntEQ(PrCountPrimes(prime, primeSz), 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    PrCheckChildren(ctx);
+
+    memset(&auth, 0, sizeof(auth));
+    memset(&seed, 0, sizeof(seed));
+    memset(&name, 0, sizeof(name));
+    name.size = 34;
+    AssertIntEQ(FwWrapPrivate(ctx, PrFind(ctx, PERSISTENT_FIRST), &ctx->rng,
+        &name, TPM_ALG_RSA, &auth, gPrDer[0], gPrDerSz[0], &seed, &blob), 0);
+    AssertIntGT(blob.size, gPrDerSz[0]);
+    RnDrop(ctx);
+    fwtpm_pass("Whole RSA keys for wolfTPM 4.2.0:", 0);
+}
+#else
 /* A persistent RSA key is one prime in the pool and in the journal, where
  * that prime gives the key back exactly, and the whole key otherwise. A
  * journal that has whole keys loads, also with more of them than the pool
@@ -32342,8 +32482,9 @@ static void test_fwtpm_persistent_rsa_prime(void)
 
     fwtpm_pass("Persistent RSA key as one prime:", 0);
 }
+#endif /* FWTPM_NV_COMPAT_4_2 */
 
-#ifdef WOLFTPM_SMALL_STACK
+#if defined(WOLFTPM_SMALL_STACK) && !defined(FWTPM_NV_COMPAT_4_2)
 #define PR_CHILD  (PERSISTENT_FIRST + 0x41)
 
 /* What the pool keeps of a persistent object: where, how much, in which form
@@ -32488,7 +32629,7 @@ static void test_fwtpm_persistent_rsa_alloc_failure(void)
     RnDrop(ctx);
     fwtpm_pass("Persistent RSA key allocation failure:", 0);
 }
-#endif /* WOLFTPM_SMALL_STACK */
+#endif /* WOLFTPM_SMALL_STACK && !FWTPM_NV_COMPAT_4_2 */
 #endif /* !FWTPM_NO_POLICY && !NO_RSA && WOLFSSL_KEY_GEN */
 
 #ifdef FWTPM_FULL_POOLS
@@ -43254,14 +43395,19 @@ int fwtpm_unit_tests(int argc, char *argv[])
     if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
         test_fwtpm_nv_format5_layout();
         test_fwtpm_nv_rollback_counter();
+        test_fwtpm_nv_format5_refused();
         test_fwtpm_nv_hal_power_cut();
         test_fwtpm_nv_format4_migration();
         test_fwtpm_nv_two_regions();
         test_fwtpm_privkey_pool_journal_hal();
     #if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && \
         defined(WOLFSSL_KEY_GEN)
+        #ifdef FWTPM_NV_COMPAT_4_2
+        test_fwtpm_compat42_keys();
+        #else
         test_fwtpm_persistent_rsa_prime();
-        #ifdef WOLFTPM_SMALL_STACK
+        #endif
+        #if defined(WOLFTPM_SMALL_STACK) && !defined(FWTPM_NV_COMPAT_4_2)
         test_fwtpm_persistent_rsa_alloc_failure();
         #endif
     #endif
@@ -44246,13 +44392,18 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     test_fwtpm_nv_format5_layout();
     test_fwtpm_nv_rollback_counter();
+    test_fwtpm_nv_format5_refused();
     test_fwtpm_nv_hal_power_cut();
     test_fwtpm_nv_format4_migration();
     test_fwtpm_nv_two_regions();
     test_fwtpm_privkey_pool_journal_hal();
 #if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    #ifdef FWTPM_NV_COMPAT_4_2
+    test_fwtpm_compat42_keys();
+    #else
     test_fwtpm_persistent_rsa_prime();
-    #ifdef WOLFTPM_SMALL_STACK
+    #endif
+    #if defined(WOLFTPM_SMALL_STACK) && !defined(FWTPM_NV_COMPAT_4_2)
     test_fwtpm_persistent_rsa_alloc_failure();
     #endif
 #endif

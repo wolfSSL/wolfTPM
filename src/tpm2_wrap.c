@@ -536,6 +536,20 @@ int wolfTPM2_InitWithSpdmKey_ex(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb,
 }
 #endif /* WOLFTPM_SPDM && WOLFTPM_SPDM_TCG */
 
+int wolfTPM2_CheckAbi_ex(word32 devSz, word32 keySz, word32 keyBlobSz,
+    word32 sigSz, word32 bufferSz, word32 capsSz)
+{
+    if (devSz != (word32)sizeof(WOLFTPM2_DEV) ||
+            keySz != (word32)sizeof(WOLFTPM2_KEY) ||
+            keyBlobSz != (word32)sizeof(WOLFTPM2_KEYBLOB) ||
+            sigSz != (word32)sizeof(TPMT_SIGNATURE) ||
+            bufferSz != (word32)sizeof(WOLFTPM2_BUFFER) ||
+            capsSz != (word32)sizeof(WOLFTPM2_CAPS)) {
+        return BAD_FUNC_ARG;
+    }
+    return TPM_RC_SUCCESS;
+}
+
 int wolfTPM2_Init(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb, void* userCtx)
 {
     int rc;

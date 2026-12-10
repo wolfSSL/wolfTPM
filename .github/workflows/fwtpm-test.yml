@@ -732,6 +732,12 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             extra_cflags: -O2 -DFWTPM_FULL_POOLS
 
+          # The structure sizes and the NV state of wolfTPM 4.2.0.
+          - name: compat42
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-compat42
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2
+
           # Small stack with v1.85: the PQC tests use the heap macros, which
           # the fwtpm-small-stack entry does not build.
           - name: small-stack-v185

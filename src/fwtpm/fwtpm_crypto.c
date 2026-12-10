@@ -2636,7 +2636,8 @@ int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
 }
 
 /* Wrap a private key, keeping one prime of an RSA key that is exactly the
- * one FwRsaKeyFromPrime makes of it, and any other key whole */
+ * one FwRsaKeyFromPrime makes of it, and any other key whole. With
+ * FWTPM_NV_COMPAT_4_2 every key is whole. */
 int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_NAME* name,
     UINT16 sensitiveType, const TPM2B_AUTH* auth,
@@ -2644,7 +2645,7 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_DIGEST* seedValue,
     TPM2B_PRIVATE* outPriv)
 {
-#ifndef NO_RSA
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
     int rc = TPM_RC_SUCCESS;
     int primeSz = 0;
     FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);

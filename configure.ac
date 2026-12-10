@@ -787,6 +787,17 @@ then
     fi
 fi
 
+# wolfTPM 4.2.0 compatibility
+AC_ARG_ENABLE([compat42],
+    [AS_HELP_STRING([--enable-compat42],[Keep the RSA structure sizes and the fwTPM NV state of wolfTPM 4.2.0 (default: disabled)])],
+    [ ENABLED_COMPAT42=$enableval ],
+    [ ENABLED_COMPAT42=no ]
+    )
+if test "x$ENABLED_COMPAT42" = "xyes"
+then
+    AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_COMPAT_4_2"
+fi
+
 # Runtime Module Detection
 AC_ARG_ENABLE([autodetect],
     [AS_HELP_STRING([--enable-autodetect],[Enable Runtime Module Detection (default: enable - when no module specified)])],
@@ -1423,6 +1434,7 @@ echo "   * Nuvoton NPCT75x:           $ENABLED_NUVOTON"
 echo "   * Nations Tech NS350:        $ENABLED_NATIONS"
 echo "   * SealSQ QVault TPM:         $ENABLED_SEALSQ"
 
+echo "   * wolfTPM 4.2.0 compatible:  $ENABLED_COMPAT42"
 echo "   * fwTPM Server:              $ENABLED_FWTPM"
 echo "   * fwTPM Only (no client):    $ENABLED_FWTPM_ONLY"
 echo "   * fwTPM TIS/SHM:             $ENABLED_FWTPM_TIS"

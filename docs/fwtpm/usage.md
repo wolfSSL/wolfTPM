@@ -211,6 +211,7 @@ These configurations remove commands, so `make check` (which drives the examples
 | all-gates-ecc-only | `--enable-fwtpm --enable-swtpm` | `--disable-rsa` | the eleven command-group `-DFWTPM_NO_*` gates together (NV retained) |
 | all-gates-mldsa | `--enable-fwtpm --enable-swtpm --enable-v185 --enable-mldsa` | `--enable-dilithium --enable-mlkem` | the same eleven gates; proves SequenceUpdate survives for ML-DSA while SequenceComplete does not |
 | full-pools | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_FULL_POOLS`: both pools at their largest size |
+| compat42 | `--enable-fwtpm --enable-swtpm --enable-compat42` | | none; the structure sizes and NV state of wolfTPM 4.2.0 |
 | small-stack-v185 | `--enable-fwtpm --enable-swtpm --enable-v185 --enable-smallstack` | `--enable-dilithium --enable-mlkem` | none; the PQC unit tests with heap-allocated buffers |
 | reduced-pcr | `--enable-fwtpm --enable-swtpm` | | `-DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8` |
 
