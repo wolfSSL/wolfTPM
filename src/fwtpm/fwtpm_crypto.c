@@ -4662,6 +4662,41 @@ int FwGetRsaHashOid(UINT16 hashAlg)
 
 /** \brief Sign a digest and append TPMT_SIGNATURE to a response packet.
  *  Supports RSA (PSS/PKCS#1 v1.5) and ECC (ECDSA). */
+/* HMAC signature of a digest with a keyed-hash key: HMAC(bits, digest) */
+static TPM_RC FwHmacSignDigest(FWTPM_Object* obj, UINT16 hashAlg,
+    const byte* digest, int digestSz, byte* mac)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(hmac, Hmac);
+    enum wc_HashType wcHash = FwGetWcHashType(hashAlg);
+    int hmacInit = 0;
+
+    FWTPM_ALLOC_VAR(hmac, Hmac);
+    if (rc == 0) {
+        if (wc_HmacInit(hmac, NULL, INVALID_DEVID) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            hmacInit = 1;
+        }
+    }
+    if (rc == 0 && wc_HmacSetKey(hmac, (int)wcHash, obj->privKey,
+            (word32)obj->privKeySize) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0 && wc_HmacUpdate(hmac, digest, (word32)digestSz) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0 && wc_HmacFinal(hmac, mac) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (hmacInit) {
+        wc_HmacFree(hmac);
+    }
+    FWTPM_FREE_VAR(hmac);
+    return rc;
+}
+
 TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
     UINT16 sigScheme, UINT16 sigHashAlg,
     const byte* digest, int digestSz, TPM2_Packet* rsp)
@@ -4824,6 +4859,27 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             break;
         }
 #endif /* HAVE_ECC */
+        case TPM_ALG_KEYEDHASH: {
+            byte mac[TPM_MAX_DIGEST_SIZE];
+            int macSz = TPM2_GetHashDigestSize(sigHashAlg);
+
+            if (obj->publicOnly) {
+                rc = TPM_RC_KEY;
+            }
+            else if (sigScheme != TPM_ALG_HMAC || macSz <= 0) {
+                rc = TPM_RC_SCHEME;
+            }
+            if (rc == 0) {
+                rc = FwHmacSignDigest(obj, sigHashAlg, digest, digestSz, mac);
+            }
+            if (rc == 0) {
+                TPM2_Packet_AppendU16(rsp, sigScheme);
+                TPM2_Packet_AppendU16(rsp, sigHashAlg);
+                TPM2_Packet_AppendBytes(rsp, mac, macSz);
+            }
+            TPM2_ForceZero(mac, sizeof(mac));
+            break;
+        }
         default:
             rc = TPM_RC_KEY;
             break;
@@ -4995,6 +5051,39 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
             break;
         }
 #endif /* HAVE_ECC */
+        case TPM_ALG_KEYEDHASH: {
+            const TPMT_KEYEDHASH_SCHEME* keyScheme =
+                &obj->pub.parameters.keyedHashDetail.scheme;
+            byte mac[TPM_MAX_DIGEST_SIZE];
+            int macSz = TPM2_GetHashDigestSize(sig->signature.hmac.hashAlg);
+
+            /* Without the sensitive area there is no HMAC key; the key is
+             * handle 1 of both VerifySignature and PolicySigned */
+            if (obj->publicOnly) {
+                rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1;
+            }
+            else if (sig->sigAlg != TPM_ALG_HMAC || macSz <= 0) {
+                rc = TPM_RC_SCHEME;
+            }
+            /* A key with a scheme only verifies signatures made with it, so
+             * a weaker hash cannot be substituted */
+            else if (keyScheme->scheme != TPM_ALG_NULL &&
+                    (keyScheme->scheme != sig->sigAlg ||
+                     keyScheme->details.hmac.hashAlg !=
+                        sig->signature.hmac.hashAlg)) {
+                rc = TPM_RC_SIGNATURE;
+            }
+            if (rc == 0) {
+                rc = FwHmacSignDigest(obj, sig->signature.hmac.hashAlg,
+                    digest, digestSz, mac);
+            }
+            if (rc == 0 && TPM2_ConstantCompare(mac,
+                    sig->signature.hmac.digest.H, (word32)macSz) != 0) {
+                rc = TPM_RC_SIGNATURE;
+            }
+            TPM2_ForceZero(mac, sizeof(mac));
+            break;
+        }
         default:
             rc = TPM_RC_KEY;
             break;
@@ -5069,7 +5158,7 @@ int FwComputeNvName(FWTPM_NvIndex* nv, byte* buf, UINT16* sz)
 /* Helper: resolve the signing scheme and hash to use with a key.
  * A key that has a scheme always signs with that scheme and hash, whatever
  * the caller passed in. A key with a NULL scheme keeps the caller's pair,
- * and a NULL scheme or hash there defaults to RSASSA/ECDSA and SHA-256. */
+ * and a NULL scheme or hash there defaults to RSASSA/ECDSA/HMAC and SHA-256. */
 void FwResolveSignScheme(FWTPM_Object* obj, UINT16* sigScheme,
     UINT16* sigHashAlg)
 {
@@ -5086,6 +5175,11 @@ void FwResolveSignScheme(FWTPM_Object* obj, UINT16* sigScheme,
         keyHashAlg = obj->pub.parameters.eccDetail.scheme.details
             .any.hashAlg;
     }
+    else if (obj->pub.type == TPM_ALG_KEYEDHASH) {
+        keyScheme = obj->pub.parameters.keyedHashDetail.scheme.scheme;
+        keyHashAlg = obj->pub.parameters.keyedHashDetail.scheme.details
+            .hmac.hashAlg;
+    }
 
     /* A key that mandates a scheme overrides any wire-supplied scheme and
      * hash. Honoring a differing wire pair would let an attacker downgrade
@@ -5095,15 +5189,16 @@ void FwResolveSignScheme(FWTPM_Object* obj, UINT16* sigScheme,
         *sigHashAlg = keyHashAlg;
     }
     else if (*sigScheme == TPM_ALG_NULL) {
-        *sigScheme = (obj->pub.type == TPM_ALG_RSA) ?
-            TPM_ALG_RSASSA : TPM_ALG_ECDSA;
+        *sigScheme = (obj->pub.type == TPM_ALG_RSA) ? TPM_ALG_RSASSA :
+            (obj->pub.type == TPM_ALG_KEYEDHASH) ? TPM_ALG_HMAC :
+            TPM_ALG_ECDSA;
     }
     if (*sigHashAlg == TPM_ALG_NULL) {
         *sigHashAlg = TPM_ALG_SHA256;
     }
 }
 
-/* Helper: check a command inScheme against an RSA or ECC signing key
+/* Helper: check a command inScheme against an RSA, ECC or keyed-hash key
  * (Part 3 Sec.18 and Sec.20.2). An inScheme has to agree with the scheme
  * and hash of a key that has them, and a key that has none needs one from
  * inScheme. Returns TPM_RC_SCHEME for the caller to decorate. */
@@ -5123,10 +5218,19 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
         keyHashAlg = obj->pub.parameters.eccDetail.scheme.details
             .any.hashAlg;
     }
+    else if (obj->pub.type == TPM_ALG_KEYEDHASH) {
+        keyScheme = obj->pub.parameters.keyedHashDetail.scheme.scheme;
+        keyHashAlg = obj->pub.parameters.keyedHashDetail.scheme.details
+            .hmac.hashAlg;
+    }
     else {
         return TPM_RC_SUCCESS;
     }
 
+    if (obj->pub.type == TPM_ALG_KEYEDHASH && sigScheme != TPM_ALG_NULL &&
+            sigScheme != TPM_ALG_HMAC) {
+        return TPM_RC_SCHEME;
+    }
     if (keyScheme == TPM_ALG_NULL) {
         if (sigScheme == TPM_ALG_NULL) {
             return TPM_RC_SCHEME;

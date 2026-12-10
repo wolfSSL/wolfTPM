@@ -24325,6 +24325,132 @@ static UINT32 CreateHmacKeyHelper(FWTPM_CTX* ctx)
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
 
+static int BuildHmacSignCmd(UINT32 keyH, const byte* digest, UINT16 scheme)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Sign);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
+    if (scheme != TPM_ALG_NULL) {
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    }
+    PutU16BE(gCmd + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+static int BuildHmacVerifyCmd(UINT32 keyH, const byte* digest,
+    UINT16 hashAlg, const byte* mac, int macSz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_VerifySignature);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, TPM_ALG_HMAC); pos += 2;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    memcpy(gCmd + pos, mac, (size_t)macSz); pos += macSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+/* A keyed-hash signing key signs and verifies HMAC signatures, and holds a
+ * verifier to its own scheme and hash (Part 1 Sec.11.2.6). */
+static void test_fwtpm_hmac_sign_verify(void)
+{
+    static const byte hmacKey[] = "param-enc-hmac-key";
+    FWTPM_CTX ctx;
+    Hmac hmac;
+    UINT32 keyH;
+    int pos, rspSize;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte expected[WC_SHA256_DIGEST_SIZE];
+    byte mac[TPM_SHA384_DIGEST_SIZE];
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x3C, sizeof(digest));
+    memset(mac, 0x11, sizeof(mac));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    keyH = CreateHmacKeyHelper(&ctx);
+    AssertIntNE(keyH, 0);
+
+    AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, hmacKey,
+        (word32)sizeof(hmacKey) - 1), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, digest, sizeof(digest)), 0);
+    AssertIntEQ(wc_HmacFinal(&hmac, expected), 0);
+    wc_HmacFree(&hmac);
+
+    /* A NULL inScheme takes the key's HMAC-SHA256 scheme */
+    pos = BuildHmacSignCmd(keyH, digest, TPM_ALG_NULL);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 4), TPM_ALG_HMAC);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 6), TPM_ALG_SHA256);
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 8, expected,
+        sizeof(expected)), 0);
+
+    pos = BuildHmacSignCmd(keyH, digest, TPM_ALG_RSASSA);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA256, expected,
+        (int)sizeof(expected));
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    expected[0] ^= 0x01;
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA256, expected,
+        (int)sizeof(expected));
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+
+    /* The key's SHA-256 scheme refuses a signature made with another hash */
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA384, mac,
+        TPM_SHA384_DIGEST_SIZE);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+
+    /* A public-only keyed-hash object has no key to verify with */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    PutU16BE(gCmd + pos, 48); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_KEYEDHASH); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, 0x00040040); pos += 4; /* userWithAuth|sign */
+    PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(gCmd + pos, TPM_ALG_HMAC); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memset(gCmd + pos, 0x47, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA256, mac,
+        WC_SHA256_DIGEST_SIZE);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("HMAC Sign/VerifySignature:", 0);
+}
+
 static int AppendSessEntry(byte* buf, int pos, UINT32 sessHandle,
     const byte* nonce, UINT16 nonceSz, UINT8 attribs)
 {
@@ -44704,6 +44830,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_hmac_start_no_crypto_dev();
 #endif
     test_fwtpm_param_enc_session_selection();
+    test_fwtpm_hmac_sign_verify();
     test_fwtpm_param_enc_entity_auth();
     test_fwtpm_param_enc_pcr_zero();
     test_fwtpm_session_hmac_sweep();
