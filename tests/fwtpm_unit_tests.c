@@ -39133,6 +39133,49 @@ static void test_fwtpm_pcr_allocate_single_pcr(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Allocate of single PCR:", 0);
 }
+
+/* The octets a partial first write leaves out read 0xFF, or zero in an
+ * orderly index. A later write does not erase them again. */
+static void test_fwtpm_nv_partial_first_write(void)
+{
+    static const byte data[] = { 'a', 'b', 'c', 'd' };
+    static const byte more[] = { 'z' };
+    FWTPM_CTX ctx;
+    UINT32 nvIndex = 0x014000A0;
+    UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
+    byte expected[8];
+    int i, rspSize, cmdSz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < 2; i++) {
+        cmdSz = BuildNvDefineCmd(gCmd, nvIndex + (UINT32)i, 8,
+            (i == 0) ? attrs : (attrs | TPMA_NV_ORDERLY));
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+        AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Write,
+            nvIndex + (UINT32)i, data, sizeof(data), 2), TPM_RC_SUCCESS);
+        AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Write,
+            nvIndex + (UINT32)i, more, sizeof(more), 7), TPM_RC_SUCCESS);
+        AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Read,
+            nvIndex + (UINT32)i, NULL, sizeof(expected), 0),
+            TPM_RC_SUCCESS);
+        memset(expected, (i == 0) ? 0xFF : 0x00, sizeof(expected));
+        memcpy(expected + 2, data, sizeof(data));
+        expected[7] = 'z';
+        /* parameterSize(4) + TPM2B size(2) */
+        AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 6, expected,
+            sizeof(expected)), 0);
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace,
+            nvIndex + (UINT32)i), TPM_RC_SUCCESS);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("NV partial first write:", 0);
+}
 #endif /* !FWTPM_NO_NV */
 
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
@@ -45386,6 +45429,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #ifndef FWTPM_NO_NV
     test_fwtpm_pcr_allocate_single_pcr();
+    test_fwtpm_nv_partial_first_write();
 #endif
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
     test_fwtpm_change_seed_evicts_persistent();

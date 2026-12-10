@@ -18854,6 +18854,11 @@ static TPM_RC FwCmd_NV_Write(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         int oldWritten = nv->written;
         UINT32 oldAttrs = nv->nvPublic.attributes;
+        /* A partial first write leaves the rest of the index erased */
+        if (!nv->written) {
+            XMEMSET(nv->data, (oldAttrs & TPMA_NV_ORDERLY) ? 0x00 : 0xFF,
+                nv->nvPublic.dataSize);
+        }
         XMEMCPY(oldData, nv->data + offset, dataSize);
         XMEMCPY(nv->data + offset, dataBuf, dataSize);
         nv->written = 1;
