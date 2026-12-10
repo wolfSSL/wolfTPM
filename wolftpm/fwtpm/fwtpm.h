@@ -581,17 +581,13 @@
     #else
         #define FWTPM_TEST_ALLOC_FAIL() 0
     #endif
+    /* XMALLOC of a temporary, zero-filled if zero is set */
+    void* FwTmpAlloc(word32 sz, int zero);
     #define FWTPM_DECLARE_VAR(name, type) \
         type* name = NULL
     #define FWTPM_ALLOC_VAR(name, type) \
         do { \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (type*)XMALLOC(sizeof(type), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (type*)FwTmpAlloc(sizeof(type), 0); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
         } while (0)
     /* Allocate AND zero-initialize. Use this when the variable will be
@@ -600,15 +596,8 @@
      * the memset and leaking stack data into the output. */
     #define FWTPM_CALLOC_VAR(name, type) \
         do { \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (type*)XMALLOC(sizeof(type), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (type*)FwTmpAlloc(sizeof(type), 1); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
-            else { XMEMSET((name), 0, sizeof(type)); } \
         } while (0)
     #define FWTPM_FREE_VAR(name) \
         XFREE(name, NULL, DYNAMIC_TYPE_TMP_BUFFER)
@@ -621,13 +610,7 @@
         do { \
             typedef char _fwtpm_bufchk_##name[((sz) > 8) ? 1 : -1]; \
             (void)sizeof(_fwtpm_bufchk_##name); \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (byte*)XMALLOC((sz), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (byte*)FwTmpAlloc((sz), 0); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
         } while (0)
     /* Allocate AND zero-initialize byte buffer. */
@@ -635,15 +618,8 @@
         do { \
             typedef char _fwtpm_bufchk_##name[((sz) > 8) ? 1 : -1]; \
             (void)sizeof(_fwtpm_bufchk_##name); \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (byte*)XMALLOC((sz), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (byte*)FwTmpAlloc((sz), 1); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
-            else { XMEMSET((name), 0, (sz)); } \
         } while (0)
     #define FWTPM_FREE_BUF(name) \
         XFREE(name, NULL, DYNAMIC_TYPE_TMP_BUFFER)
