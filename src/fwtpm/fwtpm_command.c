@@ -2521,7 +2521,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 { TPM_PT_VENDOR_TPM_TYPE,   0 },
                 { TPM_PT_FIRMWARE_VERSION_1, FWTPM_VERSION_MAJOR },
                 { TPM_PT_FIRMWARE_VERSION_2, FWTPM_VERSION_MINOR },
-                { TPM_PT_INPUT_BUFFER,      FWTPM_MAX_COMMAND_SIZE },
+                { TPM_PT_INPUT_BUFFER,      FWTPM_MAX_INPUT_BUFFER },
                 { TPM_PT_HR_TRANSIENT_MIN,  FWTPM_MAX_OBJECTS },
             #ifndef FWTPM_NO_NV
                 { TPM_PT_HR_PERSISTENT_MIN, FWTPM_PERSISTENT_MIN },
@@ -12249,14 +12249,12 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT16 dataSize = 0;
     TPMI_ALG_HASH hashAlg;
     UINT32 hierarchy;
-    FWTPM_DECLARE_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
+    const byte* dataBuf = NULL;
     byte digest[TPM_MAX_DIGEST_SIZE];
     int digestSz = 0;
     enum wc_HashType wcHash;
     int paramSzPos;
     int trc;
-
-    FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
 
     if (rc == 0) {
         rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
@@ -12269,7 +12267,7 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * failure identifies its own field, matching reference TPM diagnostics. */
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &dataSize);
-        if (dataSize > (UINT16)FWTPM_MAX_DATA_BUF) {
+        if (dataSize > FWTPM_MAX_INPUT_BUFFER) {
             rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
         else if (cmdSize - cmd->pos < dataSize) {
@@ -12277,7 +12275,8 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0) {
-        TPM2_Packet_ParseBytes(cmd, dataBuf, dataSize);
+        dataBuf = cmd->buf + cmd->pos;
+        cmd->pos += dataSize;
         if (cmdSize - cmd->pos < 2) {
             rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_2;
         }
@@ -12329,7 +12328,6 @@ static TPM_RC FwCmd_Hash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     TPM2_ForceZero(digest, sizeof(digest));
-    FWTPM_FREE_BUF(dataBuf);
     return rc;
 }
 
@@ -12341,7 +12339,7 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 keyHandle;
     UINT16 dataSize = 0;
     TPMI_ALG_HASH hashAlg = TPM_ALG_NULL;
-    FWTPM_DECLARE_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
+    const byte* dataBuf = NULL;
     byte digest[TPM_MAX_DIGEST_SIZE];
     int digestSz = 0;
     FWTPM_Object* obj;
@@ -12351,7 +12349,6 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int paramSzPos;
     enum wc_HashType ht;
 
-    FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
     FWTPM_CALLOC_VAR(hmac, Hmac);
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
@@ -12388,7 +12385,7 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse data (TPM2B_MAX_BUFFER) */
     if (rc == 0) {
         dataSize = FwGetU16(cmd);
-        if (dataSize > (UINT16)FWTPM_MAX_DATA_BUF) {
+        if (dataSize > FWTPM_MAX_INPUT_BUFFER) {
             rc = TPM_RC_SIZE;
         }
     }
@@ -12396,7 +12393,8 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_COMMAND_SIZE;
     }
     if (rc == 0) {
-        TPM2_Packet_ParseBytes(cmd, dataBuf, dataSize);
+        dataBuf = cmd->buf + cmd->pos;
+        cmd->pos += dataSize;
 
         /* Parse hashAlg */
         TPM2_Packet_ParseU16(cmd, (UINT16*)&hashAlg);
@@ -12476,7 +12474,6 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         wc_HmacFree(hmac);
     }
     TPM2_ForceZero(digest, sizeof(digest));
-    FWTPM_FREE_BUF(dataBuf);
     FWTPM_FREE_VAR(hmac);
     return rc;
 }
@@ -12781,7 +12778,7 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT32 seqHandle;
     UINT16 dataSize = 0;
-    FWTPM_DECLARE_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
+    const byte* dataBuf = NULL;
 #ifndef FWTPM_NO_HASH_CMDS
     FWTPM_HashSeq* seq;
     FWTPM_DECLARE_VAR(eventCopies, FWTPM_EventHashCopies);
@@ -12792,7 +12789,6 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_SignSeq* signSeq = NULL;
 #endif
 
-    FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
 #ifndef FWTPM_NO_HASH_CMDS
     FWTPM_CALLOC_VAR(eventCopies, FWTPM_EventHashCopies);
 #endif
@@ -12840,7 +12836,7 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse buffer (TPM2B_MAX_BUFFER) */
     if (rc == 0) {
         dataSize = FwGetU16(cmd);
-        if (dataSize > (UINT16)FWTPM_MAX_DATA_BUF) {
+        if (dataSize > FWTPM_MAX_INPUT_BUFFER) {
             rc = TPM_RC_SIZE;
         }
     }
@@ -12848,7 +12844,8 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_COMMAND_SIZE;
     }
     if (rc == 0) {
-        TPM2_Packet_ParseBytes(cmd, dataBuf, dataSize);
+        dataBuf = cmd->buf + cmd->pos;
+        cmd->pos += dataSize;
 
 #ifdef WOLFTPM_MLDSA
         if (signSeq != NULL) {
@@ -12895,7 +12892,7 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
             /* MESSAGE_VERIFIED authenticates the raw message, not the
              * scheme's internal digest. Keep its HMAC streaming so verify
-             * sequences remain unbounded by FWTPM_MAX_DATA_BUF. */
+             * sequences remain unbounded by FWTPM_MAX_INPUT_BUFFER. */
             if (rc == 0 && signSeq->isVerifySeq &&
                     signSeq->ticketHmacCtxInit && dataSize > 0) {
                 if (wc_HmacUpdate(&signSeq->ticketHmacCtx,
@@ -12984,7 +12981,6 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     FWTPM_FREE_VAR(eventCopies);
 #endif
-    FWTPM_FREE_BUF(dataBuf);
     return rc;
 }
 #endif /* !FWTPM_NO_HASH_CMDS || WOLFTPM_MLDSA */
@@ -12998,7 +12994,7 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 seqHandle;
     UINT16 dataSize = 0;
     UINT32 hierarchy;
-    FWTPM_DECLARE_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
+    const byte* dataBuf = NULL;
     FWTPM_DECLARE_VAR(hashCopy, wc_HashAlg);
     FWTPM_DECLARE_VAR(hmacCopy, Hmac);
     byte digest[TPM_MAX_DIGEST_SIZE];
@@ -13011,7 +13007,6 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int hmacCopyInit = 0;
     int ticketSafe = 0;
 
-    FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
     FWTPM_CALLOC_VAR(hashCopy, wc_HashAlg);
     FWTPM_CALLOC_VAR(hmacCopy, Hmac);
 
@@ -13046,7 +13041,7 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse final buffer (TPM2B_MAX_BUFFER) */
     if (rc == 0) {
         dataSize = FwGetU16(cmd);
-        if (dataSize > (UINT16)FWTPM_MAX_DATA_BUF) {
+        if (dataSize > FWTPM_MAX_INPUT_BUFFER) {
             rc = TPM_RC_SIZE;
         }
     }
@@ -13054,9 +13049,8 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_COMMAND_SIZE;
     }
     if (rc == 0) {
-        if (dataSize > 0) {
-            TPM2_Packet_ParseBytes(cmd, dataBuf, dataSize);
-        }
+        dataBuf = cmd->buf + cmd->pos;
+        cmd->pos += dataSize;
 
         /* Parse hierarchy */
         hierarchy = FwGetU32(cmd);
@@ -13161,7 +13155,6 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     FWTPM_FREE_VAR(hmacCopy);
     FWTPM_FREE_VAR(hashCopy);
-    FWTPM_FREE_BUF(dataBuf);
     return rc;
 }
 
@@ -13176,7 +13169,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 pcrHandle;
     UINT32 seqHandle;
     UINT16 dataSize = 0;
-    FWTPM_DECLARE_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
+    const byte* dataBuf = NULL;
     FWTPM_DECLARE_BUF(digestBuf,
         FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
     FWTPM_DECLARE_BUF(newPcrBuf,
@@ -13193,7 +13186,6 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     enum wc_HashType wcHash;
     byte concat[TPM_MAX_DIGEST_SIZE * 2];
 
-    FWTPM_ALLOC_BUF(dataBuf, FWTPM_MAX_DATA_BUF);
     FWTPM_ALLOC_BUF(digestBuf,
         FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE);
     FWTPM_ALLOC_BUF(newPcrBuf,
@@ -13223,7 +13215,7 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse final buffer (TPM2B_MAX_BUFFER) */
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &dataSize);
-        if (dataSize > (UINT16)FWTPM_MAX_DATA_BUF) {
+        if (dataSize > FWTPM_MAX_INPUT_BUFFER) {
             rc = TPM_RC_SIZE;
         }
     }
@@ -13232,9 +13224,8 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        if (dataSize > 0) {
-            TPM2_Packet_ParseBytes(cmd, dataBuf, dataSize);
-        }
+        dataBuf = cmd->buf + cmd->pos;
+        cmd->pos += dataSize;
     }
 
     if (rc == 0 && pcrHandle <= PCR_LAST) {
@@ -13352,7 +13343,6 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_FREE_VAR(eventCopies);
     FWTPM_FREE_BUF(newPcrBuf);
     FWTPM_FREE_BUF(digestBuf);
-    FWTPM_FREE_BUF(dataBuf);
     return rc;
 }
 #endif /* !FWTPM_NO_HASH_CMDS */
@@ -22739,11 +22729,10 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_SignSeq* seq = NULL;
     FWTPM_Object* keyObj = NULL;
     UINT16 bufSize = 0;
-    FWTPM_DECLARE_BUF(msgBuf, FWTPM_MAX_DATA_BUF);
+    const byte* msgBuf = NULL;
     FWTPM_DECLARE_VAR(sigOut, TPM2B_MLDSA_SIGNATURE);
     int paramSzPos;
 
-    FWTPM_ALLOC_BUF(msgBuf, FWTPM_MAX_DATA_BUF);
     FWTPM_CALLOC_VAR(sigOut, TPM2B_MLDSA_SIGNATURE);
 
     if (cmdSize < TPM2_HEADER_SIZE + 8) {
@@ -22832,7 +22821,7 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         else {
             bufSize = FwGetU16(cmd);
-            if (bufSize > (UINT16)FWTPM_MAX_DATA_BUF) {
+            if (bufSize > FWTPM_MAX_INPUT_BUFFER) {
                 rc = TPM_RC_SIZE;
             }
             else if ((int)bufSize > cmdSize - cmd->pos) {
@@ -22841,7 +22830,8 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0) {
-        TPM2_Packet_ParseBytes(cmd, msgBuf, bufSize);
+        msgBuf = cmd->buf + cmd->pos;
+        cmd->pos += bufSize;
 
         /* If SequenceUpdate did not fill firstBytes, capture the remaining
          * prefix from the trailing buffer. */
@@ -22980,7 +22970,6 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     FwRspParamsEnd(rsp, paramSzPos);
                     TPM2_ForceZero(hmacOut, sizeof(hmacOut));
                     FwFreeSignSeq(seq);
-                    FWTPM_FREE_BUF(msgBuf);
                     FWTPM_FREE_VAR(sigOut);
                     return rc;
                 }
@@ -23039,7 +23028,6 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                         FwRspParamsEnd(rsp, paramSzPos);
                         if (rc == 0) {
                             FwFreeSignSeq(seq);
-                            FWTPM_FREE_BUF(msgBuf);
                             FWTPM_FREE_VAR(sigOut);
                             return rc;
                         }
@@ -23088,7 +23076,6 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         FwFreeSignSeq(seq);
     }
 
-    FWTPM_FREE_BUF(msgBuf);
     FWTPM_FREE_VAR(sigOut);
     return rc;
 }

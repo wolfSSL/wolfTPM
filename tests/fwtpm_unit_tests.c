@@ -932,7 +932,7 @@ static void test_fwtpm_parameter_error_locations(void)
 
 #ifndef FWTPM_NO_HASH_CMDS
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_Hash);
-    PutU16BE(gCmd + pos, FWTPM_MAX_DATA_BUF + 1); pos += 2;
+    PutU16BE(gCmd + pos, FWTPM_MAX_INPUT_BUFFER + 1); pos += 2;
     AssertIntEQ(parameter_error_reply(&ctx, pos),
         TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
 
@@ -12679,7 +12679,7 @@ static void test_fwtpm_session_parameter_area(TPM_CC code)
     AssertIntEQ(parameter_error_reply(&ctx, pos),
         TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1);
     PutU16BE(params, code == TPM_CC_StirRandom ?
-        MAX_SYM_DATA + 1 : FWTPM_MAX_DATA_BUF + 1);
+        MAX_SYM_DATA + 1 : FWTPM_MAX_INPUT_BUFFER + 1);
     pos = BuildNoHandleAuditCmd(&ctx, code, sessH, params, 2, nonce);
     AssertIntEQ(parameter_error_reply(&ctx, pos),
         TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
@@ -24193,6 +24193,71 @@ static void test_fwtpm_hash_sequence(void)
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("HashSequence (Start/Upd/Comp):", 0);
+}
+
+/* TPM_PT_INPUT_BUFFER is the largest buffer SequenceComplete accepts, so a
+ * client sizing its chunks from it can finish a sequence in one command. */
+static void test_fwtpm_hash_sequence_input_buffer(void)
+{
+    FWTPM_CTX ctx;
+    int pos, rspSize, i;
+    UINT32 seqH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_GetCapability);
+    PutU32BE(gCmd + pos, TPM_CAP_TPM_PROPERTIES); pos += 4;
+    PutU32BE(gCmd + pos, TPM_PT_INPUT_BUFFER); pos += 4;
+    PutU32BE(gCmd + pos, 1); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 9), TPM_PT_INPUT_BUFFER);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 13),
+        FWTPM_MAX_INPUT_BUFFER);
+
+    for (i = 0; i < 2; i++) {
+        int dataSz = FWTPM_MAX_INPUT_BUFFER + i;
+
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+            TPM_CC_HashSequenceStart);
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+            TPM_CC_SequenceComplete);
+        PutU32BE(gCmd + pos, seqH); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU16BE(gCmd + pos, (UINT16)dataSz); pos += 2;
+        memset(gCmd + pos, 0x5A, (size_t)dataSz); pos += dataSz;
+        PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        if (i == 0) {
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+            AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 4),
+                WC_SHA256_DIGEST_SIZE);
+            memset(gCmd, 0x5A, (size_t)dataSz);
+            AssertIntEQ(wc_Sha256Hash(gCmd, (word32)dataSz, digest), 0);
+            AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 6, digest,
+                sizeof(digest)), 0);
+        }
+        else {
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE);
+        }
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("HashSequence input buffer size:", 0);
 }
 
 #if !defined(FWTPM_NO_PARAM_ENC) && FWTPM_MAX_SESSIONS >= 2
@@ -44631,6 +44696,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifndef FWTPM_NO_HASH_CMDS
     test_fwtpm_hash();
     test_fwtpm_hash_sequence();
+    test_fwtpm_hash_sequence_input_buffer();
     test_fwtpm_read_public_sequence();
     test_fwtpm_hashcheck_ticket_generated_prefix();
 #if !defined(FWTPM_NO_PARAM_ENC) && FWTPM_MAX_SESSIONS >= 2

@@ -128,7 +128,8 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA self-heal interval (seconds per try) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth recovery time (seconds) |
 | `FWTPM_DA_MAX_TRIES_LIMIT` | 0xFFFF | Upper clamp for a replayed `maxTries` or `failedTries` |
-| `FWTPM_MAX_DATA_BUF` | 1024 | Internal buffer for HMAC, hash, general data |
+| `FWTPM_MAX_DATA_BUF` | 1024 | Internal buffer for general data |
+| `FWTPM_MAX_INPUT_BUFFER` | `FWTPM_MAX_COMMAND_SIZE` - 1024 | Largest data buffer the hash, HMAC and sequence commands accept, reported as `TPM_PT_INPUT_BUFFER` |
 | `FWTPM_MAX_PUB_BUF` | 512 | Internal buffer for public area, signatures |
 | `FWTPM_MAX_DER_SIG_BUF` | 256 | Internal buffer for DER signatures, ECC points |
 | `FWTPM_MAX_ATTEST_BUF` | 1024 | Internal buffer for attestation marshaling |

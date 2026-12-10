@@ -411,7 +411,17 @@
 #endif
 
 #ifndef FWTPM_MAX_DATA_BUF
-#define FWTPM_MAX_DATA_BUF     1024  /* HMAC, hash sequences, general data */
+#define FWTPM_MAX_DATA_BUF     1024  /* General data scratch buffers */
+#endif
+/* Largest TPM2B_MAX_BUFFER the hash, HMAC and sequence commands accept,
+ * reported as TPM_PT_INPUT_BUFFER. They read it in place from the command
+ * buffer, so it costs no RAM; the rest of the command holds the header,
+ * handles, up to three sessions and the other parameters. */
+#ifndef FWTPM_MAX_INPUT_BUFFER
+#define FWTPM_MAX_INPUT_BUFFER (FWTPM_MAX_COMMAND_SIZE - 1024)
+#endif
+#if FWTPM_MAX_INPUT_BUFFER < 1024 || FWTPM_MAX_INPUT_BUFFER > 0xFFFF
+    #error "FWTPM_MAX_INPUT_BUFFER must be 1024 (TPM_MIN_INPUT_BUFFER) to 65535"
 #endif
 #ifndef FWTPM_MAX_PUB_BUF
     /* Holds the largest serialized public area. PQC pub keys (MLDSA-87
