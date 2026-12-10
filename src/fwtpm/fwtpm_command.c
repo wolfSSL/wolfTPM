@@ -2519,7 +2519,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 },
                 { TPM_PT_PCR_COUNT,         IMPLEMENTATION_PCR },
                 { TPM_PT_PCR_SELECT_MIN,    PCR_SELECT_MIN },
-                { TPM_PT_CONTEXT_GAP_MAX,   0xFFFFFFFFu },
+                { TPM_PT_CONTEXT_GAP_MAX,   0xFFFF },
             #ifndef FWTPM_NO_NV
                 { TPM_PT_NV_COUNTERS_MAX,   FWTPM_MAX_NV_INDICES },
                 { TPM_PT_NV_INDEX_MAX,      FWTPM_MAX_NV_DATA },
