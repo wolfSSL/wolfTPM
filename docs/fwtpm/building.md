@@ -99,11 +99,16 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_MAX_OBJECTS` | 3 (autoconf `fwtpm_server`: 7) | Maximum concurrently loaded transient objects |
 | `FWTPM_MAX_PERSISTENT` | 8 | Maximum persistent objects (via `EvictControl`) |
 | `FWTPM_MAX_PRIVKEY_DER` | 1280 (256 with `NO_RSA`) | Maximum DER-encoded private key size (bytes) |
+| `FWTPM_MAX_ECC_PRIVKEY_DER` | 256 | Maximum DER-encoded ECC private key size (bytes); sizes the `EC_Ephemeral` key |
+| `FWTPM_PRIVKEY_POOL_SIZE` | `(FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * 256 + 3 * FWTPM_MAX_PRIVKEY_DER` (`FWTPM_PRIVKEY_POOL_MAX` with `NO_RSA`) | Bytes shared by the private keys of the persistent objects and the primary cache, see [Static RAM](#static-ram) |
+| `FWTPM_PRIVKEY_POOL_MAX` | `(FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * FWTPM_MAX_PRIVKEY_DER` | Value for `FWTPM_PRIVKEY_POOL_SIZE` that holds a key of the largest size for every persistent object and cache entry |
 | `FWTPM_MAX_HASH_SEQ` | 4 | Maximum concurrent hash and HMAC sequences |
 | `FWTPM_MAX_PRIMARY_CACHE` | 4 | Cached primary keys per hierarchy and template |
 | `FWTPM_MAX_SESSIONS` | 4 | Maximum concurrent auth sessions |
 | `FWTPM_MAX_NV_INDICES` | 16 | Maximum NV RAM index slots; omitted from `FWTPM_CTX` with `FWTPM_NO_NV` |
 | `FWTPM_MAX_NV_DATA` | 2048 | Maximum data per NV index (bytes) |
+| `FWTPM_NV_DATA_POOL_SIZE` | `4 * FWTPM_MAX_NV_DATA` | Bytes shared by the data of all NV indices, see [Static RAM](#static-ram) |
+| `FWTPM_NV_DATA_POOL_MAX` | `FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA` | Value for `FWTPM_NV_DATA_POOL_SIZE` that holds the largest data size for every NV index |
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | DA failed-auth count before lockout |
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA self-heal interval (seconds per try) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth recovery time (seconds) |
@@ -123,6 +128,7 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_NV_FILE` | `"fwtpm_nv.bin"` | Default NV storage file path |
 | `FWTPM_NV_MAX_WRITE_ALIGN` | 64 | Max append-only program granule in bytes (upper bound on a HAL's `writeAlign`); sizes the pending-granule buffer when `WOLFTPM_FWTPM_NV_APPEND_ONLY` is set |
 | `FWTPM_PCR_BANKS` | 2 | Number of PCR banks (SHA-256 and SHA-384) |
+| `FWTPM_PCR_SIZE` | 100 | Bytes of one PCR over all banks, each bank at its digest size (not overridable) |
 | `FWTPM_TIS_BURST_COUNT` | 64 | TIS FIFO burst count (bytes per transfer) |
 | `FWTPM_TIS_FIFO_SIZE` | 4096 | TIS command and response FIFO size |
 
@@ -135,6 +141,56 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 
 !!! note
     `WOLFTPM_SMALL_STACK` and `WOLFTPM2_NO_HEAP` are mutually exclusive. Defining both is a compile error.
+
+### Static RAM
+
+All TPM state is in `FWTPM_CTX`, of which the integrator has one instance. Its size is fixed at compile time by the macros above. Most of it is storage for objects and NV indices:
+
+| `FWTPM_CTX` member | Sized by | Holds |
+|--------------------|----------|-------|
+| Transient object slots | `FWTPM_MAX_OBJECTS` | Public area, names and auth of each loaded object, and a private key of `FWTPM_MAX_PRIVKEY_DER` bytes for each |
+| Persistent object slots | `FWTPM_MAX_PERSISTENT` | Public area, names and auth of each persistent object |
+| Primary cache | `FWTPM_MAX_PRIMARY_CACHE` | Public area of each cached primary key |
+| Private key pool | `FWTPM_PRIVKEY_POOL_SIZE` | Private keys of the persistent objects and of the primary cache |
+| NV index slots | `FWTPM_MAX_NV_INDICES` | Public area and auth of each NV index |
+| NV data pool | `FWTPM_NV_DATA_POOL_SIZE` | Data of all NV indices |
+| Command and response buffers | `FWTPM_MAX_COMMAND_SIZE` | One of each |
+| PCR | `IMPLEMENTATION_PCR`, the hash algorithms built | Each bank at its own digest size |
+
+**Pools.** A persistent object or a primary cache entry takes as many bytes of the private key pool as its private key has: about 1,200 for RSA 2048, 2,350 for RSA 4096, 120 to 170 for ECC P-256 and P-384, and the key or seed size for a symmetric, keyed-hash, ML-DSA or ML-KEM object. An NV index takes its `dataSize` from the NV data pool. Bytes of a deleted object or index are used again, and neither pool fragments.
+
+When a pool has no room:
+
+- `TPM2_EvictControl` returns `TPM_RC_NV_SPACE` and nothing is made persistent.
+- `TPM2_NV_DefineSpace` and `TPM2_NV_DefineSpace2` return `TPM_RC_NV_SPACE` and no index is defined.
+- `TPM2_CreatePrimary` succeeds and returns the key, but the key is not cached, so the next `TPM2_CreatePrimary` with that template derives it again from the seed.
+- A journal that holds more keys or NV data than the pools of the running build is not loaded in part: `FWTPM_Init` fails and the journal is left as it is. Build with the pool sizes the journal was written with, or larger.
+
+`TPM2_GetCapability` reports the limits of the build: `TPM_PT_HR_PERSISTENT_MIN` is the number of keys of `FWTPM_MAX_PRIVKEY_DER` bytes that fit the private key pool (at most `FWTPM_MAX_PERSISTENT`), `TPM_PT_HR_PERSISTENT_AVAIL` the number of such keys that still fit, and `TPM_PT_NV_COUNTERS_AVAIL` the number of counters that still fit. `TPM_PT_NV_INDEX_MAX` stays `FWTPM_MAX_NV_DATA`, which `FWTPM_NV_DATA_POOL_SIZE` may not be smaller than.
+
+The pools do not change the NV journal: a journal written by a build without them loads, and the records written are the same.
+
+To give every persistent object, cache entry and NV index the largest size, as each slot reserved before the pools, build with `-DFWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX -DFWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX`. A device whose journal may hold more than the default pools do needs this, or pool sizes that cover what it holds.
+
+**Measured `FWTPM_CTX` size.** `sizeof(FWTPM_CTX)` for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` and the wolfCrypt settings of the STM32H5 example in wolftpm-examples (RSA up to 4096 bits, ECC P-256 and P-384, SHA-1, SHA-256, SHA-384 and SHA-512, no v1.85). Each row changes only what it names.
+
+| Build | `FWTPM_CTX` (bytes) |
+|-------|--------------------:|
+| Default | 71,488 |
+| `MAX_RSA_KEY_BITS=2048` | 56,128 |
+| `NO_RSA` | 56,896 |
+| `FWTPM_MAX_NV_DATA=512` | 65,344 |
+| `FWTPM_MAX_NV_INDICES=8` | 70,208 |
+| `FWTPM_MAX_PERSISTENT=4` | 64,736 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 68,632 |
+| `FWTPM_NO_NV` | 60,720 |
+| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 44,216 |
+| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 42,168 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,688 |
+| `FWTPM_PRIVKEY_POOL_SIZE=FWTPM_PRIVKEY_POOL_MAX`, `FWTPM_NV_DATA_POOL_SIZE=FWTPM_NV_DATA_POOL_MAX` | 116,032 |
+| v1.85 with ML-DSA-87 and ML-KEM-1024 | 119,680 |
+
+`NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
 
 ### v1.85 Embedded RAM Impact
 
