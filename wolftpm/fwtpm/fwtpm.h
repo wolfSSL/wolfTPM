@@ -1085,6 +1085,9 @@ typedef struct FWTPM_CTX {
      * survives the power cycle that performs that reset. */
     UINT8 pcrAllocatedBanksPending;
     UINT8 pcrAllocPending; /* 1 when a change is staged */
+    /* PCR left out of an allocated bank (bit set = not allocated) */
+    byte pcrExcluded[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
+    byte pcrExcludedPending[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
 
     /* Transient object slots */
     /* Owner recorded in the transient slots the current command allocates */

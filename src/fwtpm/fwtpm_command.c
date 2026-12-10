@@ -478,6 +478,34 @@ static int FwGetPcrBankIndex(UINT16 hashAlg)
     }
 }
 
+/* The implemented PCR in octet idx of a bank's pcrSelect */
+static byte FwPcrImplementedMask(int idx)
+{
+    int bits = IMPLEMENTATION_PCR - (idx * 8);
+
+    if (idx < 0 || bits <= 0) {
+        return 0;
+    }
+    return (bits >= 8) ? 0xFF : (byte)((1u << bits) - 1u);
+}
+
+/* The allocated PCR in octet idx of a bank's pcrSelect */
+static byte FwPcrAllocatedMask(const FWTPM_CTX* ctx, int bank, int idx)
+{
+    if (bank < 0 || bank >= FWTPM_PCR_BANKS || idx < 0 ||
+            idx >= PCR_SELECT_MAX ||
+            (ctx->pcrAllocatedBanks & (1u << bank)) == 0) {
+        return 0;
+    }
+    return (byte)(FwPcrImplementedMask(idx) & ~ctx->pcrExcluded[bank][idx]);
+}
+
+static int FwPcrAllocated(const FWTPM_CTX* ctx, int bank, int pcrIndex)
+{
+    return (FwPcrAllocatedMask(ctx, bank, pcrIndex / 8) &
+        (1u << (pcrIndex % 8))) != 0;
+}
+
 /* Add a parameter or handle number to a format-one response code that has
  * none. */
 static TPM_RC FwRcAddIndex(TPM_RC rc, TPM_RC index)
@@ -1532,6 +1560,10 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 ctx->pcrAllocatedBanks = ctx->pcrAllocatedBanksPending;
                 ctx->pcrAllocatedBanksPending = 0;
                 ctx->pcrAllocPending = 0;
+                XMEMCPY(ctx->pcrExcluded, ctx->pcrExcludedPending,
+                    sizeof(ctx->pcrExcluded));
+                XMEMSET(ctx->pcrExcludedPending, 0,
+                    sizeof(ctx->pcrExcludedPending));
                 (void)FWTPM_NV_Save(ctx);
             }
             ctx->globalNvWriteLock = 0;
@@ -2942,22 +2974,14 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         case TPM_CAP_PCRS: {
             UINT16 pcrBankAlg[FWTPM_PCR_BANKS];
-            byte pcrBankBit[FWTPM_PCR_BANKS];
-            int b, pIdx, bitsThisByte;
-            byte sel;
+            int b, pIdx;
 
             pcrBankAlg[FWTPM_PCR_BANK_SHA256] = TPM_ALG_SHA256;
-            pcrBankBit[FWTPM_PCR_BANK_SHA256] =
-                (byte)(1 << FWTPM_PCR_BANK_SHA256);
         #ifdef WOLFSSL_SHA384
             pcrBankAlg[FWTPM_PCR_BANK_SHA384] = TPM_ALG_SHA384;
-            pcrBankBit[FWTPM_PCR_BANK_SHA384] =
-                (byte)(1 << FWTPM_PCR_BANK_SHA384);
         #endif
         #ifndef NO_SHA
             pcrBankAlg[FWTPM_PCR_BANK_SHA1] = TPM_ALG_SHA1;
-            pcrBankBit[FWTPM_PCR_BANK_SHA1] =
-                (byte)(1 << FWTPM_PCR_BANK_SHA1);
         #endif
 
             TPM2_Packet_AppendU32(rsp, FWTPM_PCR_BANKS);
@@ -2965,15 +2989,8 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 TPM2_Packet_AppendU16(rsp, pcrBankAlg[b]);
                 TPM2_Packet_AppendU8(rsp, PCR_SELECT_MAX);
                 for (pIdx = 0; pIdx < PCR_SELECT_MAX; pIdx++) {
-                    sel = 0x00;
-                    if (ctx->pcrAllocatedBanks & pcrBankBit[b]) {
-                        bitsThisByte = IMPLEMENTATION_PCR - (pIdx * 8);
-                        if (bitsThisByte >= 8)
-                            sel = 0xFF;
-                        else if (bitsThisByte > 0)
-                            sel = (byte)((1u << bitsThisByte) - 1u);
-                    }
-                    TPM2_Packet_AppendU8(rsp, sel);
+                    TPM2_Packet_AppendU8(rsp,
+                        FwPcrAllocatedMask(ctx, b, pIdx));
                 }
             }
             break;
@@ -4020,8 +4037,7 @@ static TPM_RC FwCmd_PCR_Read(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 for (pcr = 0; pcr < 8; pcr++) {
                     if (selections[s].pcrSelect[j] & (1 << pcr)) {
                         int pcrIndex = j * 8 + pcr;
-                        if (bank < 0 || pcrIndex >= IMPLEMENTATION_PCR ||
-                                (ctx->pcrAllocatedBanks & (1u << bank)) == 0 ||
+                        if (!FwPcrAllocated(ctx, bank, pcrIndex) ||
                                 totalDigests >= 8) {
                             selections[s].pcrSelect[j] &= (byte)~(1 << pcr);
                         }
@@ -4226,7 +4242,7 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             rc = TPM_RC_COMMAND_SIZE;
             break;
         }
-        if (bank < 0 || (ctx->pcrAllocatedBanks & (1u << bank)) == 0) {
+        if (!FwPcrAllocated(ctx, bank, pcrIndex)) {
             /* Known algorithm but unsupported bank — skip the digest bytes */
             cmd->pos += dSize;
             continue;
@@ -4320,6 +4336,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int pcrIndex;
     int paramSzPos;
     int bankCount = 0;
+    UINT32 extended = 0;
     int digestSz[FWTPM_PCR_BANKS];
     UINT16 bankAlgs[FWTPM_PCR_BANKS];
     byte concat[TPM_MAX_DIGEST_SIZE * 2];
@@ -4391,17 +4408,20 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         rc = wc_Hash(wcHash, eventData, eventSize, eventDigest,
             digestSz[bankCount]);
-        if (rc == 0) {
+        if (rc == 0 && FwPcrAllocated(ctx, b, pcrIndex)) {
             XMEMCPY(concat, FWTPM_PCR_DIGEST(ctx, pcrIndex, b),
                 digestSz[bankCount]);
             XMEMCPY(concat + digestSz[bankCount], eventDigest,
                 digestSz[bankCount]);
             rc = wc_Hash(wcHash, concat, digestSz[bankCount] * 2,
                 newPcr, digestSz[bankCount]);
+            if (rc == 0) {
+                XMEMCPY(FWTPM_PCR_DIGEST(ctx, pcrIndex, b), newPcr,
+                    digestSz[bankCount]);
+                extended++;
+            }
         }
         if (rc == 0) {
-            XMEMCPY(FWTPM_PCR_DIGEST(ctx, pcrIndex, b), newPcr,
-                digestSz[bankCount]);
             bankCount++;
         }
         else {
@@ -4410,7 +4430,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        ctx->pcrUpdateCounter += (UINT32)bankCount;
+        ctx->pcrUpdateCounter += extended;
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: PCR_Event(pcr=%d, eventSz=%d, banks=%d)\n",
@@ -4444,9 +4464,10 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 count = 0;
     UINT32 c;
     UINT8 newBanks = 0;
+    byte excluded[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
     int paramSzPos;
     int anySelected = 0;
-    int b;
+    int b, i;
     UINT8 selByte = 0;
     UINT32 sizeNeeded = 0;
     UINT32 sizeAvailable;
@@ -4469,6 +4490,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* Only the listed banks change; the others keep their current
          * allocation (Part 3 Sec.22.5). */
         newBanks = ctx->pcrAllocatedBanks;
+        XMEMCPY(excluded, ctx->pcrExcluded, sizeof(excluded));
         count = FwGetU32(cmd);
         if (count > FWTPM_PCR_BANKS * 4) {
             rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
@@ -4485,21 +4507,29 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 break;
             }
             /* An all-zero pcrSelect deallocates the bank, so read it */
+            bank = FwGetPcrBankIndex(hashAlg);
             anySelected = 0;
-            for (b = 0; b < (int)sizeOfSelect; b++) {
-                selByte = FwGetU8(cmd);
+            for (b = 0; b < PCR_SELECT_MAX; b++) {
+                selByte = 0;
+                if (b < (int)sizeOfSelect) {
+                    selByte = (UINT8)(FwGetU8(cmd) & FwPcrImplementedMask(b));
+                }
                 if (selByte != 0) {
                     anySelected = 1;
                 }
+                if (bank >= 0) {
+                    excluded[bank][b] =
+                        (byte)(FwPcrImplementedMask(b) & ~selByte);
+                }
             }
 
-            bank = FwGetPcrBankIndex(hashAlg);
             if (bank >= 0) {
                 if (anySelected) {
                     newBanks |= (UINT8)(1 << bank);
                 }
                 else {
                     newBanks &= (UINT8)~(1 << bank);
+                    XMEMSET(excluded[bank], 0, sizeof(excluded[bank]));
                 }
             }
             /* Unsupported hash algorithms are silently ignored per spec */
@@ -4514,8 +4544,12 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM_MAX_DIGEST_SIZE);
         for (b = 0; b < FWTPM_PCR_BANKS; b++) {
             if (newBanks & (1u << b)) {
-                sizeNeeded += (UINT32)(IMPLEMENTATION_PCR *
-                    TPM2_GetHashDigestSize(FwGetPcrBankAlg(b)));
+                for (i = 0; i < IMPLEMENTATION_PCR; i++) {
+                    if ((excluded[b][i / 8] & (1u << (i % 8))) == 0) {
+                        sizeNeeded += (UINT32)TPM2_GetHashDigestSize(
+                            FwGetPcrBankAlg(b));
+                    }
+                }
             }
         }
 
@@ -4530,6 +4564,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             return rc;
         }
 
+        XMEMCPY(ctx->pcrExcludedPending, excluded, sizeof(excluded));
         ctx->pcrAllocatedBanksPending = newBanks;
         ctx->pcrAllocPending = 1;
         rc = FWTPM_NV_Save(ctx);
@@ -5258,18 +5293,13 @@ static TPM_RC FwAppendCreationData(FWTPM_CTX* ctx, TPM2_Packet* rsp,
         sizeofSelect = creationPcr[2];
         bank = FwGetPcrBankIndex(hashAlg);
         bankDSz = TPM2_GetHashDigestSize(hashAlg);
-        if (bank >= 0 && (ctx->pcrAllocatedBanks & (1u << bank)) == 0) {
-            bank = -1;
-        }
         creationPcr += 3;
         creationPcrSz -= 3 + (UINT32)sizeofSelect;
         TPM2_Packet_AppendU16(rsp, hashAlg);
         TPM2_Packet_AppendU8(rsp, sizeofSelect);
         for (j = 0; j < (int)sizeofSelect && rc == 0; j++) {
-            byte sel = creationPcr[j];
-            if (bank < 0 || j >= (int)PCR_SELECT_MAX) {
-                sel = 0;
-            }
+            byte sel = (byte)(creationPcr[j] &
+                FwPcrAllocatedMask(ctx, bank, j));
             TPM2_Packet_AppendU8(rsp, sel);
             for (bit = 0; bit < 8 && rc == 0; bit++) {
                 if ((sel & (1 << bit)) != 0 &&
@@ -13251,8 +13281,12 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_LOCALITY;
         }
         else {
-            extendBanks = (UINT8)(seq->eventBankMask &
-                ctx->pcrAllocatedBanks);
+            extendBanks = seq->eventBankMask;
+            for (bank = 0; bank < FWTPM_PCR_BANKS; bank++) {
+                if (!FwPcrAllocated(ctx, bank, pcrIndex)) {
+                    extendBanks &= (UINT8)~(1u << bank);
+                }
+            }
         }
     }
 
@@ -14721,6 +14755,16 @@ static TPM_RC FwCmd_PolicyPCR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         digestSz = TPM2_GetHashDigestSize(sess->authHash);
         if (digestSz == 0) {
             rc = TPM_RC_HASH;
+        }
+    }
+
+    /* PCR that are not allocated are CLEAR in the selection the policy
+     * covers (Part 3 Sec.23.7) */
+    for (i = 0; rc == 0 && i < (int)pcrs.count; i++) {
+        bankIdx = FwGetPcrBankIndex(pcrs.pcrSelections[i].hash);
+        for (j = 0; j < pcrs.pcrSelections[i].sizeofSelect; j++) {
+            pcrs.pcrSelections[i].pcrSelect[j] &=
+                FwPcrAllocatedMask(ctx, bankIdx, j);
         }
     }
 
@@ -20155,8 +20199,11 @@ static TPM_RC FwCmd_Quote(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_ParseU8(cmd, &selections[s].sizeOfSelect);
             if (selections[s].sizeOfSelect > PCR_SELECT_MAX)
                 selections[s].sizeOfSelect = PCR_SELECT_MAX;
-            for (j = 0; j < selections[s].sizeOfSelect; j++)
+            for (j = 0; j < selections[s].sizeOfSelect; j++) {
                 TPM2_Packet_ParseU8(cmd, &selections[s].pcrSelect[j]);
+                selections[s].pcrSelect[j] &= FwPcrAllocatedMask(ctx,
+                    FwGetPcrBankIndex(selections[s].hashAlg), (int)j);
+            }
         }
     }
 

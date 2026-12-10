@@ -38837,6 +38837,304 @@ static void test_fwtpm_pcr_allocate_unlisted_bank(void)
 }
 #endif /* WOLFSSL_SHA384 */
 
+#ifndef FWTPM_NO_NV
+/* Allocate every SHA-256 PCR, or all but the last one */
+static void PcrAllocateSha256(FWTPM_CTX* ctx, int dropLast)
+{
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    UINT16 alg = TPM_ALG_SHA256;
+    UINT32 needed = 0;
+    int rspSize = 0;
+    int b;
+    int cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, &alg, 1, 1);
+
+    if (dropLast) {
+        gCmd[cmdSz - PCR_SELECT_MAX + lastPcr / 8] &=
+            (byte)~(1u << (lastPcr % 8));
+    }
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx->pcrAllocatedBanks & (1u << b)) != 0u) {
+            needed += (UINT32)(IMPLEMENTATION_PCR * FWTPM_PCR_BANK_SIZE(b));
+        }
+    }
+    if (dropLast) {
+        needed -= TPM_SHA256_DIGEST_SIZE;
+    }
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1); /* allocationSuccess */
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 9), needed);
+}
+
+/* Extend the last SHA-256 PCR with 0x11 octets */
+static void PcrExtendLastSha256(FWTPM_CTX* ctx)
+{
+    int rspSize = 0;
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Extend);
+
+    PutU32BE(gCmd + pos, IMPLEMENTATION_PCR - 1); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + pos, 1); pos += 4;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    memset(gCmd + pos, 0x11, TPM_SHA256_DIGEST_SIZE);
+    pos += TPM_SHA256_DIGEST_SIZE;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+
+#ifndef FWTPM_NO_POLICY
+/* The policyDigest after PolicyPCR of the last SHA-256 PCR, or of no PCR */
+static void PcrPolicyLastSha256(FWTPM_CTX* ctx, int selectLast, byte* digest)
+{
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    int i, pos, rspSize = 0;
+    UINT32 sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
+    FWTPM_Session* sess = NULL;
+
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx->sessions[i].used && ctx->sessions[i].handle == sessH) {
+            sess = &ctx->sessions[i];
+        }
+    }
+    AssertNotNull(sess);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicyPCR);
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* pcrDigest */
+    PutU32BE(gCmd + pos, 1); pos += 4;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    gCmd[pos++] = PCR_SELECT_MAX;
+    memset(gCmd + pos, 0, PCR_SELECT_MAX);
+    if (selectLast) {
+        gCmd[pos + lastPcr / 8] = (byte)(1u << (lastPcr % 8));
+    }
+    pos += PCR_SELECT_MAX;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(sess->policyDigest.size, TPM_SHA256_DIGEST_SIZE);
+    memcpy(digest, sess->policyDigest.buffer, TPM_SHA256_DIGEST_SIZE);
+    FlushHandle(ctx, sessH);
+}
+#endif /* !FWTPM_NO_POLICY */
+
+/* The last SHA-256 PCR is left out of its bank: PCR_Read drops it from the
+ * returned selection, while PCR_Event and EventSequenceComplete still return
+ * its bank's digest but extend only the other allocated banks. */
+static void PcrCheckLastSha256LeftOut(FWTPM_CTX* ctx)
+{
+    static const byte zero[TPM_SHA256_DIGEST_SIZE] = { 0 };
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    byte* pcr = FWTPM_PCR_DIGEST(ctx, lastPcr, FWTPM_PCR_BANK_SHA256);
+    UINT32 counter, banks = 0;
+    int b, pos, rspSize = 0;
+#ifndef FWTPM_NO_HASH_CMDS
+    UINT32 seqH;
+#endif
+
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx->pcrAllocatedBanks & (1u << b)) != 0u) {
+            banks++;
+        }
+    }
+
+    pos = BuildPcrReadCmd(gCmd, (UINT32)lastPcr);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* updateCounter(4) count(4) hash(2) sizeofSelect(1) */
+    pos = TPM2_HEADER_SIZE + 11;
+    AssertIntEQ(memcmp(gRsp + pos, zero, PCR_SELECT_MAX), 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + PCR_SELECT_MAX), 0);
+
+    counter = ctx->pcrUpdateCounter;
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Event);
+    PutU32BE(gCmd + pos, PCR_FIRST + lastPcr); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 4); pos += 2;
+    memset(gCmd + pos, 0xAB, 4); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 4), banks);
+    AssertIntEQ(memcmp(pcr, zero, sizeof(zero)), 0);
+    AssertIntEQ(ctx->pcrUpdateCounter, counter + banks - 1);
+
+#ifndef FWTPM_NO_HASH_CMDS
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_HashSequenceStart);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    counter = ctx->pcrUpdateCounter;
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_EventSequenceComplete);
+    PutU32BE(gCmd + pos, PCR_FIRST + lastPcr); pos += 4;
+    PutU32BE(gCmd + pos, seqH); pos += 4;
+    PutU32BE(gCmd + pos, 18); pos += 4;  /* two empty password sessions */
+    for (b = 0; b < 2; b++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;   /* buffer */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 4), FWTPM_PCR_BANKS);
+    AssertIntEQ(memcmp(pcr, zero, sizeof(zero)), 0);
+    AssertIntEQ(ctx->pcrUpdateCounter, counter + banks - 1);
+#endif /* !FWTPM_NO_HASH_CMDS */
+}
+
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
+/* Quote and creation data that select only the last SHA-256 PCR, which is left
+ * out of its bank, report no PCR and the digest of none. */
+static void PcrAttestLastSha256LeftOut(FWTPM_CTX* ctx)
+{
+    static const byte none[PCR_SELECT_MAX] = { 0 };
+    static const byte emptyHash[TPM_SHA256_DIGEST_SIZE] = {
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+    };
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    UINT32 keyH;
+    int pos, rspSize = 0;
+
+    /* creationPCR is the last parameter */
+    pos = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472);
+    PutU32BE(gCmd + pos - 4, 1);
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    gCmd[pos++] = PCR_SELECT_MAX;
+    memset(gCmd + pos, 0, PCR_SELECT_MAX);
+    gCmd[pos + lastPcr / 8] = (byte)(1u << (lastPcr % 8));
+    pos += PCR_SELECT_MAX;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = TPM2_HEADER_SIZE + 4 + 4;
+    pos += 2 + GetU16BE(gRsp + pos);     /* outPublic */
+    pos += 2 + 4 + 2 + 1;                /* creationData, up to pcrSelect */
+    AssertIntEQ(memcmp(gRsp + pos, none, PCR_SELECT_MAX), 0);
+    pos += PCR_SELECT_MAX;
+    AssertIntEQ(GetU16BE(gRsp + pos), sizeof(emptyHash));
+    AssertIntEQ(memcmp(gRsp + pos + 2, emptyHash, sizeof(emptyHash)), 0);
+
+    /* pcrSelect is the end of the command */
+    pos = BuildQuoteCmd(gCmd, keyH);
+    gCmd[pos - PCR_SELECT_MAX + lastPcr / 8] = (byte)(1u << (lastPcr % 8));
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* paramSize(4) attest size(2) magic(4) type(2) */
+    pos = TPM2_HEADER_SIZE + 12;
+    pos += 2 + GetU16BE(gRsp + pos);     /* qualifiedSigner */
+    pos += 2 + GetU16BE(gRsp + pos);     /* extraData */
+    pos += 17 + 8 + 4 + 2 + 1;           /* up to pcrSelect */
+    AssertIntEQ(memcmp(gRsp + pos, none, PCR_SELECT_MAX), 0);
+    pos += PCR_SELECT_MAX;
+    AssertIntEQ(GetU16BE(gRsp + pos), sizeof(emptyHash));
+    AssertIntEQ(memcmp(gRsp + pos + 2, emptyHash, sizeof(emptyHash)), 0);
+
+    FlushHandle(ctx, keyH);
+}
+#endif /* HAVE_ECC && !FWTPM_NO_ATTESTATION */
+
+/* A PCR left out of an allocated bank is not extended, is not reported, and
+ * stays out across a restart. */
+static void test_fwtpm_pcr_allocate_single_pcr(void)
+{
+    static const byte zero[TPM_SHA256_DIGEST_SIZE] = { 0 };
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    FWTPM_CTX ctx;
+    byte* pcr;
+    byte implemented;
+    UINT32 counter;
+    int i, pos, rspSize;
+#ifndef FWTPM_NO_POLICY
+    byte withPcr[TPM_SHA256_DIGEST_SIZE];
+    byte noPcr[TPM_SHA256_DIGEST_SIZE];
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    pcr = FWTPM_PCR_DIGEST(&ctx, lastPcr, FWTPM_PCR_BANK_SHA256);
+
+    /* Staged only: the PCR is still allocated */
+    PcrAllocateSha256(&ctx, 1);
+    PcrExtendLastSha256(&ctx);
+    AssertIntNE(memcmp(pcr, zero, sizeof(zero)), 0);
+
+    /* The first pass applies the change; the second loads it back */
+    for (i = 0; i < 2; i++) {
+        FWTPM_Cleanup(&ctx);
+        memset(&ctx, 0, sizeof(ctx));
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+            TPM_CC_GetCapability);
+        PutU32BE(gCmd + pos, TPM_CAP_PCRS); pos += 4;
+        PutU32BE(gCmd + pos, 0); pos += 4;
+        PutU32BE(gCmd + pos, 1); pos += 4;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        /* moreData(1) capability(4) count(4), then SHA-256 first */
+        pos = TPM2_HEADER_SIZE + 9;
+        AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_SHA256);
+        implemented = (byte)(0xFF >> (7 - (lastPcr % 8)));
+        AssertIntEQ(gRsp[pos + 3 + lastPcr / 8],
+            implemented & ~(1u << (lastPcr % 8)));
+        AssertIntEQ(gRsp[pos + 3], (lastPcr < 8) ?
+            (implemented & ~(1u << (lastPcr % 8))) : 0xFF);
+
+        counter = ctx.pcrUpdateCounter;
+        PcrExtendLastSha256(&ctx);
+        pcr = FWTPM_PCR_DIGEST(&ctx, lastPcr, FWTPM_PCR_BANK_SHA256);
+        AssertIntEQ(memcmp(pcr, zero, sizeof(zero)), 0);
+        AssertIntEQ(ctx.pcrUpdateCounter, counter);
+    }
+
+    PcrCheckLastSha256LeftOut(&ctx);
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
+    PcrAttestLastSha256LeftOut(&ctx);
+#endif
+#ifndef FWTPM_NO_POLICY
+    PcrPolicyLastSha256(&ctx, 1, withPcr);
+    PcrPolicyLastSha256(&ctx, 0, noPcr);
+    AssertIntEQ(memcmp(withPcr, noPcr, sizeof(noPcr)), 0);
+#endif
+
+    /* Restore the whole bank for the tests that follow */
+    PcrAllocateSha256(&ctx, 0);
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    PcrExtendLastSha256(&ctx);
+    AssertIntNE(memcmp(FWTPM_PCR_DIGEST(&ctx, lastPcr,
+        FWTPM_PCR_BANK_SHA256), zero, sizeof(zero)), 0);
+#ifndef FWTPM_NO_POLICY
+    PcrPolicyLastSha256(&ctx, 1, withPcr);
+    PcrPolicyLastSha256(&ctx, 0, noPcr);
+    AssertIntNE(memcmp(withPcr, noPcr, sizeof(noPcr)), 0);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PCR_Allocate of single PCR:", 0);
+}
+#endif /* !FWTPM_NO_NV */
+
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
 static UINT32 CreatePrimaryInHierarchy(FWTPM_CTX* ctx, UINT32 hierarchy)
 {
@@ -45085,6 +45383,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #ifdef WOLFSSL_SHA384
     test_fwtpm_pcr_allocate_unlisted_bank();
+#endif
+#ifndef FWTPM_NO_NV
+    test_fwtpm_pcr_allocate_single_pcr();
 #endif
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
     test_fwtpm_change_seed_evicts_persistent();

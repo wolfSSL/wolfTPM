@@ -982,6 +982,48 @@ static void FwNvMarshalPcrState(byte* buf, word32* pos, word32 maxSz,
     FwNvMarshalU32(buf, pos, maxSz, ctx->pcrUpdateCounter);
 }
 
+/* PCR auth value at its largest: the bank mask, the auth, policy and policy
+ * algorithm of every PCR, the staged allocation and the excluded PCR */
+#define FWTPM_NV_PCR_AUTH_SIZE ((word32)(1 + IMPLEMENTATION_PCR * \
+    (2 + 64 + 2 + 64 + 2) + 2 + 1 + FWTPM_PCR_BANKS * PCR_SELECT_MAX * 2))
+
+static int FwNvPcrAnyExcluded(const FWTPM_CTX* ctx)
+{
+    int b, i;
+    byte any = 0;
+
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        for (i = 0; i < PCR_SELECT_MAX; i++) {
+            any |= ctx->pcrExcluded[b][i] | ctx->pcrExcludedPending[b][i];
+        }
+    }
+    return any != 0;
+}
+
+/* Bank count, then the current and staged excluded PCR of each bank. Nothing
+ * is written when no PCR is excluded. */
+static int FwNvMarshalPcrExcluded(const FWTPM_CTX* ctx, byte* buf,
+    word32* pos, word32 maxSz)
+{
+    int rc;
+    int b, i;
+
+    if (!FwNvPcrAnyExcluded(ctx)) {
+        return 0;
+    }
+    rc = FwNvMarshalU8(buf, pos, maxSz, FWTPM_PCR_BANKS);
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        for (i = 0; i < PCR_SELECT_MAX && rc == 0; i++) {
+            rc = FwNvMarshalU8(buf, pos, maxSz, ctx->pcrExcluded[b][i]);
+        }
+        for (i = 0; i < PCR_SELECT_MAX && rc == 0; i++) {
+            rc = FwNvMarshalU8(buf, pos, maxSz,
+                ctx->pcrExcludedPending[b][i]);
+        }
+    }
+    return rc;
+}
+
 #ifndef FWTPM_NO_NV
 /* Marshal TPMS_NV_PUBLIC manually (no packet function exists) */
 static int FwNvMarshalNvPublic(byte* buf, word32* pos, word32 maxSz,
@@ -2899,12 +2941,16 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             UINT8 allocBanks = FWTPM_PCR_ALLOC_DEFAULT;
             UINT8 allocPending = 0;
             UINT8 banksPending = 0;
+            UINT8 exclBanks = 0;
+            UINT8 exclByte = 0;
+            byte excl[FWTPM_PCR_BANKS][PCR_SELECT_MAX * 2];
             TPM2B_AUTH auth;
             TPM2B_DIGEST policy;
             UINT16 policyAlg = 0;
 
             XMEMSET(&auth, 0, sizeof(auth));
             XMEMSET(&policy, 0, sizeof(policy));
+            XMEMSET(excl, 0, sizeof(excl));
             rc = FwNvUnmarshalU8(value, &vPos, vMax, &allocBanks);
             for (idx = 0; idx < IMPLEMENTATION_PCR &&
                     rc == TPM_RC_SUCCESS; idx++) {
@@ -2922,6 +2968,19 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 if (rc == TPM_RC_SUCCESS) {
                     rc = FwNvUnmarshalU8(value, &vPos, vMax,
                         &banksPending);
+                }
+            }
+            /* Only present when a PCR is excluded from a bank */
+            if (rc == TPM_RC_SUCCESS && vPos < vMax) {
+                rc = FwNvUnmarshalU8(value, &vPos, vMax, &exclBanks);
+                for (idx = 0; idx < (int)exclBanks * PCR_SELECT_MAX * 2 &&
+                        rc == TPM_RC_SUCCESS; idx++) {
+                    rc = FwNvUnmarshalU8(value, &vPos, vMax, &exclByte);
+                    if (rc == TPM_RC_SUCCESS &&
+                            idx / (PCR_SELECT_MAX * 2) < FWTPM_PCR_BANKS) {
+                        excl[idx / (PCR_SELECT_MAX * 2)]
+                            [idx % (PCR_SELECT_MAX * 2)] = exclByte;
+                    }
                 }
             }
             if (rc == TPM_RC_SUCCESS && vPos != vMax) {
@@ -2951,6 +3010,14 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 if (rc == TPM_RC_SUCCESS && vPos < vMax) {
                     ctx->pcrAllocPending = allocPending;
                     ctx->pcrAllocatedBanksPending = banksPending;
+                }
+                if (rc == TPM_RC_SUCCESS) {
+                    for (idx = 0; idx < FWTPM_PCR_BANKS; idx++) {
+                        XMEMCPY(ctx->pcrExcluded[idx], excl[idx],
+                            PCR_SELECT_MAX);
+                        XMEMCPY(ctx->pcrExcludedPending[idx],
+                            excl[idx] + PCR_SELECT_MAX, PCR_SELECT_MAX);
+                    }
                 }
             }
             break;
@@ -3581,6 +3648,8 @@ static int FwNvGenFreshState(FWTPM_CTX* ctx)
 
     /* PCR auth/policy defaults */
     ctx->pcrAllocatedBanks = FWTPM_PCR_ALLOC_DEFAULT;
+    XMEMSET(ctx->pcrExcluded, 0, sizeof(ctx->pcrExcluded));
+    XMEMSET(ctx->pcrExcludedPending, 0, sizeof(ctx->pcrExcludedPending));
     ctx->clockSafe = 1;
 
     /* Save initial state (compact write) */
@@ -4723,6 +4792,8 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     ctx->pcrAllocatedBanks = FWTPM_PCR_ALLOC_DEFAULT;
     ctx->pcrAllocatedBanksPending = 0;
     ctx->pcrAllocPending = 0;
+    XMEMSET(ctx->pcrExcluded, 0, sizeof(ctx->pcrExcluded));
+    XMEMSET(ctx->pcrExcludedPending, 0, sizeof(ctx->pcrExcludedPending));
 #ifndef FWTPM_NO_DA
     /* Zero is lockout, so a journal with no FLAGS record must not leave
      * daMaxTries there. */
@@ -5189,10 +5260,9 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
                 break;
             }
         }
-        if (hasPcrAuth || ctx->pcrAllocPending ||
+        if (hasPcrAuth || ctx->pcrAllocPending || FwNvPcrAnyExcluded(ctx) ||
                 ctx->pcrAllocatedBanks != FWTPM_PCR_ALLOC_DEFAULT) {
-            word32 needed = 1 + IMPLEMENTATION_PCR * (2 + 64 + 2 + 64 + 2) +
-                2;
+            word32 needed = FWTPM_NV_PCR_AUTH_SIZE;
             if (needed > bufSz) {
                 byte* newBuf;
                 newBuf = (byte*)XMALLOC(needed, NULL,
@@ -5229,6 +5299,9 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
             if (rc == 0) {
                 rc = FwNvMarshalU8(buf, &pos, bufSz,
                     ctx->pcrAllocatedBanksPending);
+            }
+            if (rc == 0) {
+                rc = FwNvMarshalPcrExcluded(ctx, buf, &pos, bufSz);
             }
             if (rc == 0) {
                 rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PCR_AUTH,
@@ -5655,7 +5728,7 @@ int FWTPM_NV_SavePcrAuth(FWTPM_CTX* ctx)
     int i;
     byte* buf;
     word32 pos = 0;
-    word32 bufSz = 1 + IMPLEMENTATION_PCR * (2 + 64 + 2 + 64 + 2) + 2;
+    word32 bufSz = FWTPM_NV_PCR_AUTH_SIZE;
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
@@ -5682,6 +5755,9 @@ int FWTPM_NV_SavePcrAuth(FWTPM_CTX* ctx)
     }
     if (rc == 0) {
         rc = FwNvMarshalU8(buf, &pos, bufSz, ctx->pcrAllocatedBanksPending);
+    }
+    if (rc == 0) {
+        rc = FwNvMarshalPcrExcluded(ctx, buf, &pos, bufSz);
     }
 
     if (rc == 0) {
