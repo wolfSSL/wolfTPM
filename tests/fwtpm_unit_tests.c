@@ -20464,6 +20464,7 @@ static void test_fwtpm_da_getcap_properties(void)
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_MAX_AUTH_FAIL), 5);
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_INTERVAL), 120);
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_RECOVERY), 600);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_NV_WRITE_RECOVERY), 0);
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_COUNTER), 0);
     AssertFalse(DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
         TPMA_PERMANENT_inLockout);

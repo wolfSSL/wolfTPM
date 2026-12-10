@@ -2699,6 +2699,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 { TPM_PT_LOCKOUT_INTERVAL,  0 }, /* patched: daRecoveryTime */
                 { TPM_PT_LOCKOUT_RECOVERY,  0 }, /* patched: daLockoutRecovery */
             #endif
+                { TPM_PT_NV_WRITE_RECOVERY, 0 },
             #ifndef FWTPM_NO_AUDIT
                 { TPM_PT_AUDIT_COUNTER_0,   0 }, /* patched: auditCounter high */
                 { TPM_PT_AUDIT_COUNTER_1,   0 }, /* patched: auditCounter low */
