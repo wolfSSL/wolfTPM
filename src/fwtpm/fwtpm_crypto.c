@@ -2260,26 +2260,30 @@ int FwDeriveWrapKey(FWTPM_CTX* ctx, const FWTPM_Object* parent,
 
 /* Marshal inner sensitive: type(2) + auth(2+N) + der(2+N) + seedValue(2+N).
  * The seedValue trails the historic layout so a blob written without it
- * still unmarshals. */
+ * still unmarshals. The auth is zero padded to authPadSz, so the size of the
+ * blob does not tell its length. */
 int FwMarshalSensitive(byte* buf, int bufSz,
-    UINT16 sensitiveType, const TPM2B_AUTH* auth,
+    UINT16 sensitiveType, const TPM2B_AUTH* auth, int authPadSz,
     const byte* privKeyDer, int privKeyDerSz,
     const TPM2B_DIGEST* seedValue)
 {
     int pos = 0;
+    int authSz = (int)auth->size;
+
     if (pos + 2 > bufSz)
         return -1;
     FwStoreU16BE(buf + pos, sensitiveType);
     pos += 2;
 
-    if (pos + 2 + auth->size > bufSz)
+    if (authPadSz < authSz)
+        authPadSz = authSz;
+    if (pos + 2 + authPadSz > bufSz)
         return -1;
-    FwStoreU16BE(buf + pos, auth->size);
+    FwStoreU16BE(buf + pos, (UINT16)authPadSz);
     pos += 2;
-    if (auth->size > 0) {
-        XMEMCPY(buf + pos, auth->buffer, auth->size);
-        pos += auth->size;
-    }
+    XMEMCPY(buf + pos, auth->buffer, authSz);
+    XMEMSET(buf + pos + authSz, 0, authPadSz - authSz);
+    pos += authPadSz;
 
     if (pos + 2 + privKeyDerSz > bufSz)
         return -1;
@@ -2388,6 +2392,10 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
     if (auth->size > 0) {
         XMEMCPY(auth->buffer, buf + pos, auth->size);
         pos += auth->size;
+    }
+    /* drop the padding */
+    while (auth->size > 0 && auth->buffer[auth->size - 1] == 0) {
+        auth->size--;
     }
 
     if (pos + 2 > bufSz)
@@ -2532,6 +2540,7 @@ int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     FWTPM_DECLARE_VAR(aes, Aes);
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int sensSz = 0;
+    int authPadSz = 0;
     int aesInit = 0;
     int hmacInit = 0;
     int pos = 0;
@@ -2540,11 +2549,21 @@ int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     FWTPM_ALLOC_VAR(aes, Aes);
     FWTPM_ALLOC_VAR(hmac, Hmac);
 
+#ifndef FWTPM_NV_COMPAT_4_2
+    /* The auth takes the digest size of the nameAlg, which starts the Name.
+     * wolfTPM 4.2.0 would keep the padding as part of the auth. */
+    if (rc == 0 && name->size > sizeof(UINT16)) {
+        authPadSz = TPM2_GetHashDigestSize(
+            (TPMI_ALG_HASH)FwLoadU16BE(name->name));
+    }
+#endif
+
     /* Marshal inner sensitive */
     if (rc == 0) {
         sensSz = FwMarshalSensitive(sensBuf,
             (int)FWTPM_MAX_SENSITIVE_SIZE,
-            sensitiveType, auth, privKeyDer, privKeyDerSz, seedValue);
+            sensitiveType, auth, authPadSz, privKeyDer, privKeyDerSz,
+            seedValue);
         if (sensSz < 0) {
             rc = TPM_RC_FAILURE;
         }

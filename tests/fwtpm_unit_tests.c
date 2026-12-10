@@ -15242,7 +15242,13 @@ static void test_fwtpm_rsa_private_prime(void)
     CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
     AssertRsaBlobSz(gprivSz);
     ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+#ifdef FWTPM_NV_COMPAT_4_2
     AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv));
+#else
+    /* that blob has no padding for its empty authValue */
+    AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv) +
+        WC_SHA256_DIGEST_SIZE);
+#endif
     FlushHandle(&ctx, child);
     child = LoadChild(&ctx, srk, priv, privSz, gFwRsaWholePub, pubSz);
     obj = TransientObj(&ctx, child);
@@ -22208,6 +22214,74 @@ static void test_fwtpm_wrap_private_max_sensitive(void)
     FlushHandle(&ctx, parentH);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Private blob maximum sensitive:", 0);
+}
+
+/* The size of a private blob does not depend on the length of the authValue,
+ * other than in one for wolfTPM 4.2.0, and unwrapping gives the authValue
+ * back without the padding. */
+static void test_fwtpm_wrap_private_auth_padding(void)
+{
+    static const UINT16 authSizes[] = { 0, 1, 31, 32 };
+    FWTPM_CTX ctx;
+    FWTPM_Object* parent;
+    UINT32 parentH;
+    byte key[20];
+    static byte keyOut[FWTPM_MAX_PRIVKEY_DER];
+    static TPM2B_PRIVATE priv;
+    TPM2B_NAME name;
+    TPM2B_AUTH auth, authOut;
+    TPM2B_DIGEST seed, seedOut;
+    UINT16 sensType, blobSz = 0;
+    int keyOutSz;
+    size_t i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#ifdef HAVE_ECC
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+#else
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(parentH, 0);
+    parent = TransientObj(&ctx, parentH);
+
+    memset(&name, 0, sizeof(name));
+    name.size = 2 + WC_SHA256_DIGEST_SIZE;
+    PutU16BE(name.name, TPM_ALG_SHA256);
+    memset(key, 0x47, sizeof(key));
+    memset(&seed, 0, sizeof(seed));
+
+    for (i = 0; i < sizeof(authSizes) / sizeof(authSizes[0]); i++) {
+        memset(&auth, 0, sizeof(auth));
+        auth.size = authSizes[i];
+        memset(auth.buffer, 0xA1, auth.size);
+        AssertIntEQ(FwWrapPrivate(&ctx, parent, &ctx.rng, &name,
+            TPM_ALG_KEYEDHASH, &auth, key, (int)sizeof(key), &seed, &priv),
+            TPM_RC_SUCCESS);
+        if (i == 0) {
+            blobSz = priv.size;
+        }
+    #ifdef FWTPM_NV_COMPAT_4_2
+        AssertIntEQ(priv.size, blobSz + auth.size);
+    #else
+        AssertIntEQ(priv.size, blobSz);
+    #endif
+
+        sensType = 0;
+        keyOutSz = 0;
+        memset(&authOut, 0xFF, sizeof(authOut));
+        memset(&seedOut, 0, sizeof(seedOut));
+        AssertIntEQ(FwUnwrapPrivate(&ctx, parent, &name, &priv, &sensType,
+            &authOut, keyOut, &keyOutSz, &seedOut), TPM_RC_SUCCESS);
+        AssertIntEQ(authOut.size, auth.size);
+        AssertIntEQ(memcmp(authOut.buffer, auth.buffer, auth.size), 0);
+        AssertIntEQ(keyOutSz, (int)sizeof(key));
+        AssertIntEQ(memcmp(keyOut, key, sizeof(key)), 0);
+    }
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Private blob authValue padding:", 0);
 }
 
 #if !defined(FWTPM_NO_KEY_MIGRATION) && !defined(FWTPM_NO_POLICY)
@@ -43964,6 +44038,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_loadexternal_keyedhash();
     test_fwtpm_load_private_seed_value();
     test_fwtpm_wrap_private_max_sensitive();
+    test_fwtpm_wrap_private_auth_padding();
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
     test_fwtpm_ecc_unpadded_values();
 #endif

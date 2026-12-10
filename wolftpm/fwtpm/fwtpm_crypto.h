@@ -252,7 +252,7 @@ int FwDeriveWrapKey(FWTPM_CTX* ctx, const FWTPM_Object* parent,
     byte* aesKey, byte* macKey);
 
 int FwMarshalSensitive(byte* buf, int bufSz,
-    UINT16 sensitiveType, const TPM2B_AUTH* auth,
+    UINT16 sensitiveType, const TPM2B_AUTH* auth, int authPadSz,
     const byte* privKeyDer, int privKeyDerSz,
     const TPM2B_DIGEST* seedValue);
 

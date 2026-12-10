@@ -102,7 +102,7 @@ Embedded targets replace the file backend with a flash, EEPROM, or other NV HAL,
 
 ## Key Blobs
 
-The `outPrivate` of an RSA key holds one prime of the key, encrypted and authenticated under its parent. `TPM2_Load` derives the other prime and the CRT values from that prime and the public modulus, without a variable-time operation on a secret. With an empty auth value `outPrivate` is 222 bytes for an RSA 2048 storage key and 318 bytes for an RSA 4096 key that is not a storage key. The `TPM2_Create` response of the RSA 2048 storage key is 716 bytes, which fits the 1,350-byte response buffer of a client built with `--enable-smallstack`.
+The `outPrivate` of an RSA key holds one prime of the key, encrypted and authenticated under its parent. `TPM2_Load` derives the other prime and the CRT values from that prime and the public modulus, without a variable-time operation on a secret. With an empty auth value `outPrivate` is 254 bytes for an RSA 2048 storage key and 350 bytes for an RSA 4096 key that is not a storage key. The `TPM2_Create` response of the RSA 2048 storage key is 748 bytes, which fits the 1,350-byte response buffer of a client built with `--enable-smallstack`.
 
 A blob from a release that kept the whole private key in `outPrivate` (1,287 bytes for the same RSA 2048 storage key) loads as before. `TPM2_ObjectChangeAuth` on such a key returns the one-prime form when the key is exactly the one `TPM2_Load` derives from the prime, and the whole key otherwise, which is the case for keys that a wolfCrypt without `WC_RSA_BLINDING` generated. The children of a storage key therefore stay loadable under either form.
 
