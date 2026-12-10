@@ -910,6 +910,16 @@ struct FWTPM_NV_HAL_S {
      * write goes to the media as it comes. */
     int (*begin)(void* ctx);
     int (*commit)(void* ctx, int aborted);
+    /* Optional monotonic counter kept outside the NV media, which someone
+     * who can write the media cannot set back (eMMC RPMB, a secure element
+     * counter). read_counter returns its value; advance_counter sets it to
+     * value, which is always larger. With both set every format 5 commit
+     * record carries a generation one above the one before, the counter is
+     * advanced to it once the commit is durable, and a journal whose last
+     * commit is behind the counter does not load. A commit whose advance
+     * failed is one ahead and loads. Use with get_integrity_key. */
+    int (*read_counter)(void* ctx, word32* value);
+    int (*advance_counter)(void* ctx, word32 value);
 };
 
 /* Clock HAL callbacks (optional - if not set, clockOffset used directly) */
@@ -1119,12 +1129,14 @@ typedef struct FWTPM_CTX {
     word32 nvCommitEnd;
     word32 nvSeq;
     word32 nvSaveBase;  /* where the next full save writes a staged image */
+    word32 nvGen;       /* generation of the last commit record */
     byte nvChain[TPM_SHA256_DIGEST_SIZE];
     byte nvFmt5;        /* the journal in use is format 5 */
     byte nvStaged;      /* ... and lies behind the format 4 one it replaces */
     byte nvSaveMode;    /* the next full save writes a staged image */
     byte nvMigrate;     /* a format 4 journal is loaded to be converted */
     byte nvTwo;         /* the journal alternates between two regions */
+    byte nvUncounted;   /* the counter is behind the last commit */
     byte nvOldAlign;    /* the image in use has another write granule */
 #endif
 

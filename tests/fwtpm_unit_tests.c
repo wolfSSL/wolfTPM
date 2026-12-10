@@ -30529,6 +30529,7 @@ static void test_fwtpm_nv_data_pool_journal(void)
 #define RN_F_FIXKEY   0x10 /* the key of the journal fixture */
 #define RN_F_TWO      0x20 /* two regions */
 #define RN_F_FLIP     0x40 /* the base image is in the other region */
+#define RN_F_COUNTER  0x80 /* a rollback counter */
 
 typedef struct RnHal {
     byte img[RN_SIZE];
@@ -30554,6 +30555,9 @@ typedef struct RnSeq {
 } RnSeq;
 
 static RnHal gRn;
+static word32 gRnCounter;
+static word32 gRnCounterBase;
+static int gRnCounterFail;
 static byte gRnBase[RN_SIZE];
 static byte gRnCut[RN_SIZE];
 static int gRnCuts;
@@ -30701,6 +30705,23 @@ static int RnCommit(void* c, int aborted)
     return TPM_RC_SUCCESS;
 }
 
+static int RnReadCounter(void* c, word32* value)
+{
+    (void)c;
+    *value = gRnCounter;
+    return TPM_RC_SUCCESS;
+}
+
+static int RnAdvanceCounter(void* c, word32 value)
+{
+    (void)c;
+    if (gRnCounterFail || value <= gRnCounter) {
+        return TPM_RC_FAILURE;
+    }
+    gRnCounter = value;
+    return TPM_RC_SUCCESS;
+}
+
 static void RnSetHal(FWTPM_CTX* ctx)
 {
     FWTPM_NV_HAL hal;
@@ -30717,6 +30738,10 @@ static void RnSetHal(FWTPM_CTX* ctx)
     if (gRn.flags & RN_F_HOOKS) {
         hal.begin = RnBegin;
         hal.commit = RnCommit;
+    }
+    if (gRn.flags & RN_F_COUNTER) {
+        hal.read_counter = RnReadCounter;
+        hal.advance_counter = RnAdvanceCounter;
     }
     hal.maxSize = RN_SIZE;
     hal.writeAlign = gRn.align;
@@ -31070,6 +31095,7 @@ static void RnMakeBase(int flags, word32 align)
     gRn.align = align;
     gRn.rnd = 1;
     memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRnCounter = 0;
     gPlClockMs = 1000;
     AssertIntEQ(RnStart(ctx, 1), 0);
     PlFillBase(ctx);
@@ -31079,6 +31105,7 @@ static void RnMakeBase(int flags, word32 align)
     }
     RnDrop(ctx);
     memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+    gRnCounterBase = gRnCounter;
 
     AssertIntEQ(RnRestart(&gPlGot), 0);
     AssertIntEQ(gPlGot.ownerAuth.size, 4);
@@ -31176,7 +31203,9 @@ static void test_fwtpm_nv_format5_layout(void)
     AssertIntEQ(FwLoadU16LE(gRn.img + first), FWTPM_NV_TAG_OWNER_SEED);
     seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
     AssertIntGT(seal, first);
-    AssertIntEQ(end, seal + 4 + WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(end, seal + 4 + WC_SHA256_DIGEST_SIZE + 4);
+    AssertIntEQ(FwLoadU32LE(gRn.img + seal + 4 + WC_SHA256_DIGEST_SIZE),
+        ctx->nvGen);
     AssertIntEQ(end, ctx->nvWritePos);
     AssertIntEQ(FwLoadU16LE(gRn.img + end), FWTPM_NV_TAG_FREE);
 
@@ -31230,6 +31259,157 @@ static void test_fwtpm_nv_format5_layout(void)
         "NV format 5 journal layout:");
 #endif
 }
+
+#ifndef FWTPM_NV_FORMAT4
+/* Clear the lowest set bit of a byte, as write-once flash can */
+static void RnClearBit(word32 at)
+{
+    byte b = gRn.img[at];
+
+    AssertIntNE(b, 0);
+    gRn.img[at] = (byte)(b & (b - 1));
+}
+
+/* A journal put back, or a newest commit made to read as a cut one, is
+ * behind the counter and does not load */
+static void RnCounterRun(int flags, word32 align)
+{
+    static byte older[RN_SIZE];
+    static byte cur[RN_SIZE];
+    FWTPM_CTX* ctx = &gPlRun;
+    byte seed[FWTPM_SEED_SIZE];
+    word32 seal;
+    word32 end;
+    int i;
+    int rc;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = flags | RN_F_COUNTER;
+    gRn.align = align;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRnCounter = 5;
+    gRnCounterFail = 0;
+
+    /* A new journal goes on from the counter */
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 6);
+    AssertIntEQ(ctx->nvGen, 6);
+    memcpy(seed, ctx->ownerSeed, sizeof(seed));
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 7);
+    memcpy(older, gRn.img, sizeof(older));
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 8);
+    RnDrop(ctx);
+    memcpy(cur, gRn.img, sizeof(cur));
+
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    AssertIntEQ(ctx->disableClear, 0);
+    AssertIntEQ(ctx->nvGen, 8);
+    RnDrop(ctx);
+
+    /* An earlier journal put back */
+    memcpy(gRn.img, older, sizeof(older));
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memcpy(gRn.img, cur, sizeof(cur));
+
+    /* Bits cleared in the tag or the length of the newest commit */
+    seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
+    RnClearBit(seal);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memcpy(gRn.img, cur, sizeof(cur));
+    RnClearBit(seal + 2);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memcpy(gRn.img, cur, sizeof(cur));
+
+    /* A counter two behind is not a cut */
+    gRnCounter = 6;
+    AssertIntNE(RnStart(ctx, 0), 0);
+
+    /* One behind is a cut between the commit and the advance */
+    gRnCounter = 7;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 8);
+    AssertIntEQ(ctx->disableClear, 0);
+
+    /* A change whose advance fails is saved. Nothing more is written until
+     * the counter has moved. */
+    gRnCounterFail = 1;
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 8);
+    memcpy(cur, gRn.img, sizeof(cur));
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(FWTPM_NV_Save(ctx), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(memcmp(cur, gRn.img, sizeof(cur)), 0);
+    AssertIntEQ(ctx->nvGen, 9);
+    RnDrop(ctx);
+
+    /* A start that cannot count it loads it, and writes nothing */
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 8);
+    AssertIntEQ(ctx->disableClear, 1);
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(memcmp(cur, gRn.img, sizeof(cur)), 0);
+    gRnCounterFail = 0;
+    RnDrop(ctx);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 9);
+    AssertIntEQ(ctx->disableClear, 1);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+
+    /* ... or until the next change moves it first */
+    gRnCounterFail = 1;
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 9);
+    gRnCounterFail = 0;
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 11);
+    AssertIntEQ(ctx->nvGen, 11);
+    RnDrop(ctx);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(ctx->disableClear, 1);
+
+    /* A change that finds the journal full is a full save and then its own
+     * record: the save is made and the record is held back */
+    for (i = 0; i < 2 && !(flags & RN_F_TWO); i++) {
+        gRnCounterFail = 1;
+        ctx->nvHal.maxSize = ctx->nvWritePos + WC_SHA256_DIGEST_SIZE + 2;
+        if (i == 0) {
+            rc = FWTPM_NV_GlobalWriteLock(ctx);
+        }
+        else {
+            rc = FWTPM_NV_DeletePersistent(ctx, 0);
+        }
+        AssertIntEQ(rc, TPM_RC_NV_UNAVAILABLE);
+        AssertIntEQ(ctx->nvGen, 12 + i);
+        AssertIntEQ(gRnCounter, 11 + i);
+        RnDrop(ctx);
+        gRnCounterFail = 0;
+        AssertIntEQ(RnStart(ctx, 0), 0);
+        AssertIntEQ(gRnCounter, 12 + i);
+        AssertIntEQ(ctx->disableClear, 1);
+    }
+    RnDrop(ctx);
+
+    /* Without the counter the same bit clear goes back a commit */
+    memcpy(cur, gRn.img, sizeof(cur));
+    seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
+    RnClearBit(seal);
+    gRn.flags &= ~RN_F_COUNTER;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(ctx->disableClear, 0);
+    RnDrop(ctx);
+    memcpy(gRn.img, cur, sizeof(cur));
+}
+#endif /* !FWTPM_NV_FORMAT4 */
 
 #ifndef FWTPM_NV_FORMAT4
 /* Offset behind the last byte of an image that is not erased */
@@ -31320,9 +31500,11 @@ static int RnStartCut(int cutAt)
 static void RnMigrateCuts(int tears)
 {
     static byte afterCut[RN_SIZE];
+    word32 counterAfterCut;
     int n, m, mTotal, mStep, t, total;
 
     memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    gRnCounter = gRnCounterBase;
     AssertIntEQ(RnStartCut(0), 0);
     total = gRn.ops;
     AssertIntEQ(RnRestart(&gPlGot), 0);
@@ -31335,8 +31517,10 @@ static void RnMigrateCuts(int tears)
         gRn.tear = t;
         for (n = 1; n <= total; n++) {
             memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+            gRnCounter = gRnCounterBase;
             AssertIntEQ(RnStartCut(n), 1);
             memcpy(afterCut, gRn.img, sizeof(afterCut));
+            counterAfterCut = gRnCounter;
             AssertIntEQ(RnRestart(&gPlGot), 0);
             RnAssertSame(&gPlGot, &gPlBefore);
             gRnCuts++;
@@ -31345,6 +31529,7 @@ static void RnMigrateCuts(int tears)
 
             for (m = 1; m < RN_SIZE; m = RnNextCut(m, mStep, mTotal, n)) {
                 memcpy(gRn.img, afterCut, sizeof(gRn.img));
+                gRnCounter = counterAfterCut;
                 if (!RnStartCut(m)) {
                     break;
                 }
@@ -31530,6 +31715,7 @@ static void RnOneToTwo(int flags, word32 align, int tears)
     RnMigrateCuts(tears);
 
     memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    gRnCounter = gRnCounterBase;
     RnArm(NULL, 0);
     AssertIntEQ(RnStart(ctx, 0), 0);
     AssertIntGT(gRn.ops, 0);
@@ -31543,6 +31729,24 @@ static void RnOneToTwo(int flags, word32 align, int tears)
     RnAssertSame(&gPlGot, &gPlBefore);
 }
 #endif /* !FWTPM_NV_FORMAT4 */
+
+static void test_fwtpm_nv_rollback_counter(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    RnCounterRun(RN_F_KEY, 0);
+    RnCounterRun(RN_F_KEY | RN_F_HOOKS, 0);
+    RnCounterRun(RN_F_KEY | RN_F_TWO, 0);
+    /* the sizing pass of the move to two regions does not count */
+    RnOneToTwo(RN_F_KEY | RN_F_COUNTER, 0, 0x7);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnCounterRun(RN_F_KEY | RN_F_APPEND, 16);
+    RnCounterRun(RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16);
+#endif
+    fwtpm_pass("NV rollback counter:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV rollback counter:");
+#endif
+}
 
 /* A HAL with two regions: a full save writes the region that is not in use
  * and then retires the other, so a power loss in it keeps the state. A
@@ -43049,6 +43253,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     !defined(FWTPM_NO_NV)
     if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
         test_fwtpm_nv_format5_layout();
+        test_fwtpm_nv_rollback_counter();
         test_fwtpm_nv_hal_power_cut();
         test_fwtpm_nv_format4_migration();
         test_fwtpm_nv_two_regions();
@@ -44040,6 +44245,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     test_fwtpm_nv_format5_layout();
+    test_fwtpm_nv_rollback_counter();
     test_fwtpm_nv_hal_power_cut();
     test_fwtpm_nv_format4_migration();
     test_fwtpm_nv_two_regions();

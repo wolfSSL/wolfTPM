@@ -53,6 +53,7 @@ The NV HAL abstracts persistent storage. The default implementation uses a local
 | `twoRegions` | field | Keep the journal in two regions, so that a power loss during a full save keeps the state (see [Two regions](#two-regions)) |
 | `get_integrity_key` | callback | Supplies a device secret used to authenticate the journal |
 | `begin`, `commit` | `int (*)(void* ctx)`, `int (*)(void* ctx, int aborted)` | Optional commit boundaries (see [Power loss](#power-loss)) |
+| `read_counter`, `advance_counter` | `int (*)(void* ctx, word32* value)`, `int (*)(void* ctx, word32 value)` | Optional monotonic counter against rollback (see [Rollback counter](#rollback-counter)) |
 
 **Registration:**
 
@@ -109,7 +110,7 @@ FWTPM_NV_SetHAL(&ctx, &hal);           /* before FWTPM_Init() */
 
 In append-only mode the journal buffers a pending program granule internally and flushes full, aligned granules through `write()`. A programmed cell is never rewritten, and a whole sector is erased only by a full save. The header sector is therefore not erased on every append, and a torn final commit (for example from power loss) is ignored on the next load while all previously committed state survives.
 
-A `get_integrity_key` callback is strongly recommended on flash, so the commit records authenticate the journal and a modified journal is not loaded. Without one the commit records are computed with a fixed key: they still detect a torn commit, but anyone who can write the media can forge them. The key does not stop a rollback to an earlier state: anyone who can write the media can put back an older journal, and on write-once flash clearing bits in the tag or a length of the newest commit makes it read as a cut one, so the journal goes back to the commit before it. That needs a monotonic counter outside the journal. The callback has the signature `int (*get_integrity_key)(void* ctx, byte* key, word32* keySz)`. `keySz` is in/out: on entry it holds the size of the `key` buffer, which is 32 bytes, and on success the callback returns 0 with it set to the key length. A callback whose key does not fit must return an error without writing it. When the callback returns an error, a zero-length key or a length above the size it was given, `FWTPM_Init()` and NV saves fail instead of running without the MAC. Setting `writeAlign <= 1` selects no buffering, so byte-writable NV (EEPROM or FRAM) works with a plain `write()`.
+A `get_integrity_key` callback is strongly recommended on flash, so the commit records authenticate the journal and a modified journal is not loaded. Without one the commit records are computed with a fixed key: they still detect a torn commit, but anyone who can write the media can forge them. The key does not stop a rollback to an earlier state: anyone who can write the media can put back an older journal, and on write-once flash clearing bits in the tag or a length of the newest commit makes it read as a cut one, so the journal goes back to the commit before it. A monotonic counter outside the journal stops that (see [Rollback counter](#rollback-counter)). The callback has the signature `int (*get_integrity_key)(void* ctx, byte* key, word32* keySz)`. `keySz` is in/out: on entry it holds the size of the `key` buffer, which is 32 bytes, and on success the callback returns 0 with it set to the key length. A callback whose key does not fit must return an error without writing it. When the callback returns an error, a zero-length key or a length above the size it was given, `FWTPM_Init()` and NV saves fail instead of running without the MAC. Setting `writeAlign <= 1` selects no buffering, so byte-writable NV (EEPROM or FRAM) works with a plain `write()`.
 
 !!! warning
     A full save erases the region before rewriting it, so a power loss during a full save is a vulnerable window on a HAL that has neither two regions nor commit boundaries (see [Two regions](#two-regions) and [Power loss](#power-loss)).
@@ -131,7 +132,7 @@ All integers are little-endian. `G` is the write granule: `writeAlign` on an app
 
 The header is padded with `0xFF` to a multiple of `G`. One granule (4 bytes when `G` is 1) follows it: the retire slot, which stays erased while the image is in use. The entries start behind that, at offset 36 when `G` is 1. An entry is a 2-byte tag, a 2-byte length and the value, with the same tags and values as format 4.
 
-A commit is the entries of one append, or of one full save, followed by a commit record: tag `0x00F1`, a 32-byte HMAC-SHA256, and `0xFF` padding to a multiple of `G`. When `G` is above 1, one more granule of zeros, the seal, ends the record; it is programmed after the granules before it. The MACs form a chain. The first one covers a fixed label, the header, the entries of the full save and the tag and length of its commit record. Every later one covers the MAC before it, the bytes written since, and the tag and length of its own commit record. The key is the integrity key of the HAL.
+A commit is the entries of one append, or of one full save, followed by a commit record: tag `0x00F1`, a 32-byte HMAC-SHA256, a 4-byte generation, and `0xFF` padding to a multiple of `G`. When `G` is above 1, one more granule of zeros, the seal, ends the record; it is programmed after the granules before it. The MACs form a chain. The first one covers a fixed label, the header, the entries of the full save and the tag, length and generation of its commit record. Every later one covers the MAC before it, the bytes written since, and the tag, length and generation of its own commit record. The generation is one above that of the commit before it, across full saves and both regions. The key is the integrity key of the HAL.
 
 The loader walks the commit records from the header. The journal is what lies before the last commit record that verifies, and the first commit has to hold the three hierarchy seed records. On an append-only HAL with `G` above 1 and an integrity key, a later commit record that does not verify but has its seal of zeros was written whole, so the journal has been changed: `FWTPM_Init()` fails and the journal is kept as it is. A cut before the seal leaves it erased or under a void record, neither of which is all zeros, and a storage attacker who can only clear bits cannot undo a seal. Whatever follows the last commit record that verifies is otherwise the tail of a commit that was cut and is not loaded:
 
@@ -164,6 +165,18 @@ At start each region is one of: blank (all `0xFF`), live (header, erased retire 
 A journal of a HAL that had one region is converted at the first start with `twoRegions`, when the journal ends in region 0 and a full save of its state fits a region: the state is written to region 1 as the first image of the two-region journal, then to region 0, which removes the journal it came from, and region 1 is retired. A cut at any point leaves a journal that loads with the same state. A journal that is longer than a region stays in use as it is, in one region, and is converted at the first start after a full save has made it short enough.
 
 `twoRegions` has no effect on the file backend or in a build with `FWTPM_NV_FORMAT4`.
+
+#### Rollback counter
+
+A HAL that sets `read_counter` and `advance_counter` keeps a counter that someone who can write the NV media cannot set back, such as an eMMC RPMB write counter or a secure element counter. `advance_counter(ctx, value)` is called with the generation of each commit once it is durable, after `commit` returns when the HAL has commit boundaries, and is always given a larger value. At start the counter is compared with the generation of the last commit record that verifies:
+
+| Last commit | Start |
+|---|---|
+| equal to the counter | loads |
+| one above the counter | loads and advances the counter: the power was cut between the commit and the advance |
+| below the counter, or more than one above | fails, and the journal is kept as it is |
+
+A journal that was put back, or whose newest commit was made to read as a cut one by clearing bits in its tag or length, is behind the counter and does not load. When `advance_counter` fails the change is saved and the command succeeds, but no further NV change is written until the counter has moved: the next change tries the advance again first and reports `TPM_RC_NV_UNAVAILABLE` while it still fails, so the journal is never more than one commit ahead of the counter. Until then the last change can still be rolled back, and after a reset `TPM2_Startup`, which writes NV, fails. Blank media start a new journal from the counter, so an erased journal gives a TPM with new seeds and none of the earlier state. The counter moves once per NV change, so a counter with few steps, such as OTP bits, runs out. Use it with `get_integrity_key`: without a key the commit records, and the generations in them, can be forged. Format 4 journals have no generation and no rollback check.
 
 #### Format 4 journals
 

@@ -703,11 +703,13 @@ static FWTPM_NV_HAL fwNvDefaultHal = {
     0,    /* twoRegions: a full save replaces the file */
 #ifdef FWTPM_NV_FILE_ATOMIC
     FwNvFileBegin,
-    FwNvFileCommit
+    FwNvFileCommit,
 #else
     NULL, /* begin, commit: the journal is written in place */
-    NULL
+    NULL,
 #endif
+    NULL, /* read_counter, advance_counter: no rollback counter */
+    NULL
 };
 
 #endif /* !NO_FILESYSTEM */
@@ -1838,6 +1840,40 @@ static word32 FwNvRoundUp(word32 val, word32 align)
     return (rem == 0) ? val : val + (align - rem);
 }
 
+/* A format 5 commit record: TLV header, MAC, then the UINT32 generation,
+ * which the MAC also covers */
+#define FW_NV5_GEN_SIZE      4
+#define FW_NV5_COMMIT_FIXED  (TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE + \
+                              FW_NV5_GEN_SIZE)
+
+static int FwNv5HasCounter(const FWTPM_NV_HAL* hal)
+{
+    return hal->read_counter != NULL && hal->advance_counter != NULL;
+}
+
+/* Move the counter to the commit that is now durable */
+static int FwNv5Advance(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_HAL* hal = &ctx->nvHal;
+
+    if (!FwNv5HasCounter(hal)) {
+        return TPM_RC_SUCCESS;
+    }
+    if (hal->advance_counter(hal->ctx, ctx->nvGen) != 0) {
+        ctx->nvUncounted = 1;
+        return TPM_RC_NV_UNAVAILABLE;
+    }
+    ctx->nvUncounted = 0;
+    return TPM_RC_SUCCESS;
+}
+
+/* A commit whose advance failed is counted before another is written: two
+ * ahead of the counter does not load */
+static int FwNv5Counted(FWTPM_CTX* ctx)
+{
+    return ctx->nvUncounted ? FwNv5Advance(ctx) : TPM_RC_SUCCESS;
+}
+
 static word32 FwNv5DataStart(word32 align)
 {
     return FwNvRoundUp(FWTPM_NV5_HDR_SIZE, align) + FwNvRoundUp(4, align);
@@ -1982,14 +2018,14 @@ static word32 FwNv5CommitSize(const FWTPM_NV_HAL* hal, word32 pos)
 {
     word32 align = FwNvAlign(hal);
 
-    return FwNvRoundUp(pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE, align) - pos +
+    return FwNvRoundUp(pos + FW_NV5_COMMIT_FIXED, align) - pos +
         ((align > 1) ? align : 0);
 }
 
 /* Commit everything written since the last commit record */
 static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
 {
-    byte tlvHdr[TLV_HDR_SIZE];
+    byte rec[TLV_HDR_SIZE + FW_NV5_GEN_SIZE];
     byte mac[FWTPM_NV_MAC_SIZE];
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     byte seal[FWTPM_NV_MAX_WRITE_ALIGN];
@@ -2002,39 +2038,47 @@ static int FwNv5WriteCommit(FWTPM_CTX* ctx, const byte* key, word32 keySz)
     if (sealLen <= 1) {
         sealLen = 0;
     }
-    padLen = FwNv5CommitSize(&ctx->nvHal, pos) - TLV_HDR_SIZE -
-        FWTPM_NV_MAC_SIZE;
-    if (FWTPM_NV_MAC_SIZE + padLen > 0xFFFF) {
+    if (ctx->nvGen == 0xFFFFFFFFUL) {
+        return TPM_RC_NV_UNAVAILABLE;
+    }
+    padLen = FwNv5CommitSize(&ctx->nvHal, pos) - FW_NV5_COMMIT_FIXED;
+    if (FWTPM_NV_MAC_SIZE + FW_NV5_GEN_SIZE + padLen > 0xFFFF) {
         return TPM_RC_FAILURE;
     }
-    if (pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE + padLen > FwNv5Limit(ctx)) {
+    if (pos + FW_NV5_COMMIT_FIXED + padLen > FwNv5Limit(ctx)) {
         return TPM_RC_NV_SPACE;
     }
-    FwStoreU16LE(tlvHdr, FWTPM_NV_TAG_COMMIT);
-    FwStoreU16LE(tlvHdr + 2, (UINT16)(FWTPM_NV_MAC_SIZE + padLen));
+    FwStoreU16LE(rec, FWTPM_NV_TAG_COMMIT);
+    FwStoreU16LE(rec + 2,
+        (UINT16)(FWTPM_NV_MAC_SIZE + FW_NV5_GEN_SIZE + padLen));
+    FwStoreU32LE(rec + TLV_HDR_SIZE, ctx->nvGen + 1);
 
     rc = FwNv5Mac(ctx, key, keySz, ctx->nvChain, NULL, 0, ctx->nvCommitEnd,
-        pos, tlvHdr, TLV_HDR_SIZE, mac);
+        pos, rec, sizeof(rec), mac);
     if (rc == TPM_RC_SUCCESS) {
-        rc = FwNvHalWrite(ctx, pos, tlvHdr, TLV_HDR_SIZE);
+        rc = FwNvHalWrite(ctx, pos, rec, TLV_HDR_SIZE);
     }
     if (rc == TPM_RC_SUCCESS) {
         rc = FwNvHalWrite(ctx, pos + TLV_HDR_SIZE, mac, sizeof(mac));
     }
     if (rc == TPM_RC_SUCCESS) {
-        rc = FwNv5WritePad(ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
-            padLen - sealLen);
+        rc = FwNvHalWrite(ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
+            rec + TLV_HDR_SIZE, FW_NV5_GEN_SIZE);
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwNv5WritePad(ctx, pos + FW_NV5_COMMIT_FIXED, padLen - sealLen);
     }
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     if (rc == TPM_RC_SUCCESS && sealLen > 0) {
         XMEMSET(seal, 0, sizeof(seal));
-        rc = FwNvHalWrite(ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE +
-            padLen - sealLen, seal, sealLen);
+        rc = FwNvHalWrite(ctx, pos + FW_NV5_COMMIT_FIXED + padLen - sealLen,
+            seal, sealLen);
     }
 #endif
     if (rc == TPM_RC_SUCCESS) {
-        ctx->nvWritePos = pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE + padLen;
+        ctx->nvWritePos = pos + FW_NV5_COMMIT_FIXED + padLen;
         ctx->nvCommitEnd = ctx->nvWritePos;
+        ctx->nvGen++;
         XMEMCPY(ctx->nvChain, mac, sizeof(mac));
     }
     return rc;
@@ -2047,6 +2091,7 @@ typedef struct FwNv5Saved {
     word32 base;
     word32 commitEnd;
     word32 seq;
+    word32 gen;
     word32 target;      /* where the image of this save starts */
     byte chain[FWTPM_NV_MAC_SIZE];
     byte fmt5;
@@ -2081,6 +2126,7 @@ static int FwNv5SaveEnter(FWTPM_CTX* ctx, FwNv5Saved* sv)
     sv->base = ctx->nvBase;
     sv->commitEnd = ctx->nvCommitEnd;
     sv->seq = ctx->nvSeq;
+    sv->gen = ctx->nvGen;
     XMEMCPY(sv->chain, ctx->nvChain, sizeof(sv->chain));
     sv->fmt5 = ctx->nvFmt5;
     sv->staged = ctx->nvStaged;
@@ -2098,6 +2144,7 @@ static void FwNv5SaveRestore(FWTPM_CTX* ctx, const FwNv5Saved* sv)
     ctx->nvBase = sv->base;
     ctx->nvCommitEnd = sv->commitEnd;
     ctx->nvSeq = sv->seq;
+    ctx->nvGen = sv->gen;
     XMEMCPY(ctx->nvChain, sv->chain, sizeof(sv->chain));
     ctx->nvFmt5 = sv->fmt5;
     ctx->nvStaged = sv->staged;
@@ -2252,9 +2299,16 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
     byte savedChain[FWTPM_NV_MAC_SIZE];
     word32 keySz = 0;
     word32 savedWritePos;
+    word32 savedGen;
     int inCommit = 0;
     int rc;
 
+    if (!ctx->nvCompacting) {
+        rc = FwNv5Counted(ctx);
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
+        }
+    }
     if (ctx->nvWritePos + entrySize + reserve > FwNv5Limit(ctx)) {
         if (ctx->nvCompacting) {
             return TPM_RC_NV_SPACE;
@@ -2268,6 +2322,11 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
                 *compacted = 1;
             }
             return TPM_RC_SUCCESS;
+        }
+        /* The full save is a commit that the next one has to wait for */
+        rc = FwNv5Counted(ctx);
+        if (rc != TPM_RC_SUCCESS) {
+            return rc;
         }
         reserve = FwNv5CommitSize(hal, ctx->nvWritePos + entrySize);
         if (ctx->nvWritePos + entrySize + reserve > FwNv5Limit(ctx)) {
@@ -2302,6 +2361,7 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
     }
 
     savedWritePos = ctx->nvWritePos;
+    savedGen = ctx->nvGen;
     XMEMCPY(savedChain, ctx->nvChain, sizeof(savedChain));
     rc = FwNvHalWrite(ctx, ctx->nvWritePos, tlvHdr, TLV_HDR_SIZE);
     if (rc == TPM_RC_SUCCESS && valueLen > 0) {
@@ -2330,6 +2390,7 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
          * not find it, should its commit record have reached the media. */
         ctx->nvWritePos = savedWritePos;
         ctx->nvCommitEnd = savedWritePos;
+        ctx->nvGen = savedGen;
         XMEMCPY(ctx->nvChain, savedChain, sizeof(savedChain));
         if (inCommit) {
             (void)hal->commit(hal->ctx, 1);
@@ -2337,6 +2398,10 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
         else if (!FwNvHalHasCommit(hal)) {
             (void)FwNv5WritePad(ctx, savedWritePos, TLV_HDR_SIZE);
         }
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        /* The change is durable: a failed advance holds back the next one */
+        (void)FwNv5Advance(ctx);
     }
     return rc;
 }
@@ -3657,6 +3722,7 @@ typedef struct FwNv5Image {
     word32 seq;
     word32 align;       /* the granule it was written with */
     word32 end;         /* end of the last commit record that verifies */
+    word32 gen;         /* ... and its generation */
     int state;
     int commits;
     byte chain[FWTPM_NV_MAC_SIZE]; /* C0, then the chain value at end */
@@ -3819,8 +3885,7 @@ static int FwNv5Sealed(FWTPM_CTX* ctx, const FwNv5Image* img, word32 pos)
 {
     FWTPM_NV_HAL* hal = &ctx->nvHal;
     byte seal[FWTPM_NV_MAX_WRITE_ALIGN];
-    word32 at = FwNvRoundUp(pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
-        img->align);
+    word32 at = FwNvRoundUp(pos + FW_NV5_COMMIT_FIXED, img->align);
     word32 i;
 
     if (img->align > sizeof(seal) || at + img->align > img->limit) {
@@ -3849,6 +3914,7 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
 {
     FWTPM_NV_HAL* hal = &ctx->nvHal;
     byte tlvHdr[TLV_HDR_SIZE];
+    byte rec[TLV_HDR_SIZE + FW_NV5_GEN_SIZE];
     byte mac[FWTPM_NV_MAC_SIZE];
     byte stored[FWTPM_NV_MAC_SIZE];
     word32 start = img->base + FwNv5DataStart(img->align);
@@ -3880,7 +3946,7 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
                 break;
             }
             if (tag == FWTPM_NV_TAG_COMMIT) {
-                found = (len >= FWTPM_NV_MAC_SIZE);
+                found = (len >= FWTPM_NV_MAC_SIZE + FW_NV5_GEN_SIZE);
                 break;
             }
             if (len == FWTPM_SEED_SIZE) {
@@ -3897,8 +3963,13 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
             pos += TLV_HDR_SIZE + len;
         }
         if (found && (img->commits > 0 || seeds == 7)) {
+            XMEMCPY(rec, tlvHdr, TLV_HDR_SIZE);
+            if (hal->read(hal->ctx, pos + TLV_HDR_SIZE + FWTPM_NV_MAC_SIZE,
+                    rec + TLV_HDR_SIZE, FW_NV5_GEN_SIZE) != TPM_RC_SUCCESS) {
+                return TPM_RC_FAILURE;
+            }
             rc = FwNv5Mac(ctx, key, keySz, img->chain, NULL, 0, start, pos,
-                tlvHdr, TLV_HDR_SIZE, mac);
+                rec, sizeof(rec), mac);
             if (rc != TPM_RC_SUCCESS) {
                 break;
             }
@@ -3941,6 +4012,7 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
             rc = FwNv5Replay(ctx, start, pos, valueBufP, valueBufSzP);
         }
         XMEMCPY(img->chain, mac, sizeof(mac));
+        img->gen = FwLoadU32LE(rec + TLV_HDR_SIZE);
         start = pos + TLV_HDR_SIZE + len;
         img->end = start;
         img->commits++;
@@ -4030,11 +4102,28 @@ static int FwNv5Probe(FWTPM_CTX* ctx, const byte* key, word32 keySz,
 static int FwNv5Load(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     FwNv5Image* img, byte** valueBufP, word32* valueBufSzP)
 {
+    int advance = 0;
     int rc;
 
     rc = FwNv5Walk(ctx, key, keySz, img, valueBufP, valueBufSzP);
     if (rc == TPM_RC_SUCCESS && img->commits == 0) {
         rc = TPM_RC_FAILURE;
+    }
+    /* ctx->nvGen holds the counter. One behind the last commit is a cut
+     * between the commit and the advance. */
+    if (rc == TPM_RC_SUCCESS && FwNv5HasCounter(&ctx->nvHal)) {
+        if (ctx->nvGen != 0xFFFFFFFFUL && img->gen == ctx->nvGen + 1) {
+            advance = 1;
+        }
+        else if (img->gen != ctx->nvGen) {
+            rc = FwNv5Damaged();
+        }
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        ctx->nvGen = img->gen;
+        if (advance) {
+            (void)FwNv5Advance(ctx);
+        }
     }
     if (rc == TPM_RC_SUCCESS) {
         ctx->nvFmt5 = 1;
@@ -4108,6 +4197,7 @@ static int FwNv5Measure(FWTPM_CTX* ctx, word32* need)
 {
     FWTPM_NV_HAL hal;
     UINT64 clockNvValue = ctx->clockNvValue;
+    word32 gen = ctx->nvGen;
     int clockSafe = ctx->clockSafe;
     int rc;
 
@@ -4117,6 +4207,8 @@ static int FwNv5Measure(FWTPM_CTX* ctx, word32* need)
     ctx->nvHal.erase = NULL;
     ctx->nvHal.begin = NULL;
     ctx->nvHal.commit = NULL;
+    ctx->nvHal.read_counter = NULL;
+    ctx->nvHal.advance_counter = NULL;
     ctx->nvHal.maxSize = 0x7FFFFFFFUL;
     ctx->nvSaveMode = FW_NV5_SAVE_STAGED;
     ctx->nvSaveBase = 0;
@@ -4124,6 +4216,7 @@ static int FwNv5Measure(FWTPM_CTX* ctx, word32* need)
     *need = ctx->nvWritePos;
     ctx->nvSaveMode = FW_NV5_SAVE_INPLACE;
     XMEMCPY(&ctx->nvHal, &hal, sizeof(hal));
+    ctx->nvGen = gen;
     ctx->clockNvValue = clockNvValue;
     ctx->clockSafe = clockSafe;
     return rc;
@@ -4321,6 +4414,13 @@ static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
     if (hal->maxSize <= FWTPM_NV5_HDR_SIZE) {
         return TPM_RC_SUCCESS;
     }
+    /* A new journal continues from the counter */
+    ctx->nvGen = 0;
+    ctx->nvUncounted = 0;
+    if (FwNv5HasCounter(hal) &&
+            hal->read_counter(hal->ctx, &ctx->nvGen) != 0) {
+        return TPM_RC_FAILURE;
+    }
     if (FwNvGetIntegrityKey(ctx, key, &keySz) < 0) {
         return TPM_RC_FAILURE;
     }
@@ -4394,7 +4494,7 @@ static int FwNv5Init(FWTPM_CTX* ctx, byte** valueBufP, word32* valueBufSzP)
             rc = FwNv5Retire(ctx, lose->base,
                 lose->align == FwNvAlign(hal));
         }
-        if (rc == TPM_RC_SUCCESS && hal->twoRegions) {
+        if (rc == TPM_RC_SUCCESS && hal->twoRegions && !ctx->nvUncounted) {
             rc = FwNv5TwoUp(ctx, win, lose, &saved);
         }
         /* A granule the HAL no longer writes is dropped by a full save */
@@ -4777,6 +4877,12 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     if (hal->write == NULL) {
         return TPM_RC_FAILURE;
     }
+#ifndef FWTPM_NV_FORMAT4
+    rc = FwNv5Counted(ctx);
+    if (rc != TPM_RC_SUCCESS) {
+        return rc;
+    }
+#endif
 
     /* Keep the journal when the new one could not be authenticated */
     haveKey = FwNvGetIntegrityKey(ctx, key, &keySz);
@@ -5241,6 +5347,11 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
         ctx->clockNvValue = clockValue;
         ctx->clockSafe = clockSafe;
     }
+#ifndef FWTPM_NV_FORMAT4
+    if (rc == TPM_RC_SUCCESS && fmt5) {
+        (void)FwNv5Advance(ctx);
+    }
+#endif
 
     ctx->nvCompacting = 0;
     TPM2_ForceZero(buf, bufSz);

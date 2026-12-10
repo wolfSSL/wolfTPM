@@ -113,7 +113,7 @@ typedef struct FWTPM_NV_HEADER {
 #define FWTPM_NV_TAG_MAC               0x00F0
 
 /* Format 5 commit record: the chained HMAC over everything since the record
- * before it, then 0xFF pad up to the write granule. */
+ * before it, the UINT32 generation, then 0xFF pad up to the write granule. */
 #define FWTPM_NV_TAG_COMMIT            0x00F1
 /* Format 5 void record (value: UINT32 from, UINT32 to, HMAC, pad), written
  * at to on write-once media: the bytes from..to are the tail of a commit

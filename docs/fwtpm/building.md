@@ -193,20 +193,20 @@ The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, ab
 
 | Build | `FWTPM_CTX` (bytes) |
 |-------|--------------------:|
-| Default | 71,648 |
-| `MAX_RSA_KEY_BITS=2048` | 60,128 |
-| `NO_RSA` | 50,144 |
-| `FWTPM_MAX_NV_DATA=512` | 65,504 |
-| `FWTPM_MAX_NV_INDICES=8` | 70,368 |
-| `FWTPM_MAX_PERSISTENT=4` | 66,928 |
-| `FWTPM_MAX_PRIMARY_CACHE=2` | 69,808 |
-| `FWTPM_NO_NV` | 60,880 |
-| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 48,192 |
-| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 46,144 |
-| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,848 |
-| `FWTPM_FULL_POOLS` | 116,192 |
-| `WOLFTPM_SMALL_STACK` | 63,968 |
-| v1.85 with ML-DSA-87 and ML-KEM-1024 | 127,520 |
+| Default | 71,656 |
+| `MAX_RSA_KEY_BITS=2048` | 60,136 |
+| `NO_RSA` | 50,152 |
+| `FWTPM_MAX_NV_DATA=512` | 65,512 |
+| `FWTPM_MAX_NV_INDICES=8` | 70,376 |
+| `FWTPM_MAX_PERSISTENT=4` | 66,936 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 69,816 |
+| `FWTPM_NO_NV` | 60,888 |
+| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 48,200 |
+| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 46,152 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,856 |
+| `FWTPM_FULL_POOLS` | 116,200 |
+| `WOLFTPM_SMALL_STACK` | 63,976 |
+| v1.85 with ML-DSA-87 and ML-KEM-1024 | 127,528 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
 
