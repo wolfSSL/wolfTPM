@@ -193,19 +193,19 @@ The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, ab
 
 | Build | `FWTPM_CTX` (bytes) |
 |-------|--------------------:|
-| Default | 79,328 |
+| Default | 71,648 |
 | `MAX_RSA_KEY_BITS=2048` | 60,128 |
-| `NO_RSA` | 57,824 |
-| `FWTPM_MAX_NV_DATA=512` | 73,184 |
-| `FWTPM_MAX_NV_INDICES=8` | 78,048 |
-| `FWTPM_MAX_PERSISTENT=4` | 72,560 |
-| `FWTPM_MAX_PRIMARY_CACHE=2` | 76,464 |
-| `FWTPM_NO_NV` | 68,560 |
+| `NO_RSA` | 50,144 |
+| `FWTPM_MAX_NV_DATA=512` | 65,504 |
+| `FWTPM_MAX_NV_INDICES=8` | 70,368 |
+| `FWTPM_MAX_PERSISTENT=4` | 66,928 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 69,808 |
+| `FWTPM_NO_NV` | 60,880 |
 | `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 48,192 |
 | The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 46,144 |
-| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 66,528 |
-| `FWTPM_FULL_POOLS` | 123,872 |
-| `WOLFTPM_SMALL_STACK` | 71,648 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,848 |
+| `FWTPM_FULL_POOLS` | 116,192 |
+| `WOLFTPM_SMALL_STACK` | 63,968 |
 | v1.85 with ML-DSA-87 and ML-KEM-1024 | 127,520 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
@@ -218,8 +218,8 @@ Measured for Cortex-M33 with `arm-none-eabi-gcc` 13.2.1 `-Os` from `-fstack-usag
 
 | Build | Largest frame | Deepest chain of a command handler | Command dispatcher |
 |-------|--------------:|-----------------------------------:|-------------------:|
-| Default | 14,232 (`TPM2_Import`) | 28,616 (`TPM2_Import`) | 1,080 |
-| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 904 |
+| Default | 13,720 (`TPM2_Import`) | 28,104 (`TPM2_Import`) | 1,080 |
+| `WOLFTPM_SMALL_STACK` | 912 (`TPM2_ContextSave`) | 1,992 (`TPM2_PolicySigned`) | 896 |
 
 The dispatcher frame is in use while a handler runs, so the stack a command needs is the sum of the last two columns.
 

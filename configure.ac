@@ -776,9 +776,9 @@ if test "x$ENABLED_SMALL_STACK" = "xyes"
 then
     AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_SMALL_STACK"
 
-    # Reduces max packet and buffer sizes to 1024 bytes
-    # RSA KeyGen AES response is 1329 MAX_RESPONSE_SIZE
-    AM_CFLAGS="$AM_CFLAGS -DMAX_COMMAND_SIZE=1024 -DMAX_RESPONSE_SIZE=1350 -DMAX_DIGEST_BUFFER=896"
+    # Reduces max packet and buffer sizes where the keys the build stores
+    # allow it, see WOLFTPM_SMALL_BUFFERS in wolftpm/tpm2_types.h
+    AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_SMALL_BUFFERS"
 
     # If parameter encryption is not used then maximum session count is one
     if test "x$ENABLED_WOLFCRYPT" = "xno"
