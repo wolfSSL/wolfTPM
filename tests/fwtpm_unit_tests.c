@@ -28883,7 +28883,10 @@ static void test_fwtpm_nv_file_damaged(void)
     d->nvSz = (int)sizeof(FWTPM_NV_HEADER);
     PlDamaged("truncated to the header", d);
     d->nvSz = gPlBase.nvSz - 1;
-    PlDamaged("truncated by one byte", d);
+    /* the end of the file reads as erased, so cutting an 0xFF loses nothing */
+    if (gPlBase.nv[gPlBase.nvSz - 1] != 0xFF) {
+        PlDamaged("truncated by one byte", d);
+    }
 
     /* a write position outside the journal */
     memcpy(d, &gPlBase, sizeof(*d));
