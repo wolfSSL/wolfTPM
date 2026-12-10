@@ -4989,16 +4989,16 @@ TPM_RC FwBuildAttestResponse(FWTPM_CTX* ctx, TPM2_Packet* rsp,
     byte* attestBuf, int attestSize)
 {
     TPM_RC rc;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
-    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
     TPM2_Packet_AppendU16(rsp, (UINT16)attestSize);
     TPM2_Packet_AppendBytes(rsp, attestBuf, attestSize);
 
     rc = FwSignAttest(ctx, sigObj, sigScheme, sigHashAlg,
         attestBuf, attestSize, rsp);
     if (rc == 0) {
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
     return rc;
 }

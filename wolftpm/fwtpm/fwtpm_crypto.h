@@ -424,9 +424,8 @@ TPM_RC FwCredentialUnwrap(
 
 /* --- Response helpers (defined in fwtpm_command.c, used by attestation) --- */
 
-int FwRspParamsBegin(TPM2_Packet* rsp, UINT16 cmdTag, int* paramSzPos);
-void FwRspParamsEnd(TPM2_Packet* rsp, UINT16 cmdTag,
-    int paramSzPos, int paramStart);
+int FwRspParamsBegin(TPM2_Packet* rsp, UINT16 cmdTag);
+void FwRspParamsEnd(TPM2_Packet* rsp, int paramSzPos);
 
 #ifdef __cplusplus
     }  /* extern "C" */
