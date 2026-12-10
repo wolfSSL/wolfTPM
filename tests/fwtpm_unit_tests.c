@@ -13634,7 +13634,7 @@ static void test_fwtpm_policy_template_create_only(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     /* Nor CreatePrimary with a different template */
     pos = BuildCreatePrimaryCmd(gCmd, alg);
@@ -13642,7 +13642,7 @@ static void test_fwtpm_policy_template_create_only(void)
     PutU32BE(gCmd + 39, GetU32BE(gCmd + 39) ^ TPMA_OBJECT_noDA);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     /* It does authorize CreatePrimary with the bound template */
     pos = BuildCreatePrimaryCmd(gCmd, alg);
@@ -14691,7 +14691,7 @@ static void test_fwtpm_policy_transport_spdm_enforced(void)
     PutU32BE(gCmd + 18, sessH); /* replace TPM_RS_PW with the policy session */
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL | TPM_RC_S | TPM_RC_1);
 
     /* Same command marked as arriving inside an SPDM session */
     ctx.activeCmdOverSpdm = 1;
@@ -14730,7 +14730,8 @@ static void test_fwtpm_policy_transport_spdm_enforced(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     ctx.activeCmdOverSpdm = 0;
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL_KEY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL_KEY | TPM_RC_S |
+        TPM_RC_1);
     FlushHandle(&ctx, sessH);
 
     /* Undefine the NV index created over the SPDM session */
@@ -14856,7 +14857,7 @@ static void test_fwtpm_policy_cphash_enforced(void)
     PutU32BE(gCmd + 18, sessH);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     FlushHandle(&ctx, sessH);
     FWTPM_Cleanup(&ctx);
@@ -15828,7 +15829,7 @@ static void test_fwtpm_admin_authorization_requires_policy(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
         TPM_CC_PolicyCommandCode);
@@ -16195,7 +16196,7 @@ static void test_fwtpm_policy_assertions_enforced(void)
     sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyCommandCode,
         params, 4, NULL);
     AssertIntEQ(SendNvAccessCmd(&ctx, ccIdx, sessH, NULL, 0, 0),
-        TPM_RC_POLICY_CC);
+        TPM_RC_POLICY_CC | TPM_RC_S | TPM_RC_1);
     AssertIntEQ(SendNvAccessCmd(&ctx, ccIdx, sessH, NULL, 0, 1),
         TPM_RC_SUCCESS);
     FlushHandle(&ctx, sessH);
@@ -16216,7 +16217,8 @@ static void test_fwtpm_policy_assertions_enforced(void)
         sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyNvWritten,
             params, 1, NULL);
         AssertIntEQ(SendNvAccessCmd(&ctx, writtenIdx, sessH, NULL, 0, 1),
-            (i == 0) ? TPM_RC_SUCCESS : TPM_RC_POLICY_FAIL);
+            (i == 0) ? TPM_RC_SUCCESS :
+                (TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1));
         FlushHandle(&ctx, sessH);
     }
 
@@ -16255,7 +16257,7 @@ static void test_fwtpm_policy_assertions_enforced(void)
     sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyNameHash,
         params, sizeof(params), NULL);
     AssertIntEQ(SendNvOwnerPolicyWrite(&ctx, otherIdx, sessH),
-        TPM_RC_POLICY_FAIL);
+        TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     AssertIntEQ(SendNvOwnerPolicyWrite(&ctx, nameIdx, sessH),
         TPM_RC_SUCCESS);
     FlushHandle(&ctx, sessH);
@@ -19547,16 +19549,16 @@ static void test_fwtpm_hierarchy_control(void)
     AssertIntEQ(ctx.objects[0].used, 0);
     AssertIntEQ(ctx.objects[1].used, 1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_OWNER, TPM_RH_OWNER, 1),
-        TPM_RC_HIERARCHY);
+        TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_ENDORSEMENT, TPM_RH_OWNER,
         1), TPM_RC_AUTH_TYPE);
     cmdSz = BuildNvDefineCmd(gCmd, ownerIdx + 2, 1,
         TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD | TPMA_NV_NO_DA);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HIERARCHY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ownerIdx, ownerIdx, 0),
-        TPM_RC_HANDLE);
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ppIdx, ppIdx, 0),
         TPM_RC_SUCCESS);
     AssertIntEQ(ctx.shDisabled, 1);
@@ -19571,7 +19573,7 @@ static void test_fwtpm_hierarchy_control(void)
     AssertIntEQ(ctx.ehDisabled, 1);
     AssertIntEQ(ctx.objects[1].used, 0);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_ENDORSEMENT,
-        TPM_RH_ENDORSEMENT, 1), TPM_RC_HIERARCHY);
+        TPM_RH_ENDORSEMENT, 1), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM,
         TPM_RH_ENDORSEMENT, 1), TPM_RC_SUCCESS);
     AssertIntEQ(ctx.ehDisabled, 0);
@@ -19581,7 +19583,7 @@ static void test_fwtpm_hierarchy_control(void)
         TPM_RH_PLATFORM_NV, 0), TPM_RC_SUCCESS);
     AssertIntEQ(ctx.phNvDisabled, 1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ppIdx, ppIdx, 0),
-        TPM_RC_HANDLE);
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ownerIdx, ownerIdx, 0),
         TPM_RC_SUCCESS);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM,
@@ -19606,7 +19608,7 @@ static void test_fwtpm_hierarchy_control(void)
         0), TPM_RC_SUCCESS);
     AssertIntEQ(ctx.phDisabled, 1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM, TPM_RH_PLATFORM,
-        1), TPM_RC_HIERARCHY);
+        1), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     FWTPM_Cleanup(&ctx);
 
     memset(&ctx, 0, sizeof(ctx));
@@ -22576,7 +22578,7 @@ static void test_fwtpm_duplicate_needs_command_code(void)
         sizeof(obj->pub.authPolicy));
 
     AssertIntEQ(SendDuplicateToNullCmd(&ctx, keyH, sessH, TPM_ALG_NULL),
-        TPM_RC_POLICY_FAIL);
+        TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     FlushHandle(&ctx, sessH);
     FlushHandle(&ctx, keyH);
@@ -23723,7 +23725,7 @@ static void test_fwtpm_import_empty_keyedhash_auth(void)
     sessH = StartSessionHelper(&ctx, TPM_SE_POLICY);
     AssertIntNE(sessH, 0);
     AssertIntEQ(SendUnseal(&ctx, objH, sessH, NULL, 0, &dataSz),
-        TPM_RC_POLICY_FAIL);
+        TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
         TPM_CC_PolicyCommandCode);
     PutU32BE(gCmd + pos, sessH); pos += 4;
@@ -38246,7 +38248,7 @@ static void test_fwtpm_policy_parameters_enforced(void)
     PutU32BE(gCmd + 18, sessH);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     FlushHandle(&ctx, sessH);
 
     FWTPM_Cleanup(&ctx);
@@ -40856,7 +40858,7 @@ static void test_fwtpm_policy_session_needs_auth_policy(void)
     pos = AppendAuth(gCmd, pos, sessH, TPMA_SESSION_continueSession, NULL, 0);
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     FlushHandle(&ctx, objH);
 #endif
 
@@ -40870,7 +40872,7 @@ static void test_fwtpm_policy_session_needs_auth_policy(void)
     pos += WC_SHA256_DIGEST_SIZE;
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     /* The missing authPolicy is reported ahead of a stale PolicyPCR */
     AssertIntEQ(SendPolicyPcrCmd(&ctx, sessH, NULL, 0), TPM_RC_SUCCESS);

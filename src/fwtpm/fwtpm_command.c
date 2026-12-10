@@ -25168,7 +25168,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     h == TPM_RH_PLATFORM || h == TPM_RH_PLATFORM_NV) ?
                     TPM_RC_HIERARCHY : TPM_RC_HANDLE;
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                    TPM_ST_NO_SESSIONS, hrc);
+                    TPM_ST_NO_SESSIONS,
+                    hrc | TPM_RC_H | (TPM_RC)(TPM_RC_1 * (hi + 1)));
                 return TPM_RC_SUCCESS;
             }
         }
@@ -25545,7 +25546,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     entityH, cmdCode);
             #endif
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                    TPM_ST_NO_SESSIONS, noPolicyRc);
+                    TPM_ST_NO_SESSIONS, FwRcAddIndex(noPolicyRc,
+                        TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                 TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                 return TPM_RC_SUCCESS;
             }
@@ -25563,7 +25565,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             if (pSess->timeout != 0 &&
                     pSess->timeout < FWTPM_Clock_GetMs(ctx)) {
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                    TPM_ST_NO_SESSIONS, TPM_RC_EXPIRED);
+                    TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_EXPIRED,
+                        TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                 TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                 return TPM_RC_SUCCESS;
             }
@@ -25584,7 +25587,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                         "0x%x (CC=0x%x)\n", entityH, cmdCode);
                 #endif
                     *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                        TPM_ST_NO_SESSIONS, TPM_RC_POLICY_FAIL);
+                        TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_POLICY_FAIL,
+                            TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                     TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                     return TPM_RC_SUCCESS;
                 }
@@ -25611,7 +25615,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     int scHashSz = 0;
                     if (!FwSpdmSessionNames(ctx, &scReq, &scTpm)) {
                         *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                            TPM_ST_NO_SESSIONS, TPM_RC_CHANNEL);
+                            TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_CHANNEL,
+                                TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                         TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                         return TPM_RC_SUCCESS;
                     }
@@ -25624,7 +25629,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                          TPM2_ConstantCompare(pSess->scKeyNameHash.buffer,
                             scHash, (word32)scHashSz) != 0)) {
                         *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                            TPM_ST_NO_SESSIONS, TPM_RC_CHANNEL_KEY);
+                            TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_CHANNEL_KEY,
+                                TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                         TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                         return TPM_RC_SUCCESS;
                     }
@@ -25636,7 +25642,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 if (pSess->isPPRequired &&
                         !FwPhysicalPresenceAsserted(ctx)) {
                     *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                        TPM_ST_NO_SESSIONS, TPM_RC_PP);
+                        TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_PP,
+                            TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                     TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                     return TPM_RC_SUCCESS;
                 }
@@ -25651,7 +25658,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     "unresolved authPolicy (CC=0x%x)\n", entityH, cmdCode);
             #endif
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                    TPM_ST_NO_SESSIONS, TPM_RC_POLICY_FAIL);
+                    TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_POLICY_FAIL,
+                        TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                 TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                 return TPM_RC_SUCCESS;
             }
@@ -25666,7 +25674,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     "(CC=0x%x, rc=0x%x)\n", entityH, cmdCode, rc);
             #endif
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                    TPM_ST_NO_SESSIONS, rc);
+                    TPM_ST_NO_SESSIONS, FwRcAddIndex(rc,
+                        TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
                 TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
                 return TPM_RC_SUCCESS;
             }
@@ -25829,8 +25838,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             cmdCode);
     #endif
         *rspSize = FwBuildErrorResponse(rspBuf, rspCap, TPM_ST_NO_SESSIONS,
-            (cmdAuths[0].sess->commandCode == 0) ?
-                TPM_RC_POLICY_FAIL : TPM_RC_POLICY_CC);
+            ((cmdAuths[0].sess->commandCode == 0) ?
+                TPM_RC_POLICY_FAIL : TPM_RC_POLICY_CC) | TPM_RC_S | TPM_RC_1);
         TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
         return TPM_RC_SUCCESS;
     }
@@ -25886,8 +25895,9 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 cmdCode);
         #endif
             *rspSize = FwBuildErrorResponse(rspBuf, rspCap, TPM_ST_NO_SESSIONS,
-                (adminSess->commandCode == 0) ?
-                    TPM_RC_POLICY_FAIL : TPM_RC_POLICY_CC);
+                ((adminSess->commandCode == 0) ?
+                    TPM_RC_POLICY_FAIL : TPM_RC_POLICY_CC) |
+                TPM_RC_S | TPM_RC_1);
             TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
             return TPM_RC_SUCCESS;
         }
