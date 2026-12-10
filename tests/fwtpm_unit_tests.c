@@ -1593,6 +1593,47 @@ static void test_fwtpm_getcap_paging(void)
     fwtpm_pass("GetCapability paging convergence:", 0);
 }
 
+static UINT32 getcap_alg_attributes(FWTPM_CTX* ctx, UINT16 alg)
+{
+    int rspSize = 0;
+    int cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_GetCapability);
+    PutU32BE(gCmd + cmdSz, TPM_CAP_ALGS); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, alg); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, 1); cmdSz += 4;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 5), 1);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 9), alg);
+    return GetU32BE(gRsp + TPM2_HEADER_SIZE + 11);
+}
+
+/* Algorithm attributes from the Part 2 Sec.6.3 TPM_ALG_ID table */
+static void test_fwtpm_getcap_alg_attributes(void)
+{
+    FWTPM_CTX ctx;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_XOR),
+        TPMA_ALGORITHM_hash | TPMA_ALGORITHM_symmetric);
+#ifndef NO_RSA
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_MGF1),
+        TPMA_ALGORITHM_hash | TPMA_ALGORITHM_method);
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_RSAES),
+        TPMA_ALGORITHM_asymmetric | TPMA_ALGORITHM_encrypting);
+#endif
+#ifndef NO_AES
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_SYMCIPHER),
+        TPMA_ALGORITHM_object);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("GetCapability algorithm attributes:", 0);
+}
+
 static int getcap_ecc_curves(FWTPM_CTX* ctx, UINT32 property,
     UINT32 propertyCount, UINT16* curves, int curveCapacity, byte* moreData)
 {
@@ -44434,6 +44475,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_bank_allocated_response();
     test_fwtpm_pcr_allocate();
     test_fwtpm_getcap_paging();
+    test_fwtpm_getcap_alg_attributes();
     test_fwtpm_getcap_ecc_curves();
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH) && \
     defined(WOLFTPM_FWTPM_UNIT_TEST)

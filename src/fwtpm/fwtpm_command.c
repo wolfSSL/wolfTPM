@@ -2343,8 +2343,12 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     TPMA_ALGORITHM_object },
             #endif
             #ifndef NO_RSA
+                { TPM_ALG_MGF1, TPMA_ALGORITHM_hash |
+                    TPMA_ALGORITHM_method },
                 { TPM_ALG_RSASSA, TPMA_ALGORITHM_asymmetric |
                     TPMA_ALGORITHM_signing },
+                { TPM_ALG_RSAES, TPMA_ALGORITHM_asymmetric |
+                    TPMA_ALGORITHM_encrypting },
             #ifdef WC_RSA_PSS
                 { TPM_ALG_RSAPSS, TPMA_ALGORITHM_asymmetric |
                     TPMA_ALGORITHM_signing },
@@ -2367,9 +2371,10 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 { TPM_ALG_KEYEDHASH, TPMA_ALGORITHM_hash |
                     TPMA_ALGORITHM_object | TPMA_ALGORITHM_signing |
                     TPMA_ALGORITHM_encrypting },
+                { TPM_ALG_XOR, TPMA_ALGORITHM_hash |
+                    TPMA_ALGORITHM_symmetric },
             #ifndef NO_AES
-                { TPM_ALG_SYMCIPHER, TPMA_ALGORITHM_symmetric |
-                    TPMA_ALGORITHM_object },
+                { TPM_ALG_SYMCIPHER, TPMA_ALGORITHM_object },
             #endif
             #ifdef WOLFTPM_V185
                 /* v1.85 PQC object types per Part 2 Sec.8.2 Table 35:
