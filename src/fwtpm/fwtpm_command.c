@@ -3328,7 +3328,18 @@ static TPM_RC FwTestKeyParms(UINT16 type, const TPMU_PUBLIC_PARMS* params)
  * children, imports and salted sessions with RSA-OAEP. */
 static TPM_RC FwTestCreateParms(const TPMT_PUBLIC* pub)
 {
-    TPM_RC rc = FwTestKeyParms(pub->type, &pub->parameters);
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    /* The symmetric definition unmarshals before the key size or curve */
+    if (pub->type == TPM_ALG_RSA) {
+        rc = FwTestSymDef(&pub->parameters.rsaDetail.symmetric);
+    }
+    else if (pub->type == TPM_ALG_ECC) {
+        rc = FwTestSymDef(&pub->parameters.eccDetail.symmetric);
+    }
+    if (rc == 0) {
+        rc = FwTestKeyParms(pub->type, &pub->parameters);
+    }
 #ifndef NO_RSA
     if (rc == 0 && pub->type == TPM_ALG_RSA &&
             (pub->objectAttributes & TPMA_OBJECT_decrypt) != 0 &&

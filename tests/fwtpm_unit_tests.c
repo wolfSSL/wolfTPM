@@ -18166,6 +18166,14 @@ static void test_fwtpm_test_parms(void)
     AssertCreateTemplateRc(&ctx, TPM_ALG_ECC, parentH, 53, 0x7F7F,
         TPM_RC_CURVE | TPM_RC_P | TPM_RC_2);
 
+    /* The symmetric definition unmarshals first, so its error wins. */
+    pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU16BE(gCmd + 49, 0x7F7F); /* symmetric.mode */
+    PutU16BE(gCmd + 53, 0x7F7F); /* curveID */
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_MODE | TPM_RC_P | TPM_RC_2);
+
     /* The DHKEM shape used by Encapsulate/Decapsulate must be accepted. */
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_TestParms);
     PutU16BE(gCmd + pos, TPM_ALG_ECC); pos += 2;
