@@ -4135,6 +4135,7 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     UINT32 d;
     UINT16 hashAlg;
     int bank, dSize, pcrIndex;
+    UINT32 extended = 0;
     enum wc_HashType wcHash;
     FWTPM_DECLARE_BUF(pcrDigest, FWTPM_PCR_SIZE);
     byte newDigest[TPM_MAX_DIGEST_SIZE];
@@ -4225,11 +4226,14 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         }
         XMEMCPY(pcrDigest + FWTPM_PCR_BANK_OFFSET(bank), newDigest, dSize);
         cmd->pos += dSize;
+        extended++;
     }
 
     if (rc == 0) {
         XMEMCPY(ctx->pcrDigest[pcrIndex], pcrDigest, FWTPM_PCR_SIZE);
-        ctx->pcrUpdateCounter++;
+        /* The counter advances once per bank extended, as each one changes
+         * a PCR */
+        ctx->pcrUpdateCounter += extended;
         FwRspNoParams(rsp, cmdTag);
     }
 
@@ -4389,7 +4393,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        ctx->pcrUpdateCounter++;
+        ctx->pcrUpdateCounter += (UINT32)bankCount;
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: PCR_Event(pcr=%d, eventSz=%d, banks=%d)\n",
@@ -13305,9 +13309,9 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     XMEMCPY(FWTPM_PCR_DIGEST(ctx, pcrIndex, bank),
                         newPcrBuf + bank * TPM_MAX_DIGEST_SIZE,
                         digestSz[bank]);
+                    ctx->pcrUpdateCounter++;
                 }
             }
-            ctx->pcrUpdateCounter++;
         }
     }
 

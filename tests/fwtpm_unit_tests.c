@@ -2855,8 +2855,9 @@ static void test_fwtpm_pw_session_continue_set(void)
 static void test_fwtpm_pcr_event_drtm_locality_enforced(void)
 {
     FWTPM_CTX ctx;
-    int pos, rspSize = 0;
+    int pos, rspSize = 0, b;
     byte ev[4];
+    UINT32 counter;
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -2880,10 +2881,17 @@ static void test_fwtpm_pcr_event_drtm_locality_enforced(void)
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_LOCALITY);
 
-    /* Locality 4: allowed */
+    /* Locality 4: allowed, and every allocated bank is extended */
+    counter = ctx.pcrUpdateCounter;
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx.pcrAllocatedBanks & (1u << b)) != 0u) {
+            counter++;
+        }
+    }
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 4);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter);
 
     FWTPM_Cleanup(&ctx);
     printf("Test fwTPM:\tPCR_Event DRTM locality enforced:\tPassed\n");
@@ -20224,6 +20232,55 @@ static void test_fwtpm_sessions_short_authcount_rejected(void)
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SESSIONS two-auth one-entry (AUTH_MISSING):", 0);
+}
+
+/* EventSequenceComplete extends every allocated bank, and the update counter
+ * advances once per bank */
+static void test_fwtpm_event_sequence_update_counter(void)
+{
+    FWTPM_CTX ctx;
+    int rspSize, pos, b;
+    UINT32 seqH, counter;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_HashSequenceStart);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    counter = ctx.pcrUpdateCounter;
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx.pcrAllocatedBanks & (1u << b)) != 0u) {
+            counter++;
+        }
+    }
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_EventSequenceComplete);
+    PutU32BE(gCmd + pos, FW_TEST_PCR); pos += 4;
+    PutU32BE(gCmd + pos, seqH); pos += 4;
+    PutU32BE(gCmd + pos, 18); pos += 4;  /* two empty password sessions */
+    for (b = 0; b < 2; b++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;   /* buffer */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EventSequenceComplete update counter:", 0);
 }
 #endif /* !FWTPM_NO_HASH_CMDS */
 
@@ -38403,13 +38460,15 @@ static TPM_RC SendPcrExtendAlgs(FWTPM_CTX* ctx, const UINT16* algs, int count)
 }
 
 /* The SHA-1 bank is implemented but not allocated by default, so a digest
- * for it is skipped while the allocated banks are extended. */
+ * for it is skipped while the allocated banks are extended. The update
+ * counter advances once per bank extended. */
 static void test_fwtpm_pcr_extend_unallocated_bank(void)
 {
     FWTPM_CTX ctx;
     UINT16 algs[2];
     byte zero[TPM_MAX_DIGEST_SIZE];
     int pcr = FW_TEST_PCR - PCR_FIRST;
+    UINT32 counter;
 
     memset(&ctx, 0, sizeof(ctx));
     memset(zero, 0, sizeof(zero));
@@ -38419,11 +38478,19 @@ static void test_fwtpm_pcr_extend_unallocated_bank(void)
 
     algs[0] = TPM_ALG_SHA1;
     algs[1] = TPM_ALG_SHA256;
+    counter = ctx.pcrUpdateCounter;
     AssertIntEQ(SendPcrExtendAlgs(&ctx, algs, 2), TPM_RC_SUCCESS);
     AssertIntEQ(memcmp(FWTPM_PCR_DIGEST(&ctx, pcr, FWTPM_PCR_BANK_SHA1), zero,
         TPM_SHA_DIGEST_SIZE), 0);
     AssertIntNE(memcmp(FWTPM_PCR_DIGEST(&ctx, pcr, FWTPM_PCR_BANK_SHA256), zero,
         TPM_SHA256_DIGEST_SIZE), 0);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter + 1);
+
+    algs[1] = TPM_ALG_SHA256;
+    AssertIntEQ(SendPcrExtendAlgs(&ctx, &algs[1], 1), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter + 2);
+    AssertIntEQ(SendPcrExtendAlgs(&ctx, algs, 1), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter + 2);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Extend skips unallocated bank:", 0);
@@ -44888,6 +44955,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_sessions_trial_in_auth_slot_rejected();
 #ifndef FWTPM_NO_HASH_CMDS
     test_fwtpm_sessions_short_authcount_rejected();
+    test_fwtpm_event_sequence_update_counter();
 #endif /* !FWTPM_NO_HASH_CMDS */
     test_fwtpm_sessions_missing_authsize_command_size();
 #ifndef FWTPM_NO_NV
