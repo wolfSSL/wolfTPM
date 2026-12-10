@@ -92,7 +92,9 @@ int FWTPM_IO_IsStopRequested(void)
 #ifndef WOLFTPM_FWTPM_TIS
 /* --- Low-level socket helpers --- */
 
+#ifndef FWTPM_MAX_COMMAND_CLIENTS
 #define FWTPM_MAX_COMMAND_CLIENTS 8
+#endif
 #define FWTPM_IO_CONNECTION_CLOSED (-1)
 
 /* Wait up to FWTPM_CLOCK_POLL_MS for fd, so a client that pauses mid-packet

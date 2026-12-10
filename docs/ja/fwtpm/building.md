@@ -100,6 +100,7 @@ make
 | `FWTPM_MAX_HASH_SEQ` | 4 | 同時に実行できるハッシュおよび HMAC シーケンスの最大数 |
 | `FWTPM_MAX_PRIMARY_CACHE` | 4 | 階層とテンプレートごとにキャッシュされるプライマリ鍵の数 |
 | `FWTPM_MAX_SESSIONS` | 4 | 同時に実行できる認可セッションの最大数 |
+| `FWTPM_MAX_COMMAND_CLIENTS` | 8 | ソケットサーバーへの同時コマンド接続の最大数。プロセスが開いている他の記述子も数に入るため、`FD_SETSIZE` より十分小さい値にします |
 | `FWTPM_MAX_NV_INDICES` | 16 | NV RAM インデックススロットの最大数。`FWTPM_NO_NV` の場合は `FWTPM_CTX` から省かれます |
 | `FWTPM_MAX_NV_DATA` | 2048 | NV インデックスごとの最大データ量 (バイト) |
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | ロックアウトに至る DA の認証失敗回数 |

@@ -119,6 +119,7 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_MAX_HASH_SEQ` | 4 | Maximum concurrent hash and HMAC sequences |
 | `FWTPM_MAX_PRIMARY_CACHE` | 4 | Cached primary keys per hierarchy and template |
 | `FWTPM_MAX_SESSIONS` | 4 | Maximum concurrent auth sessions |
+| `FWTPM_MAX_COMMAND_CLIENTS` | 8 | Maximum concurrent command connections to the socket server; keep it well below `FD_SETSIZE`, which also covers the other descriptors the process has open |
 | `FWTPM_MAX_NV_INDICES` | 16 | Maximum NV RAM index slots; omitted from `FWTPM_CTX` with `FWTPM_NO_NV` |
 | `FWTPM_MAX_NV_DATA` | 2048 | Maximum data per NV index (bytes) |
 | `FWTPM_NV_DATA_POOL_SIZE` | `4 * FWTPM_MAX_NV_DATA` | Bytes shared by the data of all NV indices, see [Static RAM](#static-ram) |
