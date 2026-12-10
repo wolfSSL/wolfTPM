@@ -364,7 +364,15 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: false
             extra_cflags: -DWOLFTPM_SMALL_STACK
-            expect_passed: 'Handler allocation failure:;NV journal load allocation failure:'
+            expect_passed: 'Handler allocation failure:;NV journal load allocation failure:;Persistent RSA key allocation failure:'
+
+          # --enable-smallstack also gives the client its 1,350-byte response
+          # buffer: make check runs the examples, RSA keys included, in it.
+          - name: fwtpm-small-stack-client
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
 
           # Build-only: pedantic warnings with -Werror (GCC)
           - name: fwtpm-pedantic-gcc
@@ -708,6 +716,13 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-swtpm --enable-fwtpm-nv-appendonly
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             extra_cflags: -O2 -DFWTPM_NV_FORMAT4
+
+          # Both pools at their largest size: a journal with more NV data
+          # than the default pool holds loads.
+          - name: full-pools
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2 -DFWTPM_FULL_POOLS
 
           # Small stack with v1.85: the PQC tests use the heap macros, which
           # the fwtpm-small-stack entry does not build.

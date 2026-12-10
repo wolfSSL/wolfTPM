@@ -358,15 +358,6 @@ if [ -f "$WOLFTPM_OPTIONS" ]; then
     if grep -q "^#define NO_GETENV" "$WOLFTPM_OPTIONS"; then
         HAS_GETENV=0
     fi
-    if [ $IS_FWTPM_MODE -eq 1 ] && \
-            grep -q "^#define WOLFTPM_SMALL_STACK" "$WOLFTPM_OPTIONS"; then
-        # fwTPM serializes private RSA state into Create responses that exceed
-        # the supported 1,350-byte small-stack client response buffer. The
-        # unit tests use ECC for those cases; skip the general example suite,
-        # which intentionally exercises RSA child-key creation.
-        SKIP_EXAMPLES=1
-        SKIP_EXAMPLES_REASON="fwTPM RSA responses exceed small-stack buffer"
-    fi
 fi
 
 # Determine mode

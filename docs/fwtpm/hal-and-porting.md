@@ -81,6 +81,10 @@ The journal is log-structured: a header followed by TLV entries. It has two on-m
 
 Unless it writes in place (Windows, `FWTPM_NV_FILE_NO_ATOMIC`), the file backend applies the writes of a commit to a new copy of the journal file and makes it current by `rename()` (see [Power loss](#power-loss)), which is why it stays on format 4.
 
+**RSA private keys in the entries.** In both formats the entry of a persistent object and the entry of a cached primary key hold the private key behind a 16-bit size. Bit 15 of that size says what the bytes are: clear, the whole private key (PKCS#1 DER); set, the prime p of an RSA key alone, with the size of p in the other 15 bits. A release that only knows the whole key reads a size with bit 15 set as larger than any key and treats the journal as damaged, rather than use a prime as a key. Do not downgrade a device that must keep its TPM state.
+
+`FWTPM_Init` reads both forms. A whole RSA key is kept as its prime p in RAM when deriving the key from p gives the same key byte for byte, and whole otherwise (see [Persistent RSA keys](building.md#persistent-rsa-keys)). Reading a journal does not write it: an entry with a whole key stays as it is until that object is saved again or until the next full save, which writes every entry in the form RAM has. A power loss during that save keeps the journal before it or the one after it, as for any other save, and both hold the same keys.
+
 Internal flash and NOR are write-once and aligned to the program granularity. For those parts, build with `--enable-fwtpm-nv-appendonly` (`-DWOLFTPM_FWTPM_NV_APPEND_ONLY`, CMake `WOLFTPM_FWTPM_NV_APPEND_ONLY=yes`) and set `appendOnly` and `writeAlign` on the HAL. The journal then runs in append-only mode:
 
 - The header is written only by a full save.

@@ -1121,12 +1121,54 @@ static int FwNvUnmarshalNvIndex(const byte* buf, word32* pos, word32 maxSz,
 }
 #endif /* !FWTPM_NO_NV */
 
+/* Set in the size of a private key in a record: the key is the prime p of
+ * an RSA key. A size with it set is above FWTPM_MAX_PRIVKEY_DER. */
+#define FWTPM_NV_PRIVKEY_PRIME  0x8000
+
+/* Take the form of a private key out of its size in a record */
+static int FwNvPrivKeyForm(const TPMT_PUBLIC* pub, UINT16* privSz,
+    int* isPrime)
+{
+    *isPrime = 0;
+    if (*privSz & FWTPM_NV_PRIVKEY_PRIME) {
+        *privSz &= (UINT16)~FWTPM_NV_PRIVKEY_PRIME;
+        if (pub->type != TPM_ALG_RSA || *privSz == 0 ||
+                *privSz > pub->unique.rsa.size) {
+            return TPM_RC_FAILURE;
+        }
+        *isPrime = 1;
+    }
+    if (*privSz > FWTPM_MAX_PRIVKEY_DER) {
+        return TPM_RC_FAILURE;
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* A journal that needs more than a pool holds does not load */
+static int FwNvPoolFull(int rc)
+{
+    if (rc == TPM_RC_MEMORY) {
+        return rc;
+    }
+#ifdef DEBUG_WOLFTPM
+    printf("fwTPM: the NV journal needs more than the private key pool or "
+        "the NV data pool holds. FWTPM_FULL_POOLS sizes both for any "
+        "journal.\n");
+#endif
+    return TPM_RC_NV_SPACE;
+}
+
 /* Marshal FWTPM_Object → value bytes */
-static int FwNvMarshalObject(byte* buf, word32* pos, word32 maxSz,
-    const FWTPM_Object* obj)
+static int FwNvMarshalObject(FWTPM_CTX* ctx, byte* buf, word32* pos,
+    word32 maxSz, const FWTPM_Object* obj)
 {
     int rc;
     UINT16 privSz;
+    const byte* privKey;
+    int privKeySize;
+    int isPrime;
+
+    FwPersistentStoredKey(ctx, obj, &privKey, &privKeySize, &isPrime);
 
     rc = FwNvMarshalU32(buf, pos, maxSz, obj->handle);
     if (rc == 0) {
@@ -1136,15 +1178,16 @@ static int FwNvMarshalObject(byte* buf, word32* pos, word32 maxSz,
         rc = FwNvMarshalAuth(buf, pos, maxSz, &obj->authValue);
     }
     /* Only marshal actual private key bytes */
-    privSz = (UINT16)obj->privKeySize;
+    privSz = (UINT16)privKeySize;
     if (privSz > FWTPM_MAX_PRIVKEY_DER) {
         privSz = 0;
     }
     if (rc == 0) {
-        rc = FwNvMarshalU16(buf, pos, maxSz, privSz);
+        rc = FwNvMarshalU16(buf, pos, maxSz, (UINT16)(privSz |
+            (isPrime ? FWTPM_NV_PRIVKEY_PRIME : 0)));
     }
     if (rc == 0 && privSz > 0) {
-        rc = FwNvMarshalBytes(buf, pos, maxSz, obj->privKey, privSz);
+        rc = FwNvMarshalBytes(buf, pos, maxSz, privKey, privSz);
     }
     if (rc == 0) {
         rc = FwNvMarshalName(buf, pos, maxSz, &obj->name);
@@ -1193,9 +1236,7 @@ static int FwNvUnmarshalObject(const byte* buf, word32* pos, word32 maxSz,
         rc = FwNvUnmarshalU16(buf, pos, maxSz, &privSz);
     }
     if (rc == 0) {
-        if (privSz > FWTPM_MAX_PRIVKEY_DER) {
-            rc = TPM_RC_FAILURE;
-        }
+        rc = FwNvPrivKeyForm(&obj->pub, &privSz, &obj->privKeyPrime);
     }
     if (rc == 0 && *pos + privSz > maxSz) {
         rc = TPM_RC_FAILURE;
@@ -1278,7 +1319,8 @@ static int FwNvMarshalPrimaryCache(byte* buf, word32* pos, word32 maxSz,
         privSz = 0;
     }
     if (rc == 0) {
-        rc = FwNvMarshalU16(buf, pos, maxSz, privSz);
+        rc = FwNvMarshalU16(buf, pos, maxSz, (UINT16)(privSz |
+            (cache->privKeyPrime ? FWTPM_NV_PRIVKEY_PRIME : 0)));
     }
     if (rc == 0 && privSz > 0) {
         rc = FwNvMarshalBytes(buf, pos, maxSz, cache->privKey, privSz);
@@ -1311,9 +1353,7 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
         rc = FwNvUnmarshalU16(buf, pos, maxSz, &privSz);
     }
     if (rc == 0) {
-        if (privSz > FWTPM_MAX_PRIVKEY_DER) {
-            rc = TPM_RC_FAILURE;
-        }
+        rc = FwNvPrivKeyForm(&cache->pub, &privSz, &cache->privKeyPrime);
     }
     if (rc == 0 && *pos + privSz > maxSz) {
         rc = TPM_RC_FAILURE;
@@ -3014,7 +3054,7 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     if (FwNvDataAlloc(ctx, &ctx->nvIndices[slot]) != 0) {
                         XMEMSET(&ctx->nvIndices[slot], 0,
                             sizeof(FWTPM_NvIndex));
-                        rc = TPM_RC_NV_SPACE;
+                        rc = FwNvPoolFull(TPM_RC_NV_SPACE);
                     }
                     else {
                         if (dataSz > nv->nvPublic.dataSize) {
@@ -3095,12 +3135,14 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     FwPersistentFree(&ctx->persistent[slot]);
                     XMEMCPY(&ctx->persistent[slot], obj,
                         sizeof(FWTPM_Object));
-                    if (FwPrivKeyStore(ctx, &ctx->persistent[slot].privKey,
-                            &ctx->persistent[slot].privKeySize, obj->privKey,
-                            obj->privKeySize) != 0) {
+                    rc = FwKeyStore(ctx, &ctx->persistent[slot].privKey,
+                        &ctx->persistent[slot].privKeySize,
+                        &ctx->persistent[slot].privKeyPrime, &obj->pub,
+                        obj->privKey, obj->privKeySize, obj->privKeyPrime);
+                    if (rc != TPM_RC_SUCCESS) {
                         TPM2_ForceZero(&ctx->persistent[slot],
                             sizeof(FWTPM_Object));
-                        rc = TPM_RC_NV_SPACE;
+                        rc = FwNvPoolFull(rc);
                     }
                 }
             }
@@ -3160,12 +3202,15 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     FwPrimaryCacheFree(&ctx->primaryCache[slot]);
                     XMEMCPY(&ctx->primaryCache[slot], cache,
                         sizeof(FWTPM_PrimaryCache));
-                    if (FwPrivKeyStore(ctx, &ctx->primaryCache[slot].privKey,
-                            &ctx->primaryCache[slot].privKeySize,
-                            cache->privKey, cache->privKeySize) != 0) {
+                    rc = FwKeyStore(ctx, &ctx->primaryCache[slot].privKey,
+                        &ctx->primaryCache[slot].privKeySize,
+                        &ctx->primaryCache[slot].privKeyPrime, &cache->pub,
+                        cache->privKey, cache->privKeySize,
+                        cache->privKeyPrime);
+                    if (rc != TPM_RC_SUCCESS) {
                         TPM2_ForceZero(&ctx->primaryCache[slot],
                             sizeof(FWTPM_PrimaryCache));
-                        rc = TPM_RC_NV_SPACE;
+                        rc = FwNvPoolFull(rc);
                     }
                 }
             }
@@ -5022,7 +5067,8 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
                 buf = newBuf;
                 bufSz = needed;
             }
-            rc = FwNvMarshalObject(buf, &pos, bufSz, &ctx->persistent[i]);
+            rc = FwNvMarshalObject(ctx, buf, &pos, bufSz,
+                &ctx->persistent[i]);
             if (rc == 0) {
                 rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PERSISTENT,
                     buf, (UINT16)pos);
@@ -5573,7 +5619,7 @@ int FWTPM_NV_SavePersistent(FWTPM_CTX* ctx, int slot)
         return TPM_RC_MEMORY;
     }
 
-    rc = FwNvMarshalObject(buf, &pos, bufSz, obj);
+    rc = FwNvMarshalObject(ctx, buf, &pos, bufSz, obj);
     if (rc == 0) {
         rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PERSISTENT,
             buf, (UINT16)pos);

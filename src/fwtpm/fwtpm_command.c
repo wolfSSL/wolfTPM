@@ -3189,8 +3189,8 @@ static int FwMlkemPubKeySize(TPMI_MLKEM_PARAMETER_SET ps)
  * (TPM_RC_VALUE), external-mu requests fwTPM cannot honor (TPM_RC_EXT_MU), an
  * invalid Hash-ML-DSA hash (TPM_RC_HASH), and invalid ML-KEM symmetric
  * parameters (TPM_RC_SYMMETRIC). When checkPubSize is set, the caller-supplied
- * unique public key must match the parameter set (TPM_RC_KEY_SIZE). Non-ML
- * types otherwise pass through. */
+ * unique public key must match the parameter set (TPM_RC_KEY_SIZE). Other
+ * types pass through, except RSA in a NO_RSA build (TPM_RC_TYPE). */
 static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
     int checkPubSize)
 {
@@ -3253,6 +3253,11 @@ static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
             rc = TPM_RC_TYPE;
             break;
 #endif /* WOLFTPM_PQC && !WOLFTPM_HASH_MLDSA */
+#ifdef NO_RSA
+        case TPM_ALG_RSA:
+            rc = TPM_RC_TYPE;
+            break;
+#endif
 #ifdef WOLFTPM_MLKEM
         case TPM_ALG_MLKEM: {
             int sz = FwMlkemPubKeySize(
@@ -5330,8 +5335,9 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cached != NULL) {
         /* Use cached key material */
         XMEMCPY(&obj->pub, &cached->pub, sizeof(TPMT_PUBLIC));
-        XMEMCPY(obj->privKey, cached->privKey, cached->privKeySize);
-        obj->privKeySize = cached->privKeySize;
+        rc = (TPM_RC)FwKeyStoredToDer(ctx, &cached->pub, cached->privKey,
+            cached->privKeySize, cached->privKeyPrime, obj->privKey,
+            FWTPM_MAX_PRIVKEY_DER, &obj->privKeySize);
     }
 
     if (rc == 0 && cached == NULL) {
@@ -5545,9 +5551,10 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             if (!ctx->primaryCache[cacheIdx].used) {
                 /* A key the pool has no room for is derived again next
                  * time */
-                if (FwPrivKeyStore(ctx, &ctx->primaryCache[cacheIdx].privKey,
+                if (FwKeyStore(ctx, &ctx->primaryCache[cacheIdx].privKey,
                         &ctx->primaryCache[cacheIdx].privKeySize,
-                        obj->privKey, obj->privKeySize) != 0) {
+                        &ctx->primaryCache[cacheIdx].privKeyPrime, &obj->pub,
+                        obj->privKey, obj->privKeySize, 0) != 0) {
                     break;
                 }
                 ctx->primaryCache[cacheIdx].used = 1;
@@ -8434,17 +8441,19 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 if (!ctx->persistent[i].used) {
                     XMEMCPY(&ctx->persistent[i], obj, sizeof(FWTPM_Object));
                     ctx->persistent[i].handle = persistentHandle;
-                    found = (FwPrivKeyStore(ctx, &ctx->persistent[i].privKey,
-                        &ctx->persistent[i].privKeySize, obj->privKey,
-                        obj->privKeySize) == 0);
-                    if (!found) {
+                    rc = (TPM_RC)FwKeyStore(ctx, &ctx->persistent[i].privKey,
+                        &ctx->persistent[i].privKeySize,
+                        &ctx->persistent[i].privKeyPrime, &obj->pub,
+                        obj->privKey, obj->privKeySize, 0);
+                    if (rc != 0) {
                         TPM2_ForceZero(&ctx->persistent[i],
                             sizeof(FWTPM_Object));
                     }
+                    found = 1;
                     break;
                 }
             }
-            if (!found) {
+            if (!found || rc == TPM_RC_OBJECT_MEMORY) {
                 rc = TPM_RC_NV_SPACE;
             }
         }
@@ -9068,6 +9077,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 parentHandle = 0;
     FWTPM_DECLARE_VAR(inPrivate, TPM2B_PRIVATE);
     FWTPM_DECLARE_VAR(inPublic, TPM2B_PUBLIC);
+#ifndef NO_RSA
+    FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+#endif
     FWTPM_Object* parent = NULL;
     FWTPM_Object* obj = NULL;
     TPM_HANDLE objHandle = 0;
@@ -9184,6 +9196,26 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
+#ifndef NO_RSA
+    /* An RSA blob keeps the prime p alone, or the whole key when it comes
+     * from a build that wrote that */
+    if (rc == 0 && sensitiveType == TPM_ALG_RSA && obj->privKeySize <=
+            (int)inPublic->publicArea.unique.rsa.size) {
+        int primeSz = obj->privKeySize;
+
+        FWTPM_ALLOC_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+        if (rc == 0 && primeSz > MAX_RSA_KEY_BYTES / 2) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            XMEMCPY(prime, obj->privKey, (size_t)primeSz);
+            rc = FwRsaKeyFromPrime(&inPublic->publicArea, prime,
+                (word32)primeSz, 1, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
+                &obj->privKeySize, &ctx->rng);
+        }
+    }
+#endif
+
     /* --- Build response --- */
     if (rc == 0) {
         /* objectHandle */
@@ -9202,6 +9234,10 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc != 0 && obj != NULL) {
         FwFreeObject(obj);
     }
+#ifndef NO_RSA
+    TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    FWTPM_FREE_BUF(prime);
+#endif
     FWTPM_FREE_VAR(inPublic);
     FWTPM_FREE_VAR(inPrivate);
     return rc;
@@ -10383,11 +10419,21 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Wrap private for output, bound to the imported object's Name */
     if (rc == 0) {
         TPM2B_NAME childName;
+        const byte* keyOut = privKeyDer;
+        int keyOutSz = privKeyDerSz;
         XMEMSET(outPrivate, 0, sizeof(*outPrivate));
         rc = FwComputePublicName(&objectPublic->publicArea, &childName);
+    #ifndef NO_RSA
+        /* The key was built from this prime, so the blob can keep it */
+        if (sensType == TPM_ALG_RSA && primeSz > 0 &&
+                primeSz <= MAX_RSA_KEY_BYTES / 2) {
+            keyOut = primeBuf;
+            keyOutSz = primeSz;
+        }
+    #endif
         if (rc == 0) {
-            rc = FwWrapPrivate(ctx, parent, &ctx->rng, &childName, sensType,
-                &importedAuth, privKeyDer, privKeyDerSz, &importedSeed,
+            rc = FwWrapPrivateStored(ctx, parent, &ctx->rng, &childName,
+                sensType, &importedAuth, keyOut, keyOutSz, &importedSeed,
                 outPrivate);
         }
     }
@@ -24400,7 +24446,7 @@ static void FwFreeCreatedHandle(FWTPM_CTX* ctx, TPM_HANDLE handle)
     }
 }
 
-int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
+static int FwProcessCommand(FWTPM_CTX* ctx,
     const byte* cmdBuf, int cmdSize,
     byte* rspBuf, int* rspSize, int locality)
 {
@@ -24529,6 +24575,26 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
             *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
                 TPM_ST_NO_SESSIONS, TPM_RC_VALUE | TPM_RC_H |
                 ((TPM_RC)(transientIdx + 1) << 8));
+            return TPM_RC_SUCCESS;
+        }
+    }
+
+    /* The pool keeps one prime of a persistent RSA key: the handlers get the
+     * key. ReadPublic does not use it. */
+    for (transientIdx = 0; cmdCode != TPM_CC_ReadPublic &&
+            transientIdx < (int)entry->inHandleCnt && transientIdx < 4;
+            transientIdx++) {
+        transientHandle = FwLoadU32BE(cmdBuf + TPM2_HEADER_SIZE +
+            transientIdx * 4);
+        for (pj = 0; pj < FWTPM_MAX_PERSISTENT; pj++) {
+            if (ctx->persistent[pj].used &&
+                    ctx->persistent[pj].handle == transientHandle) {
+                rc = FwPersistentExpand(ctx, &ctx->persistent[pj]);
+            }
+        }
+        if (rc != TPM_RC_SUCCESS) {
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, rc);
             return TPM_RC_SUCCESS;
         }
     }
@@ -25904,6 +25970,19 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
 
     TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
     return rspCryptoFailure ? TPM_RC_FAILURE : TPM_RC_SUCCESS;
+}
+
+int FWTPM_ProcessCommand(FWTPM_CTX* ctx,
+    const byte* cmdBuf, int cmdSize,
+    byte* rspBuf, int* rspSize, int locality)
+{
+    int rc;
+
+    rc = FwProcessCommand(ctx, cmdBuf, cmdSize, rspBuf, rspSize, locality);
+    if (ctx != NULL) {
+        FwPersistentCollapse(ctx);
+    }
+    return rc;
 }
 
 #endif /* WOLFTPM_FWTPM */
