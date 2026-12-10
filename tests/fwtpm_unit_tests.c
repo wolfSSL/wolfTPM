@@ -40158,6 +40158,63 @@ static void test_fwtpm_policysecret_ticket(void)
     fwtpm_pass("PolicySecret expiration and ticket:", 0);
 }
 
+#ifndef FWTPM_NO_HASH_CMDS
+/* A sequence object has no nameAlg, so its Name is the Empty Buffer and it
+ * can be the bind entity of a session or the authHandle of PolicySecret. */
+static void test_fwtpm_sequence_entity_name(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess = NULL;
+    UINT32 seqH, sessH;
+    byte buf[WC_SHA256_DIGEST_SIZE + 4];
+    byte expected[WC_SHA256_DIGEST_SIZE];
+    int i, pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14,
+        TPM_CC_HashSequenceStart);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    pos = BuildStartAuthSessionCmd(gCmd, TPM_SE_HMAC, TPM_ALG_SHA256);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE + 4, seqH);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    sessH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx.sessions[i].used && ctx.sessions[i].handle == sessH) {
+            sess = &ctx.sessions[i];
+        }
+    }
+    AssertNotNull(sess);
+    AssertIntEQ(sess->isBound, 1);
+    AssertIntEQ(sess->bindName.size, 0);
+    FlushHandle(&ctx, sessH);
+
+    /* policyDigest = H(H(0 || TPM_CC_PolicySecret || Name) || policyRef) */
+    sess = StartPolicySecretSession(&ctx, TPM_SE_TRIAL);
+    AssertIntEQ(SendPolicySecretAuth(&ctx, seqH, sess->handle, NULL, 0, 0),
+        TPM_RC_SUCCESS);
+    memset(buf, 0, WC_SHA256_DIGEST_SIZE);
+    PutU32BE(buf + WC_SHA256_DIGEST_SIZE, TPM_CC_PolicySecret);
+    AssertIntEQ(wc_Sha256Hash(buf, sizeof(buf), expected), 0);
+    AssertIntEQ(wc_Sha256Hash(expected, WC_SHA256_DIGEST_SIZE, expected), 0);
+    AssertIntEQ(sess->policyDigest.size, WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(memcmp(sess->policyDigest.buffer, expected,
+        sizeof(expected)), 0);
+    FlushHandle(&ctx, sess->handle);
+
+    FlushHandle(&ctx, seqH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Sequence object Name is empty:", 0);
+}
+#endif /* !FWTPM_NO_HASH_CMDS */
+
 /* authHandle is an entity with an authValue: TPM_RH_NULL, a session and a
  * permanent handle that is no hierarchy are not (Part 3 Sec.23.4). */
 static void test_fwtpm_policysecret_auth_handle_type(void)
@@ -44753,6 +44810,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysecret_trial_nonce_entity();
     test_fwtpm_policyticket_trial();
     test_fwtpm_policysecret_ticket();
+#ifndef FWTPM_NO_HASH_CMDS
+    test_fwtpm_sequence_entity_name();
+#endif
     test_fwtpm_policy_trial_cphash();
     test_fwtpm_policysecret_auth_handle_type();
     test_fwtpm_policy_hash_slot();

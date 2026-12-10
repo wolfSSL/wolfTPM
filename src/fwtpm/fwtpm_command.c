@@ -768,7 +768,8 @@ WOLFTPM_TEST_VIS int FwComputeRpHash(TPMI_ALG_HASH hashAlg, TPM_CC cmdCode,
  *  Hierarchies/sessions: 4-byte big-endian handle.
  *  NV indices: nameAlg || H(nvPublic).
  *  Objects: nameAlg || H(publicArea).
- *  Returns name size, or 0 if handle not found. */
+ *  Sequences: the Empty Buffer, as they have no nameAlg.
+ *  Returns name size, or -1 if handle not found. */
 static int FwGetEntityName(FWTPM_CTX* ctx, TPM_HANDLE handle,
     byte* nameBuf, int nameBufSz)
 {
@@ -806,8 +807,18 @@ static int FwGetEntityName(FWTPM_CTX* ctx, TPM_HANDLE handle,
                 return obj->name.size;
             }
         }
+    #ifndef FWTPM_NO_HASH_CMDS
+        else if (FwFindHashSeq(ctx, handle) != NULL) {
+            return 0;
+        }
+    #endif
+    #ifdef WOLFTPM_MLDSA
+        else if (FwFindSignSeq(ctx, handle) != NULL) {
+            return 0;
+        }
+    #endif
     }
-    return 0;
+    return -1;
 }
 
 #ifndef FWTPM_NO_NV
@@ -14408,7 +14419,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 bindNameSz = FwGetEntityName(ctx, bind,
                     sess->bindName.name,
                     (int)sizeof(sess->bindName.name));
-                if (bindNameSz <= 0) {
+                if (bindNameSz < 0) {
                     rc = TPM_RC_HANDLE;
                 }
                 else {
@@ -15489,7 +15500,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* Build entity name */
         entityNameSz = FwGetEntityName(ctx, authHandle,
             entityName, (int)sizeof(entityName));
-        if (entityNameSz == 0) {
+        if (entityNameSz < 0) {
             rc = TPM_RC_HANDLE | TPM_RC_1;
         }
     }
@@ -16298,7 +16309,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* Build entity name for the auth object */
         entityNameSz = FwGetEntityName(ctx, authObjHandle,
             entityName, (int)sizeof(entityName));
-        if (entityNameSz == 0) {
+        if (entityNameSz <= 0) {
             rc = TPM_RC_HANDLE | TPM_RC_1;
         }
     }
