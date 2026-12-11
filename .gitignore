@@ -18,6 +18,7 @@ Makefile
 !/wrapper/rust/Makefile
 !/wrapper/rust/wolftpm/Makefile
 !/tools/docs-manual/Makefile
+!/src/fwtpm/ports/hvc/linux/Makefile
 wolftpm-config
 .dirstamp
 *.la
@@ -78,6 +79,12 @@ tests/fwtpm_hal_unit.test
 tests/fwtpm_hal_unit.log
 tests/fwtpm_optee_port.test
 tests/fwtpm_optee_port.log
+tests/fwtpm_hvc_nv.test
+tests/fwtpm_hvc_nv.log
+tests/fwtpm_nvd.test
+tests/fwtpm_nvd.log
+tests/fwtpm_hvc_drv.test
+tests/fwtpm_hvc_drv.log
 tests/optee/optee_core.test
 tests/swtpm_uart_unit.test
 tests/swtpm_uart_unit.log

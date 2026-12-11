@@ -1,0 +1,2 @@
+# /dev/fwtpm for the tss group, as /dev/tpm0 (tpm2-abrmd runs as tss)
+KERNEL=="fwtpm", GROUP="tss", MODE="0660"

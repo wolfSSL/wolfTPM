@@ -1,0 +1,22 @@
+# Stores the sealed NV image of the wolfTPM fwTPM in an EL2 monitor on the
+# boot partition after every change to the TPM state. The path is the one the
+# Raspberry Pi example uses; change it to where the boot firmware loads it.
+#   install -m 0755 fwtpm-nvd /usr/local/sbin/
+#   install -m 0644 fwtpm-nvd.service /etc/systemd/system/
+#   systemctl enable --now fwtpm-nvd
+[Unit]
+Description=wolfTPM fwTPM NV image writer
+# Stopped before /boot/firmware is unmounted, so a last change is stored,
+# and after the TPM clients, so the shutdown image is their last state.
+RequiresMountsFor=/boot/firmware
+Before=tpm2-abrmd.service
+
+[Service]
+ExecStartPre=-/sbin/modprobe tpm_fwtpm_hvc
+ExecStart=/usr/local/sbin/fwtpm-nvd /boot/firmware/fwtpm-nv.bin
+Restart=on-failure
+# 2: no /dev/fwtpm-nv (booted without the monitor, or NV=0); not an error
+SuccessExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

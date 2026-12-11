@@ -10,6 +10,7 @@ Full reference ports live in the
 |------|-----------|-------------|
 | STM32H5 | [STM32/fwtpm-stm32h5](https://github.com/wolfSSL/wolftpm-examples/tree/main/STM32/fwtpm-stm32h5) | STM32H5 Cortex-M33 with TrustZone (CMSE); internal-flash NV |
 | PolarFire SoC | [Microchip/fwtpm-polarfire-miv](https://github.com/wolfSSL/wolftpm-examples/tree/main/Microchip/fwtpm-polarfire-miv) | MPFS250T; fwTPM bare-metal in M-mode on a U54 RISC-V hart (HSS AMP alongside Linux), TIS over shared L2-LIM memory |
+| Raspberry Pi CM5 and CM4 | [RaspberryPi/fwtpm-el2](https://github.com/wolfSSL/wolftpm-examples/tree/main/RaspberryPi/fwtpm-el2) | BCM2712 / BCM2711; fwTPM in a bare-metal EL2 monitor with stock Linux at EL1 behind stage 2, reached by hypervisor call; sealed NV image on the boot partition. Uses [hvc](hvc/README.md) |
 | Zynq UltraScale+ ZCU102 | [Xilinx/fwtpm-zcu102-r5](https://github.com/wolfSSL/wolftpm-examples/tree/main/Xilinx/fwtpm-zcu102-r5) | ZynqMP MPSoC; fwTPM bare-metal on the Cortex-R5 RPU pair in lock-step, OpenAMP RPMsg client on the A53 (PetaLinux); volatile DDR NV or persistent QSPI |
 
 ## Porting Guide

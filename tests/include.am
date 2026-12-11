@@ -113,6 +113,29 @@ tests_fwtpm_optee_port_test_CPPFLAGS = -DWOLFTPM_FWTPM -DWOLFSSL_OPTEE \
     -I$(srcdir)/tests/optee $(AM_CPPFLAGS)
 endif
 
+# fwTPM in a hypervisor monitor: the sealed NV image the operating system
+# stores for it.
+if BUILD_FWTPM
+check_PROGRAMS += tests/fwtpm_hvc_nv.test
+noinst_PROGRAMS += tests/fwtpm_hvc_nv.test
+tests_fwtpm_hvc_nv_test_SOURCES = \
+    tests/hvc/fwtpm_hvc_nv_tests.c \
+    src/fwtpm/ports/hvc/fwtpm_hvc_nv.c
+tests_fwtpm_hvc_nv_test_CPPFLAGS = -DWOLFTPM_FWTPM -DWOLFTPM_FWTPM_HVC \
+    $(AM_CPPFLAGS)
+tests_fwtpm_hvc_nv_test_LDADD = $(LIB_STATIC_ADD)
+
+check_PROGRAMS += tests/fwtpm_nvd.test
+noinst_PROGRAMS += tests/fwtpm_nvd.test
+tests_fwtpm_nvd_test_SOURCES = tests/hvc/fwtpm_nvd_tests.c
+tests_fwtpm_nvd_test_CPPFLAGS = -I$(srcdir)/src/fwtpm/ports/hvc/linux
+
+check_PROGRAMS += tests/fwtpm_hvc_drv.test
+noinst_PROGRAMS += tests/fwtpm_hvc_drv.test
+tests_fwtpm_hvc_drv_test_SOURCES = tests/hvc/fwtpm_hvc_drv_tests.c
+tests_fwtpm_hvc_drv_test_CPPFLAGS = -I$(srcdir)/src/fwtpm/ports/hvc/linux
+endif
+
 EXTRA_DIST += tests/optee/README.md \
               tests/optee/tee_internal_api.h \
               tests/optee/tee_internal_api_extensions.h \
