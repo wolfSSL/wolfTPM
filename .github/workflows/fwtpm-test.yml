@@ -85,7 +85,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-x963kdf
             build_only: false
             extra_cflags: -DWOLFTPM_READONLY -DWOLFTPM_ECC_ENCRYPT -DWOLFTPM_POLICY_CAP_PARAMS -DWOLFTPM_NV_PUBLIC_2 -DWOLFSSL_PUBLIC_ECC_ADD_DBL
-            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
             expect_undefined: WOLFTPM_V185
 
           # v1.85 PQC: full make check + pqc_mssim_e2e.sh + tpm2-tools
@@ -111,7 +111,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-dilithium --enable-mlkem --enable-experimental --enable-harden --enable-x963kdf
             build_only: false
             extra_cflags: -DWOLFSSL_PUBLIC_ECC_ADD_DBL
-            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
 
           # v1.85 PQC: build-only safety net with DEBUG_WOLFTPM so any
           # printf-format-string drift in v1.85-guarded debug paths breaks
@@ -331,7 +331,14 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-swtpm
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: true
-            extra_cflags: -DFWTPM_NO_ECSCHNORR
+            extra_cflags: -DFWTPM_NO_ECSCHNORR -DWOLFSSL_PUBLIC_ECC_ADD_DBL
+
+          - name: fwtpm-no-ecdaa
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: true
+            extra_cflags: -DFWTPM_NO_ECDAA -DWOLFSSL_PUBLIC_ECC_ADD_DBL
 
           - name: fwtpm-no-pp
             os: ubuntu-latest
@@ -679,6 +686,7 @@ jobs:
               -DFWTPM_NO_CLOCK
               -DFWTPM_NO_PP
               -DFWTPM_NO_ECSCHNORR
+              -DFWTPM_NO_ECDAA
               -DFWTPM_NO_READONLY
 
           # Same gates with ML-DSA: SequenceUpdate must survive (the ML-DSA
@@ -701,6 +709,7 @@ jobs:
               -DFWTPM_NO_CLOCK
               -DFWTPM_NO_PP
               -DFWTPM_NO_ECSCHNORR
+              -DFWTPM_NO_ECDAA
               -DFWTPM_NO_READONLY
 
           # Compatibility mode for pre-production TPM firmware that accepts

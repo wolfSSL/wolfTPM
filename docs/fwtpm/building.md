@@ -209,20 +209,20 @@ The difference per key is one run of `FwRsaComputeCRT`, 0.48 ms on that host, ab
 
 | Build | `FWTPM_CTX` (bytes) |
 |-------|--------------------:|
-| Default | 71,656 |
-| `MAX_RSA_KEY_BITS=2048` | 60,136 |
-| `NO_RSA` | 50,152 |
-| `FWTPM_MAX_NV_DATA=512` | 65,512 |
-| `FWTPM_MAX_NV_INDICES=8` | 70,376 |
-| `FWTPM_MAX_PERSISTENT=4` | 66,936 |
-| `FWTPM_MAX_PRIMARY_CACHE=2` | 69,816 |
-| `FWTPM_NO_NV` | 60,888 |
-| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 48,200 |
-| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 46,152 |
-| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 58,856 |
-| `FWTPM_FULL_POOLS` | 116,200 |
-| `WOLFTPM_SMALL_STACK` | 63,976 |
-| v1.85 with ML-DSA-87 and ML-KEM-1024 | 127,528 |
+| Default | 72,064 |
+| `MAX_RSA_KEY_BITS=2048` | 60,544 |
+| `NO_RSA` | 50,560 |
+| `FWTPM_MAX_NV_DATA=512` | 65,920 |
+| `FWTPM_MAX_NV_INDICES=8` | 70,784 |
+| `FWTPM_MAX_PERSISTENT=4` | 67,344 |
+| `FWTPM_MAX_PRIMARY_CACHE=2` | 70,224 |
+| `FWTPM_NO_NV` | 61,296 |
+| `MAX_RSA_KEY_BITS=2048`, `FWTPM_MAX_NV_INDICES=8`, `FWTPM_MAX_NV_DATA=1024`, `FWTPM_MAX_PERSISTENT=4`, `FWTPM_MAX_PRIMARY_CACHE=2` | 48,608 |
+| The row above with `FWTPM_NV_DATA_POOL_SIZE=2048` | 46,560 |
+| `FWTPM_PRIVKEY_POOL_SIZE=4096`, `FWTPM_NV_DATA_POOL_SIZE=2048` | 59,264 |
+| `FWTPM_FULL_POOLS` | 116,608 |
+| `WOLFTPM_SMALL_STACK` | 64,384 |
+| v1.85 with ML-DSA-87 and ML-KEM-1024 | 127,936 |
 
 `NO_RSA` leaves `MAX_RSA_KEY_BITS` at 4096 in this configuration, so the public areas keep their RSA-sized buffer; it removes the RSA private key storage only.
 
@@ -298,6 +298,7 @@ These fwTPM-specific macros disable entire groups of TPM 2.0 functionality to re
 | `FWTPM_NO_CLOCK` | not defined | `ReadClock`, `ClockSet`, `ClockRateAdjust` |
 | `FWTPM_NO_ECC_ENCRYPT` | set automatically unless wolfSSL defines both `WOLFSSL_PUBLIC_ECC_ADD_DBL` and `HAVE_X963_KDF` | `ECC_Encrypt`, `ECC_Decrypt`. Both need the full ECDH shared point, so they use the same RNG-blinded multiplication as `ZGen_2Phase` and are disabled on the same terms rather than falling back to an unblinded multiply |
 | `FWTPM_NO_ECSCHNORR` | set automatically unless wolfSSL defines `WOLFSSL_PUBLIC_ECC_ADD_DBL`, `WOLFSSL_PUBLIC_MP` and `ECC_SHAMIR`, or with `WOLFSSL_SP_MATH` | No command. EC Schnorr signing and verification return `TPM_RC_SCHEME` |
+| `FWTPM_NO_ECDAA` | set automatically unless wolfSSL defines `WOLFSSL_PUBLIC_ECC_ADD_DBL` and `WOLFSSL_PUBLIC_MP` | `TPM2_Commit`, with its window of `FWTPM_SPLIT_MAX` (64) commits. ECDAA signing returns `TPM_RC_SCHEME` |
 | `FWTPM_NO_READONLY` | not defined | `ReadOnlyControl`, the Version 184 Read-Only Mode enforcement in the dispatcher, the conditional NV checks, the `readOnly` bit of `TPMA_STARTUP_CLEAR`, and the `readOnly` field in `FWTPM_CTX`. The NV orderly-shutdown marker reverts to its shorter legacy form, though a marker written by a build that has Read-Only Mode is still accepted and its bit ignored |
 
 Removing a command group also removes it from the `TPM2_GetCapability(TPM_CAP_COMMANDS)` advertisement and the `TPM_PT_TOTAL_COMMANDS` count, since both are derived from the dispatch table. When `WOLFTPM_MLDSA` is built, `SequenceUpdate` alone is retained under `FWTPM_NO_HASH_CMDS`, because ML-DSA verify sequences stream their message through it. `SequenceComplete` is not shared (ML-DSA sequences finalize through `TPM2_SignSequenceComplete` and `TPM2_VerifySequenceComplete`), so it is gated out with the rest of the hash commands rather than advertised as a command that can never succeed.

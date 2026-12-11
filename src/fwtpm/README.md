@@ -6,8 +6,8 @@ a hardware TPM on embedded platforms without a discrete TPM chip, or serve as a
 drop-in development and CI/CD replacement for external simulators. Supports TCP
 socket transport (Microsoft TPM simulator protocol, compatible with wolfTPM
 examples and tpm2-tools) and TIS register-level transport over shared memory or
-SPI/I2C for bare-metal integration. Implements 105 of 113 TPM 2.0 v1.38 commands
-(93% coverage) with HAL abstractions for IO and NV storage portability.
+SPI/I2C for bare-metal integration. Implements 108 of 113 TPM 2.0 v1.38 commands
+(96% coverage) with HAL abstractions for IO and NV storage portability.
 
 Post-quantum cryptography support is available with `--enable-pqc` (alias for
 `--enable-v185`), adding ML-DSA (FIPS 204) signing and ML-KEM (FIPS 203) key
@@ -156,6 +156,7 @@ command is rejected with `TPM_RC_COMMAND_CODE`, is absent from
 | fwtpm-no-sym-encrypt | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_SYM_ENCRYPT` |
 | fwtpm-no-clock | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_CLOCK` |
 | fwtpm-no-ecschnorr | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_ECSCHNORR` |
+| fwtpm-no-ecdaa | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_ECDAA` |
 | fwtpm-reduced-pcr | `--enable-fwtpm --enable-swtpm` | | `-DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8` |
 | fwtpm-no-rsa-no-policy | `--enable-fwtpm --enable-swtpm` | `--disable-rsa` | `-DFWTPM_NO_POLICY` |
 | fwtpm-no-ecc-no-nv | `--enable-fwtpm --enable-swtpm` | `--disable-ecc` | `-DFWTPM_NO_NV` |
@@ -310,6 +311,9 @@ EncryptDecrypt, EncryptDecrypt2
 - `FWTPM_NO_ECSCHNORR`: EC Schnorr signing and verification (no command). Set
   automatically unless wolfSSL defines `WOLFSSL_PUBLIC_ECC_ADD_DBL`,
   `WOLFSSL_PUBLIC_MP` and `ECC_SHAMIR`, and also with `WOLFSSL_SP_MATH`.
+- `FWTPM_NO_ECDAA`: Commit (1 command), ECDAA signing and attestation, and the
+  commit state in `FWTPM_CTX`. Set automatically unless wolfSSL defines
+  `WOLFSSL_PUBLIC_ECC_ADD_DBL` and `WOLFSSL_PUBLIC_MP`.
 - `FWTPM_NO_READONLY`: ReadOnlyControl (1 command, v1.84). Also removes the
   dispatcher enforcement, the conditional NV checks, the `readOnly` bit of
   `TPMA_STARTUP_CLEAR` and the `readOnly` field of `FWTPM_CTX`, and reverts
@@ -335,7 +339,6 @@ in wolftpm-examples for a worked selection.
 
 | Command | Spec Section | Difficulty | Notes |
 |---------|-------------|------------|-------|
-| `TPM2_Commit` | 19.2 | Hard | DAA/anonymous attestation ephemeral key. Complex ECC point math (K,L,E generation). Needs DAA support in wolfCrypt |
 | `TPM2_SetAlgorithmSet` | 26.3 | Hard | Vendor-specific algorithm configuration. Rarely implemented, can return TPM_RC_COMMAND_CODE |
 | `TPM2_FieldUpgradeStart` | 27.2 | Hard | Firmware upgrade initiation. Vendor-specific, requires secure update infrastructure |
 | `TPM2_FieldUpgradeData` | 27.3 | Hard | Firmware upgrade data blocks. Vendor-specific |

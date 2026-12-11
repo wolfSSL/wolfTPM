@@ -553,6 +553,13 @@ int FWTPM_Init(FWTPM_CTX* ctx)
     }
 #endif
 
+#ifndef FWTPM_NO_ECDAA
+    if (rc == 0) {
+        rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->commitNonce,
+            sizeof(ctx->commitNonce));
+    }
+#endif
+
 #ifndef FWTPM_NO_AUDIT
     if (rc == 0) {
         FwAuditDefaults(ctx);

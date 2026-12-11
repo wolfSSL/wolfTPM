@@ -377,10 +377,24 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
 #endif
 #endif /* HAVE_ECC */
 
+#ifndef FWTPM_NO_ECDAA
+/* TPM2_Commit points: the command P1, the response K, L and E */
+typedef struct FwCommitPoints {
+    TPM2B_ECC_POINT P1;
+    TPM2B_ECC_POINT K;
+    TPM2B_ECC_POINT L;
+    TPM2B_ECC_POINT E;
+} FwCommitPoints;
+
+TPM_RC FwEccCommit(FWTPM_CTX* ctx, FWTPM_Object* obj, FwCommitPoints* pts,
+    const byte* s2, UINT16 s2Sz, const byte* y2, UINT16 y2Sz,
+    UINT16* counter);
+#endif
+
 /* --- Sign/Verify --- */
 
 TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
-    UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 sigScheme, UINT16 sigHashAlg, UINT16 count,
     const byte* digest, int digestSz, TPM2_Packet* rsp);
 
 TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
@@ -403,10 +417,12 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
 #ifndef FWTPM_NO_ATTESTATION
 TPM_RC FwBuildAttestResponse(FWTPM_CTX* ctx, TPM2_Packet* rsp,
     UINT16 cmdTag, FWTPM_Object* sigObj, UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     byte* attestBuf, int attestSize);
 
 TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
     UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     const byte* attestBuf, int attestSz,
     TPM2_Packet* rsp);
 #endif /* !FWTPM_NO_ATTESTATION */

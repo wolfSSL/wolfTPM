@@ -1,6 +1,6 @@
 # fwTPM 概要
 
-wolfTPM の fwTPM (fTPM とも呼ばれます) は、wolfCrypt の暗号プリミティブを基盤とするファームウェア TPM 2.0 です。テスト専用のエミュレータではありません。スタンドアロンのサーバープロセス (`fwtpm_server`) として動作するか、組み込みファームウェアイメージにリンクして使用できる、ポータブルな TPM 2.0 コマンドプロセッサです。RSA、ECC、AES、およびすべての機能グループを有効にしたデフォルトビルドでは、TPM 2.0 Revision 1.38 の 112 個のコマンドコードのうち 106 個がディスパッチテーブルに含まれます。さらに Version 184 での追加 8 個を加えて 114 個となり、Version 185 のポスト量子コマンド 8 個を加えると 122 個になります。カウント方法と、最小限のセルフテストや `SU_STATE` による再開が未対応であることなどの既知の制限については、以下のコマンドカバレッジを参照してください。
+wolfTPM の fwTPM (fTPM とも呼ばれます) は、wolfCrypt の暗号プリミティブを基盤とするファームウェア TPM 2.0 です。テスト専用のエミュレータではありません。スタンドアロンのサーバープロセス (`fwtpm_server`) として動作するか、組み込みファームウェアイメージにリンクして使用できる、ポータブルな TPM 2.0 コマンドプロセッサです。RSA、ECC、AES、およびすべての機能グループを有効にしたデフォルトビルドでは、TPM 2.0 Revision 1.38 の 112 個のコマンドコードのうち 107 個がディスパッチテーブルに含まれます。さらに Version 184 での追加 8 個を加えて 114 個となり、Version 185 のポスト量子コマンド 8 個を加えると 122 個になります。カウント方法と、最小限のセルフテストや `SU_STATE` による再開が未対応であることなどの既知の制限については、以下のコマンドカバレッジを参照してください。
 
 fwTPM はテストに使用できるほか、ディスクリート TPM チップが利用できない、または使いたくない環境での本番運用、セキュリティ重視、分離型のデプロイメントにも使用できます。そのようなデプロイメントでは、TPM のセキュリティはそれをホストするプラットフォームに依存します。ファームウェア TPM は、それ自体ではディスクリート TPM チップのような物理的な分離を提供しません。そのため、インテグレーターが分離 (別コア、TrustZone のセキュアワールドなど) を用意し、NV ストレージを保護する必要があります。デフォルトのファイルベース NV ストアは、階層シード、認可値、秘密鍵を平文で保持し、`fwtpm_server` 自体は開発およびテスト用のツールです。また、fwTPM は TPM シリコンのないプラットフォームにポスト量子暗号と SPDM を提供します。
 
@@ -15,7 +15,7 @@ fwTPM はテストに使用できるほか、ディスクリート TPM チップ
 
 ## 機能
 
-- デフォルトビルドで Revision 1.38 の 112 個のコマンドコードのうち 106 個をカバーする TPM 2.0 コマンドプロセッサ。制限事項はコマンドカバレッジに記載しています。
+- デフォルトビルドで Revision 1.38 の 112 個のコマンドコードのうち 107 個をカバーする TPM 2.0 コマンドプロセッサ。制限事項はコマンドカバレッジに記載しています。
 - Microsoft TPM シミュレータプロトコルを使用する TCP ソケットトランスポート。wolfTPM のサンプルおよび tpm2-tools と互換性があります。mssim と swtpm の両方の TCTI プロトコルがコマンドポート上で自動検出されます。
 - POSIX 共有メモリ上の TIS レジスタレベルトランスポート、またはベアメタル統合向けの SPI もしくは I2C 上の TIS レジスタレベルトランスポート。
 - I/O と NV ストレージのための HAL 抽象化により、移植時にコアロジックを変更する必要がありません。[HAL と移植](hal-and-porting.md)を参照してください。
@@ -247,9 +247,9 @@ fwTPM は、TPM 2.0 仕様 (Part 1、Section 19.8) をモデルとしたディ�
 
 ## コマンドカバレッジ
 
-### 実装済み (Revision 1.38 のコマンドコード 106 個、および Version 184 での追加 8 個)
+### 実装済み (Revision 1.38 のコマンドコード 107 個、および Version 184 での追加 8 個)
 
-このページではコマンド名ではなくコマンドコードを数え、標準の合計から `TPM_CC_Vendor_TCG_Test` を除外しています。Revision 1.38 は 112 個の標準コマンドコードを定義しています。RSA、ECC、AES、およびすべての機能グループを有効にした場合、ディスパッチテーブルにはそのうち 106 個が含まれ、これは Revision 1.38 の約 95% にあたります。Version 184 での追加が 8 個、Version 185 のポスト量子コマンドがさらに 8 個加わります。エントリ数を 124 にするには、`WOLFTPM_SPDM` (コマンド 1 個、`PolicyTransportSPDM` が追加されます) とテスト専用のベンダーコマンドも必要です。
+このページではコマンド名ではなくコマンドコードを数え、標準の合計から `TPM_CC_Vendor_TCG_Test` を除外しています。Revision 1.38 は 112 個の標準コマンドコードを定義しています。RSA、ECC、AES、およびすべての機能グループを有効にした場合、ディスパッチテーブルにはそのうち 107 個が含まれ、これは Revision 1.38 の約 96% にあたります。Version 184 での追加が 8 個、Version 185 のポスト量子コマンドがさらに 8 個加わります。エントリ数を 125 にするには、`WOLFTPM_SPDM` (コマンド 1 個、`PolicyTransportSPDM` が追加されます) とテスト専用のベンダーコマンドも必要です。
 
 **コアセット、ゲートされない (36 コマンド):**
 Startup, Shutdown, SelfTest, IncrementalSelfTest, GetTestResult, GetRandom, StirRandom, GetCapability, TestParms, PCR_Read, PCR_Extend, PCR_Reset, PCR_Event, PCR_Allocate, PCR_SetAuthPolicy, PCR_SetAuthValue, CreatePrimary, FlushContext, ReadPublic, Clear, ClearControl, ChangeEPS, ChangePPS, HierarchyControl, HierarchyChangeAuth, SetPrimaryPolicy, EvictControl, Create, ObjectChangeAuth, Load, Sign, VerifySignature, StartAuthSession, Unseal, LoadExternal, CreateLoaded
@@ -260,7 +260,7 @@ Startup, Shutdown, SelfTest, IncrementalSelfTest, GetTestResult, GetRandom, Stir
 Vendor_TCG_Test
 
 **アルゴリズムに依存 (`NO_RSA`、`HAVE_ECC`、`NO_AES`):**
-RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, ZGen_2Phase, EncryptDecrypt, EncryptDecrypt2
+RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, ZGen_2Phase, Commit, EncryptDecrypt, EncryptDecrypt2
 
 **機能マクロに依存:**
 
@@ -279,6 +279,7 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 - `FWTPM_NO_CLOCK`: ReadClock, ClockSet, ClockRateAdjust (3 コマンド)。GetTime はこのフラグではなく `FWTPM_NO_ATTESTATION` の対象です。
 - `FWTPM_NO_ECC_ENCRYPT`: ECC_Encrypt, ECC_Decrypt (2 コマンド、Version 184)。`FWTPM_NO_ZGEN_2PHASE` と同じ条件で、wolfCrypt が RNG でブラインドされた ECC スカラー倍算をエクスポートしない場合は自動的に設定されます。
 - `FWTPM_NO_ECSCHNORR`: EC Schnorr (`TPM_ALG_ECSCHNORR`) の署名と検証。コマンドは削除されません。wolfSSL が `WOLFSSL_PUBLIC_ECC_ADD_DBL`、`WOLFSSL_PUBLIC_MP`、`ECC_SHAMIR` を定義しない場合、および `WOLFSSL_SP_MATH` の場合は自動的に設定されます。
+- `FWTPM_NO_ECDAA`: Commit (1 コマンド) と、ECDAA (`TPM_ALG_ECDAA`) の署名およびアテステーション。`FWTPM_CTX` からコミット状態も削除します。wolfSSL が `WOLFSSL_PUBLIC_ECC_ADD_DBL` と `WOLFSSL_PUBLIC_MP` の両方を定義しない場合は自動的に設定されます。wolfCrypt にはペアリング対応の曲線 (BN 曲線) がないため、ECDAA は NIST 曲線でのみ動作します。コミット状態はメモリ上にのみ保持されます。未使用のコミットは最大 64 個で、それぞれ 1 回だけ署名に使用でき、fwTPM を再起動すると、その後が TPM Resume であっても失われます。
 - `FWTPM_NO_READONLY`: ReadOnlyControl (1 コマンド、Version 184)。ディスパッチャの読み取り専用強制、条件付きの NV チェック、`TPMA_STARTUP_CLEAR` の `readOnly` ビット、および `FWTPM_CTX` の `readOnly` フィールドも削除します。
 - `FWTPM_NO_PP`: PolicyPhysicalPresence と物理プレゼンスの強制。物理プレゼンス HAL、プラットフォームラッチ、および `FWTPM_PP_SetHAL` を削除します。
 
@@ -286,7 +287,7 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 
 ### 未実装コマンド
 
-#### Revision 1.38 ベースライン (未実装のコマンドコード 6 個)
+#### Revision 1.38 ベースライン (未実装のコマンドコード 5 個)
 
 中程度 (処理はやや複雑で、既存のインフラを土台にできる):
 
@@ -298,7 +299,6 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 
 | コマンド | 仕様セクション | 難易度 | 備考 |
 |------------------------------------------|--------|--------|------------------------------------------|
-| `TPM2_Commit` | 19.2 | 高 | DAA と匿名アテステーションの一時鍵。複雑な ECC 点演算 (K、L、E の生成)。wolfCrypt での DAA サポートが必要 |
 | `TPM2_SetAlgorithmSet` | 26.3 | 高 | ベンダー固有のアルゴリズム設定。実装されることはまれで、TPM_RC_COMMAND_CODE を返してもよい |
 | `TPM2_FieldUpgradeStart` | 27.2 | 高 | ファームウェアアップグレードの開始。ベンダー固有で、安全な更新基盤が必要 |
 | `TPM2_FieldUpgradeData` | 27.3 | 高 | ファームウェアアップグレードのデータブロック。ベンダー固有 |
@@ -336,12 +336,12 @@ Version 184 では、`CreateLoaded`、`AC_GetCapability`、`AC_Send`、`Policy_A
 
 | 仕様バージョン | コマンドコード総数 | 実装済み (デフォルトビルド) | 未実装 | カバレッジ |
 |-------------|---------------------|-----------------------------|---------|----------|
-| Revision 1.38 | 112 | 106 | 6 | 95% |
-| Revision 1.59 | 117 | 106 | 11 | 91% |
-| Version 184 | 126 | 114 | 12 | 90% |
-| Version 185 | 134 | 122 | 12 | 91% |
+| Revision 1.38 | 112 | 107 | 5 | 96% |
+| Revision 1.59 | 117 | 107 | 10 | 91% |
+| Version 184 | 126 | 115 | 11 | 91% |
+| Version 185 | 134 | 123 | 11 | 92% |
 
-実装済みの数は、RSA、ECC、AES、およびすべての機能グループが有効で、SPDM、PQC (Version 185 の行を除く)、およびベンダーテストコマンドが無効であることを前提としています。`WOLFTPM_SPDM` を有効にすると `PolicyTransportSPDM` が加わります (実装済みのコードが 1 個増えます)。Version 185 の行には 8 個の PQC コマンドが含まれます。
+実装済みの数は、RSA、ECC、AES、およびすべての機能グループが有効 (`FWTPM_NO_ECDAA` に記載の wolfSSL オプションを含む) で、SPDM、PQC (Version 185 の行を除く)、およびベンダーテストコマンドが無効であることを前提としています。`WOLFTPM_SPDM` を有効にすると `PolicyTransportSPDM` が加わります (実装済みのコードが 1 個増えます)。Version 185 の行には 8 個の PQC コマンドが含まれます。
 
 既知の制限: `TPM2_SelfTest` は最小限のスモークテストで、`TPM2_IncrementalSelfTest` はスタブです (前述のとおり)。また、`SU_STATE` による再開はサポートされていません (ライフサイクルのセクションを参照)。上記のコマンドカバレッジを、TCG 仕様への完全な準拠を示すものと解釈しないでください。
 

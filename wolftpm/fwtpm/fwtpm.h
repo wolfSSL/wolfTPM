@@ -191,7 +191,8 @@
  *   FWTPM_NO_CONTEXT   - ctxProtectKey/ctxProtectKeyValid, contextSeqCounter,
  *                        contextLive[]/contextLiveCount
  *   FWTPM_NO_AUDIT     - the command audit state and each session's audit
- *                        digest */
+ *                        digest
+ *   FWTPM_NO_ECDAA     - commitNonce, commitCount, commitArray */
 
 /* The audit digests are read only through attestation commands */
 #if defined(FWTPM_NO_ATTESTATION) && !defined(FWTPM_NO_AUDIT)
@@ -231,6 +232,18 @@
      !defined(WOLFSSL_PUBLIC_ECC_ADD_DBL) || !defined(ECC_SHAMIR) || \
      defined(WOLFSSL_SP_MATH))
     #define FWTPM_NO_ECSCHNORR
+#endif
+
+/* TPM2_Commit and ECDAA need the same, apart from the verify primitives */
+#if !defined(FWTPM_NO_ECDAA) && \
+    (!defined(HAVE_ECC) || !defined(WOLFSSL_PUBLIC_MP) || \
+     !defined(WOLFSSL_PUBLIC_ECC_ADD_DBL))
+    #define FWTPM_NO_ECDAA
+#endif
+
+#ifndef FWTPM_NO_ECDAA
+/* TPM_PT_SPLIT_MAX: one bit of FWTPM_CTX.commitArray for each */
+#define FWTPM_SPLIT_MAX 64
 #endif
 
 /* Dictionary Attack (DA) feature toggles:
@@ -1241,6 +1254,14 @@ typedef struct FWTPM_CTX {
     byte ecEphemeralKey[FWTPM_MAX_ECC_PRIVKEY_DER];
     int ecEphemeralKeySz;
     UINT16 ecEphemeralCurve;
+#endif
+
+#ifndef FWTPM_NO_ECDAA
+    /* TPM2_Commit state (volatile). Never saved: a restored copy could bring
+     * back a commit value that has already signed. */
+    byte commitNonce[TPM_SHA512_DIGEST_SIZE]; /* twice the strength of P-521 */
+    UINT64 commitCount;
+    UINT64 commitArray;         /* a bit is SET until its commit signs */
 #endif
 
     /* wolfCrypt RNG */

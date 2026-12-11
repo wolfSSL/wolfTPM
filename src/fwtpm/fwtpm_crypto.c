@@ -4166,14 +4166,13 @@ int FwImportEccKey(const FWTPM_Object* obj, ecc_key* key)
     return FwImportEccPubFromPublic(&obj->pub, key);
 }
 
-#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT)
-/* Compute ECDH shared point R = priv.k * peer.pub, returning both x and y
- * coordinates. wc_ecc_shared_secret only returns x; ZGen_2Phase marshals a
- * full TPM2B_ECC_POINT, TPM_ALG_ECMQV requires y as well, and the Part 1
- * Annex C encryption used by TPM2_ECC_Encrypt hashes x2 || M || y2.
- * xBuf/yBuf must each hold at least curve byte length. */
-int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
-    byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
+#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT) || \
+    !defined(FWTPM_NO_ECDAA)
+/* R = k * P on the curve of key, with k secret, returning both coordinates.
+ * xBuf/yBuf must each hold at least curve byte length. ECC_INF_E if R is the
+ * point at infinity. */
+static int FwEccMulPoint(const ecc_key* key, mp_int* k, ecc_point* P,
+    WC_RNG* rng, byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
 {
     int rc;
     int curveIdx;
@@ -4182,12 +4181,7 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     const ecc_set_type* dp;
     int primeInit = 0, aInit = 0, orderInit = 0;
 
-    if (priv == NULL || peer == NULL || rng == NULL || xBuf == NULL ||
-        xSz == NULL || yBuf == NULL || ySz == NULL) {
-        return BAD_FUNC_ARG;
-    }
-
-    curveIdx = wc_ecc_get_curve_idx(priv->dp->id);
+    curveIdx = wc_ecc_get_curve_idx(key->dp->id);
     if (curveIdx < 0)
         return ECC_BAD_ARG_E;
     dp = wc_ecc_get_curve_params(curveIdx);
@@ -4216,8 +4210,10 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     if (rc == 0)
         rc = mp_read_radix(&order, dp->order, MP_RADIX_HEX);
     if (rc == 0) {
-        rc = wc_ecc_mulmod_ex2(ecc_get_k(priv), &peer->pubkey, R, &a,
-            &prime, &order, rng, 1, NULL);
+        rc = wc_ecc_mulmod_ex2(k, P, R, &a, &prime, &order, rng, 1, NULL);
+    }
+    if (rc == 0 && mp_iszero(R->x) && mp_iszero(R->y)) {
+        rc = ECC_INF_E;
     }
 
     /* Export x and y with fixed-size left-zero padding to the curve byte
@@ -4243,9 +4239,27 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     wc_ecc_del_point(R);
     return rc;
 }
+#endif /* !FWTPM_NO_ZGEN_2PHASE || !FWTPM_NO_ECC_ENCRYPT || !FWTPM_NO_ECDAA */
+
+#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT)
+/* Compute ECDH shared point R = priv.k * peer.pub, returning both x and y
+ * coordinates. wc_ecc_shared_secret only returns x; ZGen_2Phase marshals a
+ * full TPM2B_ECC_POINT, TPM_ALG_ECMQV requires y as well, and the Part 1
+ * Annex C encryption used by TPM2_ECC_Encrypt hashes x2 || M || y2.
+ * xBuf/yBuf must each hold at least curve byte length. */
+int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
+    byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
+{
+    if (priv == NULL || peer == NULL || rng == NULL || xBuf == NULL ||
+        xSz == NULL || yBuf == NULL || ySz == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    return FwEccMulPoint(priv, ecc_get_k(priv), &peer->pubkey, rng,
+        xBuf, xSz, yBuf, ySz);
+}
 #endif /* !FWTPM_NO_ZGEN_2PHASE || !FWTPM_NO_ECC_ENCRYPT */
 
-#ifndef FWTPM_NO_ECSCHNORR
+#if !defined(FWTPM_NO_ECSCHNORR) || !defined(FWTPM_NO_ECDAA)
 typedef struct FwEccNums {
     mp_int order;
     mp_int a;
@@ -4301,7 +4315,7 @@ static TPM_RC FwHashPair(UINT16 hashAlg, const byte* a, int aSz,
 
 /* s = k + e*d mod n, with k and the private scalar d of key secret. The
  * arithmetic is not constant time, so it runs on values masked with a random
- * b: s = (b*k + e*(b*d)) * b^-1 mod n */
+ * b: s = (b*k + e*(b*d)) * b^-1 mod n. s can be k. */
 static TPM_RC FwEccSchnorrS(ecc_key* key, mp_int* k, mp_int* e, WC_RNG* rng,
     mp_int* s)
 {
@@ -4341,6 +4355,267 @@ static TPM_RC FwEccSchnorrS(ecc_key* key, mp_int* k, mp_int* e, WC_RNG* rng,
     return rc;
 }
 
+/* P = the generator of the curve dp */
+static int FwEccLoadGenerator(ecc_point* P, const ecc_set_type* dp)
+{
+    int rc = mp_read_radix(P->x, dp->Gx, MP_RADIX_HEX);
+
+    if (rc == 0)
+        rc = mp_read_radix(P->y, dp->Gy, MP_RADIX_HEX);
+    if (rc == 0)
+        rc = mp_set(P->z, 1);
+    return rc;
+}
+#endif /* !FWTPM_NO_ECSCHNORR || !FWTPM_NO_ECDAA */
+
+#ifndef FWTPM_NO_ECDAA
+/* P = the point (x, y), which has to be on the curve. With hashAlg, x is
+ * H(x) mod p. */
+static TPM_RC FwEccLoadPoint(ecc_point* P, const ecc_set_type* dp,
+    UINT16 hashAlg, const byte* x, UINT16 xSz, const byte* y, UINT16 ySz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    byte hash[TPM_MAX_DIGEST_SIZE];
+    int hashSz = TPM2_GetHashDigestSize(hashAlg);
+
+    if (hashAlg != TPM_ALG_NULL) {
+        if (hashSz <= 0) {
+            return TPM_RC_HASH;
+        }
+        /* z holds p until it is set */
+        if (wc_Hash(FwGetWcHashType(hashAlg), x, xSz, hash,
+                (word32)hashSz) != 0 ||
+                mp_read_unsigned_bin(P->x, hash, (word32)hashSz) != 0 ||
+                mp_read_radix(P->z, dp->prime, MP_RADIX_HEX) != 0 ||
+                mp_mod(P->x, P->z, P->x) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    else if (mp_read_unsigned_bin(P->x, x, xSz) != 0) {
+        rc = TPM_RC_ECC_POINT;
+    }
+    if (rc == 0 && (mp_read_unsigned_bin(P->y, y, ySz) != 0 ||
+            mp_set(P->z, 1) != 0 ||
+            wc_ecc_point_is_on_curve(P,
+                wc_ecc_get_curve_idx(dp->id)) != 0)) {
+        rc = TPM_RC_ECC_POINT;
+    }
+    return rc;
+}
+
+/* The commit value r of commit count for key obj (Part 1 Sec.44.2.4) */
+static TPM_RC FwEccCommitR(const FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    const ecc_key* key, UINT64 count, mp_int* r)
+{
+    TPM_RC rc;
+    byte buf[MAX_ECC_BYTES];
+    byte order[MAX_ECC_BYTES];
+    byte context[sizeof(UINT64) + 1];
+    int keySz = key->dp->size;
+    int orderBits = 0;
+    int tries;
+
+    rc = FwEccGetCurveOrder(key->dp->id, order, keySz, &orderBits);
+    FwStoreU64BE(context, count);
+    /* A value that is not below the order is drawn again, under a context
+     * with the number of the try added */
+    for (tries = 0; rc == 0; tries++) {
+        context[sizeof(UINT64)] = (byte)tries;
+        if (tries > 0xFF || TPM2_KDFa_ex(CONTEXT_INTEGRITY_HASH_ALG,
+                ctx->commitNonce, (UINT32)sizeof(ctx->commitNonce),
+                "ECDAA Commit", obj->name.name, obj->name.size, context,
+                (UINT32)(sizeof(UINT64) + (tries > 0)), buf,
+                (UINT32)keySz) != keySz) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            if ((orderBits & 7) != 0) {
+                buf[0] &= (byte)((1 << (orderBits & 7)) - 1);
+            }
+            if (FwCtLessBE(buf, order, keySz)) {
+                break;
+            }
+        }
+    }
+    if (rc == 0 && (mp_read_unsigned_bin(r, buf, (word32)keySz) != 0 ||
+            mp_iszero(r))) {
+        rc = TPM_RC_FAILURE;
+    }
+    TPM2_ForceZero(buf, sizeof(buf));
+    return rc;
+}
+
+/* The full commit count for the 16 bits of it in a signing scheme (Part 1
+ * Sec.44.2.5) */
+static TPM_RC FwEccCommitCount(const FWTPM_CTX* ctx, UINT16 counter,
+    UINT64* count)
+{
+    UINT16 age = (UINT16)((UINT16)ctx->commitCount - counter);
+
+    if (age == 0 || age > FWTPM_SPLIT_MAX) {
+        return TPM_RC_RANGE;
+    }
+    if (((ctx->commitArray >> (counter % FWTPM_SPLIT_MAX)) & 1) == 0) {
+        return TPM_RC_VALUE;
+    }
+    *count = ctx->commitCount - age;
+    return TPM_RC_SUCCESS;
+}
+
+/* out = [k]P */
+static TPM_RC FwEccCommitMul(const ecc_key* key, mp_int* k, ecc_point* P,
+    WC_RNG* rng, TPMS_ECC_POINT* out)
+{
+    word32 xSz = 0, ySz = 0;
+    int rc = FwEccMulPoint(key, k, P, rng, out->x.buffer, &xSz,
+        out->y.buffer, &ySz);
+
+    if (rc != 0) {
+        return (rc == ECC_INF_E) ? TPM_RC_NO_RESULT : TPM_RC_FAILURE;
+    }
+    out->x.size = (UINT16)xSz;
+    out->y.size = (UINT16)ySz;
+    return TPM_RC_SUCCESS;
+}
+
+/* TPM2_Commit (Part 1 Sec.44.2.3): K = [d]P2, L = [r]P2 and E = [r]P1, with
+ * P2 = (H(s2), y2). pts->K, L and E are Empty Points on entry. The commit
+ * counts only on success. */
+TPM_RC FwEccCommit(FWTPM_CTX* ctx, FWTPM_Object* obj, FwCommitPoints* pts,
+    const byte* s2, UINT16 s2Sz, const byte* y2, UINT16 y2Sz,
+    UINT16* counter)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    const TPMS_ECC_POINT* p1 = &pts->P1.point;
+    int hasP1 = (p1->x.size != 0 || p1->y.size != 0);
+    ecc_point* P1 = wc_ecc_new_point();
+    ecc_point* P2 = wc_ecc_new_point();
+    int keyInit = 0;
+    FWTPM_DECLARE_VAR(key, ecc_key);
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+
+    FWTPM_ALLOC_VAR(key, ecc_key);
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (P1 == NULL || P2 == NULL) {
+        rc = TPM_RC_MEMORY;
+    }
+    if (rc == 0) {
+        if (FwImportEccKeyFromDer(obj, key) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            keyInit = 1;
+            rc = FwEccNumsInit(nums, key);
+        }
+    }
+    if (rc == 0 && s2Sz > 0) {
+        rc = FwEccLoadPoint(P2, key->dp, obj->pub.nameAlg, s2, s2Sz, y2,
+            y2Sz);
+        if (rc == TPM_RC_ECC_POINT) {
+            rc |= TPM_RC_P | TPM_RC_2;
+        }
+    }
+    if (rc == 0 && hasP1) {
+        rc = FwEccLoadPoint(P1, key->dp, TPM_ALG_NULL, p1->x.buffer,
+            p1->x.size, p1->y.buffer, p1->y.size);
+        if (rc == TPM_RC_ECC_POINT) {
+            rc |= TPM_RC_P | TPM_RC_1;
+        }
+    }
+    else if (rc == 0 && FwEccLoadGenerator(P1, key->dp) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0) {
+        rc = FwEccCommitR(ctx, obj, key, ctx->commitCount, &nums->a);
+    }
+    if (rc == 0 && s2Sz > 0) {
+        rc = FwEccCommitMul(key, ecc_get_k(key), P2, &ctx->rng,
+            &pts->K.point);
+        if (rc == 0) {
+            rc = FwEccCommitMul(key, &nums->a, P2, &ctx->rng,
+                &pts->L.point);
+        }
+    }
+    if (rc == 0 && (hasP1 || s2Sz == 0)) {
+        rc = FwEccCommitMul(key, &nums->a, P1, &ctx->rng, &pts->E.point);
+    }
+    if (rc == 0) {
+        *counter = (UINT16)ctx->commitCount;
+        ctx->commitArray |= (UINT64)1 << (*counter % FWTPM_SPLIT_MAX);
+        ctx->commitCount++;
+    }
+    if (keyInit) {
+        mp_forcezero(&nums->a);
+        mp_clear(&nums->b);
+        mp_clear(&nums->order);
+        wc_ecc_free(key);
+    }
+    wc_ecc_del_point(P1);
+    wc_ecc_del_point(P2);
+    FWTPM_FREE_VAR(nums);
+    FWTPM_FREE_VAR(key);
+    return rc;
+}
+
+/* ECDAA sign (Part 1 Sec.44.3.3.3). k and s are the size of the curve order.
+ * The commit can be used again only if this fails. */
+static TPM_RC FwEcdaaSign(FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    ecc_key* key, UINT16 hashAlg, UINT16 counter, const byte* digest,
+    int digestSz, byte* k, byte* s)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    byte hash[TPM_MAX_DIGEST_SIZE];
+    int keySz = key->dp->size;
+    UINT64 count = 0;
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        if (rc == 0) {
+            rc = FwEccCommitCount(ctx, counter, &count);
+        }
+        if (rc == 0) {
+            rc = FwEccCommitR(ctx, obj, key, count, &nums->b);
+        }
+        if (rc == 0 && (wc_ecc_gen_k(&ctx->rng, keySz, &nums->a,
+                &nums->order) != 0 ||
+                mp_to_unsigned_bin_len(&nums->a, k, keySz) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            rc = FwHashPair(hashAlg, k, keySz, digest, digestSz, hash);
+        }
+        if (rc == 0 && (mp_read_unsigned_bin(&nums->a, hash,
+                (word32)TPM2_GetHashDigestSize(hashAlg)) != 0 ||
+                mp_mod(&nums->a, &nums->order, &nums->a) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            rc = FwEccSchnorrS(key, &nums->b, &nums->a, &ctx->rng,
+                &nums->b);
+        }
+        if (rc == 0 && mp_iszero(&nums->b)) {
+            rc = TPM_RC_NO_RESULT;
+        }
+        if (rc == 0 && mp_to_unsigned_bin_len(&nums->b, s, keySz) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            ctx->commitArray &= ~((UINT64)1 << (counter % FWTPM_SPLIT_MAX));
+        }
+        mp_clear(&nums->a);
+        mp_forcezero(&nums->b);
+        mp_clear(&nums->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    return rc;
+}
+#endif /* !FWTPM_NO_ECDAA */
+
+#ifndef FWTPM_NO_ECSCHNORR
 /* The EC Schnorr challenge H(x || digest), cut to the size of the curve order
  * and left-padded to it. x and r are both keySz octets and may overlap. */
 static TPM_RC FwEcSchnorrHash(UINT16 hashAlg, const byte* x, int keySz,
@@ -4467,11 +4742,7 @@ static TPM_RC FwEcSchnorrVerify(ecc_key* key, const byte* digest,
         if (rc == 0) {
             wcRc = mp_sub(&nums->order, &nums->a, &nums->a);
             if (wcRc == 0)
-                wcRc = mp_read_radix(G->x, key->dp->Gx, MP_RADIX_HEX);
-            if (wcRc == 0)
-                wcRc = mp_read_radix(G->y, key->dp->Gy, MP_RADIX_HEX);
-            if (wcRc == 0)
-                wcRc = mp_set(G->z, 1);
+                wcRc = FwEccLoadGenerator(G, key->dp);
             if (wcRc == 0)
                 wcRc = ecc_mul2add(G, &nums->b, &key->pubkey, &nums->a, E,
                     &curve->a, &curve->b, NULL);
@@ -5064,10 +5335,12 @@ static TPM_RC FwHmacSignDigest(FWTPM_Object* obj, UINT16 hashAlg,
 }
 
 TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
-    UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 sigScheme, UINT16 sigHashAlg, UINT16 count,
     const byte* digest, int digestSz, TPM2_Packet* rsp)
 {
     TPM_RC rc = TPM_RC_SUCCESS;
+
+    (void)count;
 
     switch (obj->pub.type) {
 #ifndef NO_RSA
@@ -5160,6 +5433,9 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             #ifndef FWTPM_NO_ECSCHNORR
                     && sigScheme != TPM_ALG_ECSCHNORR
             #endif
+            #ifndef FWTPM_NO_ECDAA
+                    && sigScheme != TPM_ALG_ECDAA
+            #endif
                     ) {
                 rc = TPM_RC_SCHEME;
             }
@@ -5177,6 +5453,14 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
                 rSz = sSz = (word32)eccKey->dp->size;
                 rc = FwEcSchnorrSign(eccKey, sigHashAlg, digest, digestSz,
                     &ctx->rng, rBuf, sBuf);
+            }
+            else
+        #endif
+        #ifndef FWTPM_NO_ECDAA
+            if (rc == 0 && sigScheme == TPM_ALG_ECDAA) {
+                rSz = sSz = (word32)eccKey->dp->size;
+                rc = FwEcdaaSign(ctx, obj, eccKey, sigHashAlg, count, digest,
+                    digestSz, rBuf, sBuf);
             }
             else
         #endif
@@ -5622,6 +5906,12 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
             return TPM_RC_SCHEME;
         }
     }
+#ifndef FWTPM_NO_ECDAA
+    /* ECDAA needs the count of an inScheme */
+    else if (keyScheme == TPM_ALG_ECDAA && sigScheme == TPM_ALG_NULL) {
+        return TPM_RC_SCHEME;
+    }
+#endif
     else if (sigScheme != TPM_ALG_NULL &&
             (sigScheme != keyScheme || sigHashAlg != keyHashAlg)) {
         return TPM_RC_SCHEME;
@@ -5634,6 +5924,7 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
  * Caller has already built attestBuf via attestPkt. */
 TPM_RC FwBuildAttestResponse(FWTPM_CTX* ctx, TPM2_Packet* rsp,
     UINT16 cmdTag, FWTPM_Object* sigObj, UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     byte* attestBuf, int attestSize)
 {
     TPM_RC rc;
@@ -5643,8 +5934,8 @@ TPM_RC FwBuildAttestResponse(FWTPM_CTX* ctx, TPM2_Packet* rsp,
     TPM2_Packet_AppendU16(rsp, (UINT16)attestSize);
     TPM2_Packet_AppendBytes(rsp, attestBuf, attestSize);
 
-    rc = FwSignAttest(ctx, sigObj, sigScheme, sigHashAlg,
-        attestBuf, attestSize, rsp);
+    rc = FwSignAttest(ctx, sigObj, sigScheme, sigHashAlg, count,
+        qualifyingData, attestBuf, attestSize, rsp);
     if (rc == 0) {
         FwRspParamsEnd(rsp, paramSzPos);
     }
@@ -5722,9 +6013,12 @@ static TPM_RC FwSignAttestMldsa(FWTPM_CTX* ctx, FWTPM_Object* obj,
  * obj: signing key object
  * sigScheme/sigHashAlg: from command inScheme; a scheme the key has takes
  *   their place, see FwResolveSignScheme
+ * count/qualifyingData: for ECDAA, which signs qualifyingData apart from the
+ *   attestation
  * rsp: where to write TPMT_SIGNATURE */
 TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
     UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     const byte* attestBuf, int attestSz,
     TPM2_Packet* rsp)
 {
@@ -5784,8 +6078,17 @@ TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
         }
     }
 
+#ifndef FWTPM_NO_ECDAA
+    if (rc == 0 && sigScheme == TPM_ALG_ECDAA && qualifyingData->size > 0) {
+        rc = FwHashPair(sigHashAlg, qualifyingData->buffer,
+            qualifyingData->size, digest, digestSz, digest);
+    }
+#else
+    (void)qualifyingData;
+#endif
+
     if (rc == 0) {
-        rc = FwSignDigestAndAppend(ctx, obj, sigScheme, sigHashAlg,
+        rc = FwSignDigestAndAppend(ctx, obj, sigScheme, sigHashAlg, count,
             digest, digestSz, rsp);
     }
 

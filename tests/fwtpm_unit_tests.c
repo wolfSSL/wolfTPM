@@ -2172,6 +2172,11 @@ static void test_fwtpm_getcap_sequence_handles(void)
 #else
     #define FW_GATED_ZGEN_2PHASE 0
 #endif
+#ifdef FWTPM_NO_ECDAA
+    #define FW_GATED_ECDAA 0
+#else
+    #define FW_GATED_ECDAA 1
+#endif
 #ifdef FWTPM_NO_HASH_CMDS
     #define FW_GATED_HASH_CMDS 0
 #else
@@ -2262,6 +2267,7 @@ static const FwGateCase fwGateCases[] = {
     { TPM_CC_ECC_Parameters,     FW_GATED_ECDH,          "ECC_Parameters" },
     { TPM_CC_EC_Ephemeral,       FW_GATED_ZGEN_2PHASE,    "EC_Ephemeral" },
     { TPM_CC_ZGen_2Phase,        FW_GATED_ZGEN_2PHASE,    "ZGen_2Phase" },
+    { TPM_CC_Commit,             FW_GATED_ECDAA,         "Commit" },
     { TPM_CC_Hash,               FW_GATED_HASH_CMDS,     "Hash" },
     { TPM_CC_HashSequenceStart,  FW_GATED_HASH_CMDS,     "HashSequenceStart" },
     { TPM_CC_SequenceComplete,   FW_GATED_HASH_CMDS,     "SequenceComplete" },
@@ -17398,6 +17404,13 @@ static void test_fwtpm_nv_counter(void)
 }
 
 #ifndef FWTPM_NO_ATTESTATION
+/* Result of an ECDAA signature with a count that has no TPM2_Commit */
+#ifndef FWTPM_NO_ECDAA
+    #define FW_ECDAA_NO_COMMIT_RC TPM_RC_RANGE
+#else
+    #define FW_ECDAA_NO_COMMIT_RC TPM_RC_SCHEME
+#endif
+
 #ifdef HAVE_ECC
 /* TPMT_SIG_SCHEME parser must consume the extra UINT16 count field for
  * TPMS_SCHEME_ECDAA per Part 2 Sec. 11.2.1.5. Sending a Quote with
@@ -17447,7 +17460,7 @@ static void test_fwtpm_quote_ecdaa_scheme(void)
     XMEMSET(gCmd + pos, 0, PCR_SELECT_MAX); pos += PCR_SELECT_MAX;
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SCHEME);
+    AssertIntEQ(GetRspRC(gRsp), FW_ECDAA_NO_COMMIT_RC);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -17555,9 +17568,8 @@ static void test_fwtpm_sign_ecdaa_scheme(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    /* The ticket parsed, so the command got as far as the ECDAA signature,
-     * which is not implemented */
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SCHEME);
+    /* The ticket parsed, so the command got as far as the ECDAA signature */
+    AssertIntEQ(GetRspRC(gRsp), FW_ECDAA_NO_COMMIT_RC);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -34768,7 +34780,7 @@ static void test_fwtpm_ecdsa_signature_padding(void)
             packet.buf = gRsp;
             packet.size = sizeof(gRsp);
             AssertIntEQ(FwSignDigestAndAppend(&ctx, &obj, TPM_ALG_ECDSA,
-                TPM_ALG_SHA256, digest, sizeof(digest), &packet), 0);
+                TPM_ALG_SHA256, 0, digest, sizeof(digest), &packet), 0);
             AssertFalse(packet.overflow);
             packet.pos = 0;
             XMEMSET(&sig, 0, sizeof(sig));
@@ -34952,7 +34964,7 @@ static void test_fwtpm_rsa_hash_interop(UINT16 hashAlg,
     packet.buf = signatureBuf;
     packet.size = sizeof(signatureBuf);
     AssertIntEQ(FwSignDigestAndAppend(&ctx, obj, TPM_ALG_RSAPSS, hashAlg,
-        digest, digestSz, &packet), TPM_RC_SUCCESS);
+        0, digest, digestSz, &packet), TPM_RC_SUCCESS);
     AssertIntEQ(packet.overflow, 0);
     AssertIntEQ(packet.pos, 6 + 256);
     cipherSz = GetU16BE(signatureBuf + 4);
@@ -35001,7 +35013,7 @@ static void test_fwtpm_rsa_sha3_no_mgf(void)
     packet.size = sizeof(signatureBuf);
     AssertIntEQ(FwGetMgfType(TPM_ALG_SHA3_256), WC_MGF1NONE);
     AssertIntEQ(FwSignDigestAndAppend(&ctx, obj, TPM_ALG_RSAPSS,
-        TPM_ALG_SHA3_256, digest, sizeof(digest), &packet), TPM_RC_SCHEME);
+        TPM_ALG_SHA3_256, 0, digest, sizeof(digest), &packet), TPM_RC_SCHEME);
     XMEMSET(&sig, 0, sizeof(sig));
     sig.sigAlg = TPM_ALG_RSAPSS;
     sig.signature.rsapss.hash = TPM_ALG_SHA3_256;
@@ -40092,6 +40104,9 @@ static UINT32 CreateEccSignPrimaryCurve(FWTPM_CTX* ctx, UINT32 attributes,
     if (sigScheme != TPM_ALG_NULL) {
         PutU16BE(gCmd + pos, sigHashAlg); pos += 2;
     }
+    if (sigScheme == TPM_ALG_ECDAA) {
+        PutU16BE(gCmd + pos, 0); pos += 2; /* count */
+    }
     PutU16BE(gCmd + pos, curve); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
     PutU16BE(gCmd + pos, 0); pos += 2; /* x */
@@ -40311,6 +40326,539 @@ static void test_fwtpm_x509sign_load_import(void)
     fwtpm_pass("x509sign in LoadExternal, Import and Load:", 0);
 }
 #endif /* WOLFTPM_V185 */
+
+#ifndef FWTPM_NO_ECDAA
+/* A P-256 point for TPM2_Commit: x is the SHA-256 of commitS2 */
+static const byte commitS2[8] = {
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01
+};
+static const byte commitX2[32] = {
+    0x04, 0xAB, 0xC8, 0x82, 0x1A, 0x06, 0xE5, 0xA3,
+    0x09, 0x37, 0x96, 0x7D, 0x11, 0xAD, 0x10, 0x22,
+    0x1C, 0xB5, 0xAC, 0x3B, 0x52, 0x73, 0xE4, 0x34,
+    0xF1, 0x28, 0x4E, 0xE8, 0x71, 0x29, 0xA0, 0x61
+};
+static const byte commitY2[32] = {
+    0x57, 0x86, 0xE9, 0x7A, 0x9D, 0x0E, 0x06, 0x84,
+    0xAD, 0xDE, 0xC9, 0x17, 0xC4, 0x13, 0x64, 0x15,
+    0x1B, 0x45, 0x10, 0xA5, 0xBF, 0xB7, 0xD4, 0x2C,
+    0x8E, 0xE4, 0x3E, 0x86, 0x90, 0xF7, 0x98, 0x28
+};
+
+/* TPM2_Commit. P1 is absent when p1x is NULL, s2 and y2 when their size is
+ * 0. The response is in gRsp. */
+static TPM_RC SendCommit(FWTPM_CTX* ctx, UINT32 keyH, const byte* p1x,
+    const byte* p1y, int p1Sz, int s2Sz, int y2Sz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Commit);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, (UINT16)(4 + 2 * p1Sz)); pos += 2;
+    PutU16BE(gCmd + pos, (UINT16)p1Sz); pos += 2;
+    if (p1Sz > 0) {
+        memcpy(gCmd + pos, p1x, p1Sz); pos += p1Sz;
+    }
+    PutU16BE(gCmd + pos, (UINT16)p1Sz); pos += 2;
+    if (p1Sz > 0) {
+        memcpy(gCmd + pos, p1y, p1Sz); pos += p1Sz;
+    }
+    PutU16BE(gCmd + pos, (UINT16)s2Sz); pos += 2;
+    memcpy(gCmd + pos, commitS2, s2Sz); pos += s2Sz;
+    PutU16BE(gCmd + pos, (UINT16)y2Sz); pos += 2;
+    memcpy(gCmd + pos, commitY2, y2Sz); pos += y2Sz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* Copy out the point of a TPM2B_ECC_POINT. sz is 0 for an Empty Point.
+ * Returns the position after it. */
+static int GetCommitPoint(int pos, int sz, byte* x, byte* y)
+{
+    AssertIntEQ(GetU16BE(gRsp + pos), 4 + 2 * sz);
+    AssertIntEQ(GetU16BE(gRsp + pos + 2), sz);
+    AssertIntEQ(GetU16BE(gRsp + pos + 4 + sz), sz);
+    if (sz > 0) {
+        memcpy(x, gRsp + pos + 4, sz);
+        memcpy(y, gRsp + pos + 6 + sz, sz);
+    }
+    return pos + 6 + 2 * sz;
+}
+
+/* A commit of E = [r]G, which returns its counter */
+static UINT16 SendCommitG(FWTPM_CTX* ctx, UINT32 keyH, int sz, byte* ex,
+    byte* ey)
+{
+    int pos = TPM2_HEADER_SIZE + 4;
+
+    AssertIntEQ(SendCommit(ctx, keyH, NULL, NULL, 0, 0, 0), TPM_RC_SUCCESS);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, sz, ex, ey);
+    return GetU16BE(gRsp + pos);
+}
+
+/* Copy out an ECDAA TPMT_SIGNATURE */
+static void GetEcdaaSig(int pos, int sz, byte* k, byte* s)
+{
+    AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_ECDAA);
+    AssertIntEQ(GetU16BE(gRsp + pos + 2), TPM_ALG_SHA256);
+    AssertIntEQ(GetU16BE(gRsp + pos + 4), sz);
+    memcpy(k, gRsp + pos + 6, sz);
+    AssertIntEQ(GetU16BE(gRsp + pos + 6 + sz), sz);
+    memcpy(s, gRsp + pos + 8 + sz, sz);
+}
+
+/* TPM2_Sign with ECDAA and SHA-256 */
+static TPM_RC SendEcdaaSign(FWTPM_CTX* ctx, UINT32 keyH, UINT16 hashAlg,
+    UINT16 count, const byte* digest, int sz, byte* k, byte* s)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Sign);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, TPM_ALG_ECDAA); pos += 2;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    PutU16BE(gCmd + pos, count); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        GetEcdaaSig(TPM2_HEADER_SIZE + 4, sz, k, s);
+    }
+    return GetRspRC(gRsp);
+}
+
+/* out = H(a || b) with SHA-256. out can be b. */
+static void HashTwo(const byte* a, int aSz, const byte* b, int bSz, byte* out)
+{
+    wc_Sha256 sha;
+
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, a, (word32)aSz), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, b, (word32)bSz), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, out), 0);
+    wc_Sha256Free(&sha);
+}
+
+#if defined(ECC_SHAMIR) && !defined(WOLFSSL_SP_MATH)
+/* 1 if [s]B == E + [H(k || digest)]Q on the curve, as for ECDAA. B is the
+ * generator when bx is NULL. */
+static int EcdaaCheck(int wcCurve, int sz, const byte* bx, const byte* by,
+    const byte* qx, const byte* qy, const byte* ex, const byte* ey,
+    const byte* digest, const byte* k, const byte* s)
+{
+    const ecc_set_type* dp =
+        wc_ecc_get_curve_params(wc_ecc_get_curve_idx(wcCurve));
+    ecc_point* B = wc_ecc_new_point();
+    ecc_point* Q = wc_ecc_new_point();
+    ecc_point* R = wc_ecc_new_point();
+    mp_int a, p, n, t, u;
+    byte hash[WC_SHA256_DIGEST_SIZE];
+    byte out[66];
+    int ok;
+
+    AssertTrue(B != NULL && Q != NULL && R != NULL);
+    AssertIntEQ(mp_init_multi(&a, &p, &n, &t, &u, NULL), 0);
+    AssertIntEQ(mp_read_radix(&a, dp->Af, MP_RADIX_HEX), 0);
+    AssertIntEQ(mp_read_radix(&p, dp->prime, MP_RADIX_HEX), 0);
+    AssertIntEQ(mp_read_radix(&n, dp->order, MP_RADIX_HEX), 0);
+    if (bx != NULL) {
+        AssertIntEQ(mp_read_unsigned_bin(B->x, bx, sz), 0);
+        AssertIntEQ(mp_read_unsigned_bin(B->y, by, sz), 0);
+    }
+    else {
+        AssertIntEQ(mp_read_radix(B->x, dp->Gx, MP_RADIX_HEX), 0);
+        AssertIntEQ(mp_read_radix(B->y, dp->Gy, MP_RADIX_HEX), 0);
+    }
+    AssertIntEQ(mp_set(B->z, 1), 0);
+    AssertIntEQ(mp_read_unsigned_bin(Q->x, qx, sz), 0);
+    AssertIntEQ(mp_read_unsigned_bin(Q->y, qy, sz), 0);
+    AssertIntEQ(mp_set(Q->z, 1), 0);
+
+    HashTwo(k, sz, digest, WC_SHA256_DIGEST_SIZE, hash);
+    AssertIntEQ(mp_read_unsigned_bin(&t, hash, sizeof(hash)), 0);
+    AssertIntEQ(mp_mod(&t, &n, &t), 0);
+    AssertIntEQ(mp_sub(&n, &t, &t), 0);
+    AssertIntEQ(mp_read_unsigned_bin(&u, s, sz), 0);
+    AssertIntEQ(ecc_mul2add(B, &u, Q, &t, R, &a, &p, NULL), 0);
+    AssertIntEQ(mp_to_unsigned_bin_len(R->x, out, sz), 0);
+    ok = memcmp(out, ex, sz) == 0;
+    AssertIntEQ(mp_to_unsigned_bin_len(R->y, out, sz), 0);
+    ok = ok && memcmp(out, ey, sz) == 0;
+
+    mp_clear(&a);
+    mp_clear(&p);
+    mp_clear(&n);
+    mp_clear(&t);
+    mp_clear(&u);
+    wc_ecc_del_point(B);
+    wc_ecc_del_point(Q);
+    wc_ecc_del_point(R);
+    return ok;
+}
+#else
+#define EcdaaCheck(wcCurve, sz, bx, by, qx, qy, ex, ey, digest, k, s) \
+    ((void)(qx), (void)(qy), 1)
+#endif
+
+/* An ECDAA key and its public point */
+static UINT32 CreateEcdaaKey(FWTPM_CTX* ctx, UINT32 attributes, UINT16 curve,
+    int sz, byte* qx, byte* qy)
+{
+    UINT32 keyH = CreateEccSignPrimaryCurve(ctx, attributes, TPM_ALG_ECDAA,
+        TPM_ALG_SHA256, curve);
+    /* handle, parameterSize, then TPM2B_PUBLIC up to unique */
+    int pos = TPM2_HEADER_SIZE + 4 + 4 + 24;
+
+    AssertIntEQ(GetU16BE(gRsp + pos), sz);
+    memcpy(qx, gRsp + pos + 2, sz); pos += 2 + sz;
+    AssertIntEQ(GetU16BE(gRsp + pos), sz);
+    memcpy(qy, gRsp + pos + 2, sz);
+    return keyH;
+}
+
+/* ECDAA on each curve (Part 1 Sec.44.3.3.3), and each commit signs once */
+static void test_fwtpm_ecdaa(void)
+{
+    static const UINT16 curves[] = {
+        TPM_ECC_NIST_P256, TPM_ECC_NIST_P384,
+    #ifdef FWTPM_HAVE_ECC521
+        TPM_ECC_NIST_P521,
+    #endif
+    };
+    static const int keySz[] = { 32, 48, 66 };
+    static const int wcCurve[] = {
+        ECC_SECP256R1, ECC_SECP384R1, ECC_SECP521R1
+    };
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    UINT16 count = 0;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], ex[66], ey[66], ex2[66], ey2[66], k[66], s[66];
+    int i, sz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(curves) / sizeof(curves[0])); i++) {
+        sz = keySz[i];
+        keyH = CreateEcdaaKey(&ctx, 0x00040472, curves[i], sz, qx, qy);
+        AssertIntEQ(SendCommitG(&ctx, keyH, sz, ex, ey), count);
+        /* a count that is still to come */
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+            (UINT16)(count + 1), digest, sz, k, s), TPM_RC_RANGE);
+        /* a sign that fails leaves the commit */
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA384, count, digest,
+            sz, k, s), TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, count, digest,
+            sz, k, s), TPM_RC_SUCCESS);
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 1);
+        s[sz - 1] ^= 1;
+    #if defined(ECC_SHAMIR) && !defined(WOLFSSL_SP_MATH)
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 0);
+    #endif
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, count, digest,
+            sz, k, s), TPM_RC_VALUE);
+
+        /* signed out of order */
+        AssertIntEQ(SendCommitG(&ctx, keyH, sz, ex, ey), count + 1);
+        AssertIntEQ(SendCommitG(&ctx, keyH, sz, ex2, ey2), count + 2);
+        AssertIntNE(memcmp(ex, ex2, sz), 0);
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+            (UINT16)(count + 2), digest, sz, k, s), TPM_RC_SUCCESS);
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex2, ey2,
+            digest, k, s), 1);
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+            (UINT16)(count + 1), digest, sz, k, s), TPM_RC_SUCCESS);
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 1);
+        count = (UINT16)(count + 3);
+
+        /* a NULL inScheme has no count */
+        AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL,
+            digest, sizeof(digest), NULL, NULL),
+            TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+        FlushHandle(&ctx, keyH);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECDAA sign:", 0);
+}
+
+/* The points of TPM2_Commit, and its errors (Part 3 Sec.19.2) */
+static void test_fwtpm_commit(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 keyH, otherH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], kx[66], ky[66], lx[66], ly[66], ex[66], ey[66];
+    byte k[66], s[66], bad[32];
+    int pos;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    memcpy(bad, commitY2, sizeof(bad));
+    bad[31] ^= 1;
+
+    /* errors, none of which uses up a count */
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 8, 0),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_3);
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 0, 32),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_3);
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 8, 31),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendCommit(&ctx, keyH, commitX2, bad, 32, 0, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+    otherH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+    AssertIntEQ(SendCommit(&ctx, otherH, NULL, NULL, 0, 0, 0),
+        TPM_RC_SCHEME | TPM_RC_H | TPM_RC_1);
+    FlushHandle(&ctx, otherH);
+    otherH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_NULL,
+        TPM_ALG_NULL);
+    AssertIntEQ(SendCommit(&ctx, otherH, NULL, NULL, 0, 0, 0),
+        TPM_RC_SCHEME | TPM_RC_H | TPM_RC_1);
+    FlushHandle(&ctx, otherH);
+    AssertTrue(ctx.commitCount == 0 && ctx.commitArray == 0);
+
+    /* P1 only: E = [r]P1 */
+    AssertIntEQ(SendCommit(&ctx, keyH, commitX2, commitY2, 32, 0, 0),
+        TPM_RC_SUCCESS);
+    pos = GetCommitPoint(TPM2_HEADER_SIZE + 4, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, 32, ex, ey);
+    AssertIntEQ(GetU16BE(gRsp + pos), 0);
+
+    /* s2 and y2 only: K = [d]P2 and L = [r]P2 */
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 8, 32),
+        TPM_RC_SUCCESS);
+    pos = GetCommitPoint(TPM2_HEADER_SIZE + 4, 32, kx, ky);
+    pos = GetCommitPoint(pos, 32, lx, ly);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    AssertIntEQ(GetU16BE(gRsp + pos), 1);
+    AssertIntNE(memcmp(lx, ex, 32), 0);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, 1, digest, 32, k,
+        s), TPM_RC_SUCCESS);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, commitX2, commitY2, kx, ky, lx,
+        ly, digest, k, s), 1);
+
+    /* both, with P1 = P2 */
+    AssertIntEQ(SendCommit(&ctx, keyH, commitX2, commitY2, 32, 8, 32),
+        TPM_RC_SUCCESS);
+    pos = GetCommitPoint(TPM2_HEADER_SIZE + 4, 32, kx, ky);
+    pos = GetCommitPoint(pos, 32, lx, ly);
+    pos = GetCommitPoint(pos, 32, ex, ey);
+    AssertIntEQ(GetU16BE(gRsp + pos), 2);
+    AssertIntEQ(memcmp(lx, ex, 32), 0);
+    AssertIntEQ(memcmp(ly, ey, 32), 0);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Commit:", 0);
+}
+
+/* Startup(CLEAR) after Shutdown(shutdownType) */
+static void CommitStartup(FWTPM_CTX* ctx, UINT16 shutdownType)
+{
+    int pos, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Shutdown);
+    PutU16BE(gCmd + pos, shutdownType); pos += 2;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    ctx->wasStarted = 0;
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Startup);
+    PutU16BE(gCmd + pos, TPM_SU_CLEAR); pos += 2;
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+
+/* How long a commit lasts (Part 1 Sec.44.2.5) */
+static void test_fwtpm_commit_window(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], ex[66], ey[66], first[66], firstY[66];
+    byte k[66], s[66];
+    int i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* across the wrap of the 16-bit counter */
+    ctx.commitCount = 0x1FFFE;
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), 0xFFFE);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, first, firstY), 0xFFFF);
+    for (i = 0; i < FWTPM_SPLIT_MAX - 1; i++) {
+        AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), i);
+    }
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, 0xFFFE, digest, 32,
+        k, s), TPM_RC_RANGE);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, 0xFFFF, digest, 32,
+        k, s), TPM_RC_SUCCESS);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, first,
+        firstY, digest, k, s), 1);
+
+    /* TPM Restart keeps the commits, for the same key made again */
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), FWTPM_SPLIT_MAX - 1);
+    CommitStartup(&ctx, TPM_SU_STATE);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+        FWTPM_SPLIT_MAX - 1, digest, 32, k, s), TPM_RC_SUCCESS);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, ex, ey,
+        digest, k, s), 1);
+
+    /* TPM Reset drops them, and the same count makes another point */
+    CommitStartup(&ctx, TPM_SU_CLEAR);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+        FWTPM_SPLIT_MAX - 2, digest, 32, k, s), TPM_RC_RANGE);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, first, firstY), 0);
+    CommitStartup(&ctx, TPM_SU_CLEAR);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), 0);
+    AssertIntNE(memcmp(first, ex, 32), 0);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Commit lifetime:", 0);
+}
+
+/* An attestation with ECDAA names neither the signer nor the caller's data,
+ * which is signed apart from it (Part 1 Sec.44.3.3.3) */
+static void test_fwtpm_attest_ecdaa(void)
+{
+    static const byte data[5] = { 1, 2, 3, 4, 5 };
+    FWTPM_CTX ctx;
+    UINT32 keyH, cc;
+    UINT16 count;
+    byte qx[66], qy[66], ex[66], ey[66], k[66], s[66];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    int i, pos, sz, dataSz, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    keyH = CreateEcdaaKey(&ctx, 0x00050472, TPM_ECC_NIST_P256, 32, qx, qy);
+
+    for (i = 0; i < 4; i++) {
+        cc = (i & 1) ? TPM_CC_Certify : TPM_CC_Quote;
+        dataSz = (i & 2) ? (int)sizeof(data) : 0;
+        count = SendCommitG(&ctx, keyH, 32, ex, ey);
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+        PutU32BE(gCmd + pos, keyH); pos += 4;
+        if (cc == TPM_CC_Certify) {
+            PutU32BE(gCmd + pos, keyH); pos += 4;
+            PutU32BE(gCmd + pos, 18); pos += 4;
+            PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+            PutU32BE(gCmd + pos, 0); pos += 4; /* nonce, attributes, hmac */
+            gCmd[pos++] = 0;
+            PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+            PutU32BE(gCmd + pos, 0); pos += 4;
+            gCmd[pos++] = 0;
+        }
+        else {
+            pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        }
+        PutU16BE(gCmd + pos, (UINT16)dataSz); pos += 2;
+        memcpy(gCmd + pos, data, dataSz); pos += dataSz;
+        PutU16BE(gCmd + pos, TPM_ALG_ECDAA); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU16BE(gCmd + pos, count); pos += 2;
+        if (cc == TPM_CC_Quote) {
+            PutU32BE(gCmd + pos, 0); pos += 4;
+        }
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+        pos = TPM2_HEADER_SIZE + 4;
+        sz = GetU16BE(gRsp + pos); pos += 2;
+        AssertIntEQ(GetU16BE(gRsp + pos + 6), 0); /* qualifiedSigner */
+        AssertIntEQ(GetU16BE(gRsp + pos + 8), 0); /* extraData */
+        if (cc == TPM_CC_Certify) {
+            AssertIntEQ(GetU16BE(gRsp + pos + 35), 34); /* name */
+            AssertIntEQ(GetU16BE(gRsp + pos + 71), 0); /* qualifiedName */
+            AssertIntEQ(sz, 73);
+        }
+        AssertIntEQ(wc_Sha256Hash(gRsp + pos, (word32)sz, digest), 0);
+        if (dataSz > 0) {
+            HashTwo(data, dataSz, digest, sizeof(digest), digest);
+        }
+        GetEcdaaSig(pos + sz, 32, k, s);
+        AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 1);
+
+        /* the commit is used up */
+        FWTPM_ProcessCommand(&ctx, gCmd, (int)GetU32BE(gCmd + 2), gRsp,
+            &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    }
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Quote and Certify with ECDAA:", 0);
+}
+
+#ifdef WOLFTPM_MLDSA_SIGN
+/* TPM2_SignDigest takes the count from its signature context */
+static void test_fwtpm_signdigest_ecdaa(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    UINT16 count;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], ex[66], ey[66], k[66], s[66];
+    int pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    (void)SendCommitG(&ctx, keyH, 32, ex, ey);
+    count = SendCommitG(&ctx, keyH, 32, ex, ey);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_SignDigest);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 2); pos += 2; /* context */
+    PutU16BE(gCmd + pos, count); pos += 2;
+    PutU16BE(gCmd + pos, sizeof(digest)); pos += 2;
+    memcpy(gCmd + pos, digest, sizeof(digest)); pos += sizeof(digest);
+    PutU16BE(gCmd + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    GetEcdaaSig(TPM2_HEADER_SIZE + 4, 32, k, s);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, ex, ey,
+        digest, k, s), 1);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("SignDigest with ECDAA:", 0);
+}
+#endif /* WOLFTPM_MLDSA_SIGN */
+#endif /* !FWTPM_NO_ECDAA */
 
 /* Results of signing and of verifying with ECSCHNORR where an ECDSA
  * signature or key is used */
@@ -45882,6 +46430,15 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_x509sign_load_import();
 #endif
     test_fwtpm_ecc_sign_scheme();
+#ifndef FWTPM_NO_ECDAA
+    test_fwtpm_ecdaa();
+    test_fwtpm_commit();
+    test_fwtpm_commit_window();
+    test_fwtpm_attest_ecdaa();
+#ifdef WOLFTPM_MLDSA_SIGN
+    test_fwtpm_signdigest_ecdaa();
+#endif
+#endif
 #ifndef FWTPM_NO_ECSCHNORR
     test_fwtpm_ecschnorr();
 #ifdef WOLFSSL_SHA384
