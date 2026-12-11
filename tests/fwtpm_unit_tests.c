@@ -45195,6 +45195,429 @@ static void test_fwtpm_parameter_numbers(void)
     fwtpm_pass("Parameter numbers:", 0);
 }
 
+/* A PCR other than 0, which a missing pcrNum would read as */
+#define TRUNC_PCR (IMPLEMENTATION_PCR - 1)
+
+/* State a truncated command could change. */
+typedef struct TruncState {
+    TPM2B_DIGEST pcrPolicy0;
+    TPM2B_DIGEST pcrPolicyN;
+    TPM2B_AUTH pcrAuthN;
+    TPM2B_DIGEST policyDigest;
+#ifndef FWTPM_NO_DA
+    UINT32 daMaxTries;
+    UINT32 daRecoveryTime;
+    UINT32 daLockoutRecovery;
+#endif
+    int shDisabled;
+    int ehDisabled;
+    int disableClear;
+    TPM2B_AUTH ownerAuth;
+    byte pcrEvent[FWTPM_PCR_SIZE];
+    TPM2B_AUTH nvAuth[FWTPM_MAX_NV_INDICES];
+    byte nvData[FWTPM_MAX_NV_INDICES][32];
+    int nvWritten[FWTPM_MAX_NV_INDICES];
+    word32 nvWritePos;
+    UINT64 clockOffset;
+    TPM2B_DIGEST ownerPolicy;
+    word32 sessSum;
+    word32 hashSeqSum;
+} TruncState;
+
+static word32 TruncSum(const void* p, size_t n)
+{
+    const byte* b = (const byte*)p;
+    word32 sum = 2166136261U;
+
+    while (n-- > 0) {
+        sum = (sum ^ *b++) * 16777619U;
+    }
+    return sum;
+}
+
+static void TruncSnapshot(const FWTPM_CTX* ctx, UINT32 sessH,
+    TruncState* st)
+{
+    int i;
+
+    memset(st, 0, sizeof(*st));
+    st->pcrPolicy0 = ctx->pcrPolicy[0];
+    st->pcrPolicyN = ctx->pcrPolicy[TRUNC_PCR];
+    st->pcrAuthN = ctx->pcrAuth[TRUNC_PCR];
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (sessH != 0 && ctx->sessions[i].used &&
+                ctx->sessions[i].handle == sessH) {
+            st->policyDigest = ctx->sessions[i].policyDigest;
+            st->sessSum = TruncSum(&ctx->sessions[i],
+                sizeof(ctx->sessions[i]));
+        }
+    }
+#ifndef FWTPM_NO_DA
+    st->daMaxTries = ctx->daMaxTries;
+    st->daRecoveryTime = ctx->daRecoveryTime;
+    st->daLockoutRecovery = ctx->daLockoutRecovery;
+#endif
+    st->shDisabled = ctx->shDisabled;
+    st->ehDisabled = ctx->ehDisabled;
+    st->disableClear = ctx->disableClear;
+    st->ownerAuth = ctx->ownerAuth;
+    st->nvWritePos = ctx->nvWritePos;
+    st->clockOffset = ctx->clockOffset;
+    st->ownerPolicy = ctx->ownerPolicy;
+#ifndef FWTPM_NO_HASH_CMDS
+    st->hashSeqSum = TruncSum(ctx->hashSeq, sizeof(ctx->hashSeq));
+#endif
+    memcpy(st->pcrEvent, ctx->pcrDigest[0], FWTPM_PCR_SIZE);
+#ifndef FWTPM_NO_NV
+    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+        const FWTPM_NvIndex* nv = &ctx->nvIndices[i];
+        if (nv->inUse) {
+            st->nvAuth[i] = nv->authValue;
+            st->nvWritten[i] = nv->written;
+            memcpy(st->nvData[i], nv->data,
+                nv->nvPublic.dataSize < sizeof(st->nvData[i]) ?
+                nv->nvPublic.dataSize : sizeof(st->nvData[i]));
+        }
+    }
+#endif
+}
+
+/* Sends cc with every parameter length short of the whole and expects each
+ * to be refused, with TPM_RC_INSUFFICIENT for the first parameter cut off or
+ * the TPM_RC_COMMAND_SIZE some handlers return for a short parameter, and no
+ * change. ends holds where each parameter ends. Then sends the whole
+ * command. */
+static TPM_RC SendTruncatedParams(FWTPM_CTX* ctx, UINT32 cc,
+    const UINT32* handles, int n, int nAuth, UINT32 sessH,
+    const byte* params, const byte* ends, int nEnds)
+{
+    TruncState before, after;
+    TPM_RC rc, expect;
+    int paramsSz = ends[nEnds - 1];
+    int i, k = 0;
+
+    for (i = 0; i < paramsSz; i++) {
+        while (ends[k] <= i) {
+            k++;
+        }
+        expect = TPM_RC_INSUFFICIENT | TPM_RC_P | (TPM_RC_1 * (k + 1));
+        /* The clock checkpoint may write NV on any command */
+        AssertIntEQ(FWTPM_Clock_Update(ctx), 0);
+        TruncSnapshot(ctx, sessH, &before);
+        rc = SendHandleParams(ctx, cc, handles, n, nAuth, NULL, 0, params, i);
+        if (rc != expect && rc != TPM_RC_COMMAND_SIZE) {
+            printf("CC 0x%x, %d of %d parameter bytes: rc 0x%x\n",
+                (unsigned)cc, i, paramsSz, (unsigned)rc);
+        }
+        AssertTrue(rc == expect || rc == TPM_RC_COMMAND_SIZE);
+        TruncSnapshot(ctx, sessH, &after);
+        AssertIntEQ(memcmp(&before, &after, sizeof(before)), 0);
+    }
+    return SendHandleParams(ctx, cc, handles, n, nAuth, NULL, 0, params,
+        paramsSz);
+}
+#define TRUNC_ENDS(e) (e), (int)sizeof(e)
+
+/* A command that ends before its parameters do is refused with
+ * TPM_RC_INSUFFICIENT, as the reference returns when unmarshalling runs out,
+ * rather than run with the missing parameters read as zero. */
+static void test_fwtpm_truncated_params(void)
+{
+#ifndef FWTPM_NO_DA
+    static const byte daParams[] = {
+        0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 30 };
+    static const byte daEnds[] = { 4, 8, 12 };
+#endif
+    static const byte hierParams[] = { 0x40, 0, 0, 0x0B, 1 };
+    static const byte hierEnds[] = { 4, 5 };
+    static const byte clearParams[] = { 1 };
+    static const byte clearEnds[] = { 1 };
+    static const byte pcrAuthParams[] = { 0, 4, 1, 2, 3, 4 };
+    static const byte pcrAuthEnds[] = { 6 };
+    static const byte sessParams[] = {
+        0, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0, 0, TPM_SE_HMAC, 0, 0x10, 0, 0x0B }; /* NULL symmetric, SHA-256 */
+    static const byte sessEnds[] = { 18, 20, 21, 23, 25 };
+    static const byte createParams[] = {
+        0, 4, 0, 0, 0, 0,                   /* inSensitive */
+        0, 16, 0, 0x08, 0, 0x0B,            /* keyedHash, SHA-256 */
+        0x00, 0x04, 0x04, 0x72, 0, 0,       /* attributes, authPolicy */
+        0, 0x05, 0, 0x0B, 0, 0 };           /* HMAC SHA-256, unique */
+    static const byte createEnds[] = { 6, 24 };
+    static const byte authParams[] = { 0, 4, 'a', 'b', 'c', 'd' };
+    static const byte authEnds[] = { 6 };
+    static const byte noAuthParams[] = { 0, 0 };
+    static const byte eventParams[] = { 0, 4, 1, 2, 3, 4 };
+    static const byte eventEnds[] = { 6 };
+#ifndef FWTPM_NO_NV
+    static const byte nvReadParams[] = { 0, 4, 0, 0 };
+    static const byte nvReadEnds[] = { 2, 4 };
+    static const byte nvWriteParams[] = { 0, 4, 1, 2, 3, 4, 0, 0 };
+    static const byte nvRewriteParams[] = { 0, 4, 9, 8, 7, 6, 0, 0 };
+    static const byte nvRewriteEnds[] = { 6, 8 };
+    UINT32 nvExtIdx = 0x01500062;
+#endif
+#ifndef FWTPM_NO_POLICY
+    static const byte writtenParams[] = { 1 };
+    static const byte writtenEnds[] = { 1 };
+#ifndef FWTPM_NO_NV
+    static const byte policyNvParams[] = { 0, 1, 0x5A, 0, 0, 0, 0 };
+    static const byte policyNvEnds[] = { 3, 5, 7 };
+#endif
+#endif
+#ifndef FWTPM_NO_AUDIT
+    static const byte auditParams[] = { 0, 0, 0, 0x10 };
+    static const byte auditEnds[] = { 2, 4 };
+#endif
+    static const byte pcrPolicyEnds[] = { 34, 36, 40 };
+#ifndef FWTPM_NO_CLOCK
+    static const byte clockParams[] = { 0, 0, 0, 1, 0, 0, 0, 0 };
+    static const byte clockEnds[] = { 8 };
+#endif
+    static const byte evictParams[] = { 0x81, 0, 0, 0x10 };
+    static const byte evictEnds[] = { 4 };
+#ifndef FWTPM_NO_HASH_CMDS
+    static const byte seqParams[] = { 0, 0, 0, 0x0B };
+    static const byte seqEnds[] = { 2, 4 };
+    static const byte eventSeqParams[] = { 0, 0, 0, 0x10 };
+#endif
+#ifndef FWTPM_NO_POLICY
+    static const byte ccParams[] = { 0, 0, 0x01, 0x7B }; /* GetRandom */
+    static const byte ccEnds[] = { 4 };
+    static const byte localityParams[] = { 1 };
+    static const byte localityEnds[] = { 1 };
+    static const byte secretParams[] = {
+        0, 4, 1, 2, 3, 4, 0, 4, 5, 6, 7, 8, 0, 2, 9, 10, 0, 0, 0, 0 };
+    static const byte secretEnds[] = { 6, 12, 16, 20 };
+    static const byte ticketParams[] = {
+        0, 8, 0, 0, 0, 0, 0, 0, 0, 0,       /* timeout */
+        0, 0, 0, 0, 0, 0,                   /* cpHashA, policyRef, authName */
+        0x80, 0x23, 0x40, 0, 0, 0x01, 0, 0 }; /* AUTH_SECRET, owner, empty */
+    static const byte ticketEnds[] = { 10, 12, 14, 16, 24 };
+    static const byte authorizeEnds[] = { 2, 4, 40, 48 };
+    byte authorizeParams[48];
+#endif
+#if defined(WOLFTPM_HASH_MLDSA) && defined(WOLFTPM_MLDSA_SIGN)
+    static const byte signEnds[] = { 2, 36, 44 };
+    byte signParams[44];
+#endif
+    byte primaryPolicyParams[2 + 32 + 2];
+    static const byte primaryPolicyEnds[] = { 34, 36 };
+    byte pcrPolicyParams[2 + 32 + 2 + 4];
+    FWTPM_CTX ctx;
+    UINT32 h[3];
+    UINT32 nvIdx = 0x01500061;
+    UINT32 sessH = 0;
+    UINT32 seqH;
+    int pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+#ifndef FWTPM_NO_DA
+    h[0] = TPM_RH_LOCKOUT;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_DictionaryAttackParameters,
+        h, 1, 1, 0, daParams, TRUNC_ENDS(daEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.daMaxTries, 10);
+#endif
+
+    h[0] = TPM_RH_PLATFORM;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_HierarchyControl, h, 1, 1,
+        0, hierParams, TRUNC_ENDS(hierEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.ehDisabled, 0);
+
+    ctx.disableClear = 1;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_ClearControl, h, 1, 1, 0,
+        clearParams, TRUNC_ENDS(clearEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.disableClear, 1);
+    ctx.disableClear = 0;
+
+    pos = 0;
+    PutU16BE(pcrPolicyParams + pos, 32); pos += 2;
+    memset(pcrPolicyParams + pos, 0x11, 32); pos += 32;
+    PutU16BE(pcrPolicyParams + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(pcrPolicyParams + pos, TRUNC_PCR);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PCR_SetAuthPolicy, h, 1, 1,
+        0, pcrPolicyParams, TRUNC_ENDS(pcrPolicyEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrPolicy[TRUNC_PCR].size, 32);
+
+    h[0] = TRUNC_PCR;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PCR_SetAuthValue, h, 1, 1,
+        0, pcrAuthParams, TRUNC_ENDS(pcrAuthEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrAuth[TRUNC_PCR].size, 4);
+
+    h[0] = 0;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PCR_Event, h, 1, 1, 0,
+        eventParams, TRUNC_ENDS(eventEnds)), TPM_RC_SUCCESS);
+
+    h[0] = TPM_RH_NULL;
+    h[1] = TPM_RH_NULL;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_StartAuthSession, h, 2, 0,
+        0, sessParams, TRUNC_ENDS(sessEnds)), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+#ifdef HAVE_ECC
+    h[0] = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+#else
+    h[0] = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(h[0], 0);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_CreateLoaded, h, 1, 1, 0,
+        createParams, TRUNC_ENDS(createEnds)), TPM_RC_SUCCESS);
+    h[1] = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+#ifndef FWTPM_NO_HASH_CMDS
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_HMAC_Start, h + 1, 1, 1, 0,
+        seqParams, TRUNC_ENDS(seqEnds)), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+#endif
+    FlushHandle(&ctx, h[1]);
+    h[1] = h[0];
+    h[0] = TPM_RH_OWNER;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_EvictControl, h, 2, 1, 0,
+        evictParams, TRUNC_ENDS(evictEnds)), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, h[1]);
+    h[1] = 0x81000010;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_EvictControl, h, 2, 1, NULL, 0,
+        evictParams, (int)sizeof(evictParams)), TPM_RC_SUCCESS);
+
+#ifndef FWTPM_NO_CLOCK
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_ClockSet, h, 1, 1, 0,
+        clockParams, TRUNC_ENDS(clockEnds)), TPM_RC_SUCCESS);
+#endif
+    pos = 0;
+    PutU16BE(primaryPolicyParams + pos, 32); pos += 2;
+    memset(primaryPolicyParams + pos, 0x22, 32); pos += 32;
+    PutU16BE(primaryPolicyParams + pos, TPM_ALG_SHA256);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_SetPrimaryPolicy, h, 1, 1, 0,
+        primaryPolicyParams, TRUNC_ENDS(primaryPolicyEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.ownerPolicy.size, 32);
+
+#ifndef FWTPM_NO_HASH_CMDS
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_HashSequenceStart, h, 0, 0,
+        0, seqParams, TRUNC_ENDS(seqEnds)), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_SequenceUpdate, &seqH, 1, 1,
+        0, eventParams, TRUNC_ENDS(eventEnds)), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, seqH);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_HashSequenceStart, h, 0, 0,
+        NULL, 0, eventSeqParams, (int)sizeof(eventSeqParams)),
+        TPM_RC_SUCCESS);
+    h[0] = TPM_RH_NULL;
+    h[1] = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_EventSequenceComplete, h, 2,
+        2, 0, eventParams, TRUNC_ENDS(eventEnds)), TPM_RC_SUCCESS);
+#endif
+    (void)seqH;
+
+#ifndef FWTPM_NO_NV
+    pos = BuildNvDefineCmd(gCmd, nvIdx, 4,
+        TPMA_NV_OWNERREAD | TPMA_NV_OWNERWRITE | TPMA_NV_NO_DA);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    h[0] = TPM_RH_OWNER;
+    h[1] = nvIdx;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_NV_Write, h, 2, 1, NULL, 0,
+        nvWriteParams, (int)sizeof(nvWriteParams)), TPM_RC_SUCCESS);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_NV_Read, h, 2, 1, 0,
+        nvReadParams, TRUNC_ENDS(nvReadEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_NV_Write, h, 2, 1, 0,
+        nvRewriteParams, TRUNC_ENDS(nvRewriteEnds)), TPM_RC_SUCCESS);
+
+    pos = BuildNvDefineCmd(gCmd, nvExtIdx, 32, TPMA_NV_OWNERREAD |
+        TPMA_NV_OWNERWRITE | TPMA_NV_NO_DA | ((UINT32)TPM_NT_EXTEND << 4));
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    h[1] = nvExtIdx;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_NV_Extend, h, 2, 1, 0,
+        eventParams, TRUNC_ENDS(eventEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvExtIdx),
+        TPM_RC_SUCCESS);
+    h[1] = nvIdx;
+#endif
+
+#ifndef FWTPM_NO_POLICY
+    sessH = StartSessionHelper(&ctx, TPM_SE_TRIAL);
+    AssertIntNE(sessH, 0);
+#ifndef FWTPM_NO_NV
+    h[2] = sessH;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicyNV, h, 3, 1, sessH,
+        policyNvParams, TRUNC_ENDS(policyNvEnds)), TPM_RC_SUCCESS);
+#endif
+    h[0] = sessH;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicyNvWritten, h, 1, 0,
+        sessH, writtenParams, TRUNC_ENDS(writtenEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicyCommandCode, h, 1, 0,
+        sessH, ccParams, TRUNC_ENDS(ccEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicyLocality, h, 1, 0,
+        sessH, localityParams, TRUNC_ENDS(localityEnds)), TPM_RC_SUCCESS);
+    pos = 0;
+    PutU16BE(authorizeParams + pos, 0); pos += 2;  /* approvedPolicy */
+    PutU16BE(authorizeParams + pos, 0); pos += 2;  /* policyRef */
+    PutU16BE(authorizeParams + pos, 34); pos += 2; /* keySign */
+    PutU16BE(authorizeParams + pos, TPM_ALG_SHA256); pos += 2;
+    memset(authorizeParams + pos, 0x33, 32); pos += 32;
+    PutU16BE(authorizeParams + pos, TPM_ST_VERIFIED); pos += 2;
+    PutU32BE(authorizeParams + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(authorizeParams + pos, 0);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicyAuthorize, h, 1, 0,
+        sessH, authorizeParams, TRUNC_ENDS(authorizeEnds)), TPM_RC_SUCCESS);
+    h[0] = TPM_RH_OWNER;
+    h[1] = sessH;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicySecret, h, 2, 1,
+        sessH, secretParams, TRUNC_ENDS(secretEnds)), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, sessH);
+    sessH = StartSessionHelper(&ctx, TPM_SE_POLICY);
+    AssertIntNE(sessH, 0);
+    h[0] = sessH;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_PolicyTicket, h, 1, 0,
+        sessH, ticketParams, TRUNC_ENDS(ticketEnds)),
+        TPM_RC_TICKET | TPM_RC_P | TPM_RC_5);
+    FlushHandle(&ctx, sessH);
+#endif
+#ifndef FWTPM_NO_NV
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+        TPM_RC_SUCCESS);
+#endif
+
+#ifndef FWTPM_NO_AUDIT
+    h[0] = TPM_RH_ENDORSEMENT;
+    h[1] = TPM_RH_NULL;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_GetCommandAuditDigest, h, 2,
+        2, 0, auditParams, TRUNC_ENDS(auditEnds)), TPM_RC_SUCCESS);
+#endif
+
+#if defined(WOLFTPM_HASH_MLDSA) && defined(WOLFTPM_MLDSA_SIGN)
+    pos = BuildCreatePrimaryHashMldsaAttrs(gCmd, 0x00040472); /* noDA */
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    h[0] = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = 0;
+    PutU16BE(signParams + pos, 0); pos += 2;  /* context */
+    PutU16BE(signParams + pos, 32); pos += 2; /* digest */
+    memset(signParams + pos, 0x44, 32); pos += 32;
+    PutU16BE(signParams + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(signParams + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(signParams + pos, 0);
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_SignDigest, h, 1, 1, 0,
+        signParams, TRUNC_ENDS(signEnds)), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, h[0]);
+#endif
+
+    h[0] = TPM_RH_OWNER;
+    AssertIntEQ(SendTruncatedParams(&ctx, TPM_CC_HierarchyChangeAuth, h, 1,
+        1, 0, authParams, TRUNC_ENDS(authEnds)), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.ownerAuth.size, 4);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_HierarchyChangeAuth, h, 1, 1,
+        authParams + 2, 4, noAuthParams, (int)sizeof(noAuthParams)),
+        TPM_RC_SUCCESS);
+
+    (void)nvIdx;
+    (void)rspSize;
+    (void)sessH;
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Truncated parameters:", 0);
+}
+
 #ifdef HAVE_ECC
 /* CreatePrimary of an ECC P-256 key in the owner hierarchy. Returns the
  * response code, and the handle in gRsp. */
@@ -45285,6 +45708,74 @@ static void test_fwtpm_sign_ticket_codes(void)
 }
 #endif /* HAVE_ECC */
 
+/* The KDF of a keyedHash XOR scheme is a TPMI_ALG_KDF. */
+static void test_fwtpm_xor_scheme_kdf(void)
+{
+    static const UINT16 kdfs[] = { TPM_ALG_NULL, TPM_ALG_MGF1,
+        TPM_ALG_KDF1_SP800_56A, TPM_ALG_KDF2, TPM_ALG_KDF1_SP800_108,
+        TPM_ALG_HKDF, 0x0099 };
+    /* empty sensitive, public area, then outsideInfo and creationPCR */
+    byte primary[] = {
+        0, 4, 0, 0, 0, 0,
+        0, 18, 0, 0x08, 0, 0x0B, 0, 0x02, 0x04, 0x72, 0, 0,
+        0, 0x0A, 0, 0x0B, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0
+    };
+    byte external[2 + 2 + 16 + 2 + 32 + 4];
+    byte params[] = { 0, 0x08, 0, 0x0A, 0, 0x0B, 0, 0 };
+    FWTPM_CTX ctx;
+    UINT32 h = TPM_RH_OWNER;
+    TPM_RC expect;
+    int i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* no sensitive, public area with a 32 byte unique, null hierarchy */
+    memset(external, 0x5A, sizeof(external));
+    PutU16BE(external, 0);
+    PutU16BE(external + 2, 16 + 2 + 32);
+    memcpy(external + 4, primary + 8, 16);
+    PutU32BE(external + 8, TPMA_OBJECT_userWithAuth | TPMA_OBJECT_decrypt);
+    PutU16BE(external + 20, 32);
+    PutU32BE(external + 54, TPM_RH_NULL);
+
+    for (i = 0; i < (int)(sizeof(kdfs) / sizeof(kdfs[0])); i++) {
+        expect = (kdfs[i] == 0x0099) ? TPM_RC_KDF | TPM_RC_P | TPM_RC_2 :
+            TPM_RC_SUCCESS;
+        PutU16BE(primary + 22, kdfs[i]);
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1,
+            NULL, 0, primary, (int)sizeof(primary)), expect);
+        if (expect == TPM_RC_SUCCESS) {
+            FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+        }
+        /* cut after the KDF, then inside it */
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1,
+            NULL, 0, primary, 24), (expect != TPM_RC_SUCCESS) ? expect :
+            TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_2);
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1,
+            NULL, 0, primary, 23), TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_2);
+
+        PutU16BE(external + 18, kdfs[i]);
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_LoadExternal, NULL, 0, 0,
+            NULL, 0, external, (int)sizeof(external)), expect);
+        if (expect == TPM_RC_SUCCESS) {
+            FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+        }
+
+        PutU16BE(params + 6, kdfs[i]);
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_TestParms, NULL, 0, 0,
+            NULL, 0, params, (int)sizeof(params)),
+            (expect == TPM_RC_SUCCESS) ? TPM_RC_SUCCESS :
+            TPM_RC_KDF | TPM_RC_P | TPM_RC_1);
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_TestParms, NULL, 0, 0,
+            NULL, 0, params, (int)sizeof(params) - 1), TPM_RC_INSUFFICIENT);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("KeyedHash XOR scheme KDF:", 0);
+}
+
 #ifdef HAVE_ECC
 /* An algorithm this TPM does not have, and a template that Part 2
  * Sec.12.2.3.5 and 12.2.3.6 do not allow, are refused with the number of
@@ -45299,6 +45790,27 @@ static void test_fwtpm_unknown_alg_and_template_codes(void)
         0, 10, 0, 0x99, 0, 0x0B, 0, 0x04, 0x04, 0x72, 0, 0,
         0, 0, 0, 0, 0, 0
     };
+    /* an unknown symmetric algorithm is refused ahead of the fields after
+     * it, which here are short of the end of the command */
+    static const byte badSym[] = {
+        0, 4, 0, 0, 0, 0,
+        0, 22, 0, 0x23, 0, 0x0B, 0, 0x03, 0x04, 0x72, 0, 0,
+        0, 0, 0, 0x10, 0, 3, 0, 0x10, 0, 0, 0, 0
+    };
+    static const byte badScheme[] = {
+        0, 4, 0, 0, 0, 0,
+        0, 22, 0, 0x23, 0, 0x0B, 0, 0x04, 0x04, 0x72, 0, 0,
+        0, 0x10, 0, 0x99
+    };
+    static const byte badKdf[] = {
+        0, 4, 0, 0, 0, 0,
+        0, 22, 0, 0x23, 0, 0x0B, 0, 0x04, 0x04, 0x72, 0, 0,
+        0, 0x10, 0, 0x18, 0, 0x0B, 0, 0x03, 0, 0x99
+    };
+#ifndef FWTPM_NO_ATTESTATION
+    static const byte quoteScheme[] = { 0, 0, 0, 0x99 };
+    UINT32 key;
+#endif
     FWTPM_CTX ctx;
     UINT32 h = TPM_RH_OWNER;
     TPM_RC rc;
@@ -45314,6 +45826,22 @@ static void test_fwtpm_unknown_alg_and_template_codes(void)
 
     AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1, NULL,
         0, badType, (int)sizeof(badType)), TPM_RC_TYPE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1, NULL,
+        0, badSym, (int)sizeof(badSym)), TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1, NULL,
+        0, badScheme, (int)sizeof(badScheme)),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_CreatePrimary, &h, 1, 1, NULL,
+        0, badKdf, (int)sizeof(badKdf)), TPM_RC_KDF | TPM_RC_P | TPM_RC_2);
+#ifndef FWTPM_NO_ATTESTATION
+    AssertIntEQ(SendCreatePrimaryEcc(&ctx, TPM_ALG_SHA256, 0x00040472,
+        TPM_ALG_NULL, TPM_ALG_ECDSA, TPM_ALG_NULL), TPM_RC_SUCCESS);
+    key = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_Quote, &key, 1, 1, NULL, 0,
+        quoteScheme, (int)sizeof(quoteScheme)),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+    FlushHandle(&ctx, key);
+#endif
     AssertIntEQ(SendCreatePrimaryEcc(&ctx, 0x0099, 0x00040472, TPM_ALG_NULL,
         TPM_ALG_ECDSA, TPM_ALG_NULL), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
     /* a storage key with no symmetric algorithm for its children */
@@ -46519,6 +47047,8 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_key_kind_codes();
 #endif
     test_fwtpm_parameter_numbers();
+    test_fwtpm_truncated_params();
+    test_fwtpm_xor_scheme_kdf();
 #ifdef HAVE_ECC
     test_fwtpm_sign_ticket_codes();
     test_fwtpm_unknown_alg_and_template_codes();
