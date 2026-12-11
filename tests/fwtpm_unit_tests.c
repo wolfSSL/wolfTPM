@@ -15484,9 +15484,9 @@ static void test_fwtpm_rsa_private_prime(void)
 #ifdef FWTPM_NV_COMPAT_4_2
     AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv));
 #else
-    /* that blob has no padding for its empty authValue */
+    /* that blob has no padding for its empty authValue and no IV size */
     AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv) +
-        WC_SHA256_DIGEST_SIZE);
+        WC_SHA256_DIGEST_SIZE + 2);
 #endif
     FlushHandle(&ctx, child);
     child = LoadChild(&ctx, srk, priv, privSz, gFwRsaWholePub, pubSz);
@@ -15502,6 +15502,185 @@ static void test_fwtpm_rsa_private_prime(void)
     fwtpm_pass("RSA private blob keeps one prime:", 0);
 }
 
+#ifdef HAVE_ECC
+/* The private key of an object is the DER der */
+static void AssertPrivKeyIs(FWTPM_CTX* ctx, UINT32 handle, const byte* der,
+    int derSz)
+{
+    FWTPM_Object* obj = TransientObj(ctx, handle);
+
+    AssertIntEQ(obj->privKeySize, derSz);
+    AssertIntEQ(memcmp(obj->privKey, der, (size_t)derSz), 0);
+}
+
+#ifndef FWTPM_NV_COMPAT_4_2
+/* Make the blob one of a release that gives the IV no size */
+static void DropIvSize(byte* priv, UINT16* privSz)
+{
+    AssertIntEQ(GetU16BE(priv + 2 + WC_SHA256_DIGEST_SIZE), AES_BLOCK_SIZE);
+    *privSz -= 2;
+    memmove(priv + 2 + WC_SHA256_DIGEST_SIZE,
+        priv + 2 + WC_SHA256_DIGEST_SIZE + 2,
+        (size_t)(*privSz - (2 + WC_SHA256_DIGEST_SIZE)));
+}
+#endif
+
+#ifndef FWTPM_NV_COMPAT_4_2
+/* Make the blob one that gives the IV no size, with an IV and ciphertext that
+ * read as the sizes of a blob that does. */
+static void AliasIvSize(FWTPM_CTX* ctx, UINT32 parent, const TPM2B_NAME* name,
+    byte* priv, UINT16* privSz)
+{
+    byte aesKey[32], macKey[WC_SHA256_DIGEST_SIZE], iv[AES_BLOCK_SIZE];
+    byte sens[256], enc[256];
+    byte* p = priv + 2 + WC_SHA256_DIGEST_SIZE;
+    int sensSz = GetU16BE(p + 2 + AES_BLOCK_SIZE);
+    UINT32 i;
+    Aes aes;
+    Hmac hmac;
+
+    AssertIntLE(sensSz, (int)sizeof(sens));
+    AssertIntEQ(FwDeriveWrapKey(ctx, TransientObj(ctx, parent), name, aesKey,
+        macKey), 0);
+    AssertIntEQ(wc_AesInit(&aes, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_AesSetKey(&aes, aesKey, sizeof(aesKey), p + 2,
+        AES_ENCRYPTION), 0);
+    AssertIntEQ(wc_AesCfbDecrypt(&aes, sens, p + 2 + AES_BLOCK_SIZE + 2,
+        (word32)sensSz), 0);
+
+    memset(iv, 0, sizeof(iv));
+    iv[1] = AES_BLOCK_SIZE;
+    for (i = 0; i < 0x400000; i++) {
+        PutU32BE(iv + 4, i);
+        AssertIntEQ(wc_AesSetKey(&aes, aesKey, sizeof(aesKey), iv,
+            AES_ENCRYPTION), 0);
+        AssertIntEQ(wc_AesCfbEncrypt(&aes, enc, sens, (word32)sensSz), 0);
+        if (GetU16BE(enc) == sensSz - 2) {
+            break;
+        }
+    }
+    wc_AesFree(&aes);
+    AssertIntEQ(GetU16BE(enc), sensSz - 2);
+
+    AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, macKey, sizeof(macKey)), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, iv, sizeof(iv)), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, enc, (word32)sensSz), 0);
+    AssertIntEQ(wc_HmacFinal(&hmac, priv + 2), 0);
+    wc_HmacFree(&hmac);
+    memcpy(p, iv, sizeof(iv));
+    PutU16BE(p + AES_BLOCK_SIZE, (UINT16)sensSz);
+    memcpy(p + AES_BLOCK_SIZE + 2, enc, (size_t)sensSz);
+    *privSz -= 2;
+}
+#endif
+
+/* The private blob of an ECC key keeps the scalar, and Load makes the same
+ * key of it each time, so the children of a storage key stay loadable. A
+ * blob without the size of the IV or with the whole key still loads. */
+static void test_fwtpm_ecc_private_scalar(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Object* obj;
+    UINT32 srk, child, grand;
+    static TPM2B_PRIVATE blob;
+    static byte priv[sizeof(TPM2B_PRIVATE)], pub[sizeof(TPM2B_PUBLIC)];
+    static byte gpriv[sizeof(TPM2B_PRIVATE)], gpub[sizeof(TPM2B_PUBLIC)];
+    static byte der[FWTPM_MAX_PRIVKEY_DER];
+    TPM2B_NAME name;
+    TPM2B_AUTH auth;
+    TPM2B_DIGEST seed;
+    UINT16 privSz, pubSz, gprivSz = 0, gpubSz = 0;
+    int derSz, cmdSz, pos, i, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    srk = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+    AssertIntNE(srk, 0);
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + 6, TPM_CC_Create);
+    PutU32BE(gCmd + 10, srk);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE + 4;
+    privSz = GetU16BE(gRsp + pos); pos += 2;
+    memcpy(priv, gRsp + pos, privSz); pos += privSz;
+    pubSz = GetU16BE(gRsp + pos);
+    memcpy(pub, gRsp + pos, (size_t)(2 + pubSz));
+#ifndef FWTPM_NV_COMPAT_4_2
+    /* integrity, IV, size, then type, auth, scalar and seedValue */
+    AssertIntEQ(privSz, 34 + 18 + 2 + 2 + 34 + 34 + 34);
+#endif
+
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    obj = TransientObj(&ctx, child);
+    derSz = obj->privKeySize;
+    memcpy(der, obj->privKey, (size_t)derSz);
+    memcpy(&name, &obj->name, sizeof(name));
+    memcpy(&seed, &obj->seedValue, sizeof(seed));
+    memset(&auth, 0, sizeof(auth));
+    AssertIntGT(derSz, 66);
+    CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+    FlushHandle(&ctx, child);
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
+    FlushHandle(&ctx, grand);
+    FlushHandle(&ctx, child);
+
+#ifndef FWTPM_NV_COMPAT_4_2
+    /* no bit of what stands before the sensitive area can change */
+    for (i = 0; i < 2 + WC_SHA256_DIGEST_SIZE + 2 + AES_BLOCK_SIZE + 2; i++) {
+        priv[i] ^= 0x01;
+        AssertIntNE(SendLoadCmd(&ctx, srk, priv, privSz, pub, pubSz),
+            TPM_RC_SUCCESS);
+        priv[i] ^= 0x01;
+    }
+    memcpy(blob.buffer, priv, privSz);
+    blob.size = privSz;
+    AliasIvSize(&ctx, srk, &name, blob.buffer, &blob.size);
+    child = LoadChild(&ctx, srk, blob.buffer, blob.size, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    FlushHandle(&ctx, child);
+    DropIvSize(priv, &privSz);
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    FlushHandle(&ctx, child);
+#endif
+
+    /* the whole key, as older releases wrote it */
+    AssertIntEQ(FwWrapPrivateStored(&ctx, TransientObj(&ctx, srk), &ctx.rng,
+        &name, TPM_ALG_ECC, &auth, der, derSz, &seed, &blob), 0);
+    privSz = blob.size;
+    memcpy(priv, blob.buffer, privSz);
+#ifndef FWTPM_NV_COMPAT_4_2
+    DropIvSize(priv, &privSz);
+#endif
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
+    FlushHandle(&ctx, grand);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+#ifndef FWTPM_NV_COMPAT_4_2
+    AssertIntEQ(privSz, 34 + 18 + 2 + 2 + 34 + 34 + 34);
+#endif
+    FlushHandle(&ctx, child);
+
+    /* a key with another encoding than Load would give stays whole */
+    memset(der + derSz, 0, 1);
+    AssertIntEQ(FwEccDerToScalar(der, derSz + 1, priv, &i), 0);
+    AssertIntEQ(i, 0);
+    AssertIntEQ(FwEccDerToScalar(der, derSz, priv, &i), 0);
+    AssertIntEQ(i, 32);
+
+    FlushHandle(&ctx, srk);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECC private blob keeps the scalar:", 0);
+}
+#endif /* HAVE_ECC */
+
 /* Two children wrapped under one parent must not share an IV, so identical
  * leading sensitive bytes never produce identical leading ciphertext. */
 static void test_fwtpm_wrap_private_unique_iv(void)
@@ -15511,7 +15690,11 @@ static void test_fwtpm_wrap_private_unique_iv(void)
     byte priv[2][sizeof(TPM2B_PRIVATE)];
     byte pub[2][sizeof(TPM2B_PUBLIC)];
     UINT16 privSz[2], pubSz[2];
+#ifdef FWTPM_NV_COMPAT_4_2
     int ivOff = 2 + 32;                               /* after integrity */
+#else
+    int ivOff = 2 + 32 + 2;                           /* after IV size */
+#endif
     int encOff = ivOff + 16 + 2;                      /* after IV + size */
 
     memset(&ctx, 0, sizeof(ctx));
@@ -45344,6 +45527,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_wrap_private_unique_iv();
     test_fwtpm_rsa_private_prime();
+#ifdef HAVE_ECC
+    test_fwtpm_ecc_private_scalar();
+#endif
     test_fwtpm_load_private_bound_to_public();
     test_fwtpm_clear_revokes_endorsement_child();
 #ifndef FWTPM_NO_NV

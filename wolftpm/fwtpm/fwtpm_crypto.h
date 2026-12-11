@@ -361,6 +361,11 @@ int FwGetRsaHashOid(UINT16 hashAlg);
 
 #ifdef HAVE_ECC
 int FwImportEccKeyFromDer(const FWTPM_Object* obj, ecc_key* key);
+TPM_RC FwEccKeyFromScalar(const TPMT_PUBLIC* pub,
+    const byte* scalar, word32 scalarSz,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng);
+int FwEccDerToScalar(const byte* der, int derSz, byte* scalar, int* scalarSz);
 TPM_RC FwEccImportUnsigned(ecc_key* key, const byte* x, word32 xSz,
     const byte* y, word32 ySz, const byte* d, word32 dSz, int wcCurve);
 TPM_RC FwEccCheckBinding(ecc_key* key, WC_RNG* rng);

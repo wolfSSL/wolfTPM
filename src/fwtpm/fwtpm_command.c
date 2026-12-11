@@ -9546,6 +9546,21 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 #endif
+#ifdef HAVE_ECC
+    /* An ECC blob keeps the scalar, or the whole key like the RSA one */
+    if (rc == 0 && sensitiveType == TPM_ALG_ECC && obj->privKeySize > 0 &&
+            obj->privKeySize <= FwGetEccKeySize(
+                inPublic->publicArea.parameters.eccDetail.curveID)) {
+        byte scalar[MAX_ECC_BYTES];
+        int scalarSz = obj->privKeySize;
+
+        XMEMCPY(scalar, obj->privKey, (size_t)scalarSz);
+        rc = FwEccKeyFromScalar(&inPublic->publicArea, scalar,
+            (word32)scalarSz, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
+            &obj->privKeySize, NULL);
+        TPM2_ForceZero(scalar, sizeof(scalar));
+    }
+#endif
 
     /* --- Build response --- */
     if (rc == 0) {
@@ -10762,7 +10777,12 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             keyOutSz = primeSz;
         }
     #endif
-        if (rc == 0) {
+        if (rc == 0 && sensType == TPM_ALG_ECC) {
+            rc = FwWrapPrivate(ctx, parent, &ctx->rng, &childName,
+                sensType, &importedAuth, keyOut, keyOutSz, &importedSeed,
+                outPrivate);
+        }
+        else if (rc == 0) {
             rc = FwWrapPrivateStored(ctx, parent, &ctx->rng, &childName,
                 sensType, &importedAuth, keyOut, keyOutSz, &importedSeed,
                 outPrivate);

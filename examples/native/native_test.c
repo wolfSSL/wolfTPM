@@ -254,9 +254,12 @@ static int test_TPM2_ECDH_ZGen_curve(TPM_HANDLE parentHandle,
         cmdOut.ecdhZ.outPoint.size);
 
     /* Verify ECDH_KeyGen and ECDH_ZGen produced the same shared secret */
-    if (zCompare.size != cmdOut.ecdhZ.outPoint.size ||
-        XMEMCMP(&zCompare.point, &cmdOut.ecdhZ.outPoint.point,
-            sizeof(TPMS_ECC_POINT)) != 0) {
+    if (zCompare.point.x.size != cmdOut.ecdhZ.outPoint.point.x.size ||
+        zCompare.point.y.size != cmdOut.ecdhZ.outPoint.point.y.size ||
+        XMEMCMP(zCompare.point.x.buffer, cmdOut.ecdhZ.outPoint.point.x.buffer,
+            zCompare.point.x.size) != 0 ||
+        XMEMCMP(zCompare.point.y.buffer, cmdOut.ecdhZ.outPoint.point.y.buffer,
+            zCompare.point.y.size) != 0) {
         rc = -1;
     }
     printf("TPM2 ECC Shared Secret %s\n", rc == 0 ? "Pass" : "Fail");

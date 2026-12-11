@@ -2519,11 +2519,68 @@ int FwRsaDerToPrime(const byte* der, int derSz, WC_RNG* rng,
 }
 #endif /* !NO_RSA */
 
+#ifdef HAVE_ECC
+/* The scalar of an ECC private key, when the key is exactly the one
+ * FwEccKeyFromScalar makes of it. scalarSz is 0 for any other key, which a
+ * private blob then keeps whole. */
+int FwEccDerToScalar(const byte* der, int derSz, byte* scalar, int* scalarSz)
+{
+    int rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keyInit = 0;
+    int chkSz;
+    word32 idx = 0;
+    word32 sz = MAX_ECC_BYTES;
+    FWTPM_DECLARE_VAR(key, ecc_key);
+    FWTPM_DECLARE_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    *scalarSz = 0;
+    FWTPM_ALLOC_VAR(key, ecc_key);
+    FWTPM_ALLOC_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    if (rc == 0) {
+        wcRc = wc_ecc_init(key);
+        if (wcRc == 0) {
+            keyInit = 1;
+            wcRc = wc_EccPrivateKeyDecode(der, &idx, key, (word32)derSz);
+        }
+        if (wcRc == 0) {
+            chkSz = wc_EccKeyToDer(key, chk, (word32)FWTPM_MAX_PRIVKEY_DER);
+            if (chkSz == derSz && XMEMCMP(chk, der, (size_t)derSz) == 0) {
+                wcRc = wc_ecc_export_private_only(key, scalar, &sz);
+                if (wcRc == 0) {
+                    *scalarSz = (int)sz;
+                }
+            }
+        }
+        if (wcRc == MEMORY_E) {
+            rc = TPM_RC_MEMORY;
+        }
+    }
+
+    if (keyInit) {
+        wc_ecc_free(key);
+    }
+    FWTPM_FREE_VAR(key);
+    TPM2_ForceZero(chk, FWTPM_MAX_PRIVKEY_DER);
+    FWTPM_FREE_BUF(chk);
+    return rc;
+}
+#endif /* HAVE_ECC */
+
+#ifdef FWTPM_NV_COMPAT_4_2
+#define FW_PRIV_IV_SIZE_SZ 0
+#else
+#define FW_PRIV_IV_SIZE_SZ 2
+#endif
+
 /* Wrap sensitive into TPM2B_PRIVATE using parent's key, with the key in the
  * form the blob keeps. A fresh random IV per blob keeps every child on its
  * own AES-CFB keystream.
- * Format: integritySize(2) + integrity(32) + iv(16) + encSensSize(2) +
- *         encSens(N)
+ * Format: integritySize(2) + integrity(32) + ivSize(2) + iv(16) +
+ *         encSensSize(2) + encSens(N)
+ * The ivSize is absent in blobs of older releases and with
+ * FWTPM_NV_COMPAT_4_2.
  */
 int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_NAME* name,
@@ -2620,7 +2677,8 @@ int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
 
     /* Pack into TPM2B_PRIVATE */
     if (rc == 0) {
-        int totalSz = 2 + WC_SHA256_DIGEST_SIZE + AES_BLOCK_SIZE + 2 + sensSz;
+        int totalSz = 2 + WC_SHA256_DIGEST_SIZE + FW_PRIV_IV_SIZE_SZ +
+            AES_BLOCK_SIZE + 2 + sensSz;
         if (totalSz > (int)sizeof(outPriv->buffer)) {
             rc = TPM_RC_SIZE;
         }
@@ -2630,6 +2688,10 @@ int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
         outPriv->buffer[pos++] = WC_SHA256_DIGEST_SIZE;
         XMEMCPY(outPriv->buffer + pos, hmacDigest, WC_SHA256_DIGEST_SIZE);
         pos += WC_SHA256_DIGEST_SIZE;
+    #if FW_PRIV_IV_SIZE_SZ > 0
+        FwStoreU16BE(outPriv->buffer + pos, AES_BLOCK_SIZE);
+        pos += 2;
+    #endif
         XMEMCPY(outPriv->buffer + pos, aesIV, AES_BLOCK_SIZE);
         pos += AES_BLOCK_SIZE;
         FwStoreU16BE(outPriv->buffer + pos, (UINT16)sensSz);
@@ -2654,9 +2716,9 @@ int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     return rc;
 }
 
-/* Wrap a private key, keeping one prime of an RSA key that is exactly the
- * one FwRsaKeyFromPrime makes of it, and any other key whole. With
- * FWTPM_NV_COMPAT_4_2 every key is whole. */
+/* Wrap a private key, keeping one prime of an RSA key or the scalar of an ECC
+ * key when FwRsaKeyFromPrime or FwEccKeyFromScalar makes exactly the key of
+ * it, and any other key whole. With FWTPM_NV_COMPAT_4_2 every key is whole. */
 int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_NAME* name,
     UINT16 sensitiveType, const TPM2B_AUTH* auth,
@@ -2664,11 +2726,17 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_DIGEST* seedValue,
     TPM2B_PRIVATE* outPriv)
 {
-#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
     int rc = TPM_RC_SUCCESS;
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
     int primeSz = 0;
     FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+#endif
+#if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
+    int scalarSz = 0;
+    byte scalar[MAX_ECC_BYTES];
+#endif
 
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
     FWTPM_ALLOC_BUF(prime, MAX_RSA_KEY_BYTES / 2);
     if (rc == 0 && sensitiveType == TPM_ALG_RSA) {
         rc = FwRsaDerToPrime(privKeyDer, privKeyDerSz, rng, prime, &primeSz);
@@ -2677,17 +2745,71 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
             privKeyDerSz = primeSz;
         }
     }
+#endif
+#if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
+    if (rc == 0 && sensitiveType == TPM_ALG_ECC) {
+        rc = FwEccDerToScalar(privKeyDer, privKeyDerSz, scalar, &scalarSz);
+        if (rc == 0 && scalarSz > 0) {
+            privKeyDer = scalar;
+            privKeyDerSz = scalarSz;
+        }
+    }
+#endif
     if (rc == 0) {
         rc = FwWrapPrivateStored(ctx, parent, rng, name, sensitiveType, auth,
             privKeyDer, privKeyDerSz, seedValue, outPriv);
     }
+#if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
+    TPM2_ForceZero(scalar, sizeof(scalar));
+#endif
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
     TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
     FWTPM_FREE_BUF(prime);
-    return rc;
-#else
-    return FwWrapPrivateStored(ctx, parent, rng, name, sensitiveType, auth,
-        privKeyDer, privKeyDerSz, seedValue, outPriv);
 #endif
+    return rc;
+}
+
+/* Check the integrity of a TPM2B_PRIVATE whose IV is at ivPos, and find its
+ * encrypted sensitive area. */
+static int FwCheckPrivate(Hmac* hmac, const byte* macKey,
+    const TPM2B_PRIVATE* inPriv, int ivPos, int* encSensPos,
+    UINT16* encSensSize)
+{
+    int rc = TPM_RC_SUCCESS;
+    int pos = ivPos + AES_BLOCK_SIZE;
+    byte hmacCheck[WC_SHA256_DIGEST_SIZE];
+
+    if (pos + 2 > inPriv->size) {
+        return TPM_RC_FAILURE;
+    }
+    *encSensSize = FwLoadU16BE(inPriv->buffer + pos);
+    pos += 2;
+    if (pos + *encSensSize > inPriv->size ||
+            *encSensSize > (int)FWTPM_MAX_SENSITIVE_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    *encSensPos = pos;
+
+    rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
+    if (rc == 0) {
+        rc = wc_HmacSetKey(hmac, WC_SHA256, macKey, WC_SHA256_DIGEST_SIZE);
+        if (rc == 0) {
+            rc = wc_HmacUpdate(hmac, inPriv->buffer + ivPos, AES_BLOCK_SIZE);
+        }
+        if (rc == 0) {
+            rc = wc_HmacUpdate(hmac, inPriv->buffer + pos, *encSensSize);
+        }
+        if (rc == 0) {
+            rc = wc_HmacFinal(hmac, hmacCheck);
+        }
+        wc_HmacFree(hmac);
+    }
+    if (rc == 0 && TPM2_ConstantCompare(inPriv->buffer + 2, hmacCheck,
+            WC_SHA256_DIGEST_SIZE) != 0) {
+        rc = TPM_RC_INTEGRITY;
+    }
+    TPM2_ForceZero(hmacCheck, sizeof(hmacCheck));
+    return rc;
 }
 
 /* Unwrap TPM2B_PRIVATE using parent's key */
@@ -2701,13 +2823,11 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     int rc = TPM_RC_SUCCESS;
     byte aesKey[FWTPM_MAX_SYM_KEY_SIZE], aesIV[AES_BLOCK_SIZE];
     byte macKey[WC_SHA256_DIGEST_SIZE];
-    byte hmacDigest[WC_SHA256_DIGEST_SIZE];
-    byte hmacCheck[WC_SHA256_DIGEST_SIZE];
     FWTPM_DECLARE_BUF(decBuf, FWTPM_MAX_SENSITIVE_SIZE);
     FWTPM_DECLARE_VAR(aes, Aes);
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int aesInit = 0;
-    int hmacInit = 0;
+    int ivPos = 0;
     int pos = 0;
     UINT16 integritySize = 0, encSensSize = 0;
 
@@ -2719,33 +2839,10 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
         rc = TPM_RC_FAILURE;
     }
 
-    /* Parse integrity and IV */
     if (rc == 0) {
-        integritySize = FwLoadU16BE(inPriv->buffer + pos);
-        pos += 2;
+        integritySize = FwLoadU16BE(inPriv->buffer);
         if (integritySize != WC_SHA256_DIGEST_SIZE) {
             rc = TPM_RC_INTEGRITY;
-        }
-    }
-    if (rc == 0) {
-        XMEMCPY(hmacDigest, inPriv->buffer + pos, WC_SHA256_DIGEST_SIZE);
-        pos += WC_SHA256_DIGEST_SIZE;
-        XMEMCPY(aesIV, inPriv->buffer + pos, AES_BLOCK_SIZE);
-        pos += AES_BLOCK_SIZE;
-    }
-
-    /* Parse encrypted sensitive size */
-    if (rc == 0) {
-        if (pos + 2 > inPriv->size) {
-            rc = TPM_RC_FAILURE;
-        }
-    }
-    if (rc == 0) {
-        encSensSize = FwLoadU16BE(inPriv->buffer + pos);
-        pos += 2;
-        if (pos + encSensSize > inPriv->size ||
-            encSensSize > (int)FWTPM_MAX_SENSITIVE_SIZE) {
-            rc = TPM_RC_FAILURE;
         }
     }
 
@@ -2754,32 +2851,28 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
         rc = FwDeriveWrapKey(ctx, parent, name, aesKey, macKey);
     }
 
-    /* Verify HMAC over IV and encrypted data */
+    /* The IV has a size, except in a blob of an older release. The IV of such
+     * a blob can start like that size, so the integrity decides. */
     if (rc == 0) {
-        rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
-        if (rc == 0) {
-            hmacInit = 1;
+        ivPos = 2 + WC_SHA256_DIGEST_SIZE;
+        if (FwLoadU16BE(inPriv->buffer + ivPos) == AES_BLOCK_SIZE) {
+            rc = FwCheckPrivate(hmac, macKey, inPriv, ivPos + 2, &pos,
+                &encSensSize);
+            if (rc == 0) {
+                ivPos += 2;
+            }
+            else if (FwCheckPrivate(hmac, macKey, inPriv, ivPos, &pos,
+                    &encSensSize) == 0) {
+                rc = 0;
+            }
+        }
+        else {
+            rc = FwCheckPrivate(hmac, macKey, inPriv, ivPos, &pos,
+                &encSensSize);
         }
     }
     if (rc == 0) {
-        rc = wc_HmacSetKey(hmac, WC_SHA256, macKey, sizeof(macKey));
-    }
-    if (rc == 0) {
-        rc = wc_HmacUpdate(hmac, aesIV, AES_BLOCK_SIZE);
-    }
-    if (rc == 0) {
-        rc = wc_HmacUpdate(hmac, inPriv->buffer + pos, encSensSize);
-    }
-    if (rc == 0) {
-        rc = wc_HmacFinal(hmac, hmacCheck);
-    }
-    if (hmacInit) {
-        wc_HmacFree(hmac);
-    }
-    if (rc == 0) {
-        if (TPM2_ConstantCompare(hmacDigest, hmacCheck, WC_SHA256_DIGEST_SIZE) != 0) {
-            rc = TPM_RC_INTEGRITY;
-        }
+        XMEMCPY(aesIV, inPriv->buffer + ivPos, AES_BLOCK_SIZE);
     }
 
     /* AES-CFB decrypt (CFB mode uses encryption direction for both) */
@@ -2815,7 +2908,6 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     TPM2_ForceZero(aesKey, sizeof(aesKey));
     TPM2_ForceZero(macKey, sizeof(macKey));
     TPM2_ForceZero(aesIV, sizeof(aesIV));
-    TPM2_ForceZero(hmacCheck, sizeof(hmacCheck));
     TPM2_ForceZero(decBuf, FWTPM_MAX_SENSITIVE_SIZE);
     FWTPM_FREE_BUF(decBuf);
     FWTPM_FREE_VAR(aes);
@@ -3774,6 +3866,57 @@ TPM_RC FwRsaKeyFromPrime(const TPMT_PUBLIC* pub,
 }
 #endif /* !NO_RSA */
 
+#ifdef HAVE_ECC
+/* The ECC private key of a public area and a scalar. rng is for the check
+ * that they belong together, and NULL leaves the check out. */
+TPM_RC FwEccKeyFromScalar(const TPMT_PUBLIC* pub,
+    const byte* scalar, word32 scalarSz,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(eccKey, ecc_key);
+    int eccKeyInit = 0;
+    int wcCurve;
+
+    FWTPM_ALLOC_VAR(eccKey, ecc_key);
+
+    wcCurve = FwGetWcCurveId(pub->parameters.eccDetail.curveID);
+    if (wcCurve < 0) {
+        rc = TPM_RC_CURVE;
+    }
+    if (rc == 0) {
+        rc = wc_ecc_init(eccKey);
+        if (rc == 0) {
+            eccKeyInit = 1;
+            rc = FwEccImportUnsigned(eccKey,
+                pub->unique.ecc.x.buffer, pub->unique.ecc.x.size,
+                pub->unique.ecc.y.buffer, pub->unique.ecc.y.size,
+                scalar, scalarSz, wcCurve);
+        }
+        if (rc == 0 && rng != NULL) {
+            rc = FwEccCheckBinding(eccKey, rng);
+        }
+        if (rc == 0) {
+            *privKeyDerSzOut = wc_EccKeyToDer(eccKey, privKeyDer,
+                privKeyDerBufSz);
+            if (*privKeyDerSzOut <= 0) {
+                rc = TPM_RC_FAILURE;
+            }
+        }
+        if (eccKeyInit) {
+            wc_ecc_free(eccKey);
+        }
+        if (rc != 0 && rc != TPM_RC_BINDING && rc != TPM_RC_KEY_SIZE &&
+                rc != TPM_RC_ECC_POINT && rc != TPM_RC_MEMORY) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    FWTPM_FREE_VAR(eccKey);
+    return rc;
+}
+#endif /* HAVE_ECC */
+
 /* --- Import helper: reconstruct ECC/RSA private key from sensitive data --- */
 TPM_RC FwImportReconstructKey(
     const TPM2B_PUBLIC* objectPublic, UINT16 sensType,
@@ -3791,48 +3934,8 @@ TPM_RC FwImportReconstructKey(
 
 #ifdef HAVE_ECC
     if (sensType == TPM_ALG_ECC && primeSz > 0) {
-        FWTPM_DECLARE_VAR(eccKey, ecc_key);
-        int eccKeyInit = 0;
-        UINT16 curveId;
-        int wcCurve;
-
-        FWTPM_ALLOC_VAR(eccKey, ecc_key);
-
-        curveId = objectPublic->publicArea.parameters.eccDetail.curveID;
-        wcCurve = FwGetWcCurveId(curveId);
-        if (wcCurve < 0) {
-            rc = TPM_RC_CURVE;
-        }
-        if (rc == 0) {
-            rc = wc_ecc_init(eccKey);
-            if (rc == 0) {
-                eccKeyInit = 1;
-                rc = FwEccImportUnsigned(eccKey,
-                    objectPublic->publicArea.unique.ecc.x.buffer,
-                    objectPublic->publicArea.unique.ecc.x.size,
-                    objectPublic->publicArea.unique.ecc.y.buffer,
-                    objectPublic->publicArea.unique.ecc.y.size,
-                    primeBuf, primeSz, wcCurve);
-            }
-            if (rc == 0) {
-                rc = FwEccCheckBinding(eccKey, rng);
-            }
-            if (rc == 0) {
-                *privKeyDerSzOut = wc_EccKeyToDer(eccKey, privKeyDer,
-                    privKeyDerBufSz);
-                if (*privKeyDerSzOut <= 0) {
-                    rc = TPM_RC_FAILURE;
-                }
-            }
-            if (eccKeyInit) {
-                wc_ecc_free(eccKey);
-            }
-            if (rc != 0 && rc != TPM_RC_BINDING && rc != TPM_RC_KEY_SIZE &&
-                    rc != TPM_RC_ECC_POINT && rc != TPM_RC_MEMORY) {
-                rc = TPM_RC_FAILURE;
-            }
-        }
-        FWTPM_FREE_VAR(eccKey);
+        rc = FwEccKeyFromScalar(&objectPublic->publicArea, primeBuf, primeSz,
+            privKeyDer, privKeyDerBufSz, privKeyDerSzOut, rng);
     }
     else
 #endif /* HAVE_ECC */
