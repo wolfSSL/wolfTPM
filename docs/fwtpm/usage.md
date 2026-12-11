@@ -75,6 +75,23 @@ export TPM2TOOLS_TCTI="swtpm:host=localhost,port=2321"
 tpm2_getrandom 8
 ```
 
+## Snap Package
+
+`snap/snapcraft.yaml` packages the socket-mode server as the `wolftpm-fwtpm` snap: `fwtpm_server` built with the TPM 2.0 v1.85 commands (ML-DSA, ML-KEM), statically linked against wolfSSL `v5.9.4-stable`, for amd64 and arm64 with strict confinement.
+
+```sh
+snapcraft pack
+sudo snap install --dangerous ./wolftpm-fwtpm_*.snap
+
+# Listens on localhost:2321 (command) and :2322 (platform); options as above
+wolftpm-fwtpm
+wolftpm-fwtpm --clear
+```
+
+The snap also has a `tpm2-simulator` app for tools written for the TCG reference simulator snap, such as the go-tpm2 test suite (`go test ./... -args -use-mssim`). It takes that simulator's command line, `[-m] [-e] [port]`: `-m` starts from a cleared TPM, `-e` keeps no state, and the platform port is the command port plus one. It keeps the NV state in the current directory. The state file is `fwtpm_nv.bin`, not the reference simulator's `NVChip`, so `NVChip` files cannot be loaded. Options that start with `--` are passed to `fwtpm_server` unchanged. It is invoked as `wolftpm-fwtpm.tpm2-simulator`, or as `tpm2-simulator` after `sudo snap alias wolftpm-fwtpm.tpm2-simulator tpm2-simulator`.
+
+The NV state (`fwtpm_nv.bin` and its key file) is kept in `~/snap/wolftpm-fwtpm/current/` (`$SNAP_USER_DATA`), so each user has their own TPM and snapd carries the state across snap refreshes.
+
 ## NV Persistence
 
 The server stores persistent state (hierarchy seeds, auth values, PCR state, NV indices) in `fwtpm_nv.bin` (configurable with `FWTPM_NV_FILE`). On first start, seeds are randomly generated and saved. Later starts reload the existing state.
@@ -102,14 +119,19 @@ Built with `--enable-fwtpm --enable-swtpm`. The server listens on two TCP ports 
 | `SIGNAL_PHYS_PRES_OFF` | 4 | Deassert physical presence |
 | `SIGNAL_HASH_START` | 5 | Start measured boot hash |
 | `SIGNAL_HASH_DATA` | 6 | Provide measured boot data |
-| `SIGNAL_HASH_END` | 9 | End measured boot hash |
+| `SIGNAL_HASH_END` | 7 | End measured boot hash |
 | `SEND_COMMAND` | 8 | Send TPM command (command port) |
+| `SIGNAL_CANCEL_ON` | 9 | Cancel current command |
+| `SIGNAL_CANCEL_OFF` | 10 | Clear cancel |
 | `SIGNAL_NV_ON` | 11 | NV storage available |
-| `SIGNAL_CANCEL_ON` | 13 | Cancel current command |
-| `SIGNAL_CANCEL_OFF` | 14 | Clear cancel |
+| `SIGNAL_NV_OFF` | 12 | NV storage unavailable (ignored) |
+| `SIGNAL_KEY_CACHE_ON` / `_OFF` | 13 / 14 | Key cache control (ignored) |
+| `REMOTE_HANDSHAKE` | 15 | Exchange client and server version and simulator flags (command port) |
 | `SIGNAL_RESET` | 17 | Reset TPM |
+| `SIGNAL_RESTART` | 18 | Clock restart (acknowledged; TPM stays started) |
 | `SESSION_END` | 20 | End TCP session |
 | `STOP` | 21 | Stop server |
+| `TEST_FAILURE_MODE` | 30 | Acknowledged; fwTPM has no forced failure mode |
 
 wolfTPM clients connect through the standard SWTPM interface, which is compatible with `tpm2-tools` and other SWTPM-aware software.
 

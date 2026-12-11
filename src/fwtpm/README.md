@@ -44,6 +44,8 @@ src/fwtpm/fwtpm_server
 src/fwtpm/fwtpm_server --clear
 ```
 
+The server is also packaged as the `wolftpm-fwtpm` snap; see `snap/snapcraft.yaml` and [docs/fwtpm/usage.md](../../docs/fwtpm/usage.md#snap-package).
+
 ## Testing with tpm2-tools
 
 In socket mode (`--enable-swtpm`), the fwTPM server supports both the **mssim**
