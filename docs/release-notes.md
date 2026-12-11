@@ -4,6 +4,39 @@ This page tracks recent wolfTPM releases. It reproduces the Unreleased section a
 
 ## Unreleased
 
+* ABI change for builds that raise `MAX_RSA_KEY_BITS`: `TPM2B_PUBLIC_KEY_RSA` is sized at the RSA modulus.
+  - Added `MAX_RSA_PUB_KEY_BITS`, the largest RSA public key, signature or
+    ciphertext the structures carry. It defaults to 4096, or to
+    `MAX_RSA_KEY_BITS` when that is larger. `MAX_RSA_KEY_BITS` keeps its
+    meaning as the largest key that is created, loaded or stored.
+  - `MAX_RSA_KEY_BYTES` is the modulus size of `MAX_RSA_PUB_KEY_BITS`, no
+    longer twice the modulus of `MAX_RSA_KEY_BITS`. A buffer an application
+    sizes with it for more than one modulus (a PEM or DER encoding, for
+    example) needs its own size.
+  - The default build (`MAX_RSA_KEY_BITS` 2048) keeps every structure size.
+  - A build with `MAX_RSA_KEY_BITS` 4096 (the SLB9672, SLB9673 and SLB9678
+    options) gets smaller `TPMT_PUBLIC`, `TPM2B_PUBLIC`, `WOLFTPM2_KEY`,
+    `WOLFTPM2_KEYBLOB`, `TPMT_SIGNATURE` and `TPM2B_ENCRYPTED_SECRET`
+    structures, so applications and language bindings of such a build must be
+    rebuilt. `MAX_RSA_PUB_KEY_BITS` 2048 gives the smallest structures.
+  - A build with `MAX_RSA_KEY_BITS` below 2048 gets larger structures.
+  - Added `wolfTPM2_CheckAbi()`, which an application calls to check that it
+    was built with the structure sizes of the library.
+  - The TPM wire format is unchanged.
+* fwTPM NV state written by this release does not load in an older release.
+  - Custom NV HALs convert a format 4 journal to format 5 at the first start.
+  - RSA private keys are stored as one prime; whole keys convert at load.
+  - A build with `FWTPM_NV_FORMAT4` fails the start over a format 5 journal
+    instead of replacing it.
+* Added `--enable-compat42` (CMake `WOLFTPM_COMPAT_4_2`), off by default, which keeps the RSA structure sizes of wolfTPM 4.2.0 and writes fwTPM state that 4.2.0 can read. Select it before upgrading a fwTPM that may have to go back.
+* Reduced client code size and stack use.
+  - Shared the command prologue and the finalize-and-send code of the native
+    API in `src/tpm2.c`.
+  - `WOLFTPM_SMALL_STACK` (`--enable-smallstack`) now heap allocates the large
+    command structures and key objects of the wrapper functions.
+  - Added `WOLFTPM_NO_STRINGS` to compile out the response code and algorithm
+    name tables; see the build options.
+* Fixed `--enable-smallstack` in a build that stores RSA keys above 2048 bits or PQC keys: the packet buffers stay at their full size there, since the 1350 byte response limit made creating an RSA 4096 key fail with `TPM_RC_FAILURE`. The limits are now applied in `wolftpm/tpm2_types.h` through `WOLFTPM_SMALL_BUFFERS`.
 * Added `wolfTPM2_AllocatePCRBanks` for changing which PCR banks a TPM allocates.
   - Added `examples/pcr/allocate` to report and re-provision the banks.
   - Fixed the fwTPM applying the allocation immediately instead of at the next

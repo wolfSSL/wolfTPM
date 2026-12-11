@@ -85,7 +85,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-x963kdf
             build_only: false
             extra_cflags: -DWOLFTPM_READONLY -DWOLFTPM_ECC_ENCRYPT -DWOLFTPM_POLICY_CAP_PARAMS -DWOLFTPM_NV_PUBLIC_2 -DWOLFSSL_PUBLIC_ECC_ADD_DBL
-            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
             expect_undefined: WOLFTPM_V185
 
           # v1.85 PQC: full make check + pqc_mssim_e2e.sh + tpm2-tools
@@ -111,7 +111,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-dilithium --enable-mlkem --enable-experimental --enable-harden --enable-x963kdf
             build_only: false
             extra_cflags: -DWOLFSSL_PUBLIC_ECC_ADD_DBL
-            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
 
           # v1.85 PQC: build-only safety net with DEBUG_WOLFTPM so any
           # printf-format-string drift in v1.85-guarded debug paths breaks
@@ -183,6 +183,14 @@ jobs:
           - name: fwtpm-rsa4096
             os: ubuntu-latest
             wolftpm_config: --enable-fwtpm --enable-swtpm --enable-infineon=slb9672
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
+
+          # RSA 4096 with the small stack packet buffers, which must stay
+          # large enough for an RSA 4096 Create response.
+          - name: fwtpm-rsa4096-smallstack
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-infineon=slb9672 --enable-smallstack
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: false
 
@@ -318,6 +326,20 @@ jobs:
             build_only: true
             extra_cflags: -DFWTPM_NO_CLOCK
 
+          - name: fwtpm-no-ecschnorr
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: true
+            extra_cflags: -DFWTPM_NO_ECSCHNORR -DWOLFSSL_PUBLIC_ECC_ADD_DBL
+
+          - name: fwtpm-no-ecdaa
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: true
+            extra_cflags: -DFWTPM_NO_ECDAA -DWOLFSSL_PUBLIC_ECC_ADD_DBL
+
           - name: fwtpm-no-pp
             os: ubuntu-latest
             wolftpm_config: --enable-fwtpm --enable-swtpm
@@ -355,13 +377,31 @@ jobs:
             build_only: true
             extra_cflags: -DFWTPM_NO_NV
 
-          # Build-only: WOLFTPM_SMALL_STACK (heap-allocated crypto objects)
+          # WOLFTPM_SMALL_STACK (heap-allocated crypto objects and large
+          # handler parameters): make check runs fwtpm_unit.test, whose
+          # allocation failure tests exist only in this configuration.
           - name: fwtpm-small-stack
             os: ubuntu-latest
             wolftpm_config: --enable-fwtpm --enable-swtpm
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
-            build_only: true
+            build_only: false
             extra_cflags: -DWOLFTPM_SMALL_STACK
+            expect_passed: 'Handler allocation failure:;NV journal load allocation failure:;Persistent RSA key allocation failure:'
+
+          # --enable-smallstack also gives the client its 1,350-byte response
+          # buffer: make check runs the examples, RSA keys included, in it.
+          - name: fwtpm-small-stack-client
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
+
+          # Whole RSA keys, as wolfTPM 4.2.0 stores them, in a Create response
+          - name: fwtpm-compat42-smallstack
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-compat42 --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
 
           # Build-only: pedantic warnings with -Werror (GCC)
           - name: fwtpm-pedantic-gcc
@@ -645,6 +685,8 @@ jobs:
               -DFWTPM_NO_SYM_ENCRYPT
               -DFWTPM_NO_CLOCK
               -DFWTPM_NO_PP
+              -DFWTPM_NO_ECSCHNORR
+              -DFWTPM_NO_ECDAA
               -DFWTPM_NO_READONLY
 
           # Same gates with ML-DSA: SequenceUpdate must survive (the ML-DSA
@@ -666,6 +708,8 @@ jobs:
               -DFWTPM_NO_SYM_ENCRYPT
               -DFWTPM_NO_CLOCK
               -DFWTPM_NO_PP
+              -DFWTPM_NO_ECSCHNORR
+              -DFWTPM_NO_ECDAA
               -DFWTPM_NO_READONLY
 
           # Compatibility mode for pre-production TPM firmware that accepts
@@ -692,6 +736,38 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-swtpm
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             extra_cflags: -DFWTPM_NO_NV
+
+          # The append-only NV journal is compiled in by its own option only,
+          # and with it the power-cut tests of a write-once NV HAL.
+          - name: nv-append-only
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-fwtpm-nv-appendonly
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2
+
+          # The same with every NV HAL kept on the format 4 journal.
+          - name: nv-append-only-format4
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-fwtpm-nv-appendonly
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2 -DFWTPM_NV_FORMAT4
+
+          # Both pools at their largest size: a journal with more NV data
+          # than the default pool holds loads.
+          - name: full-pools
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2 -DFWTPM_FULL_POOLS
+
+          # The structure sizes and the NV state of wolfTPM 4.2.0.
+          - name: compat42
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-compat42
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -O2
+
+          # Small stack with v1.85: the PQC tests use the heap macros, which
+          # the fwtpm-small-stack entry does not build.
+          - name: small-stack-v185
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185 --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem
 
     steps:
       - name: Checkout wolfTPM

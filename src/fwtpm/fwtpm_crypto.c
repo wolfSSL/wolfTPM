@@ -569,6 +569,10 @@ TPM_RC FwGenerateRsaKey(WC_RNG* rng,
         rsaInit = 1;
         rc = wc_MakeRsaKey(rsaKey, keyBits, (long)exponent, rng);
     }
+    /* d as it is derived again from the one prime a private blob keeps */
+    if (rc == 0) {
+        rc = FwRsaComputeCRT(rsaKey, rng);
+    }
 
     /* Extract public modulus */
     if (rc == 0) {
@@ -2256,26 +2260,30 @@ int FwDeriveWrapKey(FWTPM_CTX* ctx, const FWTPM_Object* parent,
 
 /* Marshal inner sensitive: type(2) + auth(2+N) + der(2+N) + seedValue(2+N).
  * The seedValue trails the historic layout so a blob written without it
- * still unmarshals. */
+ * still unmarshals. The auth is zero padded to authPadSz, so the size of the
+ * blob does not tell its length. */
 int FwMarshalSensitive(byte* buf, int bufSz,
-    UINT16 sensitiveType, const TPM2B_AUTH* auth,
+    UINT16 sensitiveType, const TPM2B_AUTH* auth, int authPadSz,
     const byte* privKeyDer, int privKeyDerSz,
     const TPM2B_DIGEST* seedValue)
 {
     int pos = 0;
+    int authSz = (int)auth->size;
+
     if (pos + 2 > bufSz)
         return -1;
     FwStoreU16BE(buf + pos, sensitiveType);
     pos += 2;
 
-    if (pos + 2 + auth->size > bufSz)
+    if (authPadSz < authSz)
+        authPadSz = authSz;
+    if (pos + 2 + authPadSz > bufSz)
         return -1;
-    FwStoreU16BE(buf + pos, auth->size);
+    FwStoreU16BE(buf + pos, (UINT16)authPadSz);
     pos += 2;
-    if (auth->size > 0) {
-        XMEMCPY(buf + pos, auth->buffer, auth->size);
-        pos += auth->size;
-    }
+    XMEMCPY(buf + pos, auth->buffer, authSz);
+    XMEMSET(buf + pos + authSz, 0, authPadSz - authSz);
+    pos += authPadSz;
 
     if (pos + 2 + privKeyDerSz > bufSz)
         return -1;
@@ -2385,6 +2393,10 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
         XMEMCPY(auth->buffer, buf + pos, auth->size);
         pos += auth->size;
     }
+    /* drop the padding */
+    while (auth->size > 0 && auth->buffer[auth->size - 1] == 0) {
+        auth->size--;
+    }
 
     if (pos + 2 > bufSz)
         return -1;
@@ -2413,12 +2425,164 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
     return pos;
 }
 
-/* Wrap sensitive into TPM2B_PRIVATE using parent's key. A fresh random IV
- * per blob keeps every child on its own AES-CFB keystream.
- * Format: integritySize(2) + integrity(32) + iv(16) + encSensSize(2) +
- *         encSens(N)
+#ifndef NO_RSA
+/* Complete an RSA key that has n, e and one prime in q, and encode it. The
+ * prime becomes p of the key if primeIsP is set and stays q otherwise. */
+static int FwRsaDerFromPrime(RsaKey* key, int primeIsP, WC_RNG* rng,
+    byte* der, int derBufSz, int* derSz)
+{
+    int rc = FwRsaPrimeFromModulus(key);
+
+    if (rc == 0 && primeIsP) {
+        /* dP is free until FwRsaComputeCRT sets it */
+        rc = mp_copy(&key->p, &key->dP);
+        if (rc == 0) {
+            rc = mp_copy(&key->q, &key->p);
+        }
+        if (rc == 0) {
+            rc = mp_copy(&key->dP, &key->q);
+        }
+    }
+    if (rc == 0) {
+        rc = FwRsaComputeCRT(key, rng);
+    }
+    if (rc == 0) {
+        key->type = RSA_PRIVATE;
+        *derSz = wc_RsaKeyToDer(key, der, (word32)derBufSz);
+        if (*derSz < 0) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    return rc;
+}
+
+/* The prime p of an RSA private key, when the key is exactly the one
+ * FwRsaKeyFromPrime makes of that prime and the public key. primeSz is 0 for
+ * any other key, which a private blob then keeps whole. */
+int FwRsaDerToPrime(const byte* der, int derSz, WC_RNG* rng,
+    byte* prime, int* primeSz)
+{
+    int rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keyInit = 0;
+    int sz = 0;
+    int chkSz = 0;
+    word32 idx = 0;
+    FWTPM_DECLARE_VAR(key, RsaKey);
+    FWTPM_DECLARE_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    *primeSz = 0;
+    FWTPM_ALLOC_VAR(key, RsaKey);
+    FWTPM_ALLOC_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    if (rc == 0) {
+        wcRc = wc_InitRsaKey(key, NULL);
+        if (wcRc == 0) {
+            keyInit = 1;
+            wcRc = wc_RsaPrivateKeyDecode(der, &idx, key, (word32)derSz);
+        }
+        if (wcRc == 0) {
+            sz = mp_unsigned_bin_size(&key->p);
+            if (sz <= 0 || sz > (int)(MAX_RSA_KEY_BYTES / 2)) {
+                wcRc = BUFFER_E;
+            }
+        }
+        if (wcRc == 0) {
+            wcRc = mp_to_unsigned_bin(&key->p, prime);
+        }
+        if (wcRc == 0) {
+            wcRc = mp_copy(&key->p, &key->q);
+        }
+        if (wcRc == 0) {
+            wcRc = FwRsaDerFromPrime(key, 1, rng, chk,
+                (int)FWTPM_MAX_PRIVKEY_DER, &chkSz);
+        }
+        if (wcRc == (int)TPM_RC_MEMORY || wcRc == MEMORY_E) {
+            rc = TPM_RC_MEMORY;
+        }
+        else if (wcRc == 0 && chkSz == derSz &&
+                XMEMCMP(chk, der, (size_t)derSz) == 0) {
+            *primeSz = sz;
+        }
+    }
+
+    if (keyInit) {
+        wc_FreeRsaKey(key);
+    }
+    if (*primeSz == 0) {
+        TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    }
+    FWTPM_FREE_VAR(key);
+    TPM2_ForceZero(chk, FWTPM_MAX_PRIVKEY_DER);
+    FWTPM_FREE_BUF(chk);
+    return rc;
+}
+#endif /* !NO_RSA */
+
+#ifdef HAVE_ECC
+/* The scalar of an ECC private key, when the key is exactly the one
+ * FwEccKeyFromScalar makes of it. scalarSz is 0 for any other key, which a
+ * private blob then keeps whole. */
+int FwEccDerToScalar(const byte* der, int derSz, byte* scalar, int* scalarSz)
+{
+    int rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keyInit = 0;
+    int chkSz;
+    word32 idx = 0;
+    word32 sz = MAX_ECC_BYTES;
+    FWTPM_DECLARE_VAR(key, ecc_key);
+    FWTPM_DECLARE_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    *scalarSz = 0;
+    FWTPM_ALLOC_VAR(key, ecc_key);
+    FWTPM_ALLOC_BUF(chk, FWTPM_MAX_PRIVKEY_DER);
+
+    if (rc == 0) {
+        wcRc = wc_ecc_init(key);
+        if (wcRc == 0) {
+            keyInit = 1;
+            wcRc = wc_EccPrivateKeyDecode(der, &idx, key, (word32)derSz);
+        }
+        if (wcRc == 0) {
+            chkSz = wc_EccKeyToDer(key, chk, (word32)FWTPM_MAX_PRIVKEY_DER);
+            if (chkSz == derSz && XMEMCMP(chk, der, (size_t)derSz) == 0) {
+                wcRc = wc_ecc_export_private_only(key, scalar, &sz);
+                if (wcRc == 0) {
+                    *scalarSz = (int)sz;
+                }
+            }
+        }
+        if (wcRc == MEMORY_E) {
+            rc = TPM_RC_MEMORY;
+        }
+    }
+
+    if (keyInit) {
+        wc_ecc_free(key);
+    }
+    FWTPM_FREE_VAR(key);
+    TPM2_ForceZero(chk, FWTPM_MAX_PRIVKEY_DER);
+    FWTPM_FREE_BUF(chk);
+    return rc;
+}
+#endif /* HAVE_ECC */
+
+#ifdef FWTPM_NV_COMPAT_4_2
+#define FW_PRIV_IV_SIZE_SZ 0
+#else
+#define FW_PRIV_IV_SIZE_SZ 2
+#endif
+
+/* Wrap sensitive into TPM2B_PRIVATE using parent's key, with the key in the
+ * form the blob keeps. A fresh random IV per blob keeps every child on its
+ * own AES-CFB keystream.
+ * Format: integritySize(2) + integrity(32) + ivSize(2) + iv(16) +
+ *         encSensSize(2) + encSens(N)
+ * The ivSize is absent in blobs of older releases and with
+ * FWTPM_NV_COMPAT_4_2.
  */
-int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
+int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_NAME* name,
     UINT16 sensitiveType, const TPM2B_AUTH* auth,
     const byte* privKeyDer, int privKeyDerSz,
@@ -2433,6 +2597,7 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     FWTPM_DECLARE_VAR(aes, Aes);
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int sensSz = 0;
+    int authPadSz = 0;
     int aesInit = 0;
     int hmacInit = 0;
     int pos = 0;
@@ -2441,11 +2606,21 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     FWTPM_ALLOC_VAR(aes, Aes);
     FWTPM_ALLOC_VAR(hmac, Hmac);
 
+#ifndef FWTPM_NV_COMPAT_4_2
+    /* The auth takes the digest size of the nameAlg, which starts the Name.
+     * wolfTPM 4.2.0 would keep the padding as part of the auth. */
+    if (rc == 0 && name->size > sizeof(UINT16)) {
+        authPadSz = TPM2_GetHashDigestSize(
+            (TPMI_ALG_HASH)FwLoadU16BE(name->name));
+    }
+#endif
+
     /* Marshal inner sensitive */
     if (rc == 0) {
         sensSz = FwMarshalSensitive(sensBuf,
             (int)FWTPM_MAX_SENSITIVE_SIZE,
-            sensitiveType, auth, privKeyDer, privKeyDerSz, seedValue);
+            sensitiveType, auth, authPadSz, privKeyDer, privKeyDerSz,
+            seedValue);
         if (sensSz < 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -2502,7 +2677,8 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
 
     /* Pack into TPM2B_PRIVATE */
     if (rc == 0) {
-        int totalSz = 2 + WC_SHA256_DIGEST_SIZE + AES_BLOCK_SIZE + 2 + sensSz;
+        int totalSz = 2 + WC_SHA256_DIGEST_SIZE + FW_PRIV_IV_SIZE_SZ +
+            AES_BLOCK_SIZE + 2 + sensSz;
         if (totalSz > (int)sizeof(outPriv->buffer)) {
             rc = TPM_RC_SIZE;
         }
@@ -2512,6 +2688,10 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
         outPriv->buffer[pos++] = WC_SHA256_DIGEST_SIZE;
         XMEMCPY(outPriv->buffer + pos, hmacDigest, WC_SHA256_DIGEST_SIZE);
         pos += WC_SHA256_DIGEST_SIZE;
+    #if FW_PRIV_IV_SIZE_SZ > 0
+        FwStoreU16BE(outPriv->buffer + pos, AES_BLOCK_SIZE);
+        pos += 2;
+    #endif
         XMEMCPY(outPriv->buffer + pos, aesIV, AES_BLOCK_SIZE);
         pos += AES_BLOCK_SIZE;
         FwStoreU16BE(outPriv->buffer + pos, (UINT16)sensSz);
@@ -2536,6 +2716,102 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     return rc;
 }
 
+/* Wrap a private key, keeping one prime of an RSA key or the scalar of an ECC
+ * key when FwRsaKeyFromPrime or FwEccKeyFromScalar makes exactly the key of
+ * it, and any other key whole. With FWTPM_NV_COMPAT_4_2 every key is whole. */
+int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
+    const TPM2B_NAME* name,
+    UINT16 sensitiveType, const TPM2B_AUTH* auth,
+    const byte* privKeyDer, int privKeyDerSz,
+    const TPM2B_DIGEST* seedValue,
+    TPM2B_PRIVATE* outPriv)
+{
+    int rc = TPM_RC_SUCCESS;
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
+    int primeSz = 0;
+    FWTPM_DECLARE_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+#endif
+#if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
+    int scalarSz = 0;
+    byte scalar[MAX_ECC_BYTES];
+#endif
+
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
+    FWTPM_ALLOC_BUF(prime, MAX_RSA_KEY_BYTES / 2);
+    if (rc == 0 && sensitiveType == TPM_ALG_RSA) {
+        rc = FwRsaDerToPrime(privKeyDer, privKeyDerSz, rng, prime, &primeSz);
+        if (rc == 0 && primeSz > 0) {
+            privKeyDer = prime;
+            privKeyDerSz = primeSz;
+        }
+    }
+#endif
+#if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
+    if (rc == 0 && sensitiveType == TPM_ALG_ECC) {
+        rc = FwEccDerToScalar(privKeyDer, privKeyDerSz, scalar, &scalarSz);
+        if (rc == 0 && scalarSz > 0) {
+            privKeyDer = scalar;
+            privKeyDerSz = scalarSz;
+        }
+    }
+#endif
+    if (rc == 0) {
+        rc = FwWrapPrivateStored(ctx, parent, rng, name, sensitiveType, auth,
+            privKeyDer, privKeyDerSz, seedValue, outPriv);
+    }
+#if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
+    TPM2_ForceZero(scalar, sizeof(scalar));
+#endif
+#if !defined(NO_RSA) && !defined(FWTPM_NV_COMPAT_4_2)
+    TPM2_ForceZero(prime, MAX_RSA_KEY_BYTES / 2);
+    FWTPM_FREE_BUF(prime);
+#endif
+    return rc;
+}
+
+/* Check the integrity of a TPM2B_PRIVATE whose IV is at ivPos, and find its
+ * encrypted sensitive area. */
+static int FwCheckPrivate(Hmac* hmac, const byte* macKey,
+    const TPM2B_PRIVATE* inPriv, int ivPos, int* encSensPos,
+    UINT16* encSensSize)
+{
+    int rc = TPM_RC_SUCCESS;
+    int pos = ivPos + AES_BLOCK_SIZE;
+    byte hmacCheck[WC_SHA256_DIGEST_SIZE];
+
+    if (pos + 2 > inPriv->size) {
+        return TPM_RC_FAILURE;
+    }
+    *encSensSize = FwLoadU16BE(inPriv->buffer + pos);
+    pos += 2;
+    if (pos + *encSensSize > inPriv->size ||
+            *encSensSize > (int)FWTPM_MAX_SENSITIVE_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    *encSensPos = pos;
+
+    rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
+    if (rc == 0) {
+        rc = wc_HmacSetKey(hmac, WC_SHA256, macKey, WC_SHA256_DIGEST_SIZE);
+        if (rc == 0) {
+            rc = wc_HmacUpdate(hmac, inPriv->buffer + ivPos, AES_BLOCK_SIZE);
+        }
+        if (rc == 0) {
+            rc = wc_HmacUpdate(hmac, inPriv->buffer + pos, *encSensSize);
+        }
+        if (rc == 0) {
+            rc = wc_HmacFinal(hmac, hmacCheck);
+        }
+        wc_HmacFree(hmac);
+    }
+    if (rc == 0 && TPM2_ConstantCompare(inPriv->buffer + 2, hmacCheck,
+            WC_SHA256_DIGEST_SIZE) != 0) {
+        rc = TPM_RC_INTEGRITY;
+    }
+    TPM2_ForceZero(hmacCheck, sizeof(hmacCheck));
+    return rc;
+}
+
 /* Unwrap TPM2B_PRIVATE using parent's key */
 int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     const TPM2B_NAME* name,
@@ -2547,13 +2823,11 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     int rc = TPM_RC_SUCCESS;
     byte aesKey[FWTPM_MAX_SYM_KEY_SIZE], aesIV[AES_BLOCK_SIZE];
     byte macKey[WC_SHA256_DIGEST_SIZE];
-    byte hmacDigest[WC_SHA256_DIGEST_SIZE];
-    byte hmacCheck[WC_SHA256_DIGEST_SIZE];
     FWTPM_DECLARE_BUF(decBuf, FWTPM_MAX_SENSITIVE_SIZE);
     FWTPM_DECLARE_VAR(aes, Aes);
     FWTPM_DECLARE_VAR(hmac, Hmac);
     int aesInit = 0;
-    int hmacInit = 0;
+    int ivPos = 0;
     int pos = 0;
     UINT16 integritySize = 0, encSensSize = 0;
 
@@ -2565,33 +2839,10 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
         rc = TPM_RC_FAILURE;
     }
 
-    /* Parse integrity and IV */
     if (rc == 0) {
-        integritySize = FwLoadU16BE(inPriv->buffer + pos);
-        pos += 2;
+        integritySize = FwLoadU16BE(inPriv->buffer);
         if (integritySize != WC_SHA256_DIGEST_SIZE) {
             rc = TPM_RC_INTEGRITY;
-        }
-    }
-    if (rc == 0) {
-        XMEMCPY(hmacDigest, inPriv->buffer + pos, WC_SHA256_DIGEST_SIZE);
-        pos += WC_SHA256_DIGEST_SIZE;
-        XMEMCPY(aesIV, inPriv->buffer + pos, AES_BLOCK_SIZE);
-        pos += AES_BLOCK_SIZE;
-    }
-
-    /* Parse encrypted sensitive size */
-    if (rc == 0) {
-        if (pos + 2 > inPriv->size) {
-            rc = TPM_RC_FAILURE;
-        }
-    }
-    if (rc == 0) {
-        encSensSize = FwLoadU16BE(inPriv->buffer + pos);
-        pos += 2;
-        if (pos + encSensSize > inPriv->size ||
-            encSensSize > (int)FWTPM_MAX_SENSITIVE_SIZE) {
-            rc = TPM_RC_FAILURE;
         }
     }
 
@@ -2600,32 +2851,28 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
         rc = FwDeriveWrapKey(ctx, parent, name, aesKey, macKey);
     }
 
-    /* Verify HMAC over IV and encrypted data */
+    /* The IV has a size, except in a blob of an older release. The IV of such
+     * a blob can start like that size, so the integrity decides. */
     if (rc == 0) {
-        rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
-        if (rc == 0) {
-            hmacInit = 1;
+        ivPos = 2 + WC_SHA256_DIGEST_SIZE;
+        if (FwLoadU16BE(inPriv->buffer + ivPos) == AES_BLOCK_SIZE) {
+            rc = FwCheckPrivate(hmac, macKey, inPriv, ivPos + 2, &pos,
+                &encSensSize);
+            if (rc == 0) {
+                ivPos += 2;
+            }
+            else if (FwCheckPrivate(hmac, macKey, inPriv, ivPos, &pos,
+                    &encSensSize) == 0) {
+                rc = 0;
+            }
+        }
+        else {
+            rc = FwCheckPrivate(hmac, macKey, inPriv, ivPos, &pos,
+                &encSensSize);
         }
     }
     if (rc == 0) {
-        rc = wc_HmacSetKey(hmac, WC_SHA256, macKey, sizeof(macKey));
-    }
-    if (rc == 0) {
-        rc = wc_HmacUpdate(hmac, aesIV, AES_BLOCK_SIZE);
-    }
-    if (rc == 0) {
-        rc = wc_HmacUpdate(hmac, inPriv->buffer + pos, encSensSize);
-    }
-    if (rc == 0) {
-        rc = wc_HmacFinal(hmac, hmacCheck);
-    }
-    if (hmacInit) {
-        wc_HmacFree(hmac);
-    }
-    if (rc == 0) {
-        if (TPM2_ConstantCompare(hmacDigest, hmacCheck, WC_SHA256_DIGEST_SIZE) != 0) {
-            rc = TPM_RC_INTEGRITY;
-        }
+        XMEMCPY(aesIV, inPriv->buffer + ivPos, AES_BLOCK_SIZE);
     }
 
     /* AES-CFB decrypt (CFB mode uses encryption direction for both) */
@@ -2661,7 +2908,6 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     TPM2_ForceZero(aesKey, sizeof(aesKey));
     TPM2_ForceZero(macKey, sizeof(macKey));
     TPM2_ForceZero(aesIV, sizeof(aesIV));
-    TPM2_ForceZero(hmacCheck, sizeof(hmacCheck));
     TPM2_ForceZero(decBuf, FWTPM_MAX_SENSITIVE_SIZE);
     FWTPM_FREE_BUF(decBuf);
     FWTPM_FREE_VAR(aes);
@@ -3570,6 +3816,107 @@ TPM_RC FwImportParseSensitive(
     return rc;
 }
 
+#ifndef NO_RSA
+/* The RSA private key of a public area and one prime. The prime becomes p of
+ * the key if primeIsP is set and q otherwise. */
+TPM_RC FwRsaKeyFromPrime(const TPMT_PUBLIC* pub,
+    const byte* prime, word32 primeSz, int primeIsP,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng)
+{
+    int rc = 0;
+    int rsaKeyInit = 0;
+    UINT32 exponent = pub->parameters.rsaDetail.exponent;
+    FWTPM_DECLARE_VAR(rsaKey, RsaKey);
+
+    FWTPM_ALLOC_VAR(rsaKey, RsaKey);
+
+    if (exponent == 0) {
+        exponent = WC_RSA_EXPONENT;
+    }
+    if (rc == 0) {
+        rc = wc_InitRsaKey(rsaKey, NULL);
+    }
+    if (rc == 0) {
+        rsaKeyInit = 1;
+        rc = mp_read_unsigned_bin(&rsaKey->n, pub->unique.rsa.buffer,
+            (word32)pub->unique.rsa.size);
+    }
+    if (rc == 0) {
+        rc = mp_set_int(&rsaKey->e, (unsigned long)exponent);
+    }
+    if (rc == 0) {
+        rc = mp_read_unsigned_bin(&rsaKey->q, prime, primeSz);
+    }
+    if (rc == 0) {
+        rc = FwRsaDerFromPrime(rsaKey, primeIsP, rng, privKeyDer,
+            privKeyDerBufSz, privKeyDerSzOut);
+    }
+    if (rsaKeyInit) {
+        wc_FreeRsaKey(rsaKey);
+    }
+    FWTPM_FREE_VAR(rsaKey);
+    if (rc == MEMORY_E) {
+        rc = TPM_RC_MEMORY;
+    }
+    else if (rc != 0 && rc != TPM_RC_MEMORY && rc != TPM_RC_BINDING) {
+        rc = TPM_RC_FAILURE;
+    }
+    return (TPM_RC)rc;
+}
+#endif /* !NO_RSA */
+
+#ifdef HAVE_ECC
+/* The ECC private key of a public area and a scalar. rng is for the check
+ * that they belong together, and NULL leaves the check out. */
+TPM_RC FwEccKeyFromScalar(const TPMT_PUBLIC* pub,
+    const byte* scalar, word32 scalarSz,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(eccKey, ecc_key);
+    int eccKeyInit = 0;
+    int wcCurve;
+
+    FWTPM_ALLOC_VAR(eccKey, ecc_key);
+
+    wcCurve = FwGetWcCurveId(pub->parameters.eccDetail.curveID);
+    if (wcCurve < 0) {
+        rc = TPM_RC_CURVE;
+    }
+    if (rc == 0) {
+        rc = wc_ecc_init(eccKey);
+        if (rc == 0) {
+            eccKeyInit = 1;
+            rc = FwEccImportUnsigned(eccKey,
+                pub->unique.ecc.x.buffer, pub->unique.ecc.x.size,
+                pub->unique.ecc.y.buffer, pub->unique.ecc.y.size,
+                scalar, scalarSz, wcCurve);
+        }
+        if (rc == 0 && rng != NULL) {
+            rc = FwEccCheckBinding(eccKey, rng);
+        }
+        if (rc == 0) {
+            *privKeyDerSzOut = wc_EccKeyToDer(eccKey, privKeyDer,
+                privKeyDerBufSz);
+            if (*privKeyDerSzOut <= 0) {
+                rc = TPM_RC_FAILURE;
+            }
+        }
+        if (eccKeyInit) {
+            wc_ecc_free(eccKey);
+        }
+        if (rc != 0 && rc != TPM_RC_BINDING && rc != TPM_RC_KEY_SIZE &&
+                rc != TPM_RC_ECC_POINT && rc != TPM_RC_MEMORY) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    FWTPM_FREE_VAR(eccKey);
+    return rc;
+}
+#endif /* HAVE_ECC */
+
 /* --- Import helper: reconstruct ECC/RSA private key from sensitive data --- */
 TPM_RC FwImportReconstructKey(
     const TPM2B_PUBLIC* objectPublic, UINT16 sensType,
@@ -3587,101 +3934,15 @@ TPM_RC FwImportReconstructKey(
 
 #ifdef HAVE_ECC
     if (sensType == TPM_ALG_ECC && primeSz > 0) {
-        FWTPM_DECLARE_VAR(eccKey, ecc_key);
-        int eccKeyInit = 0;
-        UINT16 curveId;
-        int wcCurve;
-
-        FWTPM_ALLOC_VAR(eccKey, ecc_key);
-
-        curveId = objectPublic->publicArea.parameters.eccDetail.curveID;
-        wcCurve = FwGetWcCurveId(curveId);
-        if (wcCurve < 0) {
-            rc = TPM_RC_CURVE;
-        }
-        if (rc == 0) {
-            rc = wc_ecc_init(eccKey);
-            if (rc == 0) {
-                eccKeyInit = 1;
-                rc = FwEccImportUnsigned(eccKey,
-                    objectPublic->publicArea.unique.ecc.x.buffer,
-                    objectPublic->publicArea.unique.ecc.x.size,
-                    objectPublic->publicArea.unique.ecc.y.buffer,
-                    objectPublic->publicArea.unique.ecc.y.size,
-                    primeBuf, primeSz, wcCurve);
-            }
-            if (rc == 0) {
-                rc = FwEccCheckBinding(eccKey, rng);
-            }
-            if (rc == 0) {
-                *privKeyDerSzOut = wc_EccKeyToDer(eccKey, privKeyDer,
-                    privKeyDerBufSz);
-                if (*privKeyDerSzOut <= 0) {
-                    rc = TPM_RC_FAILURE;
-                }
-            }
-            if (eccKeyInit) {
-                wc_ecc_free(eccKey);
-            }
-            if (rc != 0 && rc != TPM_RC_BINDING && rc != TPM_RC_KEY_SIZE &&
-                    rc != TPM_RC_ECC_POINT && rc != TPM_RC_MEMORY) {
-                rc = TPM_RC_FAILURE;
-            }
-        }
-        FWTPM_FREE_VAR(eccKey);
+        rc = FwEccKeyFromScalar(&objectPublic->publicArea, primeBuf, primeSz,
+            privKeyDer, privKeyDerBufSz, privKeyDerSzOut, rng);
     }
     else
 #endif /* HAVE_ECC */
 #ifndef NO_RSA
     if (sensType == TPM_ALG_RSA && primeSz > 0) {
-        FWTPM_DECLARE_VAR(rsaKey, RsaKey);
-        int rsaKeyInit = 0;
-        UINT32 exponent;
-
-        FWTPM_ALLOC_VAR(rsaKey, RsaKey);
-
-        exponent = objectPublic->publicArea.parameters.rsaDetail.exponent;
-        if (exponent == 0) {
-            exponent = WC_RSA_EXPONENT;
-        }
-
-        rc = wc_InitRsaKey(rsaKey, NULL);
-        if (rc == 0) {
-            rsaKeyInit = 1;
-        }
-        else {
-            rc = TPM_RC_FAILURE;
-        }
-        if (rc == 0) {
-            rc = mp_read_unsigned_bin(&rsaKey->n,
-                objectPublic->publicArea.unique.rsa.buffer,
-                (word32)objectPublic->publicArea.unique.rsa.size);
-        }
-        if (rc == 0) {
-            rc = mp_set_int(&rsaKey->e, (unsigned long)exponent);
-        }
-        if (rc == 0) {
-            rc = mp_read_unsigned_bin(&rsaKey->q,
-                primeBuf, (word32)primeSz);
-        }
-        if (rc == 0) {
-            rc = FwRsaPrimeFromModulus(rsaKey);
-        }
-        if (rc == 0) {
-            rc = FwRsaComputeCRT(rsaKey, rng);
-        }
-        if (rc == 0) {
-            rsaKey->type = RSA_PRIVATE;
-            *privKeyDerSzOut = wc_RsaKeyToDer(rsaKey, privKeyDer,
-                privKeyDerBufSz);
-            if (*privKeyDerSzOut < 0) {
-                rc = TPM_RC_FAILURE;
-            }
-        }
-        if (rsaKeyInit) {
-            wc_FreeRsaKey(rsaKey);
-        }
-        FWTPM_FREE_VAR(rsaKey);
+        rc = FwRsaKeyFromPrime(&objectPublic->publicArea, primeBuf, primeSz,
+            0, privKeyDer, privKeyDerBufSz, privKeyDerSzOut, rng);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -3905,14 +4166,13 @@ int FwImportEccKey(const FWTPM_Object* obj, ecc_key* key)
     return FwImportEccPubFromPublic(&obj->pub, key);
 }
 
-#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT)
-/* Compute ECDH shared point R = priv.k * peer.pub, returning both x and y
- * coordinates. wc_ecc_shared_secret only returns x; ZGen_2Phase marshals a
- * full TPM2B_ECC_POINT, TPM_ALG_ECMQV requires y as well, and the Part 1
- * Annex C encryption used by TPM2_ECC_Encrypt hashes x2 || M || y2.
- * xBuf/yBuf must each hold at least curve byte length. */
-int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
-    byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
+#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT) || \
+    !defined(FWTPM_NO_ECDAA)
+/* R = k * P on the curve of key, with k secret, returning both coordinates.
+ * xBuf/yBuf must each hold at least curve byte length. ECC_INF_E if R is the
+ * point at infinity. */
+static int FwEccMulPoint(const ecc_key* key, mp_int* k, ecc_point* P,
+    WC_RNG* rng, byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
 {
     int rc;
     int curveIdx;
@@ -3921,12 +4181,7 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     const ecc_set_type* dp;
     int primeInit = 0, aInit = 0, orderInit = 0;
 
-    if (priv == NULL || peer == NULL || rng == NULL || xBuf == NULL ||
-        xSz == NULL || yBuf == NULL || ySz == NULL) {
-        return BAD_FUNC_ARG;
-    }
-
-    curveIdx = wc_ecc_get_curve_idx(priv->dp->id);
+    curveIdx = wc_ecc_get_curve_idx(key->dp->id);
     if (curveIdx < 0)
         return ECC_BAD_ARG_E;
     dp = wc_ecc_get_curve_params(curveIdx);
@@ -3955,8 +4210,10 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     if (rc == 0)
         rc = mp_read_radix(&order, dp->order, MP_RADIX_HEX);
     if (rc == 0) {
-        rc = wc_ecc_mulmod_ex2(ecc_get_k(priv), &peer->pubkey, R, &a,
-            &prime, &order, rng, 1, NULL);
+        rc = wc_ecc_mulmod_ex2(k, P, R, &a, &prime, &order, rng, 1, NULL);
+    }
+    if (rc == 0 && mp_iszero(R->x) && mp_iszero(R->y)) {
+        rc = ECC_INF_E;
     }
 
     /* Export x and y with fixed-size left-zero padding to the curve byte
@@ -3982,7 +4239,545 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     wc_ecc_del_point(R);
     return rc;
 }
+#endif /* !FWTPM_NO_ZGEN_2PHASE || !FWTPM_NO_ECC_ENCRYPT || !FWTPM_NO_ECDAA */
+
+#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT)
+/* Compute ECDH shared point R = priv.k * peer.pub, returning both x and y
+ * coordinates. wc_ecc_shared_secret only returns x; ZGen_2Phase marshals a
+ * full TPM2B_ECC_POINT, TPM_ALG_ECMQV requires y as well, and the Part 1
+ * Annex C encryption used by TPM2_ECC_Encrypt hashes x2 || M || y2.
+ * xBuf/yBuf must each hold at least curve byte length. */
+int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
+    byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
+{
+    if (priv == NULL || peer == NULL || rng == NULL || xBuf == NULL ||
+        xSz == NULL || yBuf == NULL || ySz == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    return FwEccMulPoint(priv, ecc_get_k(priv), &peer->pubkey, rng,
+        xBuf, xSz, yBuf, ySz);
+}
 #endif /* !FWTPM_NO_ZGEN_2PHASE || !FWTPM_NO_ECC_ENCRYPT */
+
+#if !defined(FWTPM_NO_ECSCHNORR) || !defined(FWTPM_NO_ECDAA)
+typedef struct FwEccNums {
+    mp_int order;
+    mp_int a;
+    mp_int b;
+} FwEccNums;
+
+/* Init nums, with the order of the curve of key */
+static TPM_RC FwEccNumsInit(FwEccNums* nums, const ecc_key* key)
+{
+    if (mp_init_multi(&nums->order, &nums->a, &nums->b, NULL, NULL,
+            NULL) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (mp_read_radix(&nums->order, key->dp->order, MP_RADIX_HEX) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* out = H(a || b) */
+static TPM_RC FwHashPair(UINT16 hashAlg, const byte* a, int aSz,
+    const byte* b, int bSz, byte* out)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(hash, wc_HashAlg);
+    enum wc_HashType hashType = FwGetWcHashType(hashAlg);
+    int hashInit = 0;
+
+    FWTPM_ALLOC_VAR(hash, wc_HashAlg);
+
+    if (rc == 0 && hashType == WC_HASH_TYPE_NONE) {
+        rc = TPM_RC_SCHEME;
+    }
+    if (rc == 0) {
+        if (wc_HashInit(hash, hashType) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            hashInit = 1;
+        }
+    }
+    if (rc == 0 && (wc_HashUpdate(hash, hashType, a, (word32)aSz) != 0 ||
+            wc_HashUpdate(hash, hashType, b, (word32)bSz) != 0 ||
+            wc_HashFinal(hash, hashType, out) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (hashInit) {
+        wc_HashFree(hash, hashType);
+    }
+    FWTPM_FREE_VAR(hash);
+    return rc;
+}
+
+/* s = k + e*d mod n, with k and the private scalar d of key secret. The
+ * arithmetic is not constant time, so it runs on values masked with a random
+ * b: s = (b*k + e*(b*d)) * b^-1 mod n. s can be k. */
+static TPM_RC FwEccSchnorrS(ecc_key* key, mp_int* k, mp_int* e, WC_RNG* rng,
+    mp_int* s)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        if (rc == 0) {
+            wcRc = wc_ecc_gen_k(rng, key->dp->size, &nums->b, &nums->order);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(&nums->b, ecc_get_k(key), &nums->order,
+                    &nums->a);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(&nums->a, e, &nums->order, &nums->a);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(&nums->b, k, &nums->order, s);
+            if (wcRc == 0)
+                wcRc = mp_add(s, &nums->a, s);
+            if (wcRc == 0)
+                wcRc = mp_mod(s, &nums->order, s);
+            if (wcRc == 0)
+                wcRc = mp_invmod(&nums->b, &nums->order, &nums->b);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(s, &nums->b, &nums->order, s);
+            if (wcRc != 0)
+                rc = TPM_RC_FAILURE;
+        }
+        mp_forcezero(&nums->a);
+        mp_forcezero(&nums->b);
+        mp_clear(&nums->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    return rc;
+}
+
+/* P = the generator of the curve dp */
+static int FwEccLoadGenerator(ecc_point* P, const ecc_set_type* dp)
+{
+    int rc = mp_read_radix(P->x, dp->Gx, MP_RADIX_HEX);
+
+    if (rc == 0)
+        rc = mp_read_radix(P->y, dp->Gy, MP_RADIX_HEX);
+    if (rc == 0)
+        rc = mp_set(P->z, 1);
+    return rc;
+}
+#endif /* !FWTPM_NO_ECSCHNORR || !FWTPM_NO_ECDAA */
+
+#ifndef FWTPM_NO_ECDAA
+/* P = the point (x, y), which has to be on the curve. With hashAlg, x is
+ * H(x) mod p. */
+static TPM_RC FwEccLoadPoint(ecc_point* P, const ecc_set_type* dp,
+    UINT16 hashAlg, const byte* x, UINT16 xSz, const byte* y, UINT16 ySz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    byte hash[TPM_MAX_DIGEST_SIZE];
+    int hashSz = TPM2_GetHashDigestSize(hashAlg);
+
+    if (hashAlg != TPM_ALG_NULL) {
+        if (hashSz <= 0) {
+            return TPM_RC_HASH;
+        }
+        /* z holds p until it is set */
+        if (wc_Hash(FwGetWcHashType(hashAlg), x, xSz, hash,
+                (word32)hashSz) != 0 ||
+                mp_read_unsigned_bin(P->x, hash, (word32)hashSz) != 0 ||
+                mp_read_radix(P->z, dp->prime, MP_RADIX_HEX) != 0 ||
+                mp_mod(P->x, P->z, P->x) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    else if (mp_read_unsigned_bin(P->x, x, xSz) != 0) {
+        rc = TPM_RC_ECC_POINT;
+    }
+    if (rc == 0 && (mp_read_unsigned_bin(P->y, y, ySz) != 0 ||
+            mp_set(P->z, 1) != 0 ||
+            wc_ecc_point_is_on_curve(P,
+                wc_ecc_get_curve_idx(dp->id)) != 0)) {
+        rc = TPM_RC_ECC_POINT;
+    }
+    return rc;
+}
+
+/* The commit value r of commit count for key obj (Part 1 Sec.44.2.4) */
+static TPM_RC FwEccCommitR(const FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    const ecc_key* key, UINT64 count, mp_int* r)
+{
+    TPM_RC rc;
+    byte buf[MAX_ECC_BYTES];
+    byte order[MAX_ECC_BYTES];
+    byte context[sizeof(UINT64) + 1];
+    int keySz = key->dp->size;
+    int orderBits = 0;
+    int tries;
+
+    rc = FwEccGetCurveOrder(key->dp->id, order, keySz, &orderBits);
+    FwStoreU64BE(context, count);
+    /* A value that is not below the order is drawn again, under a context
+     * with the number of the try added */
+    for (tries = 0; rc == 0; tries++) {
+        context[sizeof(UINT64)] = (byte)tries;
+        if (tries > 0xFF || TPM2_KDFa_ex(CONTEXT_INTEGRITY_HASH_ALG,
+                ctx->commitNonce, (UINT32)sizeof(ctx->commitNonce),
+                "ECDAA Commit", obj->name.name, obj->name.size, context,
+                (UINT32)(sizeof(UINT64) + (tries > 0)), buf,
+                (UINT32)keySz) != keySz) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            if ((orderBits & 7) != 0) {
+                buf[0] &= (byte)((1 << (orderBits & 7)) - 1);
+            }
+            if (FwCtLessBE(buf, order, keySz)) {
+                break;
+            }
+        }
+    }
+    if (rc == 0 && (mp_read_unsigned_bin(r, buf, (word32)keySz) != 0 ||
+            mp_iszero(r))) {
+        rc = TPM_RC_FAILURE;
+    }
+    TPM2_ForceZero(buf, sizeof(buf));
+    return rc;
+}
+
+/* The full commit count for the 16 bits of it in a signing scheme (Part 1
+ * Sec.44.2.5) */
+static TPM_RC FwEccCommitCount(const FWTPM_CTX* ctx, UINT16 counter,
+    UINT64* count)
+{
+    UINT16 age = (UINT16)((UINT16)ctx->commitCount - counter);
+
+    if (age == 0 || age > FWTPM_SPLIT_MAX) {
+        return TPM_RC_RANGE;
+    }
+    if (((ctx->commitArray >> (counter % FWTPM_SPLIT_MAX)) & 1) == 0) {
+        return TPM_RC_VALUE;
+    }
+    *count = ctx->commitCount - age;
+    return TPM_RC_SUCCESS;
+}
+
+/* out = [k]P */
+static TPM_RC FwEccCommitMul(const ecc_key* key, mp_int* k, ecc_point* P,
+    WC_RNG* rng, TPMS_ECC_POINT* out)
+{
+    word32 xSz = 0, ySz = 0;
+    int rc = FwEccMulPoint(key, k, P, rng, out->x.buffer, &xSz,
+        out->y.buffer, &ySz);
+
+    if (rc != 0) {
+        return (rc == ECC_INF_E) ? TPM_RC_NO_RESULT : TPM_RC_FAILURE;
+    }
+    out->x.size = (UINT16)xSz;
+    out->y.size = (UINT16)ySz;
+    return TPM_RC_SUCCESS;
+}
+
+/* TPM2_Commit (Part 1 Sec.44.2.3): K = [d]P2, L = [r]P2 and E = [r]P1, with
+ * P2 = (H(s2), y2). pts->K, L and E are Empty Points on entry. The commit
+ * counts only on success. */
+TPM_RC FwEccCommit(FWTPM_CTX* ctx, FWTPM_Object* obj, FwCommitPoints* pts,
+    const byte* s2, UINT16 s2Sz, const byte* y2, UINT16 y2Sz,
+    UINT16* counter)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    const TPMS_ECC_POINT* p1 = &pts->P1.point;
+    int hasP1 = (p1->x.size != 0 || p1->y.size != 0);
+    ecc_point* P1 = wc_ecc_new_point();
+    ecc_point* P2 = wc_ecc_new_point();
+    int keyInit = 0;
+    FWTPM_DECLARE_VAR(key, ecc_key);
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+
+    FWTPM_ALLOC_VAR(key, ecc_key);
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (P1 == NULL || P2 == NULL) {
+        rc = TPM_RC_MEMORY;
+    }
+    if (rc == 0) {
+        if (FwImportEccKeyFromDer(obj, key) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            keyInit = 1;
+            rc = FwEccNumsInit(nums, key);
+        }
+    }
+    if (rc == 0 && s2Sz > 0) {
+        rc = FwEccLoadPoint(P2, key->dp, obj->pub.nameAlg, s2, s2Sz, y2,
+            y2Sz);
+        if (rc == TPM_RC_ECC_POINT) {
+            rc |= TPM_RC_P | TPM_RC_2;
+        }
+    }
+    if (rc == 0 && hasP1) {
+        rc = FwEccLoadPoint(P1, key->dp, TPM_ALG_NULL, p1->x.buffer,
+            p1->x.size, p1->y.buffer, p1->y.size);
+        if (rc == TPM_RC_ECC_POINT) {
+            rc |= TPM_RC_P | TPM_RC_1;
+        }
+    }
+    else if (rc == 0 && FwEccLoadGenerator(P1, key->dp) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0) {
+        rc = FwEccCommitR(ctx, obj, key, ctx->commitCount, &nums->a);
+    }
+    if (rc == 0 && s2Sz > 0) {
+        rc = FwEccCommitMul(key, ecc_get_k(key), P2, &ctx->rng,
+            &pts->K.point);
+        if (rc == 0) {
+            rc = FwEccCommitMul(key, &nums->a, P2, &ctx->rng,
+                &pts->L.point);
+        }
+    }
+    if (rc == 0 && (hasP1 || s2Sz == 0)) {
+        rc = FwEccCommitMul(key, &nums->a, P1, &ctx->rng, &pts->E.point);
+    }
+    if (rc == 0) {
+        *counter = (UINT16)ctx->commitCount;
+        ctx->commitArray |= (UINT64)1 << (*counter % FWTPM_SPLIT_MAX);
+        ctx->commitCount++;
+    }
+    if (keyInit) {
+        mp_forcezero(&nums->a);
+        mp_clear(&nums->b);
+        mp_clear(&nums->order);
+        wc_ecc_free(key);
+    }
+    wc_ecc_del_point(P1);
+    wc_ecc_del_point(P2);
+    FWTPM_FREE_VAR(nums);
+    FWTPM_FREE_VAR(key);
+    return rc;
+}
+
+/* ECDAA sign (Part 1 Sec.44.3.3.3). k and s are the size of the curve order.
+ * The commit can be used again only if this fails. */
+static TPM_RC FwEcdaaSign(FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    ecc_key* key, UINT16 hashAlg, UINT16 counter, const byte* digest,
+    int digestSz, byte* k, byte* s)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    byte hash[TPM_MAX_DIGEST_SIZE];
+    int keySz = key->dp->size;
+    UINT64 count = 0;
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        if (rc == 0) {
+            rc = FwEccCommitCount(ctx, counter, &count);
+        }
+        if (rc == 0) {
+            rc = FwEccCommitR(ctx, obj, key, count, &nums->b);
+        }
+        if (rc == 0 && (wc_ecc_gen_k(&ctx->rng, keySz, &nums->a,
+                &nums->order) != 0 ||
+                mp_to_unsigned_bin_len(&nums->a, k, keySz) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            rc = FwHashPair(hashAlg, k, keySz, digest, digestSz, hash);
+        }
+        if (rc == 0 && (mp_read_unsigned_bin(&nums->a, hash,
+                (word32)TPM2_GetHashDigestSize(hashAlg)) != 0 ||
+                mp_mod(&nums->a, &nums->order, &nums->a) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            rc = FwEccSchnorrS(key, &nums->b, &nums->a, &ctx->rng,
+                &nums->b);
+        }
+        if (rc == 0 && mp_iszero(&nums->b)) {
+            rc = TPM_RC_NO_RESULT;
+        }
+        if (rc == 0 && mp_to_unsigned_bin_len(&nums->b, s, keySz) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            ctx->commitArray &= ~((UINT64)1 << (counter % FWTPM_SPLIT_MAX));
+        }
+        mp_clear(&nums->a);
+        mp_forcezero(&nums->b);
+        mp_clear(&nums->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    return rc;
+}
+#endif /* !FWTPM_NO_ECDAA */
+
+#ifndef FWTPM_NO_ECSCHNORR
+/* The EC Schnorr challenge H(x || digest), cut to the size of the curve order
+ * and left-padded to it. x and r are both keySz octets and may overlap. */
+static TPM_RC FwEcSchnorrHash(UINT16 hashAlg, const byte* x, int keySz,
+    const byte* digest, int digestSz, byte* r)
+{
+    TPM_RC rc;
+    byte hash[TPM_MAX_DIGEST_SIZE];
+    int hashSz = TPM2_GetHashDigestSize(hashAlg);
+
+    rc = FwHashPair(hashAlg, x, keySz, digest, digestSz, hash);
+    if (rc == 0) {
+        if (hashSz > keySz) {
+            hashSz = keySz;
+        }
+        XMEMSET(r, 0, (size_t)keySz - (size_t)hashSz);
+        XMEMCPY(r + keySz - hashSz, hash, (size_t)hashSz);
+    }
+    return rc;
+}
+
+/* EC Schnorr sign (Part 1 Sec.44.3.4.2). r and s are the size of the curve
+ * order. */
+static TPM_RC FwEcSchnorrSign(ecc_key* key, UINT16 hashAlg,
+    const byte* digest, int digestSz, WC_RNG* rng, byte* r, byte* s)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(ephKey, ecc_key);
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+    int keySz = key->dp->size;
+    word32 xSz, ySz;
+    int retry = 1;
+
+    FWTPM_ALLOC_VAR(ephKey, ecc_key);
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        while (rc == 0 && retry) {
+            if (wc_ecc_init(ephKey) != 0) {
+                rc = TPM_RC_FAILURE;
+                break;
+            }
+            xSz = ySz = (word32)keySz;
+            if (wc_ecc_make_key_ex(rng, keySz, ephKey, key->dp->id) != 0 ||
+                    wc_ecc_export_public_raw(ephKey, r, &xSz, s, &ySz) != 0) {
+                rc = TPM_RC_FAILURE;
+            }
+            if (rc == 0) {
+                rc = FwEcSchnorrHash(hashAlg, r, keySz, digest, digestSz, r);
+            }
+            if (rc == 0 && (mp_read_unsigned_bin(&nums->a, r,
+                    (word32)keySz) != 0 ||
+                    mp_mod(&nums->a, &nums->order, &nums->a) != 0)) {
+                rc = TPM_RC_FAILURE;
+            }
+            if (rc == 0) {
+                rc = FwEccSchnorrS(key, ecc_get_k(ephKey), &nums->a, rng,
+                    &nums->b);
+            }
+            wc_ecc_free(ephKey);
+            if (rc == 0) {
+                retry = mp_iszero(&nums->a) || mp_iszero(&nums->b);
+            }
+        }
+        if (rc == 0 && mp_to_unsigned_bin_len(&nums->b, s, keySz) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        mp_clear(&nums->a);
+        mp_clear(&nums->b);
+        mp_clear(&nums->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    FWTPM_FREE_VAR(ephKey);
+    return rc;
+}
+
+/* EC Schnorr verify (Part 1 Sec.44.3.4.3) */
+static TPM_RC FwEcSchnorrVerify(ecc_key* key, const byte* digest,
+    int digestSz, const TPMS_SIGNATURE_ECC* sig)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keySz = key->dp->size;
+    ecc_point* E = NULL;
+    ecc_point* G = NULL;
+    byte x[MAX_ECC_BYTES];
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+    FWTPM_DECLARE_VAR(curve, FwEccNums);
+
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+    FWTPM_CALLOC_VAR(curve, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        if (rc == 0)
+            rc = FwEccNumsInit(curve, key);
+        if (rc == 0 && (
+                mp_read_radix(&curve->a, key->dp->Af, MP_RADIX_HEX) != 0 ||
+                mp_read_radix(&curve->b, key->dp->prime, MP_RADIX_HEX) != 0 ||
+                mp_read_unsigned_bin(&nums->a, sig->signatureR.buffer,
+                    sig->signatureR.size) != 0 ||
+                mp_read_unsigned_bin(&nums->b, sig->signatureS.buffer,
+                    sig->signatureS.size) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0 && (mp_iszero(&nums->b) ||
+                mp_cmp(&nums->b, &nums->order) != MP_LT)) {
+            rc = TPM_RC_SIGNATURE;
+        }
+        /* E = [s]G + [n - r]Q */
+        if (rc == 0 && mp_mod(&nums->a, &nums->order, &nums->a) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0 && mp_iszero(&nums->a)) {
+            rc = TPM_RC_SIGNATURE;
+        }
+        if (rc == 0) {
+            E = wc_ecc_new_point();
+            G = wc_ecc_new_point();
+            if (E == NULL || G == NULL) {
+                rc = TPM_RC_MEMORY;
+            }
+        }
+        if (rc == 0) {
+            wcRc = mp_sub(&nums->order, &nums->a, &nums->a);
+            if (wcRc == 0)
+                wcRc = FwEccLoadGenerator(G, key->dp);
+            if (wcRc == 0)
+                wcRc = ecc_mul2add(G, &nums->b, &key->pubkey, &nums->a, E,
+                    &curve->a, &curve->b, NULL);
+            if (wcRc != 0 || wc_ecc_point_is_at_infinity(E))
+                rc = TPM_RC_SIGNATURE;
+        }
+        if (rc == 0 && mp_to_unsigned_bin_len(E->x, x, keySz) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            rc = FwEcSchnorrHash(sig->hash, x, keySz, digest, digestSz, x);
+        }
+        if (rc == 0 && (mp_read_unsigned_bin(&nums->a, x,
+                    (word32)keySz) != 0 ||
+                mp_read_unsigned_bin(&nums->b, sig->signatureR.buffer,
+                    sig->signatureR.size) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0 && mp_cmp(&nums->a, &nums->b) != MP_EQ) {
+            rc = TPM_RC_SIGNATURE;
+        }
+        wc_ecc_del_point(E);
+        wc_ecc_del_point(G);
+        mp_clear(&nums->a);
+        mp_clear(&nums->b);
+        mp_clear(&nums->order);
+        mp_clear(&curve->a);
+        mp_clear(&curve->b);
+        mp_clear(&curve->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    FWTPM_FREE_VAR(curve);
+    return rc;
+}
+#endif /* !FWTPM_NO_ECSCHNORR */
 #endif /* HAVE_ECC */
 
 #ifndef NO_RSA
@@ -4504,11 +5299,48 @@ int FwGetRsaHashOid(UINT16 hashAlg)
 
 /** \brief Sign a digest and append TPMT_SIGNATURE to a response packet.
  *  Supports RSA (PSS/PKCS#1 v1.5) and ECC (ECDSA). */
+/* HMAC signature of a digest with a keyed-hash key: HMAC(bits, digest) */
+static TPM_RC FwHmacSignDigest(FWTPM_Object* obj, UINT16 hashAlg,
+    const byte* digest, int digestSz, byte* mac)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(hmac, Hmac);
+    enum wc_HashType wcHash = FwGetWcHashType(hashAlg);
+    int hmacInit = 0;
+
+    FWTPM_ALLOC_VAR(hmac, Hmac);
+    if (rc == 0) {
+        if (wc_HmacInit(hmac, NULL, INVALID_DEVID) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            hmacInit = 1;
+        }
+    }
+    if (rc == 0 && wc_HmacSetKey(hmac, (int)wcHash, obj->privKey,
+            (word32)obj->privKeySize) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0 && wc_HmacUpdate(hmac, digest, (word32)digestSz) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0 && wc_HmacFinal(hmac, mac) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (hmacInit) {
+        wc_HmacFree(hmac);
+    }
+    FWTPM_FREE_VAR(hmac);
+    return rc;
+}
+
 TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
-    UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 sigScheme, UINT16 sigHashAlg, UINT16 count,
     const byte* digest, int digestSz, TPM2_Packet* rsp)
 {
     TPM_RC rc = TPM_RC_SUCCESS;
+
+    (void)count;
 
     switch (obj->pub.type) {
 #ifndef NO_RSA
@@ -4597,8 +5429,14 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             FWTPM_ALLOC_VAR(eccKey, ecc_key);
             FWTPM_ALLOC_BUF(derSig, FWTPM_MAX_DER_SIG_BUF);
 
-            /* ECDSA is the only ECC signing scheme implemented */
-            if (rc == 0 && sigScheme != TPM_ALG_ECDSA) {
+            if (rc == 0 && sigScheme != TPM_ALG_ECDSA
+            #ifndef FWTPM_NO_ECSCHNORR
+                    && sigScheme != TPM_ALG_ECSCHNORR
+            #endif
+            #ifndef FWTPM_NO_ECDAA
+                    && sigScheme != TPM_ALG_ECDAA
+            #endif
+                    ) {
                 rc = TPM_RC_SCHEME;
             }
 
@@ -4610,6 +5448,22 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
                     eccInit = 1;
             }
 
+        #ifndef FWTPM_NO_ECSCHNORR
+            if (rc == 0 && sigScheme == TPM_ALG_ECSCHNORR) {
+                rSz = sSz = (word32)eccKey->dp->size;
+                rc = FwEcSchnorrSign(eccKey, sigHashAlg, digest, digestSz,
+                    &ctx->rng, rBuf, sBuf);
+            }
+            else
+        #endif
+        #ifndef FWTPM_NO_ECDAA
+            if (rc == 0 && sigScheme == TPM_ALG_ECDAA) {
+                rSz = sSz = (word32)eccKey->dp->size;
+                rc = FwEcdaaSign(ctx, obj, eccKey, sigHashAlg, count, digest,
+                    digestSz, rBuf, sBuf);
+            }
+            else
+        #endif
             if (rc == 0) {
                 wcRc = wc_ecc_sign_hash(digest, digestSz,
                     derSig, &derSigSz, &ctx->rng, eccKey);
@@ -4627,7 +5481,7 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             if (eccInit)
                 wc_ecc_free(eccKey);
 
-            if (rc == 0) {
+            if (rc == 0 && sigScheme == TPM_ALG_ECDSA) {
                 wcRc = wc_ecc_sig_to_rs(derSig, derSigSz,
                     rBuf, &rSz, sBuf, &sSz);
                 if (wcRc != 0)
@@ -4666,6 +5520,27 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             break;
         }
 #endif /* HAVE_ECC */
+        case TPM_ALG_KEYEDHASH: {
+            byte mac[TPM_MAX_DIGEST_SIZE];
+            int macSz = TPM2_GetHashDigestSize(sigHashAlg);
+
+            if (obj->publicOnly) {
+                rc = TPM_RC_KEY;
+            }
+            else if (sigScheme != TPM_ALG_HMAC || macSz <= 0) {
+                rc = TPM_RC_SCHEME;
+            }
+            if (rc == 0) {
+                rc = FwHmacSignDigest(obj, sigHashAlg, digest, digestSz, mac);
+            }
+            if (rc == 0) {
+                TPM2_Packet_AppendU16(rsp, sigScheme);
+                TPM2_Packet_AppendU16(rsp, sigHashAlg);
+                TPM2_Packet_AppendBytes(rsp, mac, macSz);
+            }
+            TPM2_ForceZero(mac, sizeof(mac));
+            break;
+        }
         default:
             rc = TPM_RC_KEY;
             break;
@@ -4798,9 +5673,12 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
             FWTPM_ALLOC_VAR(eccKey, ecc_key);
             FWTPM_ALLOC_BUF(derSig, FWTPM_MAX_DER_SIG_BUF);
 
-            /* ECDSA is the only ECC signature scheme implemented, and the
-             * other schemes share its R/S encoding */
-            if (rc == 0 && sig->sigAlg != TPM_ALG_ECDSA) {
+            /* The unimplemented schemes share the ECDSA R/S encoding */
+            if (rc == 0 && sig->sigAlg != TPM_ALG_ECDSA
+            #ifndef FWTPM_NO_ECSCHNORR
+                    && sig->sigAlg != TPM_ALG_ECSCHNORR
+            #endif
+                    ) {
                 rc = TPM_RC_SCHEME;
             }
 
@@ -4812,7 +5690,13 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
                     eccInit = 1;
             }
 
-            if (rc == 0) {
+        #ifndef FWTPM_NO_ECSCHNORR
+            if (rc == 0 && sig->sigAlg == TPM_ALG_ECSCHNORR) {
+                rc = FwEcSchnorrVerify(eccKey, digest, digestSz,
+                    &sig->signature.ecdsa);
+            }
+        #endif
+            if (rc == 0 && sig->sigAlg == TPM_ALG_ECDSA) {
                 wcRc = wc_ecc_rs_raw_to_sig(
                     sig->signature.ecdsa.signatureR.buffer,
                     sig->signature.ecdsa.signatureR.size,
@@ -4823,7 +5707,7 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
                     rc = TPM_RC_FAILURE;
             }
 
-            if (rc == 0) {
+            if (rc == 0 && sig->sigAlg == TPM_ALG_ECDSA) {
                 wcRc = wc_ecc_verify_hash(derSig, derSigSz,
                     digest, digestSz, &verified, eccKey);
                 if (wcRc != 0 || !verified)
@@ -4837,6 +5721,39 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
             break;
         }
 #endif /* HAVE_ECC */
+        case TPM_ALG_KEYEDHASH: {
+            const TPMT_KEYEDHASH_SCHEME* keyScheme =
+                &obj->pub.parameters.keyedHashDetail.scheme;
+            byte mac[TPM_MAX_DIGEST_SIZE];
+            int macSz = TPM2_GetHashDigestSize(sig->signature.hmac.hashAlg);
+
+            /* Without the sensitive area there is no HMAC key; the key is
+             * handle 1 of both VerifySignature and PolicySigned */
+            if (obj->publicOnly) {
+                rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1;
+            }
+            else if (sig->sigAlg != TPM_ALG_HMAC || macSz <= 0) {
+                rc = TPM_RC_SCHEME;
+            }
+            /* A key with a scheme only verifies signatures made with it, so
+             * a weaker hash cannot be substituted */
+            else if (keyScheme->scheme != TPM_ALG_NULL &&
+                    (keyScheme->scheme != sig->sigAlg ||
+                     keyScheme->details.hmac.hashAlg !=
+                        sig->signature.hmac.hashAlg)) {
+                rc = TPM_RC_SIGNATURE;
+            }
+            if (rc == 0) {
+                rc = FwHmacSignDigest(obj, sig->signature.hmac.hashAlg,
+                    digest, digestSz, mac);
+            }
+            if (rc == 0 && TPM2_ConstantCompare(mac,
+                    sig->signature.hmac.digest.H, (word32)macSz) != 0) {
+                rc = TPM_RC_SIGNATURE;
+            }
+            TPM2_ForceZero(mac, sizeof(mac));
+            break;
+        }
         default:
             rc = TPM_RC_KEY;
             break;
@@ -4911,7 +5828,7 @@ int FwComputeNvName(FWTPM_NvIndex* nv, byte* buf, UINT16* sz)
 /* Helper: resolve the signing scheme and hash to use with a key.
  * A key that has a scheme always signs with that scheme and hash, whatever
  * the caller passed in. A key with a NULL scheme keeps the caller's pair,
- * and a NULL scheme or hash there defaults to RSASSA/ECDSA and SHA-256. */
+ * and a NULL scheme or hash there defaults to RSASSA/ECDSA/HMAC and SHA-256. */
 void FwResolveSignScheme(FWTPM_Object* obj, UINT16* sigScheme,
     UINT16* sigHashAlg)
 {
@@ -4928,6 +5845,11 @@ void FwResolveSignScheme(FWTPM_Object* obj, UINT16* sigScheme,
         keyHashAlg = obj->pub.parameters.eccDetail.scheme.details
             .any.hashAlg;
     }
+    else if (obj->pub.type == TPM_ALG_KEYEDHASH) {
+        keyScheme = obj->pub.parameters.keyedHashDetail.scheme.scheme;
+        keyHashAlg = obj->pub.parameters.keyedHashDetail.scheme.details
+            .hmac.hashAlg;
+    }
 
     /* A key that mandates a scheme overrides any wire-supplied scheme and
      * hash. Honoring a differing wire pair would let an attacker downgrade
@@ -4937,15 +5859,16 @@ void FwResolveSignScheme(FWTPM_Object* obj, UINT16* sigScheme,
         *sigHashAlg = keyHashAlg;
     }
     else if (*sigScheme == TPM_ALG_NULL) {
-        *sigScheme = (obj->pub.type == TPM_ALG_RSA) ?
-            TPM_ALG_RSASSA : TPM_ALG_ECDSA;
+        *sigScheme = (obj->pub.type == TPM_ALG_RSA) ? TPM_ALG_RSASSA :
+            (obj->pub.type == TPM_ALG_KEYEDHASH) ? TPM_ALG_HMAC :
+            TPM_ALG_ECDSA;
     }
     if (*sigHashAlg == TPM_ALG_NULL) {
         *sigHashAlg = TPM_ALG_SHA256;
     }
 }
 
-/* Helper: check a command inScheme against an RSA or ECC signing key
+/* Helper: check a command inScheme against an RSA, ECC or keyed-hash key
  * (Part 3 Sec.18 and Sec.20.2). An inScheme has to agree with the scheme
  * and hash of a key that has them, and a key that has none needs one from
  * inScheme. Returns TPM_RC_SCHEME for the caller to decorate. */
@@ -4965,15 +5888,30 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
         keyHashAlg = obj->pub.parameters.eccDetail.scheme.details
             .any.hashAlg;
     }
+    else if (obj->pub.type == TPM_ALG_KEYEDHASH) {
+        keyScheme = obj->pub.parameters.keyedHashDetail.scheme.scheme;
+        keyHashAlg = obj->pub.parameters.keyedHashDetail.scheme.details
+            .hmac.hashAlg;
+    }
     else {
         return TPM_RC_SUCCESS;
     }
 
+    if (obj->pub.type == TPM_ALG_KEYEDHASH && sigScheme != TPM_ALG_NULL &&
+            sigScheme != TPM_ALG_HMAC) {
+        return TPM_RC_SCHEME;
+    }
     if (keyScheme == TPM_ALG_NULL) {
         if (sigScheme == TPM_ALG_NULL) {
             return TPM_RC_SCHEME;
         }
     }
+#ifndef FWTPM_NO_ECDAA
+    /* ECDAA needs the count of an inScheme */
+    else if (keyScheme == TPM_ALG_ECDAA && sigScheme == TPM_ALG_NULL) {
+        return TPM_RC_SCHEME;
+    }
+#endif
     else if (sigScheme != TPM_ALG_NULL &&
             (sigScheme != keyScheme || sigHashAlg != keyHashAlg)) {
         return TPM_RC_SCHEME;
@@ -4986,19 +5924,20 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
  * Caller has already built attestBuf via attestPkt. */
 TPM_RC FwBuildAttestResponse(FWTPM_CTX* ctx, TPM2_Packet* rsp,
     UINT16 cmdTag, FWTPM_Object* sigObj, UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     byte* attestBuf, int attestSize)
 {
     TPM_RC rc;
-    int paramSzPos, paramStart;
+    int paramSzPos;
 
-    paramStart = FwRspParamsBegin(rsp, cmdTag, &paramSzPos);
+    paramSzPos = FwRspParamsBegin(rsp, cmdTag);
     TPM2_Packet_AppendU16(rsp, (UINT16)attestSize);
     TPM2_Packet_AppendBytes(rsp, attestBuf, attestSize);
 
-    rc = FwSignAttest(ctx, sigObj, sigScheme, sigHashAlg,
-        attestBuf, attestSize, rsp);
+    rc = FwSignAttest(ctx, sigObj, sigScheme, sigHashAlg, count,
+        qualifyingData, attestBuf, attestSize, rsp);
     if (rc == 0) {
-        FwRspParamsEnd(rsp, cmdTag, paramSzPos, paramStart);
+        FwRspParamsEnd(rsp, paramSzPos);
     }
     return rc;
 }
@@ -5074,9 +6013,12 @@ static TPM_RC FwSignAttestMldsa(FWTPM_CTX* ctx, FWTPM_Object* obj,
  * obj: signing key object
  * sigScheme/sigHashAlg: from command inScheme; a scheme the key has takes
  *   their place, see FwResolveSignScheme
+ * count/qualifyingData: for ECDAA, which signs qualifyingData apart from the
+ *   attestation
  * rsp: where to write TPMT_SIGNATURE */
 TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
     UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     const byte* attestBuf, int attestSz,
     TPM2_Packet* rsp)
 {
@@ -5136,8 +6078,17 @@ TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
         }
     }
 
+#ifndef FWTPM_NO_ECDAA
+    if (rc == 0 && sigScheme == TPM_ALG_ECDAA && qualifyingData->size > 0) {
+        rc = FwHashPair(sigHashAlg, qualifyingData->buffer,
+            qualifyingData->size, digest, digestSz, digest);
+    }
+#else
+    (void)qualifyingData;
+#endif
+
     if (rc == 0) {
-        rc = FwSignDigestAndAppend(ctx, obj, sigScheme, sigHashAlg,
+        rc = FwSignDigestAndAppend(ctx, obj, sigScheme, sigHashAlg, count,
             digest, digestSz, rsp);
     }
 

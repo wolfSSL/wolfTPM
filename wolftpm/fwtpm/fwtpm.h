@@ -44,6 +44,20 @@
 #include <wolftpm/fwtpm/fwtpm_tis.h>
 #endif
 
+/* Write NV state and private blobs that wolfTPM 4.2.0 can read: no format 5
+ * journal, whole RSA keys, and pools that hold them */
+#if defined(WOLFTPM_COMPAT_4_2) && !defined(FWTPM_NV_COMPAT_4_2)
+    #define FWTPM_NV_COMPAT_4_2
+#endif
+#ifdef FWTPM_NV_COMPAT_4_2
+    #ifndef FWTPM_NV_FORMAT4
+        #define FWTPM_NV_FORMAT4
+    #endif
+    #ifndef FWTPM_FULL_POOLS
+        #define FWTPM_FULL_POOLS
+    #endif
+#endif
+
 /* P-521 needs both wolfCrypt curve support and 66-byte TPM ECC fields. */
 #if defined(HAVE_ECC) && \
     (defined(HAVE_ECC521) || defined(HAVE_ALL_CURVES)) && \
@@ -146,6 +160,10 @@
  *                            the same terms as FWTPM_NO_ZGEN_2PHASE, since
  *                            the Annex C construction needs the same API,
  *                            and also when wolfCrypt has no X9.63 KDF
+ *   FWTPM_NO_ECSCHNORR     - EC Schnorr signing and verification; also set
+ *                            unless wolfCrypt exports its math and ECC point
+ *                            APIs (WOLFSSL_PUBLIC_MP and
+ *                            WOLFSSL_PUBLIC_ECC_ADD_DBL)
  *   FWTPM_NO_HASH_CMDS     - Hash, HMAC, and the hash/HMAC sequence commands
  *   FWTPM_NO_CONTEXT       - ContextSave/ContextLoad (FlushContext retained)
  *   FWTPM_NO_SYM_ENCRYPT   - EncryptDecrypt/EncryptDecrypt2
@@ -153,6 +171,10 @@
  *   FWTPM_NO_PP            - PolicyPhysicalPresence and physical-presence
  *                           enforcement (drops the PP HAL, latch, and
  *                           FWTPM_PP_SetHAL)
+ *   FWTPM_NO_AUDIT         - command and session audit
+ *                            (SetCommandCodeAuditStatus/GetCommandAuditDigest/
+ *                            GetSessionAuditDigest); automatically set with
+ *                            FWTPM_NO_ATTESTATION
  *
  * These flags are independent; select exactly the command groups your fTPM does
  * not need. There is intentionally no single "minimal" umbrella macro - dropping
@@ -167,7 +189,20 @@
  *                        numbered above the hash-sequence range, so removing it
  *                        would renumber them between gated and ungated builds.
  *   FWTPM_NO_CONTEXT   - ctxProtectKey/ctxProtectKeyValid, contextSeqCounter,
- *                        contextLive[]/contextLiveCount */
+ *                        contextLive[]/contextLiveCount
+ *   FWTPM_NO_AUDIT     - the command audit state and each session's audit
+ *                        digest
+ *   FWTPM_NO_ECDAA     - commitNonce, commitCount, commitArray */
+
+/* The audit digests are read only through attestation commands */
+#if defined(FWTPM_NO_ATTESTATION) && !defined(FWTPM_NO_AUDIT)
+    #define FWTPM_NO_AUDIT
+#endif
+
+#ifndef FWTPM_NO_AUDIT
+/* Audited commands: one bit per (commandCode - TPM_CC_FIRST) */
+#define FWTPM_AUDIT_CMD_BYTES ((TPM_CC_LAST - TPM_CC_FIRST) / 8 + 1)
+#endif
 
 /* ZGen_2Phase operates on secret scalars and caller-supplied points. Its
  * full-point multiplication requires the public, RNG-taking wolfCrypt API so
@@ -191,6 +226,26 @@
     #define FWTPM_NO_ECC_ENCRYPT
 #endif
 
+/* EC Schnorr needs the wolfCrypt math and ECC point APIs */
+#if !defined(FWTPM_NO_ECSCHNORR) && \
+    (!defined(HAVE_ECC) || !defined(WOLFSSL_PUBLIC_MP) || \
+     !defined(WOLFSSL_PUBLIC_ECC_ADD_DBL) || !defined(ECC_SHAMIR) || \
+     defined(WOLFSSL_SP_MATH))
+    #define FWTPM_NO_ECSCHNORR
+#endif
+
+/* TPM2_Commit and ECDAA need the same, apart from the verify primitives */
+#if !defined(FWTPM_NO_ECDAA) && \
+    (!defined(HAVE_ECC) || !defined(WOLFSSL_PUBLIC_MP) || \
+     !defined(WOLFSSL_PUBLIC_ECC_ADD_DBL))
+    #define FWTPM_NO_ECDAA
+#endif
+
+#ifndef FWTPM_NO_ECDAA
+/* TPM_PT_SPLIT_MAX: one bit of FWTPM_CTX.commitArray for each */
+#define FWTPM_SPLIT_MAX 64
+#endif
+
 /* Dictionary Attack (DA) feature toggles:
  *   FWTPM_NO_DA          - compile out all DA lockout protection.
  *   FWTPM_DA_USED_RETRY  - emulate real-TPM behavior where the first use of a
@@ -209,7 +264,7 @@
 #define FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY   86400   /* seconds */
 #endif
 #ifndef FWTPM_DA_MAX_TRIES_LIMIT
-#define FWTPM_DA_MAX_TRIES_LIMIT            0xFFFF
+#define FWTPM_DA_MAX_TRIES_LIMIT            0xFFFFFFFFUL
 #endif
 
 /* Maximum transient objects loaded at once (TPM 2.0 spec minimum: 3) */
@@ -224,13 +279,37 @@
 
 /* Maximum private key DER (ECC P384 ~167 bytes). An RSA private DER holds n,
  * d, p, q, dP, dQ and qInv: 1280 bytes at RSA 2048, 2560 at RSA 4096. */
+#define FWTPM_MAX_ECC_PRIVKEY_DER  256
 #ifndef FWTPM_MAX_PRIVKEY_DER
     #ifdef NO_RSA
-        #define FWTPM_MAX_PRIVKEY_DER  256
+        #define FWTPM_MAX_PRIVKEY_DER  FWTPM_MAX_ECC_PRIVKEY_DER
     #else
         #define FWTPM_MAX_PRIVKEY_DER  ((MAX_RSA_KEY_BITS / 8) * 5)
     #endif
 #endif
+
+/* Private keys of the persistent objects and of the primary cache share one
+ * pool, each key taking the bytes it has. The default holds an ECC or
+ * symmetric key for every persistent object and cache entry plus three RSA
+ * keys of the largest size. FWTPM_PRIVKEY_POOL_MAX is a largest key for every
+ * one of them. */
+#define FWTPM_PRIVKEY_POOL_MAX \
+    ((FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * FWTPM_MAX_PRIVKEY_DER)
+#ifndef FWTPM_PRIVKEY_POOL_SIZE
+    #if defined(NO_RSA) || defined(FWTPM_FULL_POOLS)
+        #define FWTPM_PRIVKEY_POOL_SIZE  FWTPM_PRIVKEY_POOL_MAX
+    #else
+        #define FWTPM_PRIVKEY_POOL_SIZE \
+            ((FWTPM_MAX_PERSISTENT + FWTPM_MAX_PRIMARY_CACHE) * 256 + \
+             3 * FWTPM_MAX_PRIVKEY_DER)
+    #endif
+#endif
+
+/* TPM_PT_HR_PERSISTENT_MIN: persistent objects that fit whatever their keys */
+#define FWTPM_PERSISTENT_MIN \
+    (((FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER) < \
+        FWTPM_MAX_PERSISTENT) ? \
+     (FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER) : FWTPM_MAX_PERSISTENT)
 
 /* Maximum sensitive area buffer: private key DER + wire-format overhead
  * (size(2) + sensitiveType(2) + authValue(2+64) + seedValue(2+64) + size(2)
@@ -265,6 +344,21 @@
 /* Maximum data size for a single NV index (per spec 2048, NV_EXTEND = hashSz) */
 #ifndef FWTPM_MAX_NV_DATA
 #define FWTPM_MAX_NV_DATA      2048
+#endif
+
+/* The data of the NV indices share one pool, each index taking its dataSize.
+ * The default holds four indices of the largest size. FWTPM_NV_DATA_POOL_MAX
+ * is the largest size for every index. */
+#define FWTPM_NV_DATA_POOL_MAX  (FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA)
+#ifndef FWTPM_NV_DATA_POOL_SIZE
+    #if FWTPM_MAX_NV_INDICES < 4 || defined(FWTPM_FULL_POOLS)
+        #define FWTPM_NV_DATA_POOL_SIZE  FWTPM_NV_DATA_POOL_MAX
+    #else
+        #define FWTPM_NV_DATA_POOL_SIZE  (4 * FWTPM_MAX_NV_DATA)
+    #endif
+#endif
+#if FWTPM_NV_DATA_POOL_SIZE < FWTPM_MAX_NV_DATA
+    #error FWTPM_NV_DATA_POOL_SIZE must hold an index of FWTPM_MAX_NV_DATA
 #endif
 
 /* Internal buffer sizes — auto-shrink based on the largest enabled PQC
@@ -342,7 +436,17 @@
 #endif
 
 #ifndef FWTPM_MAX_DATA_BUF
-#define FWTPM_MAX_DATA_BUF     1024  /* HMAC, hash sequences, general data */
+#define FWTPM_MAX_DATA_BUF     1024  /* General data scratch buffers */
+#endif
+/* Largest TPM2B_MAX_BUFFER the hash, HMAC and sequence commands accept,
+ * reported as TPM_PT_INPUT_BUFFER. They read it in place from the command
+ * buffer, so it costs no RAM; the rest of the command holds the header,
+ * handles, up to three sessions and the other parameters. */
+#ifndef FWTPM_MAX_INPUT_BUFFER
+#define FWTPM_MAX_INPUT_BUFFER (FWTPM_MAX_COMMAND_SIZE - 1024)
+#endif
+#if FWTPM_MAX_INPUT_BUFFER < 1024 || FWTPM_MAX_INPUT_BUFFER > 0xFFFF
+    #error "FWTPM_MAX_INPUT_BUFFER must be 1024 (TPM_MIN_INPUT_BUFFER) to 65535"
 #endif
 #ifndef FWTPM_MAX_PUB_BUF
     /* Holds the largest serialized public area. PQC pub keys (MLDSA-87
@@ -482,6 +586,35 @@
     #endif
 #endif
 
+/* A PCR is stored with each bank at its own digest size, the banks one after
+ * the other in bank order. */
+#ifdef WOLFSSL_SHA384
+    #define FWTPM_PCR_BANK_SIZE(bank) \
+        (((bank) == 0) ? TPM_SHA256_DIGEST_SIZE : \
+         (((bank) == 1) ? TPM_SHA384_DIGEST_SIZE : TPM_SHA_DIGEST_SIZE))
+    #ifndef NO_SHA
+        #define FWTPM_PCR_SIZE (TPM_SHA256_DIGEST_SIZE + \
+            TPM_SHA384_DIGEST_SIZE + TPM_SHA_DIGEST_SIZE)
+    #else
+        #define FWTPM_PCR_SIZE (TPM_SHA256_DIGEST_SIZE + \
+            TPM_SHA384_DIGEST_SIZE)
+    #endif
+#else
+    #define FWTPM_PCR_BANK_SIZE(bank) \
+        (((bank) == 0) ? TPM_SHA256_DIGEST_SIZE : TPM_SHA_DIGEST_SIZE)
+    #ifndef NO_SHA
+        #define FWTPM_PCR_SIZE (TPM_SHA256_DIGEST_SIZE + TPM_SHA_DIGEST_SIZE)
+    #else
+        #define FWTPM_PCR_SIZE TPM_SHA256_DIGEST_SIZE
+    #endif
+#endif
+/* 0, 32 and 80 for bank 0, 1 and 2 */
+#define FWTPM_PCR_BANK_OFFSET(bank) \
+    ((bank) * TPM_SHA256_DIGEST_SIZE + ((bank) >> 1) * \
+        (TPM_SHA384_DIGEST_SIZE - TPM_SHA256_DIGEST_SIZE))
+#define FWTPM_PCR_DIGEST(ctx, pcr, bank) \
+    (&(ctx)->pcrDigest[pcr][FWTPM_PCR_BANK_OFFSET(bank)])
+
 /* Max digest size we track (SHA-512 = 64 bytes) */
 #ifndef TPM_MAX_DIGEST_SIZE
 #define TPM_MAX_DIGEST_SIZE    64
@@ -513,17 +646,13 @@
     #else
         #define FWTPM_TEST_ALLOC_FAIL() 0
     #endif
+    /* XMALLOC of a temporary, zero-filled if zero is set */
+    void* FwTmpAlloc(word32 sz, int zero);
     #define FWTPM_DECLARE_VAR(name, type) \
         type* name = NULL
     #define FWTPM_ALLOC_VAR(name, type) \
         do { \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (type*)XMALLOC(sizeof(type), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (type*)FwTmpAlloc(sizeof(type), 0); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
         } while (0)
     /* Allocate AND zero-initialize. Use this when the variable will be
@@ -532,15 +661,8 @@
      * the memset and leaking stack data into the output. */
     #define FWTPM_CALLOC_VAR(name, type) \
         do { \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (type*)XMALLOC(sizeof(type), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (type*)FwTmpAlloc(sizeof(type), 1); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
-            else { XMEMSET((name), 0, sizeof(type)); } \
         } while (0)
     #define FWTPM_FREE_VAR(name) \
         XFREE(name, NULL, DYNAMIC_TYPE_TMP_BUFFER)
@@ -553,13 +675,7 @@
         do { \
             typedef char _fwtpm_bufchk_##name[((sz) > 8) ? 1 : -1]; \
             (void)sizeof(_fwtpm_bufchk_##name); \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (byte*)XMALLOC((sz), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (byte*)FwTmpAlloc((sz), 0); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
         } while (0)
     /* Allocate AND zero-initialize byte buffer. */
@@ -567,15 +683,8 @@
         do { \
             typedef char _fwtpm_bufchk_##name[((sz) > 8) ? 1 : -1]; \
             (void)sizeof(_fwtpm_bufchk_##name); \
-            if (FWTPM_TEST_ALLOC_FAIL()) { \
-                (name) = NULL; \
-            } \
-            else { \
-                (name) = (byte*)XMALLOC((sz), NULL, \
-                    DYNAMIC_TYPE_TMP_BUFFER); \
-            } \
+            (name) = (byte*)FwTmpAlloc((sz), 1); \
             if ((name) == NULL) { rc = TPM_RC_MEMORY; } \
-            else { XMEMSET((name), 0, (sz)); } \
         } while (0)
     #define FWTPM_FREE_BUF(name) \
         XFREE(name, NULL, DYNAMIC_TYPE_TMP_BUFFER)
@@ -611,8 +720,12 @@ typedef struct FWTPM_Object {
                                      * lookup per Part 2 Sec.10.6.5 Eq (5) */
     TPMT_PUBLIC pub;                /* Public area */
     TPM2B_AUTH authValue;           /* Object auth */
-    byte privKey[FWTPM_MAX_PRIVKEY_DER]; /* DER-encoded private key */
+    byte* privKey;                  /* DER-encoded private key: in
+                                     * FWTPM_CTX.objectPrivKey for a transient
+                                     * object, in privKeyPool otherwise */
     int privKeySize;
+    int privKeyPrime;               /* privKey is the prime p of an RSA key,
+                                     * in a persistent object only */
     TPM2B_NAME name;                /* Object name = nameAlg || H(publicArea) */
     TPM2B_NAME qualifiedName;       /* nameAlg || H(parent QN || name) */
     TPM2B_DIGEST seedValue;         /* TPMT_SENSITIVE seedValue, may be empty */
@@ -734,6 +847,10 @@ typedef struct FWTPM_Session {
     int nvWrittenState;             /* PolicyNvWritten writtenSet */
     UINT32 pcrUpdateCounter;        /* PCR update counter seen by PolicyPCR */
     int hasPcrUpdateCounter;        /* 1 once PolicyPCR has been evaluated */
+#ifndef FWTPM_NO_AUDIT
+    int isAudit;                    /* Session has been used for audit */
+    TPM2B_DIGEST auditDigest;       /* Session audit digest */
+#endif
 #ifdef WOLFTPM_SPDM
     int checkSecureChannel;         /* 1 once PolicyTransportSPDM has been called */
     int checkReqKey;                /* PolicyTransportSPDM bound reqKeyName */
@@ -747,7 +864,7 @@ typedef struct FWTPM_NvIndex {
     int inUse;
     TPMS_NV_PUBLIC nvPublic;            /* Public attributes and metadata */
     TPM2B_AUTH authValue;               /* NV index auth (password) */
-    byte           data[FWTPM_MAX_NV_DATA]; /* NV data contents */
+    byte*          data;                /* NV data contents, in nvDataPool */
     int            written;             /* Has any data been written? */
 } FWTPM_NvIndex;
 
@@ -757,9 +874,22 @@ typedef struct FWTPM_PrimaryCache {
     TPM_HANDLE hierarchy;               /* Owner/Endorsement/Platform/Null */
     byte templateHash[WC_SHA256_DIGEST_SIZE]; /* SHA-256 of inPublic */
     TPMT_PUBLIC pub;                     /* Generated public area */
-    byte privKey[FWTPM_MAX_PRIVKEY_DER]; /* DER-encoded private key */
+    byte* privKey;                       /* DER private key in privKeyPool */
     int privKeySize;
+    int privKeyPrime;                    /* privKey is the prime p instead */
 } FWTPM_PrimaryCache;
+
+/* A persistent RSA object whose private key the current command has rebuilt
+ * from the prime that the pool keeps */
+typedef struct FWTPM_KeyExpand {
+    FWTPM_Object* obj;
+    byte* prime;                         /* in privKeyPool */
+    int primeSz;
+    byte* der;                           /* what obj->privKey is */
+} FWTPM_KeyExpand;
+
+/* Object handles of one command */
+#define FWTPM_MAX_KEY_EXPAND  3
 
 /* IO transport HAL callbacks - socket transport only (not used in TIS mode) */
 #ifndef WOLFTPM_FWTPM_TIS
@@ -831,6 +961,12 @@ struct FWTPM_NV_HAL_S {
     /* Append-only (write-once flash) mode; needs WOLFTPM_FWTPM_NV_APPEND_ONLY.
      * Remaining bits reserved. */
     unsigned int appendOnly : 1;
+    /* Keep the journal in two regions, [0, maxSize/2) and [maxSize/2,
+     * maxSize), and write every full save to the one that is not in use, so
+     * that a power loss during a full save keeps the state. maxSize/2 must
+     * be a multiple of the erase block and of writeAlign, and erase must
+     * change nothing outside the range it is given. */
+    unsigned int twoRegions : 1;
     /* Optional commit boundaries, used when both are set and the journal is
      * not append-only. begin is called before the reads, writes and erase of
      * one journal commit (one appended entry, or one full save) and commit
@@ -843,6 +979,16 @@ struct FWTPM_NV_HAL_S {
      * write goes to the media as it comes. */
     int (*begin)(void* ctx);
     int (*commit)(void* ctx, int aborted);
+    /* Optional monotonic counter kept outside the NV media, which someone
+     * who can write the media cannot set back (eMMC RPMB, a secure element
+     * counter). read_counter returns its value; advance_counter sets it to
+     * value, which is always larger. With both set every format 5 commit
+     * record carries a generation one above the one before, the counter is
+     * advanced to it once the commit is durable, and a journal whose last
+     * commit is behind the counter does not load. A commit whose advance
+     * failed is one ahead and loads. Use with get_integrity_key. */
+    int (*read_counter)(void* ctx, word32* value);
+    int (*advance_counter)(void* ctx, word32 value);
 };
 
 /* Clock HAL callbacks (optional - if not set, clockOffset used directly) */
@@ -911,6 +1057,16 @@ typedef struct FWTPM_CTX {
      * part (Part 3 Sec.30.4). */
     byte configEnable[FWTPM_CONFIG_COUNT];
     byte configLock[FWTPM_CONFIG_COUNT];
+#ifndef FWTPM_NO_AUDIT
+    /* Command audit. The algorithm, counter and command list are
+     * persisted, and the digest over Shutdown(STATE); it is cleared by TPM
+     * Reset and the exclusive audit session by any Startup. */
+    TPMI_ALG_HASH auditHashAlg;
+    UINT64 auditCounter;
+    byte auditCmds[FWTPM_AUDIT_CMD_BYTES];
+    TPM2B_DIGEST auditDigest;
+    TPM_HANDLE auditExclusive;  /* Exclusive audit session, 0 if none */
+#endif
 #ifndef FWTPM_NO_DA
     /* Dictionary Attack protection state */
     UINT32 daFailedTries;       /* Failed auth count, persisted in NV */
@@ -938,8 +1094,8 @@ typedef struct FWTPM_CTX {
     UINT32 restartCount;        /* Restart/Resume count, reset by TPM Reset */
     byte timeEpoch[TPM_SHA384_DIGEST_SIZE]; /* Opaque ticket epoch nonce */
 
-    /* PCR state: [pcrIndex][bank][digest bytes] */
-    byte pcrDigest[IMPLEMENTATION_PCR][FWTPM_PCR_BANKS][TPM_MAX_DIGEST_SIZE];
+    /* PCR state: [pcrIndex][bank digests], see FWTPM_PCR_DIGEST */
+    byte pcrDigest[IMPLEMENTATION_PCR][FWTPM_PCR_SIZE];
     UINT32 pcrUpdateCounter;
 
     /* Per-PCR auth values (set by PCR_SetAuthValue) */
@@ -954,22 +1110,32 @@ typedef struct FWTPM_CTX {
      * survives the power cycle that performs that reset. */
     UINT8 pcrAllocatedBanksPending;
     UINT8 pcrAllocPending; /* 1 when a change is staged */
+    /* PCR left out of an allocated bank (bit set = not allocated) */
+    byte pcrExcluded[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
+    byte pcrExcludedPending[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
 
     /* Transient object slots */
     /* Owner recorded in the transient slots the current command allocates */
     UINT32 clientId;
     FWTPM_Object objects[FWTPM_MAX_OBJECTS];
+    byte objectPrivKey[FWTPM_MAX_OBJECTS][FWTPM_MAX_PRIVKEY_DER];
 
     /* Primary key cache: ensures CreatePrimary is deterministic per seed */
     FWTPM_PrimaryCache primaryCache[FWTPM_MAX_PRIMARY_CACHE];
 
     /* Persistent object slots (0x81xxxxxx handles via EvictControl) */
     FWTPM_Object persistent[FWTPM_MAX_PERSISTENT];
+    byte privKeyPool[FWTPM_PRIVKEY_POOL_SIZE];
+    FWTPM_KeyExpand keyExpand[FWTPM_MAX_KEY_EXPAND];
+#ifndef WOLFTPM_SMALL_STACK
+    byte keyExpandBuf[FWTPM_MAX_KEY_EXPAND][FWTPM_MAX_PRIVKEY_DER];
+#endif
 
     /* NV index slots (0x01xxxxxx handles). They are the dominant fixed RAM
      * cost of the NV command group, so omit them when that group is disabled. */
 #ifndef FWTPM_NO_NV
     FWTPM_NvIndex nvIndices[FWTPM_MAX_NV_INDICES];
+    byte nvDataPool[FWTPM_NV_DATA_POOL_SIZE];
     UINT64 nvCounterMax;          /* Highest NV counter value ever assigned */
 #endif
 
@@ -1038,6 +1204,24 @@ typedef struct FWTPM_CTX {
     int nvCompacting;   /* Guard flag to prevent cyclic recursion during NV compaction */
     UINT32 nvDeleteHandle; /* Item a pending deletion omits from compaction */
 
+#ifndef FWTPM_NV_FORMAT4
+    /* Format 5 journal: the image in use, the end of its last commit record
+     * and the MAC chain value there */
+    word32 nvBase;
+    word32 nvCommitEnd;
+    word32 nvSeq;
+    word32 nvSaveBase;  /* where the next full save writes a staged image */
+    word32 nvGen;       /* generation of the last commit record */
+    byte nvChain[TPM_SHA256_DIGEST_SIZE];
+    byte nvFmt5;        /* the journal in use is format 5 */
+    byte nvStaged;      /* ... and lies behind the format 4 one it replaces */
+    byte nvSaveMode;    /* the next full save writes a staged image */
+    byte nvMigrate;     /* a format 4 journal is loaded to be converted */
+    byte nvTwo;         /* the journal alternates between two regions */
+    byte nvUncounted;   /* the counter is behind the last commit */
+    byte nvOldAlign;    /* the image in use has another write granule */
+#endif
+
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     /* Append-only pending program granule (word-backed for alignment; element
      * count rounded up so an odd FWTPM_NV_MAX_WRITE_ALIGN override still fits). */
@@ -1067,9 +1251,17 @@ typedef struct FWTPM_CTX {
     /* EC_Ephemeral commit counter and key storage (volatile). Only the ECDH
      * command group (EC_Ephemeral / ZGen_2Phase) uses this state. */
     UINT16 ecEphemeralCounter;
-    byte ecEphemeralKey[FWTPM_MAX_PRIVKEY_DER];
+    byte ecEphemeralKey[FWTPM_MAX_ECC_PRIVKEY_DER];
     int ecEphemeralKeySz;
     UINT16 ecEphemeralCurve;
+#endif
+
+#ifndef FWTPM_NO_ECDAA
+    /* TPM2_Commit state (volatile). Never saved: a restored copy could bring
+     * back a commit value that has already signed. */
+    byte commitNonce[TPM_SHA512_DIGEST_SIZE]; /* twice the strength of P-521 */
+    UINT64 commitCount;
+    UINT64 commitArray;         /* a bit is SET until its commit signs */
 #endif
 
     /* wolfCrypt RNG */
@@ -1105,6 +1297,53 @@ typedef struct FWTPM_CTX {
 #define FWTPM_SPDM_MODE_OFF   0x00
 #define FWTPM_SPDM_MODE_TCG   0x01
 #define FWTPM_SPDM_MODE_PSK   0x02
+
+/* Private key storage of a persistent object or a primary cache entry.
+ * FwPrivKeyStore copies a key into the pool and returns non-zero when the
+ * pool is full. src may not be in the pool: storing can move the keys that
+ * are there, so a key is always read through the slot that owns it.
+ * FwPrivKeyFree zeroizes the key and gives its bytes back. */
+int FwPrivKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
+    const byte* src, int sz);
+void FwPrivKeyFree(byte** privKey, int* privKeySize);
+void FwPersistentFree(FWTPM_Object* obj);
+void FwPrimaryCacheFree(FWTPM_PrimaryCache* cache);
+/* Bytes the pool has left for another key */
+word32 FwPrivKeyPoolAvail(FWTPM_CTX* ctx);
+/* FwKeyStore stores the prime p of an RSA key in place of the key, when
+ * FwKeyStoredToDer makes exactly that key of it again, and sets isPrime.
+ * src is such a prime already if srcIsPrime is set. */
+int FwKeyStore(FWTPM_CTX* ctx, byte** privKey, int* privKeySize,
+    int* isPrime, const TPMT_PUBLIC* pub, const byte* src, int sz,
+    int srcIsPrime);
+int FwKeyStoredToDer(FWTPM_CTX* ctx, const TPMT_PUBLIC* pub,
+    const byte* key, int keySz, int isPrime, byte* der, int derBufSz,
+    int* derSz);
+/* What the pool keeps of a persistent object, also while a command has its
+ * key rebuilt */
+void FwPersistentStoredKey(FWTPM_CTX* ctx, const FWTPM_Object* obj,
+    const byte** key, int* keySz, int* isPrime);
+/* Rebuild the key of a persistent object for the current command, and put
+ * every such object back the way the pool keeps it. The keys are in
+ * keyExpandBuf, or on the heap with WOLFTPM_SMALL_STACK. */
+TPM_RC FwPersistentExpand(FWTPM_CTX* ctx, FWTPM_Object* obj);
+void FwPersistentCollapse(FWTPM_CTX* ctx);
+
+#ifndef FWTPM_NO_AUDIT
+/* Command audit state of a new TPM: SHA-256, counter zero, and only
+ * TPM2_SetCommandCodeAuditStatus audited */
+void FwAuditDefaults(FWTPM_CTX* ctx);
+#endif
+
+#ifndef FWTPM_NO_NV
+/* Data storage of an NV index. FwNvDataAlloc gives the index zeroed data of
+ * the size its public area asks for and returns non-zero when the pool is
+ * full. It can move the data of the other indices, so data is always read
+ * through its index. FwNvIndexFree zeroizes an index and its data. */
+int FwNvDataAlloc(FWTPM_CTX* ctx, FWTPM_NvIndex* nv);
+void FwNvIndexFree(FWTPM_NvIndex* nv);
+word32 FwNvDataPoolAvail(FWTPM_CTX* ctx);
+#endif
 
 /** @defgroup wolfTPM_fwTPM wolfTPM fwTPM (Firmware TPM)
  *

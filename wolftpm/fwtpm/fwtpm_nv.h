@@ -38,6 +38,15 @@
 /* NV file header magic and version */
 #define FWTPM_NV_MAGIC     0x66775450  /* "fwTP" */
 #define FWTPM_NV_VERSION   4           /* TLV journal format */
+/* Format 5 journal, written through every NV HAL but the file backend unless
+ * FWTPM_NV_FORMAT4 is defined: the MAC is a chained commit record, so a
+ * commit never overwrites one before it. */
+#define FWTPM_NV5_MAGIC    0x35545766  /* "fWT5" */
+#define FWTPM_NV5_VERSION  5
+#define FWTPM_NV5_HDR_SIZE 32
+#define FWTPM_NV5_FLAG_TWO_REGIONS  0x0001
+#define FWTPM_NV5_FLAG_APPEND_ONLY  0x0002
+#define FWTPM_NV5_FLAG_STAGED       0x0004 /* behind a format 4 journal */
 /* Reserved TPMA_NV bits [9:8] and [24:20]. */
 #define FWTPM_NV_RESERVED_ATTR_MASK  0x01F00300UL
 
@@ -103,6 +112,14 @@ typedef struct FWTPM_NV_HEADER {
  * value; skipped on replay. */
 #define FWTPM_NV_TAG_MAC               0x00F0
 
+/* Format 5 commit record: the chained HMAC over everything since the record
+ * before it, the UINT32 generation, then 0xFF pad up to the write granule. */
+#define FWTPM_NV_TAG_COMMIT            0x00F1
+/* Format 5 void record (value: UINT32 from, UINT32 to, HMAC, pad), written
+ * at to on write-once media: the bytes from..to are the tail of a commit
+ * that was cut and are not part of the journal. */
+#define FWTPM_NV_TAG_VOID              0x00F2
+
 /* Hierarchy seeds (48 bytes each) */
 #define FWTPM_NV_TAG_OWNER_SEED        0x0001
 #define FWTPM_NV_TAG_ENDORSEMENT_SEED  0x0002
@@ -146,6 +163,15 @@ typedef struct FWTPM_NV_HEADER {
  * FWTPM_NV_TAG_FLAGS, whose length is validated exactly; an older reader
  * skips an unknown tag, so the journal stays readable both ways. */
 #define FWTPM_NV_TAG_CONFIGS           0x0039
+
+/* Command audit (value: UINT16 auditHashAlg + UINT32 auditCounter low and
+ * high words + the audited command bitmap, bit (commandCode - TPM_CC_FIRST)).
+ * A bitmap of another length is read for the bytes both sides share. */
+#define FWTPM_NV_TAG_AUDIT             0x003A
+
+/* Command audit digest (value: the digest, in the hash of the preceding
+ * FWTPM_NV_TAG_AUDIT). Written by Shutdown(STATE) when not empty. */
+#define FWTPM_NV_TAG_AUDIT_DIGEST      0x003B
 
 /* Primary cache (value: UINT32 hierarchy + byte[32] templateHash + ...) */
 #define FWTPM_NV_TAG_PRIMARY_CACHE     0x0060
@@ -279,6 +305,7 @@ WOLFTPM_API int FWTPM_NV_SavePcrAuth(FWTPM_CTX* ctx);
 */
 WOLFTPM_API int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx);
 WOLFTPM_API int FWTPM_NV_SaveConfigs(FWTPM_CTX* ctx);
+WOLFTPM_API int FWTPM_NV_SaveAudit(FWTPM_CTX* ctx);
 
 /*!
     \ingroup wolfTPM_fwTPM_NV
@@ -374,6 +401,12 @@ WOLFTPM_API int FWTPM_NV_DeletePersistent(FWTPM_CTX* ctx, UINT32 handle);
     \param slot index into ctx->primaryCache
 */
 WOLFTPM_API int FWTPM_NV_SavePrimaryCache(FWTPM_CTX* ctx, int slot);
+
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+/* A non-zero on keeps every NV HAL on the format 4 journal, for the tests
+ * that need one written. */
+void FWTPM_NV_TestFormat4(int on);
+#endif
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM)
 /* Steps of the file backend reported to the unit-test fault hook. A step on

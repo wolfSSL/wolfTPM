@@ -729,9 +729,27 @@ typedef int64_t  INT64;
 #ifndef MAX_RSA_KEY_BITS
 #define MAX_RSA_KEY_BITS 2048
 #endif
+/* largest RSA public key, signature or ciphertext the structures carry;
+ * MAX_RSA_KEY_BITS is the largest key that is created, loaded or stored */
+#ifndef MAX_RSA_PUB_KEY_BITS
+    #ifdef WOLFTPM_COMPAT_4_2
+        /* the structure sizes of wolfTPM 4.2.0 */
+        #define MAX_RSA_PUB_KEY_BITS (2 * MAX_RSA_KEY_BITS)
+    #elif MAX_RSA_KEY_BITS > 4096
+        #define MAX_RSA_PUB_KEY_BITS MAX_RSA_KEY_BITS
+    #else
+        #define MAX_RSA_PUB_KEY_BITS 4096
+    #endif
+#endif
+#if MAX_RSA_PUB_KEY_BITS < MAX_RSA_KEY_BITS
+    #error MAX_RSA_PUB_KEY_BITS must not be less than MAX_RSA_KEY_BITS
+#endif
 #ifndef MAX_RSA_KEY_BYTES
-/* the TCG specification defines an RSA key as two max values */
-#define MAX_RSA_KEY_BYTES (((MAX_RSA_KEY_BITS+7)/8)*2)
+/* size of the largest RSA modulus carried */
+#define MAX_RSA_KEY_BYTES ((MAX_RSA_PUB_KEY_BITS+7)/8)
+#endif
+#ifndef MAX_RSA_PRIV_KEY_BYTES
+#define MAX_RSA_PRIV_KEY_BYTES ((MAX_RSA_KEY_BITS+7)/8)
 #endif
 
 #ifndef MAX_ECC_KEY_BITS
@@ -952,6 +970,25 @@ typedef int64_t  INT64;
         #define MAX_CONTEXT_SIZE 2048
     #endif
 #endif
+/* Packet buffers sized for the largest command and response of a build that
+ * stores RSA 2048 keys (a Create response with parameter encryption is
+ * 1329 bytes). A build that stores larger RSA keys or PQC keys keeps the
+ * full packet sizes, as does a fwTPM that stores whole RSA keys. */
+#ifdef WOLFTPM_SMALL_BUFFERS
+    #if MAX_RSA_KEY_BITS <= 2048 && !defined(WOLFTPM_PQC) && \
+        !(defined(WOLFTPM_FWTPM_BUILD) && \
+            (defined(WOLFTPM_COMPAT_4_2) || defined(FWTPM_NV_COMPAT_4_2)))
+        #ifndef MAX_COMMAND_SIZE
+            #define MAX_COMMAND_SIZE 1024
+        #endif
+        #ifndef MAX_RESPONSE_SIZE
+            #define MAX_RESPONSE_SIZE 1350
+        #endif
+    #endif
+    #ifndef MAX_DIGEST_BUFFER
+        #define MAX_DIGEST_BUFFER 896
+    #endif
+#endif
 #ifndef MAX_DIGEST_BUFFER
 #define MAX_DIGEST_BUFFER 1024
 #endif
@@ -1051,7 +1088,8 @@ typedef int64_t  INT64;
 #define CRT_FORMAT_RSA 1
 #endif
 #ifndef PRIVATE_VENDOR_SPECIFIC_BYTES
-#define PRIVATE_VENDOR_SPECIFIC_BYTES ((MAX_RSA_KEY_BYTES/2) * (3 + CRT_FORMAT_RSA * 2))
+#define PRIVATE_VENDOR_SPECIFIC_BYTES \
+    (MAX_RSA_PRIV_KEY_BYTES * (3 + CRT_FORMAT_RSA * 2))
 #endif
 #ifndef MAX_CAP_CC
 #define MAX_CAP_CC ((TPM_CC_LAST - TPM_CC_FIRST) + 1)

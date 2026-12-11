@@ -1,6 +1,6 @@
 # fwTPM Overview
 
-The wolfTPM fwTPM (also called fTPM) is a firmware TPM 2.0 built on wolfCrypt cryptographic primitives. It is not only an emulator for tests. It is a portable TPM 2.0 command processor that runs as a standalone server process (`fwtpm_server`) or is linked into an embedded firmware image. A default build with RSA, ECC, AES, and every feature group enabled has 103 of the 112 TPM 2.0 Revision 1.38 command codes in its dispatch table, plus eight Version 184 additions, for 111. The eight Version 185 post-quantum commands raise that to 119. See Command Coverage below for the counting convention and the documented limitations, such as the minimal self-test and the missing `SU_STATE` resume support.
+The wolfTPM fwTPM (also called fTPM) is a firmware TPM 2.0 built on wolfCrypt cryptographic primitives. It is not only an emulator for tests. It is a portable TPM 2.0 command processor that runs as a standalone server process (`fwtpm_server`) or is linked into an embedded firmware image. A default build with RSA, ECC, AES, and every feature group enabled has 107 of the 112 TPM 2.0 Revision 1.38 command codes in its dispatch table, plus eight Version 184 additions, for 114. The eight Version 185 post-quantum commands raise that to 122. See Command Coverage below for the counting convention and the documented limitations, such as the minimal self-test and the missing `SU_STATE` resume support.
 
 The fwTPM can be used for testing, and it can also be used in production, security-critical, and isolated deployments where a discrete TPM chip is not available or not wanted. In those deployments the security of the TPM depends on the platform that hosts it. A firmware TPM does not provide the physical isolation of a discrete TPM chip on its own, so the integrator must supply the isolation (a separate core, a TrustZone secure world, or similar) and must protect the NV storage. The default file-based NV store keeps hierarchy seeds, authorization values, and private keys in plaintext, and `fwtpm_server` itself is a development and test tool. The fwTPM also brings post-quantum cryptography and SPDM to platforms without TPM silicon.
 
@@ -15,7 +15,7 @@ Example integration models:
 
 ## Features
 
-- TPM 2.0 command processor covering 103 of the 112 Revision 1.38 command codes in a default build, with the limitations listed in Command Coverage.
+- TPM 2.0 command processor covering 107 of the 112 Revision 1.38 command codes in a default build, with the limitations listed in Command Coverage.
 - TCP socket transport using the Microsoft TPM simulator protocol, compatible with wolfTPM examples and tpm2-tools. Both the mssim and swtpm TCTI protocols are auto-detected on the command port.
 - TIS register-level transport over POSIX shared memory, or over SPI or I2C for bare-metal integration.
 - HAL abstractions for I/O and NV storage, so the core logic does not change when porting. See [HAL and Porting](hal-and-porting.md).
@@ -237,11 +237,19 @@ Coverage: DA, noDA, lockout, self-heal, and persistence unit tests in `tests/fwt
 | `TPM2_MakeCredential` | Create credential blob for a key |
 | `TPM2_ActivateCredential` | Unwrap credential blob |
 
+### Audit
+
+| Command | Description |
+|---------|-------------|
+| `TPM2_SetCommandCodeAuditStatus` | Select the audited commands or the audit hash algorithm |
+| `TPM2_GetCommandAuditDigest` | Signed attestation of the command audit digest |
+| `TPM2_GetSessionAuditDigest` | Signed attestation of an audit session's digest |
+
 ## Command Coverage
 
-### Implemented (103 Revision 1.38 command codes, plus 8 Version 184 additions)
+### Implemented (107 Revision 1.38 command codes, plus 8 Version 184 additions)
 
-This page counts command codes, not command names, and excludes `TPM_CC_Vendor_TCG_Test` from standard totals. Revision 1.38 defines 112 standard command codes. With RSA, ECC, AES, and all feature groups enabled, the dispatch table holds 103 of them, which is about 92% of the Revision 1.38 set. The Version 184 additions add 8 and the Version 185 post-quantum commands add 8. Reaching 121 entries requires `WOLFTPM_SPDM` (one more command, `PolicyTransportSPDM`) and the test-only vendor command as well.
+This page counts command codes, not command names, and excludes `TPM_CC_Vendor_TCG_Test` from standard totals. Revision 1.38 defines 112 standard command codes. With RSA, ECC, AES, and all feature groups enabled, the dispatch table holds 107 of them, which is about 96% of the Revision 1.38 set. The Version 184 additions add 8 and the Version 185 post-quantum commands add 8. Reaching 125 entries requires `WOLFTPM_SPDM` (one more command, `PolicyTransportSPDM`) and the test-only vendor command as well.
 
 **Core set, never gated (36 commands):**
 Startup, Shutdown, SelfTest, IncrementalSelfTest, GetTestResult, GetRandom, StirRandom, GetCapability, TestParms, PCR_Read, PCR_Extend, PCR_Reset, PCR_Event, PCR_Allocate, PCR_SetAuthPolicy, PCR_SetAuthValue, CreatePrimary, FlushContext, ReadPublic, Clear, ClearControl, ChangeEPS, ChangePPS, HierarchyControl, HierarchyChangeAuth, SetPrimaryPolicy, EvictControl, Create, ObjectChangeAuth, Load, Sign, VerifySignature, StartAuthSession, Unseal, LoadExternal, CreateLoaded
@@ -252,13 +260,14 @@ These are present in every build.
 Vendor_TCG_Test
 
 **Conditional on algorithm (`NO_RSA`, `HAVE_ECC`, `NO_AES`):**
-RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, ZGen_2Phase, EncryptDecrypt, EncryptDecrypt2
+RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, ZGen_2Phase, Commit, EncryptDecrypt, EncryptDecrypt2
 
 **Conditional on feature macros:**
 
 - `FWTPM_NO_POLICY`: PolicyGetDigest, PolicyRestart, PolicyPCR, PolicyPassword, PolicyAuthValue, PolicyCommandCode, PolicyOR, PolicySecret, PolicyAuthorize, PolicyLocality, PolicySigned, PolicyNV, PolicyPhysicalPresence, PolicyCpHash, PolicyNameHash, PolicyDuplicationSelect, PolicyNvWritten, PolicyTemplate, PolicyCounterTimer, PolicyTicket, PolicyAuthorizeNV, PolicyCapability (Version 184), PolicyParameters (Version 184) (23 commands). Also gates the conditional `PolicyTransportSPDM` command.
 - `FWTPM_NO_NV`: NV_DefineSpace, NV_UndefineSpace, NV_UndefineSpaceSpecial, NV_ReadPublic, NV_Write, NV_Read, NV_Extend, NV_Increment, NV_WriteLock, NV_ReadLock, NV_SetBits, NV_ChangeAuth, NV_GlobalWriteLock, NV_ReadPublic2 and NV_DefineSpace2 (Version 184) and SetCapability (Version 184) (16 commands). Also gates PolicyNV and PolicyAuthorizeNV when policy is enabled and removes the in-memory NV index slots from `FWTPM_CTX`. NV_Certify is gated by `FWTPM_NO_NV` as well as `FWTPM_NO_ATTESTATION`.
-- `FWTPM_NO_ATTESTATION`: Quote, Certify, CertifyCreation, GetTime, NV_Certify (NV_Certify is also removed by `FWTPM_NO_NV`)
+- `FWTPM_NO_ATTESTATION`: Quote, Certify, CertifyCreation, GetTime, NV_Certify (NV_Certify is also removed by `FWTPM_NO_NV`). Also sets `FWTPM_NO_AUDIT`.
+- `FWTPM_NO_AUDIT`: SetCommandCodeAuditStatus, GetCommandAuditDigest, GetSessionAuditDigest (3 commands). Also drops command and session audit tracking and the audit state from `FWTPM_CTX`.
 - `FWTPM_NO_CREDENTIAL`: MakeCredential, ActivateCredential
 - `FWTPM_NO_DA`: DictionaryAttackLockReset, DictionaryAttackParameters (2 commands)
 - `FWTPM_NO_PARAM_ENC`: Disables parameter encryption and decryption for command and response parameters. Sessions still work for HMAC auth, but encrypted transport is disabled. Reduces code size by removing AES-CFB and XOR parameter encryption.
@@ -268,6 +277,8 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 - `FWTPM_NO_CONTEXT`: ContextSave, ContextLoad (2 commands). FlushContext is retained. Also drops the per-boot context protection key and the saved-context replay list from `FWTPM_CTX`.
 - `FWTPM_NO_SYM_ENCRYPT`: EncryptDecrypt, EncryptDecrypt2 (2 commands). Nests inside `NO_AES`. AES itself is retained for session parameter encryption, AES-GCM, and (unless `FWTPM_NO_CONTEXT` is also set) context protection.
 - `FWTPM_NO_ECC_ENCRYPT`: ECC_Encrypt, ECC_Decrypt (Version 184). Set automatically unless wolfCrypt exports its RNG-blinded ECC scalar multiplication, on the same terms as `FWTPM_NO_ZGEN_2PHASE`.
+- `FWTPM_NO_ECSCHNORR`: EC Schnorr (`TPM_ALG_ECSCHNORR`) signing and verification. Removes no command. Set automatically unless wolfSSL defines `WOLFSSL_PUBLIC_ECC_ADD_DBL`, `WOLFSSL_PUBLIC_MP` and `ECC_SHAMIR`, and also with `WOLFSSL_SP_MATH`.
+- `FWTPM_NO_ECDAA`: Commit (1 command) and ECDAA (`TPM_ALG_ECDAA`) signing and attestation. Also drops the commit state from `FWTPM_CTX`. Set automatically unless wolfSSL defines `WOLFSSL_PUBLIC_ECC_ADD_DBL` and `WOLFSSL_PUBLIC_MP`. ECDAA works on the NIST curves only, since wolfCrypt has no pairing-friendly (BN) curve. The commit state is kept in memory only: up to 64 commits can be outstanding, each signs once, and a restart of the fwTPM drops them even before a TPM Resume.
 - `FWTPM_NO_READONLY`: ReadOnlyControl (Version 184). Also removes the dispatcher Read-Only enforcement, the conditional NV checks, the `readOnly` bit of `TPMA_STARTUP_CLEAR` and the `readOnly` field of `FWTPM_CTX`.
 - `FWTPM_NO_CLOCK`: ReadClock, ClockSet, ClockRateAdjust (3 commands). GetTime is under `FWTPM_NO_ATTESTATION`, not this flag.
 - `FWTPM_NO_PP`: PolicyPhysicalPresence and physical-presence enforcement. Drops the physical-presence HAL, the platform latch, and `FWTPM_PP_SetHAL`.
@@ -276,22 +287,18 @@ These gates are independent and there is intentionally no umbrella macro: pick e
 
 ### Missing Commands
 
-#### Revision 1.38 baseline (9 missing command codes)
+#### Revision 1.38 baseline (5 missing command codes)
 
 Medium (moderate logic, builds on existing infrastructure):
 
 | Command | Spec Section | Difficulty | Notes |
 |------------------------------------------|--------|--------|------------------------------------------|
-| `TPM2_SetCommandCodeAuditStatus` | 21.2 | Medium | Manage list of commands that are audited. Needs audit bitmap in context |
 | `TPM2_PP_Commands` | 26.2 | Medium | Manage physical presence command list. Needs PP command bitmap |
 
 Hard (complex crypto or new subsystems):
 
 | Command | Spec Section | Difficulty | Notes |
 |------------------------------------------|--------|--------|------------------------------------------|
-| `TPM2_GetSessionAuditDigest` | 18.5 | Hard | Sign session audit digest. Requires session audit tracking (running hash of all commands in session). New subsystem |
-| `TPM2_GetCommandAuditDigest` | 18.6 | Hard | Sign command audit digest. Requires command audit log with running hash. New subsystem |
-| `TPM2_Commit` | 19.2 | Hard | DAA and anonymous attestation ephemeral key. Complex ECC point math (K, L, E generation). Needs DAA support in wolfCrypt |
 | `TPM2_SetAlgorithmSet` | 26.3 | Hard | Vendor-specific algorithm configuration. Rarely implemented, can return TPM_RC_COMMAND_CODE |
 | `TPM2_FieldUpgradeStart` | 27.2 | Hard | Firmware upgrade initiation. Vendor-specific, requires secure update infrastructure |
 | `TPM2_FieldUpgradeData` | 27.3 | Hard | Firmware upgrade data blocks. Vendor-specific |
@@ -329,14 +336,14 @@ The eight Version 185 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`, `TPM
 
 | Spec Version | Total Command Codes | Implemented (default build) | Missing | Coverage |
 |-------------|---------------------|-----------------------------|---------|----------|
-| Revision 1.38 | 112 | 103 | 9 | 92% |
-| Revision 1.59 | 117 | 103 | 14 | 88% |
-| Version 184 | 126 | 111 | 15 | 88% |
-| Version 185 | 134 | 119 | 15 | 89% |
+| Revision 1.38 | 112 | 107 | 5 | 96% |
+| Revision 1.59 | 117 | 107 | 10 | 91% |
+| Version 184 | 126 | 115 | 11 | 91% |
+| Version 185 | 134 | 123 | 11 | 92% |
 
-Implemented counts assume RSA, ECC, AES, and all feature groups, with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
+Implemented counts assume RSA, ECC, AES, and all feature groups (with the wolfSSL options that `FWTPM_NO_ECDAA` lists), with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
 
-Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_IncrementalSelfTest` is a stub, as noted above, `SU_STATE` resume is not supported (see the lifecycle section), `TPM2_PolicySecret` rejects nonzero expiration because expiring policy tickets are not supported, and `TPM2_DictionaryAttackParameters` limits `newMaxTries` to 65535. The command coverage above should not be read as full conformance with the TCG specification.
+Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_IncrementalSelfTest` is a stub, as noted above, `SU_STATE` resume is not supported (see the lifecycle section), and `TPM2_PolicySecret` rejects nonzero expiration because expiring policy tickets are not supported. The command coverage above should not be read as full conformance with the TCG specification.
 
 ## Read-Only Mode (Version 184)
 

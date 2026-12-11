@@ -358,15 +358,6 @@ if [ -f "$WOLFTPM_OPTIONS" ]; then
     if grep -q "^#define NO_GETENV" "$WOLFTPM_OPTIONS"; then
         HAS_GETENV=0
     fi
-    if [ $IS_FWTPM_MODE -eq 1 ] && \
-            grep -q "^#define WOLFTPM_SMALL_STACK" "$WOLFTPM_OPTIONS"; then
-        # fwTPM serializes private RSA state into Create responses that exceed
-        # the supported 1,350-byte small-stack client response buffer. The
-        # unit tests use ECC for those cases; skip the general example suite,
-        # which intentionally exercises RSA child-key creation.
-        SKIP_EXAMPLES=1
-        SKIP_EXAMPLES_REASON="fwTPM RSA responses exceed small-stack buffer"
-    fi
 fi
 
 # Determine mode
@@ -610,7 +601,7 @@ if [ "${STARTED_SERVER:-0}" -eq 1 ] && [ -x "$FWTPM_RESET" ]; then
     TPM2_SWTPM_PORT="$FWTPM_PORT" "$FWTPM_RESET" 17 -loc=4 2>&1 \
         | grep -q "TPM2_PCR_Reset success" || LOC_OK=0
     TPM2_SWTPM_PORT="$FWTPM_PORT" "$FWTPM_RESET" 17 -loc=0 2>&1 \
-        | grep -q "TPM_RC_LOCALITY" || LOC_OK=0
+        | grep -q "TPM2_PCR_Reset failed 0x907" || LOC_OK=0
     if [ $LOC_OK -eq 1 ]; then
         PASS=$((PASS + 1))
         echo "PASS: fwTPM PCR reset locality"

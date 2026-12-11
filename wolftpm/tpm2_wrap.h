@@ -253,6 +253,33 @@ WOLFTPM_API int wolfTPM2_Test(TPM2HalIoCb ioCb, void* userCtx, WOLFTPM2_CAPS* ca
 */
 WOLFTPM_API int wolfTPM2_Init(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb, void* userCtx);
 
+/*!
+    \ingroup wolfTPM2_Wrappers
+    \brief Check that the application and the library were built with the same
+    structure sizes. Use wolfTPM2_CheckAbi(), which fills in the sizes the
+    application was built with, before any other call.
+
+    \return TPM_RC_SUCCESS: the sizes match
+    \return BAD_FUNC_ARG: a size differs; rebuild the application with the
+    options the library was built with
+
+    \param devSz sizeof(WOLFTPM2_DEV)
+    \param keySz sizeof(WOLFTPM2_KEY)
+    \param keyBlobSz sizeof(WOLFTPM2_KEYBLOB)
+    \param sigSz sizeof(TPMT_SIGNATURE)
+    \param bufferSz sizeof(WOLFTPM2_BUFFER)
+    \param capsSz sizeof(WOLFTPM2_CAPS)
+
+    \sa wolfTPM2_Init
+*/
+WOLFTPM_API int wolfTPM2_CheckAbi_ex(word32 devSz, word32 keySz,
+    word32 keyBlobSz, word32 sigSz, word32 bufferSz, word32 capsSz);
+#define wolfTPM2_CheckAbi() \
+    wolfTPM2_CheckAbi_ex((word32)sizeof(WOLFTPM2_DEV), \
+        (word32)sizeof(WOLFTPM2_KEY), (word32)sizeof(WOLFTPM2_KEYBLOB), \
+        (word32)sizeof(TPMT_SIGNATURE), (word32)sizeof(WOLFTPM2_BUFFER), \
+        (word32)sizeof(WOLFTPM2_CAPS))
+
 #if defined(WOLFTPM_SPDM) && defined(WOLFTPM_SPDM_TCG)
 /*!
     \ingroup wolfTPM2_Wrappers

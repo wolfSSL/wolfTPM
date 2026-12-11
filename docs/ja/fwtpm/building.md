@@ -100,13 +100,15 @@ make
 | `FWTPM_MAX_HASH_SEQ` | 4 | 同時に実行できるハッシュおよび HMAC シーケンスの最大数 |
 | `FWTPM_MAX_PRIMARY_CACHE` | 4 | 階層とテンプレートごとにキャッシュされるプライマリ鍵の数 |
 | `FWTPM_MAX_SESSIONS` | 4 | 同時に実行できる認可セッションの最大数 |
+| `FWTPM_MAX_COMMAND_CLIENTS` | 8 | ソケットサーバーへの同時コマンド接続の最大数。プロセスが開いている他の記述子も数に入るため、`FD_SETSIZE` より十分小さい値にします |
 | `FWTPM_MAX_NV_INDICES` | 16 | NV RAM インデックススロットの最大数。`FWTPM_NO_NV` の場合は `FWTPM_CTX` から省かれます |
 | `FWTPM_MAX_NV_DATA` | 2048 | NV インデックスごとの最大データ量 (バイト) |
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | ロックアウトに至る DA の認証失敗回数 |
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA の自己回復間隔 (1 回あたりの秒数) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth の回復時間 (秒) |
-| `FWTPM_DA_MAX_TRIES_LIMIT` | 0xFFFF | 再生された `maxTries` または `failedTries` の上限クランプ値 |
-| `FWTPM_MAX_DATA_BUF` | 1024 | HMAC、ハッシュ、一般データ用の内部バッファ |
+| `FWTPM_DA_MAX_TRIES_LIMIT` | 0xFFFFFFFF | コマンドまたはジャーナルから受け付ける `maxTries` の最大値 |
+| `FWTPM_MAX_DATA_BUF` | 1024 | 一般データ用の内部バッファ |
+| `FWTPM_MAX_INPUT_BUFFER` | `FWTPM_MAX_COMMAND_SIZE` - 1024 | ハッシュ、HMAC、シーケンスコマンドが受け付けるデータバッファの最大サイズ (`TPM_PT_INPUT_BUFFER` として報告) |
 | `FWTPM_MAX_PUB_BUF` | 512 | 公開領域と署名用の内部バッファ |
 | `FWTPM_MAX_DER_SIG_BUF` | 256 | DER 署名と ECC 点用の内部バッファ |
 | `FWTPM_MAX_ATTEST_BUF` | 1024 | アテステーションのマーシャリング用の内部バッファ |
@@ -178,7 +180,8 @@ FIFO とコマンドバッファの 8192 への拡大は、MLDSA-65 または ML
 
 | マクロ | 既定値 | 除外されるコマンド |
 |-------|---------|-------------------|
-| `FWTPM_NO_ATTESTATION` | 未定義 | `Quote`、`Certify`、`CertifyCreation`、`GetTime`、`NV_Certify` |
+| `FWTPM_NO_ATTESTATION` | 未定義 | `Quote`、`Certify`、`CertifyCreation`、`GetTime`、`NV_Certify`。`FWTPM_NO_AUDIT` も設定 |
+| `FWTPM_NO_AUDIT` | 未定義 | `SetCommandCodeAuditStatus`、`GetCommandAuditDigest`、`GetSessionAuditDigest`、およびコマンド監査とセッション監査の追跡 (監査対象コマンドのビットマップ `FWTPM_AUDIT_CMD_BYTES` を含む) |
 | `FWTPM_NO_NV` | 未定義 | `NV_DefineSpace`、`NV_UndefineSpace`、`NV_ReadPublic`、`NV_Write`、`NV_Read`、`NV_Extend`、`NV_Increment`、`NV_WriteLock`、`NV_ReadLock`、`NV_Certify`。また、メモリ上の NV インデックススロットを `FWTPM_CTX` から削除します |
 | `FWTPM_NO_POLICY` | 未定義 | `PolicyGetDigest`、`PolicyRestart`、`PolicyPCR`、`PolicyPassword`、`PolicyAuthValue`、`PolicyCommandCode`、`PolicyOR`、`PolicySecret`、`PolicyAuthorize`、`PolicyNV` |
 | `FWTPM_NO_CREDENTIAL` | 未定義 | `MakeCredential`、`ActivateCredential` |
@@ -191,6 +194,8 @@ FIFO とコマンドバッファの 8192 への拡大は、MLDSA-65 または ML
 | `FWTPM_NO_SYM_ENCRYPT` | 未定義 | `EncryptDecrypt`、`EncryptDecrypt2` |
 | `FWTPM_NO_CLOCK` | 未定義 | `ReadClock`、`ClockSet`、`ClockRateAdjust` |
 | `FWTPM_NO_ECC_ENCRYPT` | wolfSSL が `WOLFSSL_PUBLIC_ECC_ADD_DBL` と `HAVE_X963_KDF` の両方を定義しない場合は自動設定 | `ECC_Encrypt`、`ECC_Decrypt`。どちらも ECDH 共有点の全体を必要とするため、`ZGen_2Phase` と同じ RNG ブラインド付き乗算を使用し、ブラインドなしの乗算にフォールバックするのではなく同じ条件で無効化されます |
+| `FWTPM_NO_ECSCHNORR` | wolfSSL が `WOLFSSL_PUBLIC_ECC_ADD_DBL`、`WOLFSSL_PUBLIC_MP`、`ECC_SHAMIR` のいずれかを定義しない場合、または `WOLFSSL_SP_MATH` の場合は自動設定 | コマンドは除外されません。EC Schnorr の署名と検証は `TPM_RC_SCHEME` を返します |
+| `FWTPM_NO_ECDAA` | wolfSSL が `WOLFSSL_PUBLIC_ECC_ADD_DBL` と `WOLFSSL_PUBLIC_MP` の両方を定義しない場合は自動設定 | `TPM2_Commit` (コミットのウィンドウは `FWTPM_SPLIT_MAX` (64) 個)。ECDAA の署名は `TPM_RC_SCHEME` を返します |
 | `FWTPM_NO_READONLY` | 未定義 | `ReadOnlyControl`、ディスパッチャにおける Version 184 読み取り専用モードの強制、条件付きの NV チェック、`TPMA_STARTUP_CLEAR` の `readOnly` ビット、および `FWTPM_CTX` の `readOnly` フィールド。NV の正常シャットダウンマーカーは短い従来の形式に戻りますが、読み取り専用モードを持つビルドが書き込んだマーカーは引き続き受け付けられ、そのビットは無視されます |
 
 コマンドグループを削除すると、ディスパッチテーブルから導出される `TPM2_GetCapability(TPM_CAP_COMMANDS)` の通知と `TPM_PT_TOTAL_COMMANDS` の数からも、そのグループが削除されます。`WOLFTPM_MLDSA` をビルドする場合、ML-DSA の検証シーケンスがメッセージを `SequenceUpdate` 経由でストリーミングするため、`FWTPM_NO_HASH_CMDS` の下でも `SequenceUpdate` のみは維持されます。`SequenceComplete` は共有されません (ML-DSA のシーケンスは `TPM2_SignSequenceComplete` と `TPM2_VerifySequenceComplete` で完了します)。そのため、決して成功しないコマンドとして通知されることがないよう、他のハッシュコマンドとともに除外されます。

@@ -776,15 +776,26 @@ if test "x$ENABLED_SMALL_STACK" = "xyes"
 then
     AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_SMALL_STACK"
 
-    # Reduces max packet and buffer sizes to 1024 bytes
-    # RSA KeyGen AES response is 1329 MAX_RESPONSE_SIZE
-    AM_CFLAGS="$AM_CFLAGS -DMAX_COMMAND_SIZE=1024 -DMAX_RESPONSE_SIZE=1350 -DMAX_DIGEST_BUFFER=896"
+    # Reduces max packet and buffer sizes where the keys the build stores
+    # allow it, see WOLFTPM_SMALL_BUFFERS in wolftpm/tpm2_types.h
+    AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_SMALL_BUFFERS"
 
     # If parameter encryption is not used then maximum session count is one
     if test "x$ENABLED_WOLFCRYPT" = "xno"
     then
         AM_CFLAGS="$AM_CFLAGS -DMAX_SESSION_NUM=1"
     fi
+fi
+
+# wolfTPM 4.2.0 compatibility
+AC_ARG_ENABLE([compat42],
+    [AS_HELP_STRING([--enable-compat42],[Keep the RSA structure sizes and the fwTPM NV state of wolfTPM 4.2.0 (default: disabled)])],
+    [ ENABLED_COMPAT42=$enableval ],
+    [ ENABLED_COMPAT42=no ]
+    )
+if test "x$ENABLED_COMPAT42" = "xyes"
+then
+    AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_COMPAT_4_2"
 fi
 
 # Runtime Module Detection
@@ -1423,6 +1434,7 @@ echo "   * Nuvoton NPCT75x:           $ENABLED_NUVOTON"
 echo "   * Nations Tech NS350:        $ENABLED_NATIONS"
 echo "   * SealSQ QVault TPM:         $ENABLED_SEALSQ"
 
+echo "   * wolfTPM 4.2.0 compatible:  $ENABLED_COMPAT42"
 echo "   * fwTPM Server:              $ENABLED_FWTPM"
 echo "   * fwTPM Only (no client):    $ENABLED_FWTPM_ONLY"
 echo "   * fwTPM TIS/SHM:             $ENABLED_FWTPM_TIS"

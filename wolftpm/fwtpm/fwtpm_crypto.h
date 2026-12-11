@@ -252,7 +252,7 @@ int FwDeriveWrapKey(FWTPM_CTX* ctx, const FWTPM_Object* parent,
     byte* aesKey, byte* macKey);
 
 int FwMarshalSensitive(byte* buf, int bufSz,
-    UINT16 sensitiveType, const TPM2B_AUTH* auth,
+    UINT16 sensitiveType, const TPM2B_AUTH* auth, int authPadSz,
     const byte* privKeyDer, int privKeyDerSz,
     const TPM2B_DIGEST* seedValue);
 
@@ -267,6 +267,12 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
     TPM2B_DIGEST* seedValue);
 
 int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
+    const TPM2B_NAME* name,
+    UINT16 sensitiveType, const TPM2B_AUTH* auth,
+    const byte* privKeyDer, int privKeyDerSz,
+    const TPM2B_DIGEST* seedValue,
+    TPM2B_PRIVATE* outPriv);
+int FwWrapPrivateStored(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     const TPM2B_NAME* name,
     UINT16 sensitiveType, const TPM2B_AUTH* auth,
     const byte* privKeyDer, int privKeyDerSz,
@@ -343,12 +349,23 @@ int FwImportRsaPubFromPublic(const TPMT_PUBLIC* pub, RsaKey* key);
 int FwImportRsaKey(const FWTPM_Object* obj, RsaKey* key);
 int FwRsaComputeCRT(RsaKey* rsaKey, WC_RNG* rng);
 int FwRsaPrimeFromModulus(RsaKey* rsaKey);
+TPM_RC FwRsaKeyFromPrime(const TPMT_PUBLIC* pub,
+    const byte* prime, word32 primeSz, int primeIsP,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng);
+int FwRsaDerToPrime(const byte* der, int derSz, WC_RNG* rng,
+    byte* prime, int* primeSz);
 int FwGetRsaPadding(UINT16 scheme);
 int FwGetRsaHashOid(UINT16 hashAlg);
 #endif /* !NO_RSA */
 
 #ifdef HAVE_ECC
 int FwImportEccKeyFromDer(const FWTPM_Object* obj, ecc_key* key);
+TPM_RC FwEccKeyFromScalar(const TPMT_PUBLIC* pub,
+    const byte* scalar, word32 scalarSz,
+    byte* privKeyDer, int privKeyDerBufSz, int* privKeyDerSzOut,
+    WC_RNG* rng);
+int FwEccDerToScalar(const byte* der, int derSz, byte* scalar, int* scalarSz);
 TPM_RC FwEccImportUnsigned(ecc_key* key, const byte* x, word32 xSz,
     const byte* y, word32 ySz, const byte* d, word32 dSz, int wcCurve);
 TPM_RC FwEccCheckBinding(ecc_key* key, WC_RNG* rng);
@@ -360,10 +377,24 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
 #endif
 #endif /* HAVE_ECC */
 
+#ifndef FWTPM_NO_ECDAA
+/* TPM2_Commit points: the command P1, the response K, L and E */
+typedef struct FwCommitPoints {
+    TPM2B_ECC_POINT P1;
+    TPM2B_ECC_POINT K;
+    TPM2B_ECC_POINT L;
+    TPM2B_ECC_POINT E;
+} FwCommitPoints;
+
+TPM_RC FwEccCommit(FWTPM_CTX* ctx, FWTPM_Object* obj, FwCommitPoints* pts,
+    const byte* s2, UINT16 s2Sz, const byte* y2, UINT16 y2Sz,
+    UINT16* counter);
+#endif
+
 /* --- Sign/Verify --- */
 
 TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
-    UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 sigScheme, UINT16 sigHashAlg, UINT16 count,
     const byte* digest, int digestSz, TPM2_Packet* rsp);
 
 TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
@@ -386,10 +417,12 @@ TPM_RC FwCheckSignScheme(const FWTPM_Object* obj, UINT16 sigScheme,
 #ifndef FWTPM_NO_ATTESTATION
 TPM_RC FwBuildAttestResponse(FWTPM_CTX* ctx, TPM2_Packet* rsp,
     UINT16 cmdTag, FWTPM_Object* sigObj, UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     byte* attestBuf, int attestSize);
 
 TPM_RC FwSignAttest(FWTPM_CTX* ctx, FWTPM_Object* obj,
     UINT16 sigScheme, UINT16 sigHashAlg,
+    UINT16 count, const TPM2B_DATA* qualifyingData,
     const byte* attestBuf, int attestSz,
     TPM2_Packet* rsp);
 #endif /* !FWTPM_NO_ATTESTATION */
@@ -424,9 +457,8 @@ TPM_RC FwCredentialUnwrap(
 
 /* --- Response helpers (defined in fwtpm_command.c, used by attestation) --- */
 
-int FwRspParamsBegin(TPM2_Packet* rsp, UINT16 cmdTag, int* paramSzPos);
-void FwRspParamsEnd(TPM2_Packet* rsp, UINT16 cmdTag,
-    int paramSzPos, int paramStart);
+int FwRspParamsBegin(TPM2_Packet* rsp, UINT16 cmdTag);
+void FwRspParamsEnd(TPM2_Packet* rsp, int paramSzPos);
 
 #ifdef __cplusplus
     }  /* extern "C" */

@@ -959,6 +959,52 @@ TPM_RC TPM2_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     return rc;
 }
 
+/* Common start of a command: checks the active context and both argument
+ * pointers (a command with one argument passes it twice), takes the lock and
+ * resets the packet. The lock is held only when this returns success. */
+static TPM_RC TPM2_CmdBegin(TPM2_CTX** pCtx, TPM2_Packet* packet,
+    const void* arg1, const void* arg2)
+{
+    TPM_RC rc;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+
+    if (ctx == NULL || arg1 == NULL || arg2 == NULL)
+        return BAD_FUNC_ARG;
+
+    rc = TPM2_AcquireLock(ctx);
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_Packet_Init(ctx, packet);
+        *pCtx = ctx;
+    }
+    return rc;
+}
+
+/* Same as TPM2_CmdBegin for a command that requires an auth session */
+static TPM_RC TPM2_CmdBeginAuth(TPM2_CTX** pCtx, TPM2_Packet* packet,
+    const void* arg1, const void* arg2)
+{
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+
+    if (ctx == NULL || ctx->session == NULL)
+        return BAD_FUNC_ARG;
+
+    return TPM2_CmdBegin(pCtx, packet, arg1, arg2);
+}
+
+static TPM_RC TPM2_CmdSend(TPM2_CTX* ctx, TPM2_Packet* packet, TPM_ST tag,
+    TPM_CC cc)
+{
+    TPM2_Packet_Finalize(packet, tag, cc);
+    return TPM2_SendCommand(ctx, packet);
+}
+
+static TPM_RC TPM2_CmdSendAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
+    CmdInfo_t* info, TPM_ST tag, TPM_CC cc)
+{
+    TPM2_Packet_Finalize(packet, tag, cc);
+    return TPM2_SendCommandAuth(ctx, packet, info);
+}
+
 #ifndef WOLFTPM2_NO_WOLFCRYPT
 #ifdef HAVE_FIPS
 static void WolfFipsCb(int ok, int err, const char* hash)
@@ -1433,20 +1479,13 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
 TPM_RC TPM2_Startup(Startup_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU16(&packet, in->startupType);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_Startup);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_Startup);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -1456,20 +1495,13 @@ TPM_RC TPM2_Startup(Startup_In* in)
 TPM_RC TPM2_Shutdown(Shutdown_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU16(&packet, in->shutdownType);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_Shutdown);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_Shutdown);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -1480,20 +1512,13 @@ TPM_RC TPM2_Shutdown(Shutdown_In* in)
 TPM_RC TPM2_SelfTest(SelfTest_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU8(&packet, in->fullTest);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_SelfTest);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_SelfTest);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -1504,17 +1529,13 @@ TPM_RC TPM2_IncrementalSelfTest(IncrementalSelfTest_In* in,
     IncrementalSelfTest_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
         int i;
         UINT32 count;
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         count = in->toTest.count;
         if (count > MAX_ALG_LIST_SIZE)
             count = MAX_ALG_LIST_SIZE;
@@ -1522,11 +1543,8 @@ TPM_RC TPM2_IncrementalSelfTest(IncrementalSelfTest_In* in,
         for (i=0; i<(int)count; i++) {
             TPM2_Packet_AppendU16(&packet, in->toTest.algorithms[i]);
         }
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_IncrementalSelfTest);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU32(&packet, &out->toDoList.count);
             if (out->toDoList.count > MAX_ALG_LIST_SIZE) {
@@ -1545,19 +1563,13 @@ TPM_RC TPM2_IncrementalSelfTest(IncrementalSelfTest_In* in,
 TPM_RC TPM2_GetTestResult(GetTestResult_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, out, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_GetTestResult);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_GetTestResult);
         if (rc == TPM_RC_SUCCESS) {
             UINT16 wireSize;
             TPM2_Packet_ParseU16(&packet, &wireSize);
@@ -1670,24 +1682,18 @@ int TPM2_ParsePcrProperties(TPM2_Packet* packet,
 TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
         int i;
-        TPM2_Packet packet;
         TPML_TAGGED_CONFIG* cfgs;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->capability);
         TPM2_Packet_AppendU32(&packet, in->property);
         TPM2_Packet_AppendU32(&packet, in->propertyCount);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_GetCapability);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_GetCapability);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU8(&packet, &out->moreData);
             TPM2_Packet_ParseU32(&packet, &out->capabilityData.capability);
@@ -1899,19 +1905,15 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
 TPM_RC TPM2_SetCapability(SetCapability_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (in == NULL || ctx == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         /* TPM2B_SET_CAPABILITY_DATA: size, capability selector and one
@@ -1921,9 +1923,8 @@ TPM_RC TPM2_SetCapability(SetCapability_In* in)
         TPM2_Packet_AppendU32(&packet, in->config.configuration);
         TPM2_Packet_AppendU8(&packet, in->config.enable);
         TPM2_Packet_AppendU8(&packet, in->config.lock);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SetCapability);
-
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SetCapability);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -1934,26 +1935,20 @@ TPM_RC TPM2_SetCapability(SetCapability_In* in)
 TPM_RC TPM2_ReadOnlyControl(ReadOnlyControl_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (in == NULL || ctx == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->state);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_ReadOnlyControl);
-
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -1964,20 +1959,13 @@ TPM_RC TPM2_ReadOnlyControl(ReadOnlyControl_In* in)
 TPM_RC TPM2_GetRandom(GetRandom_In* in, GetRandom_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU16(&packet, in->bytesRequested);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU16Buf(&packet, &out->randomBytes.size,
                 out->randomBytes.buffer,
@@ -1993,21 +1981,14 @@ TPM_RC TPM2_GetRandom(GetRandom_In* in, GetRandom_Out* out)
 TPM_RC TPM2_StirRandom(StirRandom_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU16(&packet, in->inData.size);
         TPM2_Packet_AppendBytes(&packet, in->inData.buffer, in->inData.size);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_StirRandom);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_StirRandom);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -2018,21 +1999,14 @@ TPM_RC TPM2_StirRandom(StirRandom_In* in)
 TPM_RC TPM2_PCR_Read(PCR_Read_In* in, PCR_Read_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
         int i;
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendPCR(&packet, &in->pcrSelectionIn);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_PCR_Read);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_PCR_Read);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU32(&packet, &out->pcrUpdateCounter);
             TPM2_Packet_ParsePCR(&packet, &out->pcrSelectionOut);
@@ -2061,15 +2035,12 @@ TPM_RC TPM2_PCR_Read(PCR_Read_In* in, PCR_Read_Out* out)
 TPM_RC TPM2_PCR_Extend(PCR_Extend_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
         int i;
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         UINT32 count;
         info.inHandleCnt = 1;
@@ -2079,7 +2050,6 @@ TPM_RC TPM2_PCR_Extend(PCR_Extend_In* in)
         if (count > HASH_COUNT)
             count = HASH_COUNT;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, count);
@@ -2090,10 +2060,8 @@ TPM_RC TPM2_PCR_Extend(PCR_Extend_In* in)
             TPM2_Packet_AppendBytes(&packet, in->digests.digests[i].digest.H,
                 digestSz);
         }
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PCR_Extend);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PCR_Extend);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -2104,19 +2072,15 @@ TPM_RC TPM2_PCR_Extend(PCR_Extend_In* in)
 TPM_RC TPM2_Create(Create_In* in, Create_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendSensitiveCreate(&packet, &in->inSensitive);
@@ -2125,10 +2089,8 @@ TPM_RC TPM2_Create(Create_In* in, Create_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->outsideInfo.buffer,
             in->outsideInfo.size);
         TPM2_Packet_AppendPCR(&packet, &in->creationPCR);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Create);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Create);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2184,28 +2146,22 @@ TPM_RC TPM2_Create(Create_In* in, Create_Out* out)
 TPM_RC TPM2_CreateLoaded(CreateLoaded_In* in, CreateLoaded_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 1; /* response returns the loaded object handle */
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendSensitiveCreate(&packet, &in->inSensitive);
         TPM2_Packet_AppendPublic(&packet, &in->inPublic);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_CreateLoaded);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_CreateLoaded);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2230,20 +2186,16 @@ TPM_RC TPM2_CreateLoaded(CreateLoaded_In* in, CreateLoaded_Out* out)
 TPM_RC TPM2_CreatePrimary(CreatePrimary_In* in, CreatePrimary_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->primaryHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendSensitiveCreate(&packet, &in->inSensitive);
@@ -2252,10 +2204,8 @@ TPM_RC TPM2_CreatePrimary(CreatePrimary_In* in, CreatePrimary_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->outsideInfo.buffer,
             in->outsideInfo.size);
         TPM2_Packet_AppendPCR(&packet, &in->creationPCR);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_CreatePrimary);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_CreatePrimary);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2313,30 +2263,24 @@ TPM_RC TPM2_CreatePrimary(CreatePrimary_In* in, CreatePrimary_Out* out)
 TPM_RC TPM2_Load(Load_In* in, Load_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->inPrivate.size);
         TPM2_Packet_AppendBytes(&packet, in->inPrivate.buffer,
             in->inPrivate.size);
         TPM2_Packet_AppendPublic(&packet, &in->inPublic);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Load);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Load);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
             TPM2_Packet_ParseU32(&packet, &out->objectHandle);
@@ -2353,20 +2297,14 @@ TPM_RC TPM2_Load(Load_In* in, Load_Out* out)
 TPM_RC TPM2_FlushContext(FlushContext_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->flushHandle);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_FlushContext);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_FlushContext);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -2376,25 +2314,19 @@ TPM_RC TPM2_FlushContext(FlushContext_In* in)
 TPM_RC TPM2_Unseal(Unseal_In* in, Unseal_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->itemHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Unseal);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Unseal);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
             TPM2_Packet_ParseU32(&packet, &paramSz);
@@ -2415,16 +2347,11 @@ TPM_RC TPM2_Unseal(Unseal_In* in, Unseal_Out* out)
 TPM_RC TPM2_StartAuthSession(StartAuthSession_In* in, StartAuthSession_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
-
         TPM2_Packet_AppendU32(&packet, in->tpmKey);
         TPM2_Packet_AppendU32(&packet, in->bind);
         TPM2_Packet_AppendU16(&packet, in->nonceCaller.size);
@@ -2436,11 +2363,8 @@ TPM_RC TPM2_StartAuthSession(StartAuthSession_In* in, StartAuthSession_Out* out)
         TPM2_Packet_AppendU8(&packet, in->sessionType);
         TPM2_Packet_AppendSymmetric(&packet, &in->symmetric);
         TPM2_Packet_AppendU16(&packet, in->authHash);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_StartAuthSession);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU32(&packet, &out->sessionHandle);
             TPM2_Packet_ParseU16Buf(&packet, &out->nonceTPM.size,
@@ -2457,20 +2381,14 @@ TPM_RC TPM2_StartAuthSession(StartAuthSession_In* in, StartAuthSession_Out* out)
 TPM_RC TPM2_PolicyRestart(PolicyRestart_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->sessionHandle);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_PolicyRestart);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_PolicyRestart);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -2480,20 +2398,16 @@ TPM_RC TPM2_PolicyRestart(PolicyRestart_In* in)
 TPM_RC TPM2_LoadExternal(LoadExternal_In* in, LoadExternal_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.outHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
         /* Reading sensitive.any.size is valid regardless of sensitiveType:
@@ -2511,10 +2425,7 @@ TPM_RC TPM2_LoadExternal(LoadExternal_In* in, LoadExternal_Out* out)
 
         TPM2_Packet_AppendPublic(&packet, &in->inPublic);
         TPM2_Packet_AppendU32(&packet, in->hierarchy);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_LoadExternal);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_LoadExternal);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2536,20 +2447,13 @@ TPM_RC TPM2_LoadExternal(LoadExternal_In* in, LoadExternal_Out* out)
 TPM_RC TPM2_ReadPublic(ReadPublic_In* in, ReadPublic_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_ReadPublic);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_ReadPublic);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParsePublic(&packet, &out->outPublic);
 
@@ -2570,20 +2474,16 @@ TPM_RC TPM2_ActivateCredential(ActivateCredential_In* in,
     ActivateCredential_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_ADMIN |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->activateHandle);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -2592,11 +2492,8 @@ TPM_RC TPM2_ActivateCredential(ActivateCredential_In* in,
             in->credentialBlob.size);
         TPM2_Packet_AppendU16(&packet, in->secret.size);
         TPM2_Packet_AppendBytes(&packet, in->secret.secret, in->secret.size);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_ActivateCredential);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
             TPM2_Packet_ParseU32(&packet, &paramSz);
@@ -2614,20 +2511,16 @@ TPM_RC TPM2_ActivateCredential(ActivateCredential_In* in,
 TPM_RC TPM2_MakeCredential(MakeCredential_In* in, MakeCredential_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->handle);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -2640,10 +2533,7 @@ TPM_RC TPM2_MakeCredential(MakeCredential_In* in, MakeCredential_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->objectName.name,
             in->objectName.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_MakeCredential);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_MakeCredential);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2671,19 +2561,15 @@ TPM_RC TPM2_MakeCredential(MakeCredential_In* in, MakeCredential_Out* out)
 TPM_RC TPM2_ObjectChangeAuth(ObjectChangeAuth_In* in, ObjectChangeAuth_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_ADMIN);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
 
@@ -2693,10 +2579,8 @@ TPM_RC TPM2_ObjectChangeAuth(ObjectChangeAuth_In* in, ObjectChangeAuth_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->newAuth.buffer,
             in->newAuth.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ObjectChangeAuth);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ObjectChangeAuth);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
             TPM2_Packet_ParseU32(&packet, &paramSz);
@@ -2714,19 +2598,15 @@ TPM_RC TPM2_ObjectChangeAuth(ObjectChangeAuth_In* in, ObjectChangeAuth_Out* out)
 TPM_RC TPM2_Duplicate(Duplicate_In* in, Duplicate_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_DUP);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendU32(&packet, in->newParentHandle);
 
@@ -2739,10 +2619,8 @@ TPM_RC TPM2_Duplicate(Duplicate_In* in, Duplicate_Out* out)
         TPM2_Packet_AppendSymmetric(&packet,
             (TPMT_SYM_DEF*)&in->symmetricAlg);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Duplicate);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Duplicate);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2770,19 +2648,15 @@ TPM_RC TPM2_Duplicate(Duplicate_In* in, Duplicate_Out* out)
 TPM_RC TPM2_Rewrap(Rewrap_In* in, Rewrap_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->oldParent);
         TPM2_Packet_AppendU32(&packet, in->newParent);
 
@@ -2799,10 +2673,8 @@ TPM_RC TPM2_Rewrap(Rewrap_In* in, Rewrap_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->inSymSeed.secret,
             in->inSymSeed.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Rewrap);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Rewrap);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2826,19 +2698,15 @@ TPM_RC TPM2_Rewrap(Rewrap_In* in, Rewrap_Out* out)
 TPM_RC TPM2_Import(Import_In* in, Import_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->encryptionKey.size);
@@ -2853,10 +2721,8 @@ TPM_RC TPM2_Import(Import_In* in, Import_Out* out)
             in->inSymSeed.size);
         TPM2_Packet_AppendSymmetric(&packet, &in->symmetricAlg);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Import);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Import);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2875,20 +2741,16 @@ TPM_RC TPM2_Import(Import_In* in, Import_Out* out)
 TPM_RC TPM2_RSA_Encrypt(RSA_Encrypt_In* in, RSA_Encrypt_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -2904,10 +2766,7 @@ TPM_RC TPM2_RSA_Encrypt(RSA_Encrypt_In* in, RSA_Encrypt_Out* out)
         TPM2_Packet_AppendU16(&packet, in->label.size);
         TPM2_Packet_AppendBytes(&packet, in->label.buffer, in->label.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_RSA_Encrypt);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_RSA_Encrypt);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2928,19 +2787,15 @@ TPM_RC TPM2_RSA_Encrypt(RSA_Encrypt_In* in, RSA_Encrypt_Out* out)
 TPM_RC TPM2_RSA_Decrypt(RSA_Decrypt_In* in, RSA_Decrypt_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -2957,10 +2812,8 @@ TPM_RC TPM2_RSA_Decrypt(RSA_Decrypt_In* in, RSA_Decrypt_Out* out)
         TPM2_Packet_AppendU16(&packet, in->label.size);
         TPM2_Packet_AppendBytes(&packet, in->label.buffer, in->label.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_RSA_Decrypt);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_RSA_Decrypt);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -2980,27 +2833,20 @@ TPM_RC TPM2_RSA_Decrypt(RSA_Decrypt_In* in, RSA_Decrypt_Out* out)
 TPM_RC TPM2_ECDH_KeyGen(ECDH_KeyGen_In* in, ECDH_KeyGen_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_ECDH_KeyGen);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_ECDH_KeyGen);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3023,26 +2869,20 @@ TPM_RC TPM2_ECDH_KeyGen(ECDH_KeyGen_In* in, ECDH_KeyGen_Out* out)
 TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendPoint(&packet, &in->inPoint);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ECDH_ZGen);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ECDH_ZGen);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3082,22 +2922,20 @@ static TPM_RC TPM2_LimitToParamArea(TPM2_Packet* packet)
 TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-    if (in->plainText.size > sizeof(in->plainText.buffer))
+    if (in == NULL || out == NULL ||
+            in->plainText.size > sizeof(in->plainText.buffer))
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -3107,10 +2945,7 @@ TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
             in->plainText.size);
         TPM2_Packet_AppendKdfScheme(&packet, &in->inScheme);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_ECC_Encrypt);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_ECC_Encrypt);
         if (rc == TPM_RC_SUCCESS) {
             int pointPos;
 
@@ -3158,24 +2993,22 @@ TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
 TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-    if (in->C1.point.x.size > sizeof(in->C1.point.x.buffer) ||
+    if (in == NULL || out == NULL ||
+            in->C1.point.x.size > sizeof(in->C1.point.x.buffer) ||
             in->C1.point.y.size > sizeof(in->C1.point.y.buffer) ||
             in->C2.size > sizeof(in->C2.buffer) ||
             in->C3.size > sizeof(in->C3.buffer))
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -3187,10 +3020,8 @@ TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->C3.buffer, in->C3.size);
         TPM2_Packet_AppendKdfScheme(&packet, &in->inScheme);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ECC_Decrypt);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ECC_Decrypt);
         if (rc == TPM_RC_SUCCESS) {
             rc = TPM2_LimitToParamArea(&packet);
             if (rc == TPM_RC_SUCCESS) {
@@ -3217,22 +3048,15 @@ TPM_RC TPM2_ECC_Parameters(ECC_Parameters_In* in,
     ECC_Parameters_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU16(&packet, in->curveID);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_ECC_Parameters);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU16(&packet, &out->parameters.curveID);
             TPM2_Packet_ParseU16(&packet, &out->parameters.keySize);
@@ -3281,29 +3105,23 @@ TPM_RC TPM2_ECC_Parameters(ECC_Parameters_In* in,
 TPM_RC TPM2_ZGen_2Phase(ZGen_2Phase_In* in, ZGen_2Phase_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyA);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendPoint(&packet, &in->inQsB);
         TPM2_Packet_AppendPoint(&packet, &in->inQeB);
         TPM2_Packet_AppendU16(&packet, in->inScheme);
         TPM2_Packet_AppendU16(&packet, in->counter);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ZGen_2Phase);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ZGen_2Phase);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3324,19 +3142,15 @@ TPM_RC TPM2_ZGen_2Phase(ZGen_2Phase_In* in, ZGen_2Phase_Out* out)
 TPM_RC TPM2_EncryptDecrypt(EncryptDecrypt_In* in, EncryptDecrypt_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
@@ -3349,10 +3163,8 @@ TPM_RC TPM2_EncryptDecrypt(EncryptDecrypt_In* in, EncryptDecrypt_Out* out)
         TPM2_Packet_AppendU16(&packet, in->inData.size);
         TPM2_Packet_AppendBytes(&packet, in->inData.buffer, in->inData.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_EncryptDecrypt);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_EncryptDecrypt);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3375,19 +3187,15 @@ TPM_RC TPM2_EncryptDecrypt(EncryptDecrypt_In* in, EncryptDecrypt_Out* out)
 TPM_RC TPM2_EncryptDecrypt2(EncryptDecrypt2_In* in, EncryptDecrypt2_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
@@ -3400,10 +3208,8 @@ TPM_RC TPM2_EncryptDecrypt2(EncryptDecrypt2_In* in, EncryptDecrypt2_Out* out)
         TPM2_Packet_AppendU16(&packet, in->ivIn.size);
         TPM2_Packet_AppendBytes(&packet, in->ivIn.buffer, in->ivIn.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_EncryptDecrypt2);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_EncryptDecrypt2);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3426,19 +3232,15 @@ TPM_RC TPM2_EncryptDecrypt2(EncryptDecrypt2_In* in, EncryptDecrypt2_Out* out)
 TPM_RC TPM2_Hash(Hash_In* in, Hash_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
@@ -3448,10 +3250,7 @@ TPM_RC TPM2_Hash(Hash_In* in, Hash_Out* out)
         TPM2_Packet_AppendU16(&packet, in->hashAlg);
         TPM2_Packet_AppendU32(&packet, in->hierarchy);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_Hash);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_Hash);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3479,19 +3278,15 @@ TPM_RC TPM2_Hash(Hash_In* in, Hash_Out* out)
 TPM_RC TPM2_HMAC(HMAC_In* in, HMAC_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->handle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -3501,10 +3296,8 @@ TPM_RC TPM2_HMAC(HMAC_In* in, HMAC_Out* out)
 
         TPM2_Packet_AppendU16(&packet, in->hashAlg);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_HMAC);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_HMAC);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3524,20 +3317,16 @@ TPM_RC TPM2_HMAC(HMAC_In* in, HMAC_Out* out)
 TPM_RC TPM2_HMAC_Start(HMAC_Start_In* in, HMAC_Start_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->handle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -3547,10 +3336,8 @@ TPM_RC TPM2_HMAC_Start(HMAC_Start_In* in, HMAC_Start_Out* out)
 
         TPM2_Packet_AppendU16(&packet, in->hashAlg);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_HMAC_Start);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_HMAC_Start);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3567,20 +3354,16 @@ TPM_RC TPM2_HashSequenceStart(HashSequenceStart_In* in,
     HashSequenceStart_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.outHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
@@ -3589,10 +3372,8 @@ TPM_RC TPM2_HashSequenceStart(HashSequenceStart_In* in,
 
         TPM2_Packet_AppendU16(&packet, in->hashAlg);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_HashSequenceStart);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_HashSequenceStart);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU32(&packet, &out->sequenceHandle);
         }
@@ -3605,19 +3386,15 @@ TPM_RC TPM2_HashSequenceStart(HashSequenceStart_In* in,
 TPM_RC TPM2_SequenceUpdate(SequenceUpdate_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -3625,10 +3402,8 @@ TPM_RC TPM2_SequenceUpdate(SequenceUpdate_In* in)
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SequenceUpdate);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SequenceUpdate);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -3638,19 +3413,15 @@ TPM_RC TPM2_SequenceUpdate(SequenceUpdate_In* in)
 TPM_RC TPM2_SequenceComplete(SequenceComplete_In* in, SequenceComplete_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -3660,10 +3431,8 @@ TPM_RC TPM2_SequenceComplete(SequenceComplete_In* in, SequenceComplete_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->hierarchy);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SequenceComplete);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SequenceComplete);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3691,20 +3460,16 @@ TPM_RC TPM2_EventSequenceComplete(EventSequenceComplete_In* in,
     EventSequenceComplete_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1 |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
@@ -3714,11 +3479,8 @@ TPM_RC TPM2_EventSequenceComplete(EventSequenceComplete_In* in,
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_EventSequenceComplete);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
         if (rc == TPM_RC_SUCCESS) {
             int i, digestSz;
             UINT32 paramSz = 0;
@@ -3747,20 +3509,16 @@ TPM_RC TPM2_EventSequenceComplete(EventSequenceComplete_In* in,
 TPM_RC TPM2_Certify(Certify_In* in, Certify_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_ADMIN |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
@@ -3773,10 +3531,8 @@ TPM_RC TPM2_Certify(Certify_In* in, Certify_Out* out)
 
         TPM2_Packet_AppendEccScheme(&packet, &in->inScheme);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Certify);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Certify);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3797,19 +3553,15 @@ TPM_RC TPM2_Certify(Certify_In* in, Certify_Out* out)
 TPM_RC TPM2_CertifyCreation(CertifyCreation_In* in, CertifyCreation_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->signHandle);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
@@ -3833,10 +3585,8 @@ TPM_RC TPM2_CertifyCreation(CertifyCreation_In* in, CertifyCreation_Out* out)
                     in->creationTicket.digest.buffer,
                     in->creationTicket.digest.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_CertifyCreation);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_CertifyCreation);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3857,19 +3607,15 @@ TPM_RC TPM2_CertifyCreation(CertifyCreation_In* in, CertifyCreation_Out* out)
 TPM_RC TPM2_Quote(Quote_In* in, Quote_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
@@ -3883,10 +3629,8 @@ TPM_RC TPM2_Quote(Quote_In* in, Quote_Out* out)
 
         TPM2_Packet_AppendPCR(&packet, &in->PCRselect);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Quote);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Quote);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3908,20 +3652,16 @@ TPM_RC TPM2_GetSessionAuditDigest(GetSessionAuditDigest_In* in,
     GetSessionAuditDigest_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 3;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1 |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->privacyAdminHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
@@ -3935,11 +3675,8 @@ TPM_RC TPM2_GetSessionAuditDigest(GetSessionAuditDigest_In* in,
 
         TPM2_Packet_AppendEccScheme(&packet, &in->inScheme);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_GetSessionAuditDigest);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -3961,20 +3698,16 @@ TPM_RC TPM2_GetCommandAuditDigest(GetCommandAuditDigest_In* in,
     GetCommandAuditDigest_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1 |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->privacyHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
@@ -3987,11 +3720,8 @@ TPM_RC TPM2_GetCommandAuditDigest(GetCommandAuditDigest_In* in,
 
         TPM2_Packet_AppendEccScheme(&packet, &in->inScheme);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_GetCommandAuditDigest);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4012,20 +3742,16 @@ TPM_RC TPM2_GetCommandAuditDigest(GetCommandAuditDigest_In* in,
 TPM_RC TPM2_GetTime(GetTime_In* in, GetTime_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1 |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->privacyAdminHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
@@ -4038,10 +3764,8 @@ TPM_RC TPM2_GetTime(GetTime_In* in, GetTime_Out* out)
 
         TPM2_Packet_AppendEccScheme(&packet, &in->inScheme);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_GetTime);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_GetTime);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4062,19 +3786,15 @@ TPM_RC TPM2_GetTime(GetTime_In* in, GetTime_Out* out)
 TPM_RC TPM2_Commit(Commit_In* in, Commit_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
@@ -4088,10 +3808,8 @@ TPM_RC TPM2_Commit(Commit_In* in, Commit_Out* out)
         TPM2_Packet_AppendU16(&packet, in->y2.size);
         TPM2_Packet_AppendBytes(&packet, in->y2.buffer, in->y2.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Commit);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Commit);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4111,25 +3829,18 @@ TPM_RC TPM2_Commit(Commit_In* in, Commit_Out* out)
 TPM_RC TPM2_EC_Ephemeral(EC_Ephemeral_In* in, EC_Ephemeral_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->curveID);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_EC_Ephemeral);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_EC_Ephemeral);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4150,20 +3861,16 @@ TPM_RC TPM2_VerifySignature(VerifySignature_In* in,
     VerifySignature_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4174,10 +3881,7 @@ TPM_RC TPM2_VerifySignature(VerifySignature_In* in,
 
         TPM2_Packet_AppendSignature(&packet, &in->signature);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_VerifySignature);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_VerifySignature);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4215,19 +3919,15 @@ TPM_RC TPM2_VerifySignature(VerifySignature_In* in,
 TPM_RC TPM2_Sign(Sign_In* in, Sign_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4245,10 +3945,8 @@ TPM_RC TPM2_Sign(Sign_In* in, Sign_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->validation.digest.buffer,
             in->validation.digest.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Sign);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Sign);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4268,15 +3966,12 @@ TPM_RC TPM2_SignSequenceStart(SignSequenceStart_In* in,
     SignSequenceStart_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 1;
@@ -4286,7 +3981,6 @@ TPM_RC TPM2_SignSequenceStart(SignSequenceStart_In* in,
          * (the fwTPM handler accepts both). */
         info.flags = (CMD_FLAG_ENC2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4299,10 +3993,8 @@ TPM_RC TPM2_SignSequenceStart(SignSequenceStart_In* in,
         TPM2_Packet_AppendU16(&packet, in->context.size);
         TPM2_Packet_AppendBytes(&packet, in->context.buffer, in->context.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_SignSequenceStart);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_SignSequenceStart);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4323,21 +4015,17 @@ TPM_RC TPM2_VerifySequenceStart(VerifySequenceStart_In* in,
     VerifySequenceStart_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4353,10 +4041,8 @@ TPM_RC TPM2_VerifySequenceStart(VerifySequenceStart_In* in,
         TPM2_Packet_AppendU16(&packet, in->context.size);
         TPM2_Packet_AppendBytes(&packet, in->context.buffer, in->context.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_VerifySequenceStart);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_VerifySequenceStart);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4377,14 +4063,11 @@ TPM_RC TPM2_SignSequenceComplete(SignSequenceComplete_In* in,
     SignSequenceComplete_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         /* Part 3 Sec.20.6 Table 124: both @sequenceHandle and @keyHandle
@@ -4392,7 +4075,6 @@ TPM_RC TPM2_SignSequenceComplete(SignSequenceComplete_In* in,
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1 |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
@@ -4402,10 +4084,8 @@ TPM_RC TPM2_SignSequenceComplete(SignSequenceComplete_In* in,
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SignSequenceComplete);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SignSequenceComplete);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4424,17 +4104,14 @@ TPM_RC TPM2_VerifySequenceComplete(VerifySequenceComplete_In* in,
     VerifySequenceComplete_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
     /* Part 3 Sec.20.3.2 Table 118: tag is unconditionally TPM_ST_SESSIONS
      * (Auth Role: USER on @sequenceHandle). A NULL session would force
      * the wrapper to emit ST_NO_SESSIONS — illegal encoding. */
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         /* Part 3 Sec.20.3 Table 118: @sequenceHandle requires USER auth;
@@ -4446,7 +4123,6 @@ TPM_RC TPM2_VerifySequenceComplete(VerifySequenceComplete_In* in,
          * sigAlg as a TPM2B size if a decrypt session is attached. */
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
@@ -4457,11 +4133,8 @@ TPM_RC TPM2_VerifySequenceComplete(VerifySequenceComplete_In* in,
          * buffer field. Message was accumulated via SequenceUpdate. */
         TPM2_Packet_AppendSignature(&packet, &in->signature);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_VerifySequenceComplete);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4500,19 +4173,15 @@ TPM_RC TPM2_VerifySequenceComplete(VerifySequenceComplete_In* in,
 TPM_RC TPM2_SignDigest(SignDigest_In* in, SignDigest_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4532,10 +4201,8 @@ TPM_RC TPM2_SignDigest(SignDigest_In* in, SignDigest_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->validation.digest.buffer,
             in->validation.digest.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SignDigest);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SignDigest);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4554,20 +4221,16 @@ TPM_RC TPM2_VerifyDigestSignature(VerifyDigestSignature_In* in,
     VerifyDigestSignature_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4583,10 +4246,8 @@ TPM_RC TPM2_VerifyDigestSignature(VerifyDigestSignature_In* in,
 
         TPM2_Packet_AppendSignature(&packet, &in->signature);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_VerifyDigestSignature);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_VerifyDigestSignature);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4627,15 +4288,12 @@ TPM_RC TPM2_VerifyDigestSignature(VerifyDigestSignature_In* in,
 TPM_RC TPM2_Encapsulate(Encapsulate_In* in, Encapsulate_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.outHandleCnt = 0;
@@ -4646,16 +4304,12 @@ TPM_RC TPM2_Encapsulate(Encapsulate_In* in, Encapsulate_Out* out)
          * TPM2B and never enable response decryption. */
         info.flags = (CMD_FLAG_DEC2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_Encapsulate);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_Encapsulate);
         if (rc == TPM_RC_SUCCESS) {
             if (st == TPM_ST_SESSIONS) {
                 rc = TPM2_LimitToParamArea(&packet);
@@ -4690,19 +4344,15 @@ TPM_RC TPM2_Encapsulate(Encapsulate_In* in, Encapsulate_Out* out)
 TPM_RC TPM2_Decapsulate(Decapsulate_In* in, Decapsulate_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
@@ -4712,10 +4362,8 @@ TPM_RC TPM2_Decapsulate(Decapsulate_In* in, Decapsulate_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->ciphertext.buffer,
             in->ciphertext.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Decapsulate);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Decapsulate);
         if (rc == TPM_RC_SUCCESS) {
             rc = TPM2_LimitToParamArea(&packet);
             if (rc == TPM_RC_SUCCESS) {
@@ -4741,15 +4389,12 @@ TPM_RC TPM2_Decapsulate(Decapsulate_In* in, Decapsulate_Out* out)
 TPM_RC TPM2_SetCommandCodeAuditStatus(SetCommandCodeAuditStatus_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
         int i;
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         UINT32 setCount;
         UINT32 clearCount;
@@ -4763,7 +4408,6 @@ TPM_RC TPM2_SetCommandCodeAuditStatus(SetCommandCodeAuditStatus_In* in)
         if (clearCount > MAX_CAP_CC)
             clearCount = MAX_CAP_CC;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->auth);
 
@@ -4781,11 +4425,8 @@ TPM_RC TPM2_SetCommandCodeAuditStatus(SetCommandCodeAuditStatus_In* in)
             TPM2_Packet_AppendU32(&packet, in->clearList.commandCodes[i]);
         }
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_SetCommandCodeAuditStatus);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -4795,19 +4436,15 @@ TPM_RC TPM2_SetCommandCodeAuditStatus(SetCommandCodeAuditStatus_In* in)
 TPM_RC TPM2_PCR_Event(PCR_Event_In* in, PCR_Event_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -4816,10 +4453,8 @@ TPM_RC TPM2_PCR_Event(PCR_Event_In* in, PCR_Event_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->eventData.buffer,
             in->eventData.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PCR_Event);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PCR_Event);
         if (rc == TPM_RC_SUCCESS) {
             int i;
             UINT32 paramSz = 0;
@@ -4848,29 +4483,23 @@ TPM_RC TPM2_PCR_Event(PCR_Event_In* in, PCR_Event_Out* out)
 TPM_RC TPM2_PCR_Allocate(PCR_Allocate_In* in, PCR_Allocate_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendPCR(&packet, &in->pcrAllocation);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PCR_Allocate);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PCR_Allocate);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -4890,19 +4519,15 @@ TPM_RC TPM2_PCR_Allocate(PCR_Allocate_In* in, PCR_Allocate_Out* out)
 TPM_RC TPM2_PCR_SetAuthPolicy(PCR_SetAuthPolicy_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -4914,11 +4539,8 @@ TPM_RC TPM2_PCR_SetAuthPolicy(PCR_SetAuthPolicy_In* in)
         TPM2_Packet_AppendU16(&packet, in->hashAlg);
         TPM2_Packet_AppendU32(&packet, in->pcrNum);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_PCR_SetAuthPolicy);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -4928,19 +4550,15 @@ TPM_RC TPM2_PCR_SetAuthPolicy(PCR_SetAuthPolicy_In* in)
 TPM_RC TPM2_PCR_SetAuthValue(PCR_SetAuthValue_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -4948,10 +4566,8 @@ TPM_RC TPM2_PCR_SetAuthValue(PCR_SetAuthValue_In* in)
         TPM2_Packet_AppendU16(&packet, in->auth.size);
         TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PCR_SetAuthValue);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PCR_SetAuthValue);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -4961,27 +4577,21 @@ TPM_RC TPM2_PCR_SetAuthValue(PCR_SetAuthValue_In* in)
 TPM_RC TPM2_PCR_Reset(PCR_Reset_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PCR_Reset);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PCR_Reset);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -4991,20 +4601,16 @@ TPM_RC TPM2_PCR_Reset(PCR_Reset_In* in)
 TPM_RC TPM2_PolicySigned(PolicySigned_In* in, PolicySigned_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authObject);
         TPM2_Packet_AppendU32(&packet, in->policySession);
@@ -5027,10 +4633,7 @@ TPM_RC TPM2_PolicySigned(PolicySigned_In* in, PolicySigned_Out* out)
 
         TPM2_Packet_AppendSignature(&packet, &in->auth);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicySigned);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicySigned);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -5058,19 +4661,15 @@ TPM_RC TPM2_PolicySigned(PolicySigned_In* in, PolicySigned_Out* out)
 TPM_RC TPM2_PolicySecret(PolicySecret_In* in, PolicySecret_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->policySession);
@@ -5091,10 +4690,8 @@ TPM_RC TPM2_PolicySecret(PolicySecret_In* in, PolicySecret_Out* out)
 
         TPM2_Packet_AppendS32(&packet, in->expiration);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PolicySecret);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PolicySecret);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -5120,20 +4717,16 @@ TPM_RC TPM2_PolicySecret(PolicySecret_In* in, PolicySecret_Out* out)
 TPM_RC TPM2_PolicyTicket(PolicyTicket_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
@@ -5161,10 +4754,7 @@ TPM_RC TPM2_PolicyTicket(PolicyTicket_In* in)
         TPM2_Packet_AppendBytes(&packet, in->ticket.digest.buffer,
             in->ticket.digest.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyTicket);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyTicket);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5174,15 +4764,12 @@ TPM_RC TPM2_PolicyTicket(PolicyTicket_In* in)
 TPM_RC TPM2_PolicyOR(PolicyOR_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
         int i;
-        TPM2_Packet packet;
         const UINT32 digestsMax =
             (UINT32)(sizeof(in->pHashList.digests) /
                      sizeof(in->pHashList.digests[0]));
@@ -5190,7 +4777,6 @@ TPM_RC TPM2_PolicyOR(PolicyOR_In* in)
         if (count > digestsMax)
             count = digestsMax;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
@@ -5202,10 +4788,7 @@ TPM_RC TPM2_PolicyOR(PolicyOR_In* in)
                 in->pHashList.digests[i].size);
         }
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_PolicyOR);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_PolicyOR);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5215,20 +4798,16 @@ TPM_RC TPM2_PolicyOR(PolicyOR_In* in)
 TPM_RC TPM2_PolicyPCR(PolicyPCR_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
@@ -5240,10 +4819,7 @@ TPM_RC TPM2_PolicyPCR(PolicyPCR_In* in)
 
         TPM2_Packet_AppendPCR(&packet, &in->pcrs);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyPCR);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyPCR);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5254,23 +4830,21 @@ TPM_RC TPM2_PolicyPCR(PolicyPCR_In* in)
 TPM_RC TPM2_PolicyTransportSPDM(PolicyTransportSPDM_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-    if (in->reqKeyName.size > sizeof(in->reqKeyName.name) ||
+    if (in == NULL ||
+        in->reqKeyName.size > sizeof(in->reqKeyName.name) ||
         in->tpmKeyName.size > sizeof(in->tpmKeyName.name))
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
@@ -5284,10 +4858,8 @@ TPM_RC TPM2_PolicyTransportSPDM(PolicyTransportSPDM_In* in)
         TPM2_Packet_AppendBytes(&packet, in->tpmKeyName.name,
             in->tpmKeyName.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyTransportSPDM);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_PolicyTransportSPDM);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5298,24 +4870,16 @@ TPM_RC TPM2_PolicyTransportSPDM(PolicyTransportSPDM_In* in)
 TPM_RC TPM2_PolicyLocality(PolicyLocality_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
-
         TPM2_Packet_AppendU32(&packet, in->policySession);
         TPM2_Packet_AppendU8(&packet, in->locality);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_PolicyLocality);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5325,19 +4889,15 @@ TPM_RC TPM2_PolicyLocality(PolicyLocality_In* in)
 TPM_RC TPM2_PolicyNV(PolicyNV_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 3;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
@@ -5352,10 +4912,8 @@ TPM_RC TPM2_PolicyNV(PolicyNV_In* in)
         TPM2_Packet_AppendU16(&packet, in->offset);
         TPM2_Packet_AppendU16(&packet, in->operation);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PolicyNV);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PolicyNV);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5365,20 +4923,16 @@ TPM_RC TPM2_PolicyNV(PolicyNV_In* in)
 TPM_RC TPM2_PolicyCounterTimer(PolicyCounterTimer_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
@@ -5391,10 +4945,8 @@ TPM_RC TPM2_PolicyCounterTimer(PolicyCounterTimer_In* in)
         TPM2_Packet_AppendU16(&packet, in->offset);
         TPM2_Packet_AppendU16(&packet, in->operation);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyCounterTimer);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_PolicyCounterTimer);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5404,25 +4956,17 @@ TPM_RC TPM2_PolicyCounterTimer(PolicyCounterTimer_In* in)
 TPM_RC TPM2_PolicyCommandCode(PolicyCommandCode_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
-
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
         TPM2_Packet_AppendU32(&packet, in->code);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_PolicyCommandCode);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5432,20 +4976,16 @@ TPM_RC TPM2_PolicyCommandCode(PolicyCommandCode_In* in)
 TPM_RC TPM2_PolicyCpHash(PolicyCpHash_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -5453,10 +4993,7 @@ TPM_RC TPM2_PolicyCpHash(PolicyCpHash_In* in)
         TPM2_Packet_AppendU16(&packet, in->cpHashA.size);
         TPM2_Packet_AppendBytes(&packet, in->cpHashA.buffer, in->cpHashA.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyCpHash);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyCpHash);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5467,22 +5004,19 @@ TPM_RC TPM2_PolicyCpHash(PolicyCpHash_In* in)
 TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-    if (in->operandB.size > sizeof(in->operandB.buffer))
+    if (in == NULL || in->operandB.size > sizeof(in->operandB.buffer))
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_ENC2;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -5495,10 +5029,7 @@ TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in)
         TPM2_Packet_AppendU32(&packet, in->capability);
         TPM2_Packet_AppendU32(&packet, in->property);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyCapability);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyCapability);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5508,22 +5039,19 @@ TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in)
 TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-    if (in->pHash.size > sizeof(in->pHash.buffer))
+    if (in == NULL || in->pHash.size > sizeof(in->pHash.buffer))
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_ENC2;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -5531,10 +5059,7 @@ TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in)
         TPM2_Packet_AppendU16(&packet, in->pHash.size);
         TPM2_Packet_AppendBytes(&packet, in->pHash.buffer, in->pHash.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyParameters);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyParameters);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5545,20 +5070,16 @@ TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in)
 TPM_RC TPM2_PolicyNameHash(PolicyNameHash_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -5567,10 +5088,7 @@ TPM_RC TPM2_PolicyNameHash(PolicyNameHash_In* in)
         TPM2_Packet_AppendBytes(&packet, in->nameHash.buffer,
             in->nameHash.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyNameHash);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyNameHash);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5580,20 +5098,16 @@ TPM_RC TPM2_PolicyNameHash(PolicyNameHash_In* in)
 TPM_RC TPM2_PolicyDuplicationSelect(PolicyDuplicationSelect_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -5608,10 +5122,8 @@ TPM_RC TPM2_PolicyDuplicationSelect(PolicyDuplicationSelect_In* in)
 
         TPM2_Packet_AppendU8(&packet, in->includeObject);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyDuplicationSelect);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st,
+            TPM_CC_PolicyDuplicationSelect);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5621,20 +5133,16 @@ TPM_RC TPM2_PolicyDuplicationSelect(PolicyDuplicationSelect_In* in)
 TPM_RC TPM2_PolicyAuthorize(PolicyAuthorize_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -5661,10 +5169,7 @@ TPM_RC TPM2_PolicyAuthorize(PolicyAuthorize_In* in)
                     in->checkTicket.digest.size);
 #endif
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyAuthorize);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyAuthorize);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5685,10 +5190,7 @@ static TPM_RC TPM2_PolicySessionOnly(TPM_CC cc, TPMI_SH_POLICY policy)
         TPM2_Packet packet;
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, policy);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, cc);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, cc);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5721,26 +5223,19 @@ TPM_RC TPM2_PolicyPassword(PolicyPassword_In* in)
 TPM_RC TPM2_PolicyGetDigest(PolicyGetDigest_In* in, PolicyGetDigest_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyGetDigest);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyGetDigest);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -5761,22 +5256,15 @@ TPM_RC TPM2_PolicyGetDigest(PolicyGetDigest_In* in, PolicyGetDigest_Out* out)
 TPM_RC TPM2_PolicyNvWritten(PolicyNvWritten_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->policySession);
         TPM2_Packet_AppendU8(&packet, in->writtenSet);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_PolicyNvWritten);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5786,29 +5274,22 @@ TPM_RC TPM2_PolicyNvWritten(PolicyNvWritten_In* in)
 TPM_RC TPM2_PolicyTemplate(PolicyTemplate_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->policySession);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->templateHash.size);
         TPM2_Packet_AppendBytes(&packet, in->templateHash.buffer,
             in->templateHash.size);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_PolicyTemplate);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_PolicyTemplate);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5818,28 +5299,21 @@ TPM_RC TPM2_PolicyTemplate(PolicyTemplate_In* in)
 TPM_RC TPM2_PolicyAuthorizeNV(PolicyAuthorizeNV_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 3;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendU32(&packet, in->policySession);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_PolicyAuthorizeNV);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5850,27 +5324,21 @@ TPM_RC TPM2_PolicyAuthorizeNV(PolicyAuthorizeNV_In* in)
 TPM_RC TPM2_HierarchyControl(HierarchyControl_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->enable);
         TPM2_Packet_AppendU8(&packet, in->state);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_HierarchyControl);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_HierarchyControl);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5880,29 +5348,23 @@ TPM_RC TPM2_HierarchyControl(HierarchyControl_In* in)
 TPM_RC TPM2_SetPrimaryPolicy(SetPrimaryPolicy_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->authPolicy.size);
         TPM2_Packet_AppendBytes(&packet, in->authPolicy.buffer,
             in->authPolicy.size);
         TPM2_Packet_AppendU16(&packet, in->hashAlg);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SetPrimaryPolicy);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SetPrimaryPolicy);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5912,25 +5374,18 @@ TPM_RC TPM2_SetPrimaryPolicy(SetPrimaryPolicy_In* in)
 static TPM_RC TPM2_ChangeSeed(ChangeSeed_In* in, TPM_CC cc)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, cc);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS, cc);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5950,25 +5405,19 @@ TPM_RC TPM2_ChangeEPS(ChangeEPS_In* in)
 TPM_RC TPM2_Clear(Clear_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_Clear);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Clear);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -5978,26 +5427,20 @@ TPM_RC TPM2_Clear(Clear_In* in)
 TPM_RC TPM2_ClearControl(ClearControl_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->auth);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->disable);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ClearControl);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ClearControl);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6007,28 +5450,21 @@ TPM_RC TPM2_ClearControl(ClearControl_In* in)
 TPM_RC TPM2_HierarchyChangeAuth(HierarchyChangeAuth_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->newAuth.size);
         TPM2_Packet_AppendBytes(&packet, in->newAuth.buffer, in->newAuth.size);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_HierarchyChangeAuth);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6038,26 +5474,19 @@ TPM_RC TPM2_HierarchyChangeAuth(HierarchyChangeAuth_In* in)
 TPM_RC TPM2_DictionaryAttackLockReset(DictionaryAttackLockReset_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->lockHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_DictionaryAttackLockReset);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6067,29 +5496,22 @@ TPM_RC TPM2_DictionaryAttackLockReset(DictionaryAttackLockReset_In* in)
 TPM_RC TPM2_DictionaryAttackParameters(DictionaryAttackParameters_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->lockHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->newMaxTries);
         TPM2_Packet_AppendU32(&packet, in->newRecoveryTime);
         TPM2_Packet_AppendU32(&packet, in->lockoutRecovery);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_DictionaryAttackParameters);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6099,21 +5521,17 @@ TPM_RC TPM2_DictionaryAttackParameters(DictionaryAttackParameters_In* in)
 TPM_RC TPM2_PP_Commands(PP_Commands_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
         int i;
         UINT32 setCount, clearCount;
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->auth);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
@@ -6132,10 +5550,8 @@ TPM_RC TPM2_PP_Commands(PP_Commands_In* in)
             TPM2_Packet_AppendU32(&packet, in->clearList.commandCodes[i]);
         }
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_PP_Commands);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_PP_Commands);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6145,29 +5561,23 @@ TPM_RC TPM2_PP_Commands(PP_Commands_In* in)
 TPM_RC TPM2_SetAlgorithmSet(SetAlgorithmSet_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU32(&packet, in->algorithmSet);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SetAlgorithmSet);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SetAlgorithmSet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6177,19 +5587,15 @@ TPM_RC TPM2_SetAlgorithmSet(SetAlgorithmSet_In* in)
 TPM_RC TPM2_FieldUpgradeStart(FieldUpgradeStart_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_ADMIN);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authorization);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
@@ -6201,11 +5607,8 @@ TPM_RC TPM2_FieldUpgradeStart(FieldUpgradeStart_In* in)
 
         TPM2_Packet_AppendSignature(&packet, &in->manifestSignature);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_FieldUpgradeStart);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6215,29 +5618,22 @@ TPM_RC TPM2_FieldUpgradeStart(FieldUpgradeStart_In* in)
 TPM_RC TPM2_FieldUpgradeData(FieldUpgradeData_In* in, FieldUpgradeData_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->fuData.size);
         TPM2_Packet_AppendBytes(&packet, in->fuData.buffer, in->fuData.size);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_FieldUpgradeData);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_FieldUpgradeData);
         if (rc == TPM_RC_SUCCESS) {
             int digestSz;
             UINT32 paramSz = 0;
@@ -6264,26 +5660,19 @@ TPM_RC TPM2_FieldUpgradeData(FieldUpgradeData_In* in, FieldUpgradeData_Out* out)
 TPM_RC TPM2_FirmwareRead(FirmwareRead_In* in, FirmwareRead_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->sequenceNumber);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_FirmwareRead);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_FirmwareRead);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -6304,20 +5693,13 @@ TPM_RC TPM2_FirmwareRead(FirmwareRead_In* in, FirmwareRead_Out* out)
 TPM_RC TPM2_ContextSave(ContextSave_In* in, ContextSave_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->saveHandle);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_ContextSave);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_ContextSave);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU64(&packet, &out->context.sequence);
             TPM2_Packet_ParseU32(&packet, &out->context.savedHandle);
@@ -6336,15 +5718,11 @@ TPM_RC TPM2_ContextSave(ContextSave_In* in, ContextSave_Out* out)
 TPM_RC TPM2_ContextLoad(ContextLoad_In* in, ContextLoad_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU64(&packet, in->context.sequence);
         TPM2_Packet_AppendU32(&packet, in->context.savedHandle);
@@ -6354,10 +5732,7 @@ TPM_RC TPM2_ContextLoad(ContextLoad_In* in, ContextLoad_Out* out)
         TPM2_Packet_AppendBytes(&packet, in->context.contextBlob.buffer,
             in->context.contextBlob.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_ContextLoad);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_ContextLoad);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU32(&packet, &out->loadedHandle);
         }
@@ -6370,28 +5745,22 @@ TPM_RC TPM2_ContextLoad(ContextLoad_In* in, ContextLoad_Out* out)
 TPM_RC TPM2_EvictControl(EvictControl_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->auth);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->persistentHandle);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_EvictControl);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_EvictControl);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6401,24 +5770,17 @@ TPM_RC TPM2_EvictControl(EvictControl_In* in)
 TPM_RC TPM2_ReadClock(ReadClock_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, out, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_ReadClock);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_ReadClock);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -6443,27 +5805,21 @@ TPM_RC TPM2_ReadClock(ReadClock_Out* out)
 TPM_RC TPM2_ClockSet(ClockSet_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->auth);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU64(&packet, in->newTime);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ClockSet);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ClockSet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6473,26 +5829,20 @@ TPM_RC TPM2_ClockSet(ClockSet_In* in)
 TPM_RC TPM2_ClockRateAdjust(ClockRateAdjust_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->auth);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->rateAdjust);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_ClockRateAdjust);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_ClockRateAdjust);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6502,28 +5852,21 @@ TPM_RC TPM2_ClockRateAdjust(ClockRateAdjust_In* in)
 TPM_RC TPM2_TestParms(TestParms_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
 
-        TPM2_Packet_Init(ctx, &packet);
 
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->parameters.type);
         TPM2_Packet_AppendPublicParms(&packet, in->parameters.type,
             &in->parameters.parameters);
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_TestParms);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_TestParms);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6533,19 +5876,15 @@ TPM_RC TPM2_TestParms(TestParms_In* in)
 TPM_RC TPM2_NV_DefineSpace(NV_DefineSpace_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -6568,10 +5907,8 @@ TPM_RC TPM2_NV_DefineSpace(NV_DefineSpace_In* in)
 
         TPM2_Packet_AppendU16(&packet, in->publicInfo.nvPublic.dataSize);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_DefineSpace);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_DefineSpace);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6581,28 +5918,22 @@ TPM_RC TPM2_NV_DefineSpace(NV_DefineSpace_In* in)
 TPM_RC TPM2_NV_UndefineSpace(NV_UndefineSpace_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_UndefineSpace);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_UndefineSpace);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6612,29 +5943,22 @@ TPM_RC TPM2_NV_UndefineSpace(NV_UndefineSpace_In* in)
 TPM_RC TPM2_NV_UndefineSpaceSpecial(NV_UndefineSpaceSpecial_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_ADMIN | CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendU32(&packet, in->platform);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_UndefineSpaceSpecial);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6644,28 +5968,21 @@ TPM_RC TPM2_NV_UndefineSpaceSpecial(NV_UndefineSpaceSpecial_In* in)
 TPM_RC TPM2_NV_ReadPublic(NV_ReadPublic_In* in, NV_ReadPublic_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_NV_ReadPublic);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_NV_ReadPublic);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -6698,10 +6015,11 @@ TPM_RC TPM2_NV_ReadPublic(NV_ReadPublic_In* in, NV_ReadPublic_Out* out)
 TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM2B_DIGEST* authPolicy = NULL;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
+    if (in == NULL)
         return BAD_FUNC_ARG;
     if (in->publicInfo.nvPublic.handleType == TPM_HT_EXTERNAL_NV) {
         authPolicy = &in->publicInfo.nvPublic.publicArea.externalNV.authPolicy;
@@ -6714,14 +6032,12 @@ TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
             authPolicy->size > sizeof(authPolicy->buffer)))
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -6730,11 +6046,8 @@ TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
         TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
         TPM2_Packet_AppendNvPublic2(&packet, &in->publicInfo);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_DefineSpace2);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6744,28 +6057,21 @@ TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
 TPM_RC TPM2_NV_ReadPublic2(NV_ReadPublic2_In* in, NV_ReadPublic2_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     TPM_ST st;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_NONE;
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         st = TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, st, TPM_CC_NV_ReadPublic2);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, st, TPM_CC_NV_ReadPublic2);
         if (rc == TPM_RC_SUCCESS) {
             if (st == TPM_ST_SESSIONS) {
                 rc = TPM2_LimitToParamArea(&packet);
@@ -6794,19 +6100,15 @@ TPM_RC TPM2_NV_ReadPublic2(NV_ReadPublic2_In* in, NV_ReadPublic2_Out* out)
 TPM_RC TPM2_NV_Write(NV_Write_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         /* When using an HMAC or Policy session make sure the NV "name" is
@@ -6820,10 +6122,8 @@ TPM_RC TPM2_NV_Write(NV_Write_In* in)
 
         TPM2_Packet_AppendU16(&packet, in->offset);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_Write);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_Write);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6833,28 +6133,22 @@ TPM_RC TPM2_NV_Write(NV_Write_In* in)
 TPM_RC TPM2_NV_Increment(NV_Increment_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_Increment);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_Increment);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6864,19 +6158,15 @@ TPM_RC TPM2_NV_Increment(NV_Increment_In* in)
 TPM_RC TPM2_NV_Extend(NV_Extend_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         /* When using an HMAC or Policy session make sure the NV "name" is
@@ -6888,10 +6178,8 @@ TPM_RC TPM2_NV_Extend(NV_Extend_In* in)
         TPM2_Packet_AppendU16(&packet, in->data.size);
         TPM2_Packet_AppendBytes(&packet, in->data.buffer, in->data.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_Extend);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_Extend);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6901,19 +6189,15 @@ TPM_RC TPM2_NV_Extend(NV_Extend_In* in)
 TPM_RC TPM2_NV_SetBits(NV_SetBits_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
@@ -6921,10 +6205,8 @@ TPM_RC TPM2_NV_SetBits(NV_SetBits_In* in)
 
         TPM2_Packet_AppendU64(&packet, in->bits);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_SetBits);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_SetBits);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6934,28 +6216,22 @@ TPM_RC TPM2_NV_SetBits(NV_SetBits_In* in)
 TPM_RC TPM2_NV_WriteLock(NV_WriteLock_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_WriteLock);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_WriteLock);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6965,28 +6241,21 @@ TPM_RC TPM2_NV_WriteLock(NV_WriteLock_In* in)
 TPM_RC TPM2_NV_GlobalWriteLock(NV_GlobalWriteLock_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_GlobalWriteLock);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -6996,19 +6265,15 @@ TPM_RC TPM2_NV_GlobalWriteLock(NV_GlobalWriteLock_In* in)
 TPM_RC TPM2_NV_Read(NV_Read_In* in, NV_Read_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
@@ -7017,10 +6282,8 @@ TPM_RC TPM2_NV_Read(NV_Read_In* in, NV_Read_Out* out)
         TPM2_Packet_AppendU16(&packet, in->size);
         TPM2_Packet_AppendU16(&packet, in->offset);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_Read);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_Read);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -7039,28 +6302,22 @@ TPM_RC TPM2_NV_Read(NV_Read_In* in, NV_Read_Out* out)
 TPM_RC TPM2_NV_ReadLock(NV_ReadLock_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 2;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_ReadLock);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_ReadLock);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7070,19 +6327,15 @@ TPM_RC TPM2_NV_ReadLock(NV_ReadLock_In* in)
 TPM_RC TPM2_NV_ChangeAuth(NV_ChangeAuth_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_ADMIN);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -7090,10 +6343,8 @@ TPM_RC TPM2_NV_ChangeAuth(NV_ChangeAuth_In* in)
         TPM2_Packet_AppendU16(&packet, in->newAuth.size);
         TPM2_Packet_AppendBytes(&packet, in->newAuth.buffer, in->newAuth.size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_ChangeAuth);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_ChangeAuth);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7103,20 +6354,16 @@ TPM_RC TPM2_NV_ChangeAuth(NV_ChangeAuth_In* in)
 TPM_RC TPM2_NV_Certify(NV_Certify_In* in, NV_Certify_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 3;
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1 |
             CMD_FLAG_AUTH_USER2);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->signHandle);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
@@ -7132,10 +6379,8 @@ TPM_RC TPM2_NV_Certify(NV_Certify_In* in, NV_Certify_Out* out)
         TPM2_Packet_AppendU16(&packet, in->size);
         TPM2_Packet_AppendU16(&packet, in->offset);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NV_Certify);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NV_Certify);
         if (rc == TPM_RC_SUCCESS) {
             UINT32 paramSz = 0;
 
@@ -7166,19 +6411,15 @@ TPM_RC TPM2_NV_Certify(NV_Certify_In* in, NV_Certify_Out* out)
 int TPM2_SetCommandSet(SetCommandSet_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -7186,10 +6427,8 @@ int TPM2_SetCommandSet(SetCommandSet_In* in)
         TPM2_Packet_AppendU32(&packet, in->enableFlag);
         TPM2_Packet_AppendU32(&packet, in->lockFlag);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SetCommandSet);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SetCommandSet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7199,19 +6438,15 @@ int TPM2_SetCommandSet(SetCommandSet_In* in)
 int TPM2_SetMode(SetMode_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
-        TPM2_Packet_Init(ctx, &packet);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -7220,10 +6455,8 @@ int TPM2_SetMode(SetMode_In* in)
         TPM2_Packet_AppendU8(&packet, in->modeSet.modeLock);
         TPM2_Packet_AppendU8(&packet, in->modeSet.mode);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_SetMode);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_SetMode);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7233,20 +6466,13 @@ int TPM2_SetMode(SetMode_In* in)
 TPM_RC TPM2_GetRandom2(GetRandom2_In* in, GetRandom2_Out* out)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || in == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU16(&packet, in->bytesRequested);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom2);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom2);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU16Buf(&packet, &out->randomBytes.size,
                 out->randomBytes.buffer,
@@ -7265,22 +6491,16 @@ TPM_RC TPM2_GetRandom2(GetRandom2_In* in, GetRandom2_Out* out)
 TPM_RC TPM2_GetProductInfo(uint8_t* info, uint16_t size)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (ctx == NULL || info == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, info, info);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, TPM_CAP_VENDOR_PROPERTY);
         TPM2_Packet_AppendU32(&packet, 3); /* cTPM_SUBCAP_VENDOR_GET_PRODUCT_INFO */
         TPM2_Packet_AppendU32(&packet, 1); /* only 1 property */
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_GetCapability);
-
-        /* send command */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_GetCapability);
         if (rc == TPM_RC_SUCCESS) {
             /* Product info is:
              * Serial Number (7 bytes)
@@ -7315,21 +6535,19 @@ TPM_RC TPM2_GetProductInfo(uint8_t* info, uint16_t size)
 int TPM2_GPIO_Config(GpioConfig_In* in)
 {
     TPM_RC rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
     UINT32 i;
 
-    if (ctx == NULL || in == NULL || ctx->session == NULL ||
-        in->config.count > MAX_GPIO_COUNT)
+    if (in == NULL || in->config.count > MAX_GPIO_COUNT)
         return BAD_FUNC_ARG;
 
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
         /* Process the nvIndex used for GPIO configuration */
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
@@ -7340,10 +6558,8 @@ int TPM2_GPIO_Config(GpioConfig_In* in)
             TPM2_Packet_AppendU32(&packet, in->config.gpio[i].index);
             TPM2_Packet_AppendU32(&packet, in->config.gpio[i].mode);
         }
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_GPIO_Config);
-
-        /* send command */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_GPIO_Config);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7355,28 +6571,23 @@ int TPM2_GPIO_Config(GpioConfig_In* in)
 int TPM2_NTC2_PreConfig(NTC2_PreConfig_In* in)
 {
     int rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (in == NULL || ctx == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
         /* Process the auth handle for GPIO configuration */
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         /* Process the NPCT7xx configuration */
         TPM2_Packet_AppendBytes(&packet, (byte*)&in->preConfig, sizeof(in->preConfig));
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, TPM_CC_NTC2_PreConfig);
-
         /* Send the new NPCT7xx configuration */
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NTC2_PreConfig);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7386,19 +6597,14 @@ int TPM2_NTC2_PreConfig(NTC2_PreConfig_In* in)
 int TPM2_NTC2_GetConfig(NTC2_GetConfig_Out* out)
 {
     int rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (out == NULL || ctx == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, out, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_NTC2_GetConfig);
-
         /* Request the current NPCT7xx configuration */
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_NTC2_GetConfig);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseBytes(&packet, (byte*)&out->preConfig, sizeof(out->preConfig));
         }
@@ -7417,27 +6623,21 @@ int TPM2_NTC2_GetConfig(NTC2_GetConfig_Out* out)
 int TPM2_NTC2_PreConfig(NTC2_PreConfig_In* in)
 {
     int rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (in == NULL || ctx == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendBytes(&packet, (byte*)&in->preConfig,
                                 sizeof(in->preConfig));
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
-                             TPM_CC_NTC2_PreConfig);
-
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_NTC2_PreConfig);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7447,19 +6647,13 @@ int TPM2_NTC2_PreConfig(NTC2_PreConfig_In* in)
 int TPM2_NTC2_GetConfig(NTC2_GetConfig_Out* out)
 {
     int rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (out == NULL || ctx == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, out, out);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
-        TPM2_Packet_Init(ctx, &packet);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS,
-                             TPM_CC_NTC2_GetConfig);
-
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
+            TPM_CC_NTC2_GetConfig);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseBytes(&packet, (byte*)&out->preConfig,
                                    sizeof(out->preConfig));
@@ -7477,26 +6671,20 @@ int TPM2_NTC2_GetConfig(NTC2_GetConfig_Out* out)
 int TPM2_Nations_IdentityKeySet(Nations_IdentityKeySet_In* in)
 {
     int rc;
-    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    TPM2_CTX* ctx;
+    TPM2_Packet packet;
 
-    if (in == NULL || ctx == NULL)
-        return BAD_FUNC_ARG;
-
-    rc = TPM2_AcquireLock(ctx);
+    rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
-        TPM2_Packet packet;
         CmdInfo_t info = {0,0,0,0};
         info.inHandleCnt = 1;
         info.flags = CMD_FLAG_AUTH_USER1;
 
-        TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->configuration);
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
-                             TPM_CC_Nations_IdentityKeySet);
-
-        rc = TPM2_SendCommandAuth(ctx, &packet, &info);
+        rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
+            TPM_CC_Nations_IdentityKeySet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7533,10 +6721,8 @@ int TPM2_IFX_FieldUpgradeStart(TPM_HANDLE sessionHandle,
 
         TPM2_Packet_AppendBytes(&packet, data, size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_SESSIONS,
             TPM_CC_FieldUpgradeStartVendor);
-
-        rc = TPM2_SendCommand(ctx, &packet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7556,8 +6742,7 @@ int TPM2_IFX_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t size)
         TPM2_Packet packet;
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendBytes(&packet, data, size);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, cc);
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, cc);
         TPM2_ReleaseLock(ctx);
     }
     return rc;
@@ -7605,10 +6790,8 @@ int TPM2_IFX_FieldUpgradeStart12(TPM_HANDLE sessionHandle,
         TPM2_Packet_AppendU16(&packet, blockSz);
         TPM2_Packet_AppendBytes(&packet, (byte*)block, blockSz);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS,
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_SESSIONS,
             TPM_CC_FieldUpgradeStartVendor);
-
-        rc = TPM2_SendCommand(ctx, &packet);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7758,9 +6941,7 @@ int TPM2_ST33_FieldUpgradeStart_ex(TPM_HANDLE sessionHandle, TPM_CC cc,
 
         TPM2_Packet_AppendBytes(&packet, data, size);
 
-        TPM2_Packet_Finalize(&packet, TPM_ST_SESSIONS, cc);
-
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_SESSIONS, cc);
 
         TPM2_ReleaseLock(ctx);
     }
@@ -7788,8 +6969,7 @@ int TPM2_ST33_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t size)
         TPM2_Packet packet;
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendBytes(&packet, data, size);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, cc);
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, cc);
         TPM2_ReleaseLock(ctx);
     }
     return rc;
@@ -7848,8 +7028,7 @@ int TPM2_GetNonceNoLock(byte* nonceBuf, int nonceSz)
 
         TPM2_Packet_InitBuf(&packet, buffer, (int)sizeof(buffer));
         TPM2_Packet_AppendU16(&packet, inSz);
-        TPM2_Packet_Finalize(&packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom);
-        rc = TPM2_SendCommand(ctx, &packet);
+        rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom);
     #ifdef WOLFTPM_DEBUG_VERBOSE
         printf("TPM2_GetNonce (%d bytes at %d): %d (%s)\n",
             inSz, randSz, rc, TPM2_GetRCString(rc));
@@ -7996,6 +7175,24 @@ void TPM2_SetupPCRSelArray(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg,
 }
 
 
+#ifdef WOLFTPM_NO_STRINGS
+const char* TPM2_GetRCString(int rc)
+{
+    return (rc == TPM_RC_SUCCESS) ? "Success" : "Error";
+}
+
+const char* TPM2_GetAlgName(TPM_ALG_ID alg)
+{
+    (void)alg;
+    return "Unknown";
+}
+
+TPM_ALG_ID TPM2_GetAlgId(const char* name)
+{
+    (void)name;
+    return TPM_ALG_ERROR;
+}
+#else
 #define TPM_RC_STRINGIFY(rc) #rc
 #ifdef DEBUG_WOLFTPM
     #define TPM_RC_STR(rc, desc) case rc: return TPM_RC_STRINGIFY(rc) ": " desc
@@ -8383,6 +7580,7 @@ TPM_ALG_ID TPM2_GetAlgId(const char* name)
 
     return TPM_ALG_ERROR;
 }
+#endif /* WOLFTPM_NO_STRINGS */
 
 #ifdef DEBUG_WOLFTPM
 const char* TPM2_GetHierarchyDesc(TPMI_RH_HIERARCHY_AUTH authHandle)

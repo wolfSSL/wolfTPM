@@ -30,6 +30,8 @@
 #include <wolftpm/tpm2_types.h>
 #include <wolftpm/tpm2.h>
 #include <wolftpm/fwtpm/fwtpm_optee.h>
+#include <wolftpm/fwtpm/fwtpm_nv.h>
+#include <wolfssl/wolfcrypt/hmac.h>
 
 #include "mock_tee.h"
 
@@ -311,16 +313,211 @@ static void test_nv_persistence(void)
     TA_CloseSessionEntryPoint(s);
     TA_DestroyEntryPoint();
 
+    /* A journal that fails its MAC is neither trusted nor replaced */
     XMEMSET(otherKey, 0x22, sizeof(otherKey));
     MockTee_SetDerivedKey(otherKey, sizeof(otherKey));
-    CHECK(TA_CreateEntryPoint() == TEE_SUCCESS, "TA starts under another key");
+    MockTee_Snapshot();
+    CHECK(TA_CreateEntryPoint() != TEE_SUCCESS,
+        "TA refuses to start under another key");
+    XMEMSET(otherKey, 0x11, sizeof(otherKey));
+    MockTee_SetDerivedKey(otherKey, sizeof(otherKey));
+    CHECK(TA_CreateEntryPoint() == TEE_SUCCESS, "and starts under its own");
     s = Open();
     Startup(s, TPM_SU_CLEAR);
-    CHECK(CountHandles(s, PERSISTENT_FIRST) == 0,
-        "journal that fails its MAC is not trusted");
+    CHECK(CountHandles(s, PERSISTENT_FIRST) == 1,
+        "persistent object still there");
     TA_CloseSessionEntryPoint(s);
     TA_DestroyEntryPoint();
     free(saved);
+}
+
+/* Response of a CreatePrimary under the owner seed in use */
+static byte primary[FWTPM_MAX_COMMAND_SIZE];
+static word32 primaryLen;
+
+static int SamePrimary(void* sess)
+{
+    word32 handle = 0;
+
+    return CreatePrimary(sess, &handle) == TPM_RC_SUCCESS &&
+        rspLen == primaryLen && XMEMCMP(rsp, primary, rspLen) == 0;
+}
+
+/* Two persistent objects become one, and the TA is shut down */
+static void RemoveOne(void)
+{
+    void* s;
+
+    if (TA_CreateEntryPoint() != TEE_SUCCESS) {
+        return;
+    }
+    s = Open();
+    Startup(s, TPM_SU_CLEAR);
+    EvictControl(s, PERSISTENT_HANDLE + 1, PERSISTENT_HANDLE + 1);
+    Shutdown(s);
+    TA_CloseSessionEntryPoint(s);
+    TA_DestroyEntryPoint();
+}
+
+static void StartOnly(void)
+{
+    if (TA_CreateEntryPoint() == TEE_SUCCESS) {
+        TA_DestroyEntryPoint();
+    }
+}
+
+/* Lose power before each storage change that run makes on the stored
+ * state, and start again. The TA has to start, with the seeds it had and
+ * with minCount to maxCount persistent objects. Returns the number of
+ * starts that did not. */
+static int CutEach(void (*run)(void), int minCount, int maxCount, int* cuts)
+{
+    void* s;
+    int total, n, count;
+    int bad = 0;
+
+    MockTee_Restore();
+    XMEMSET(&mockTeeFaults, 0, sizeof(mockTeeFaults));
+    run();
+    total = mockTeeFaults.changes;
+
+    for (n = 1; n <= total; n++) {
+        MockTee_Restore();
+        XMEMSET(&mockTeeFaults, 0, sizeof(mockTeeFaults));
+        mockTeeFaults.cutAt = n;
+        run();
+        XMEMSET(&mockTeeFaults, 0, sizeof(mockTeeFaults));
+        if (TA_CreateEntryPoint() != TEE_SUCCESS) {
+            bad++;
+            continue;
+        }
+        s = Open();
+        Startup(s, TPM_SU_CLEAR);
+        count = CountHandles(s, PERSISTENT_FIRST);
+        if (count < minCount || count > maxCount || !SamePrimary(s)) {
+            bad++;
+        }
+        TA_CloseSessionEntryPoint(s);
+        TA_DestroyEntryPoint();
+    }
+    *cuts = total;
+    return bad;
+}
+
+static void test_nv_power_loss(void)
+{
+    void* s;
+    word32 handle = 0;
+    byte* obj;
+    size_t size = 0;
+    int cuts = 0;
+
+    printf("NV journal power loss\n");
+    MockTee_Reset();
+    CHECK(TA_CreateEntryPoint() == TEE_SUCCESS, "TA created on empty storage");
+    s = Open();
+    CHECK(Startup(s, TPM_SU_CLEAR) == TPM_RC_SUCCESS &&
+        CreatePrimary(s, &handle) == TPM_RC_SUCCESS, "primary created");
+    primaryLen = rspLen;
+    XMEMCPY(primary, rsp, rspLen);
+    CHECK(EvictControl(s, handle, PERSISTENT_HANDLE) == TPM_RC_SUCCESS &&
+        EvictControl(s, handle, PERSISTENT_HANDLE + 1) == TPM_RC_SUCCESS &&
+        Shutdown(s) == TPM_RC_SUCCESS, "persisted twice, Shutdown(CLEAR)");
+    TA_CloseSessionEntryPoint(s);
+    TA_DestroyEntryPoint();
+    MockTee_Snapshot();
+
+    CHECK(CutEach(RemoveOne, 1, 2, &cuts) == 0 && cuts > 8,
+        "an append and two full saves cut before every storage call");
+    printf("    %d cut points\n", cuts);
+
+    /* The journal is in region 0 or region 1 after an odd number of full
+     * saves; do the same from the other one */
+    MockTee_Restore();
+    StartOnly();
+    obj = MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID_1, &size);
+    CHECK(obj != NULL && size > 0, "region 1 in use");
+    MockTee_Snapshot();
+    CHECK(CutEach(RemoveOne, 1, 2, &cuts) == 0 && cuts > 8,
+        "the same from the other region");
+}
+
+static void Store16(byte* p, word16 v)
+{
+    p[0] = (byte)v;
+    p[1] = (byte)(v >> 8);
+}
+
+static void Store32(byte* p, word32 v)
+{
+    Store16(p, (word16)v);
+    Store16(p + 2, (word16)(v >> 16));
+}
+
+/* A TA of an earlier release kept a format 4 journal in the one object it
+ * had: the header, the entries, and an HMAC of the entries behind them. */
+static void test_nv_format4_object(void)
+{
+    static byte journal[16 + 3 * (4 + FWTPM_SEED_SIZE) + 32];
+    static const word16 tags[3] = { FWTPM_NV_TAG_OWNER_SEED,
+        FWTPM_NV_TAG_ENDORSEMENT_SEED, FWTPM_NV_TAG_PLATFORM_SEED };
+    byte key[32];
+    Hmac hmac;
+    void* s;
+    byte* obj;
+    size_t size = 0;
+    word32 pos = 16;
+    word32 handle = 0;
+    int cuts = 0;
+    int i;
+
+    printf("NV journal of an earlier release in one object\n");
+    for (i = 0; i < 3; i++) {
+        Store16(journal + pos, tags[i]);
+        Store16(journal + pos + 2, FWTPM_SEED_SIZE);
+        XMEMSET(journal + pos + 4, 0xA1 + i, FWTPM_SEED_SIZE);
+        pos += 4 + FWTPM_SEED_SIZE;
+    }
+    Store32(journal, FWTPM_NV_MAGIC);
+    Store32(journal + 4, FWTPM_NV_VERSION);
+    Store32(journal + 8, pos);
+    Store32(journal + 12, FWTPM_OPTEE_NV_MAX_SIZE);
+    XMEMSET(key, 0x11, sizeof(key));
+    CHECK(wc_HmacInit(&hmac, NULL, INVALID_DEVID) == 0 &&
+        wc_HmacSetKey(&hmac, WC_SHA256, key, sizeof(key)) == 0 &&
+        wc_HmacUpdate(&hmac, journal + 16, pos - 16) == 0 &&
+        wc_HmacFinal(&hmac, journal + pos) == 0, "format 4 journal made");
+    wc_HmacFree(&hmac);
+
+    MockTee_Reset();
+    MockTee_SetObject(FWTPM_OPTEE_NV_OBJECT_ID, journal, sizeof(journal));
+    MockTee_Snapshot();
+    CHECK(TA_CreateEntryPoint() == TEE_SUCCESS, "TA starts on it");
+    s = Open();
+    CHECK(Startup(s, TPM_SU_CLEAR) == TPM_RC_SUCCESS &&
+        CreatePrimary(s, &handle) == TPM_RC_SUCCESS, "primary created");
+    primaryLen = rspLen;
+    XMEMCPY(primary, rsp, rspLen);
+    TA_CloseSessionEntryPoint(s);
+    obj = MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size);
+    CHECK(obj != NULL && size > 40 + FWTPM_SEED_SIZE &&
+        XMEMCMP(obj, "fWT5", 4) == 0 &&
+        XMEMCMP(obj + 40, journal + 20, FWTPM_SEED_SIZE) == 0,
+        "journal converted, with the seeds it had");
+    TA_DestroyEntryPoint();
+
+    CHECK(CutEach(StartOnly, 0, 0, &cuts) == 0 && cuts > 4,
+        "conversion cut before every storage call");
+    printf("    %d cut points\n", cuts);
+
+    /* One that does not verify is kept, and the TA does not start */
+    journal[20] ^= 0x01;
+    MockTee_Reset();
+    MockTee_SetObject(FWTPM_OPTEE_NV_OBJECT_ID, journal, sizeof(journal));
+    CHECK(TA_CreateEntryPoint() != TEE_SUCCESS &&
+        (obj = MockTee_ObjectData(FWTPM_OPTEE_NV_OBJECT_ID, &size)) != NULL &&
+        size == sizeof(journal) && XMEMCMP(obj, journal, size) == 0,
+        "damaged format 4 journal refused and kept");
 }
 
 static void test_kernel_driver_shape(void)
@@ -349,6 +546,8 @@ int main(void)
 {
     test_session_ownership();
     test_nv_persistence();
+    test_nv_power_loss();
+    test_nv_format4_object();
     test_kernel_driver_shape();
     printf("fwTPM OP-TEE core tests: %s (%d failure%s)\n",
         failures == 0 ? "PASSED" : "FAILED", failures,

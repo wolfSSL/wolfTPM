@@ -689,6 +689,7 @@ static void test_fwtpm_crypto_alloc_failure(void)
     int rc;
     FWTPM_CTX ctx;
     FWTPM_Object parent;
+    byte parentKey[1];
     TPM2B_NAME name;
     TPM2B_AUTH auth;
     TPM2B_DIGEST seedValue;
@@ -757,6 +758,8 @@ static void test_fwtpm_crypto_alloc_failure(void)
     memset(&seedValue, 0, sizeof(seedValue));
     memset(&privateBlob, 0, sizeof(privateBlob));
     parent.hierarchy = TPM_RH_OWNER;
+    parentKey[0] = 0;
+    parent.privKey = parentKey;
     parent.privKeySize = 1;
     name.size = 1;
     fwtpm_test_fail_next_alloc();
@@ -929,7 +932,7 @@ static void test_fwtpm_parameter_error_locations(void)
 
 #ifndef FWTPM_NO_HASH_CMDS
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_Hash);
-    PutU16BE(gCmd + pos, FWTPM_MAX_DATA_BUF + 1); pos += 2;
+    PutU16BE(gCmd + pos, FWTPM_MAX_INPUT_BUFFER + 1); pos += 2;
     AssertIntEQ(parameter_error_reply(&ctx, pos),
         TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
 
@@ -1590,6 +1593,47 @@ static void test_fwtpm_getcap_paging(void)
     fwtpm_pass("GetCapability paging convergence:", 0);
 }
 
+static UINT32 getcap_alg_attributes(FWTPM_CTX* ctx, UINT16 alg)
+{
+    int rspSize = 0;
+    int cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_GetCapability);
+    PutU32BE(gCmd + cmdSz, TPM_CAP_ALGS); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, alg); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, 1); cmdSz += 4;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 5), 1);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 9), alg);
+    return GetU32BE(gRsp + TPM2_HEADER_SIZE + 11);
+}
+
+/* Algorithm attributes from the Part 2 Sec.6.3 TPM_ALG_ID table */
+static void test_fwtpm_getcap_alg_attributes(void)
+{
+    FWTPM_CTX ctx;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_XOR),
+        TPMA_ALGORITHM_hash | TPMA_ALGORITHM_symmetric);
+#ifndef NO_RSA
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_MGF1),
+        TPMA_ALGORITHM_hash | TPMA_ALGORITHM_method);
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_RSAES),
+        TPMA_ALGORITHM_asymmetric | TPMA_ALGORITHM_encrypting);
+#endif
+#ifndef NO_AES
+    AssertIntEQ(getcap_alg_attributes(&ctx, TPM_ALG_SYMCIPHER),
+        TPMA_ALGORITHM_object);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("GetCapability algorithm attributes:", 0);
+}
+
 static int getcap_ecc_curves(FWTPM_CTX* ctx, UINT32 property,
     UINT32 propertyCount, UINT16* curves, int curveCapacity, byte* moreData)
 {
@@ -1838,6 +1882,19 @@ static UINT32 getcap_handle_page(FWTPM_CTX* ctx, UINT32 property,
     return handle;
 }
 
+#if FWTPM_MAX_SESSIONS >= 2
+static void check_empty_saved_sessions(FWTPM_CTX* ctx)
+{
+    UINT32 handleCount;
+    byte moreData;
+
+    (void)getcap_handle_page_ex(ctx, POLICY_SESSION_FIRST, 1, &moreData,
+        &handleCount);
+    AssertIntEQ(handleCount, 0);
+    AssertIntEQ(moreData, 0);
+}
+#endif
+
 static void check_handle_zero_count(FWTPM_CTX* ctx, UINT32 property)
 {
     UINT32 handleCount;
@@ -1885,9 +1942,6 @@ static void test_fwtpm_getcap_handles_ordered(void)
     UINT32 lowHandle;
     UINT32 highHandle;
     byte moreDataFixed;
-#if FWTPM_MAX_SESSIONS >= 2
-    byte moreData;
-#endif
 
     (void)remove(FWTPM_NV_FILE);
     XMEMSET(&ctx, 0, sizeof(ctx));
@@ -1952,13 +2006,27 @@ static void test_fwtpm_getcap_handles_ordered(void)
     check_handle_zero_count(&ctx, HMAC_SESSION_FIRST);
     check_handle_paging(&ctx, HMAC_SESSION_FIRST, lowHandle, highHandle);
 
-    /* A policy-session query must exclude the lower HMAC session and return
-     * the policy handle without claiming another page. */
-    highHandle = getcap_handle_page(&ctx, POLICY_SESSION_FIRST, &moreData);
-    AssertIntEQ(highHandle, POLICY_SESSION_FIRST + 0x20u);
-    AssertIntEQ(moreData, 0);
+    /* 0x03 is TPM_HT_SAVED_SESSION in a handle query, so loaded sessions of
+     * either type are not listed there. */
+    check_empty_saved_sessions(&ctx);
     XMEMSET(ctx.sessions, 0, sizeof(ctx.sessions));
 #endif /* FWTPM_MAX_SESSIONS >= 2 */
+
+#ifndef FWTPM_NO_CONTEXT
+    /* Saved sessions of both types are reported in the HMAC session range */
+    ctx.contextLiveHandle[0] = POLICY_SESSION_FIRST + 0x20u;
+    ctx.contextLiveHandle[1] = HMAC_SESSION_FIRST + 0x10u;
+    ctx.contextLiveCount = 2;
+    lowHandle = getcap_handle_page(&ctx, POLICY_SESSION_FIRST,
+        &moreDataFixed);
+    AssertIntEQ(lowHandle, HMAC_SESSION_FIRST + 0x10u);
+    AssertIntEQ(moreDataFixed, 1);
+    highHandle = getcap_handle_page(&ctx, POLICY_SESSION_FIRST + 0x11u,
+        &moreDataFixed);
+    AssertIntEQ(highHandle, HMAC_SESSION_FIRST + 0x20u);
+    AssertIntEQ(moreDataFixed, 0);
+    ctx.contextLiveCount = 0;
+#endif /* !FWTPM_NO_CONTEXT */
 
     FWTPM_Cleanup(&ctx);
     (void)remove(FWTPM_NV_FILE);
@@ -2104,6 +2172,11 @@ static void test_fwtpm_getcap_sequence_handles(void)
 #else
     #define FW_GATED_ZGEN_2PHASE 0
 #endif
+#ifdef FWTPM_NO_ECDAA
+    #define FW_GATED_ECDAA 0
+#else
+    #define FW_GATED_ECDAA 1
+#endif
 #ifdef FWTPM_NO_HASH_CMDS
     #define FW_GATED_HASH_CMDS 0
 #else
@@ -2194,6 +2267,7 @@ static const FwGateCase fwGateCases[] = {
     { TPM_CC_ECC_Parameters,     FW_GATED_ECDH,          "ECC_Parameters" },
     { TPM_CC_EC_Ephemeral,       FW_GATED_ZGEN_2PHASE,    "EC_Ephemeral" },
     { TPM_CC_ZGen_2Phase,        FW_GATED_ZGEN_2PHASE,    "ZGen_2Phase" },
+    { TPM_CC_Commit,             FW_GATED_ECDAA,         "Commit" },
     { TPM_CC_Hash,               FW_GATED_HASH_CMDS,     "Hash" },
     { TPM_CC_HashSequenceStart,  FW_GATED_HASH_CMDS,     "HashSequenceStart" },
     { TPM_CC_SequenceComplete,   FW_GATED_HASH_CMDS,     "SequenceComplete" },
@@ -2828,8 +2902,9 @@ static void test_fwtpm_pw_session_continue_set(void)
 static void test_fwtpm_pcr_event_drtm_locality_enforced(void)
 {
     FWTPM_CTX ctx;
-    int pos, rspSize = 0;
+    int pos, rspSize = 0, b;
     byte ev[4];
+    UINT32 counter;
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -2853,10 +2928,17 @@ static void test_fwtpm_pcr_event_drtm_locality_enforced(void)
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_LOCALITY);
 
-    /* Locality 4: allowed */
+    /* Locality 4: allowed, and every allocated bank is extended */
+    counter = ctx.pcrUpdateCounter;
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx.pcrAllocatedBanks & (1u << b)) != 0u) {
+            counter++;
+        }
+    }
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 4);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter);
 
     FWTPM_Cleanup(&ctx);
     printf("Test fwTPM:\tPCR_Event DRTM locality enforced:\tPassed\n");
@@ -5355,9 +5437,9 @@ static void test_fwtpm_mldsa_verify_only_attest_key(void)
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
 /* TPM2_SignDigest + TPM2_VerifyDigestSignature roundtrip with ECC P-256
- * (ECDSA + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
+ * (scheme + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
  * digest-sign/verify commands accept classical signing schemes. */
-static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
+static void test_fwtpm_signdigest_classical_ecc_roundtrip(UINT16 scheme)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos, pubAreaStart, pubAreaLen;
@@ -5370,7 +5452,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    /* CreatePrimary: ECC P-256 unrestricted SIGNING key, ECDSA-SHA256. */
+    /* CreatePrimary: ECC P-256 unrestricted SIGNING key with scheme. */
     pos = 0;
     PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
     PutU32BE(gCmd + pos, 0); pos += 4;
@@ -5392,7 +5474,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     PutU32BE(gCmd + pos, 0x00040072); pos += 4;
     PutU16BE(gCmd + pos, 0); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* sym */
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2; /* scheme */
+    PutU16BE(gCmd + pos, scheme); pos += 2; /* scheme */
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2; /* scheme.hashAlg */
     PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
@@ -5437,7 +5519,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     /* Response: header | paramSize | sigAlg | hashAlg | rSz | r | sSz | s */
     pos = TPM2_HEADER_SIZE + 4;
     sigAlg = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntEQ(sigAlg, TPM_ALG_ECDSA);
+    AssertIntEQ(sigAlg, scheme);
     sigHash = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ(sigHash, TPM_ALG_SHA256);
     rSz = GetU16BE(gRsp + pos); pos += 2;
@@ -5457,7 +5539,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     PutU16BE(gCmd + pos, sizeof(digest)); pos += 2;
     memcpy(gCmd + pos, digest, sizeof(digest)); pos += sizeof(digest);
     /* sig: TPMT_SIGNATURE = sigAlg | hashAlg | rSz | r | sSz | s */
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     PutU16BE(gCmd + pos, rSz); pos += 2;
     memcpy(gCmd + pos, rBuf, rSz); pos += rSz;
@@ -5470,13 +5552,13 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
     FWTPM_Cleanup(&ctx);
-    fwtpm_pass("SignDigest/VerifyDigestSignature ECDSA Roundtrip:", 1);
+    fwtpm_pass("SignDigest/VerifyDigestSignature ECC Roundtrip:", 1);
 }
 
-/* TPM2_SignSequence + TPM2_VerifySequence roundtrip with ECC P-256 (ECDSA +
+/* TPM2_SignSequence + TPM2_VerifySequence roundtrip with ECC P-256 (scheme +
  * SHA-256). Verifies that classical hash-then-sign streams correctly through
  * the v1.85 sign/verify-sequence commands. */
-static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
+static void test_fwtpm_signsequence_classical_ecc_roundtrip(UINT16 scheme)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos, pubAreaStart, pubAreaLen;
@@ -5488,7 +5570,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    /* Same ECDSA P-256 sign primary as above. */
+    /* Same P-256 sign primary as above. */
     pos = 0;
     PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
     PutU32BE(gCmd + pos, 0); pos += 4;
@@ -5509,7 +5591,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     PutU32BE(gCmd + pos, 0x00040072); pos += 4;
     PutU16BE(gCmd + pos, 0); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
@@ -5564,7 +5646,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pos = TPM2_HEADER_SIZE + 4;
     sigAlg = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntEQ(sigAlg, TPM_ALG_ECDSA);
+    AssertIntEQ(sigAlg, scheme);
     sigHash = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ(sigHash, TPM_ALG_SHA256);
     rSz = GetU16BE(gRsp + pos); pos += 2;
@@ -5615,7 +5697,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
     PutU16BE(gCmd + pos, 0); pos += 2;
     gCmd[pos++] = 0; PutU16BE(gCmd + pos, 0); pos += 2;
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     PutU16BE(gCmd + pos, rSz); pos += 2;
     memcpy(gCmd + pos, rBuf, rSz); pos += rSz;
@@ -5628,7 +5710,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
     FWTPM_Cleanup(&ctx);
-    fwtpm_pass("SignSequence/VerifySequence ECDSA Roundtrip:", 1);
+    fwtpm_pass("SignSequence/VerifySequence ECC Roundtrip:", 1);
 }
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
@@ -10677,9 +10759,11 @@ static void test_fwtpm_hash_mldsa_prehash_matrix(void)
 {
     FWTPM_CTX ctx;
     int i;
+    int rc = 0;
     FWTPM_DECLARE_BUF(sig, MAX_MLDSA_SIG_SIZE);
 
     FWTPM_ALLOC_BUF(sig, MAX_MLDSA_SIG_SIZE);
+    AssertIntEQ(rc, 0);
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
@@ -11746,10 +11830,10 @@ static void CheckCreationData(FWTPM_CTX* ctx, int pos, UINT16 parentNameAlg,
     int cdStart = pos + 2;
     int i;
 
-    memcpy(pcrs, ctx->pcrDigest[0][FWTPM_PCR_BANK_SHA256],
+    memcpy(pcrs, FWTPM_PCR_DIGEST(ctx, 0, FWTPM_PCR_BANK_SHA256),
         WC_SHA256_DIGEST_SIZE);
     memcpy(pcrs + WC_SHA256_DIGEST_SIZE,
-        ctx->pcrDigest[7][FWTPM_PCR_BANK_SHA256], WC_SHA256_DIGEST_SIZE);
+        FWTPM_PCR_DIGEST(ctx, 7, FWTPM_PCR_BANK_SHA256), WC_SHA256_DIGEST_SIZE);
     AssertIntEQ(wc_Sha256Hash(pcrs, (word32)sizeof(pcrs), digest), 0);
 
     pos = cdStart;
@@ -12359,13 +12443,13 @@ static void ComputeAuthHmac(const byte* key, UINT16 keySz,
 
 /* A Hash/StirRandom audit session authorizes no entity: its HMAC key is
  * the unbound, unsalted session key, which is empty in this fixture. */
-static int BuildNoHandleAuditCmd(FWTPM_CTX* ctx, TPM_CC code, UINT32 sessH,
-    const byte* params, int paramsSz, const byte* nonce)
+static int BuildNoHandleAuditCmdAttrs(FWTPM_CTX* ctx, TPM_CC code,
+    UINT32 sessH, const byte* params, int paramsSz, const byte* nonce,
+    UINT8 attrs)
 {
     FWTPM_Session* sess = NULL;
     byte cc[4], cpHash[WC_SHA256_DIGEST_SIZE], mac[WC_SHA256_DIGEST_SIZE];
     wc_Sha256 sha;
-    UINT8 attrs = TPMA_SESSION_audit | TPMA_SESSION_continueSession;
     int i, pos, authStart;
 
     for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
@@ -12398,6 +12482,171 @@ static int BuildNoHandleAuditCmd(FWTPM_CTX* ctx, TPM_CC code, UINT32 sessH,
     PutU32BE(gCmd + 2, (UINT32)pos);
     return pos;
 }
+
+static int BuildNoHandleAuditCmd(FWTPM_CTX* ctx, TPM_CC code, UINT32 sessH,
+    const byte* params, int paramsSz, const byte* nonce)
+{
+    return BuildNoHandleAuditCmdAttrs(ctx, code, sessH, params, paramsSz,
+        nonce, TPMA_SESSION_audit | TPMA_SESSION_continueSession);
+}
+
+#ifndef FWTPM_NO_AUDIT
+/* Run an audited GetRandom(8) and return the response session attributes.
+ * The session digest must have been extended with H(cc || params) and
+ * H(rc || cc || response parameters), Part 1 Sec.17.2. */
+static UINT8 RunAuditedGetRandom(FWTPM_CTX* ctx, UINT32 sessH, UINT8 attrs,
+    byte* digest)
+{
+    static const byte params[2] = { 0x00, 0x08 };
+    byte nonce[WC_SHA256_DIGEST_SIZE], cc[4], rc0[4];
+    byte cpHash[WC_SHA256_DIGEST_SIZE], rpHash[WC_SHA256_DIGEST_SIZE];
+    wc_Sha256 sha;
+    int pos, rspSize = 0;
+    /* header, parameterSize, randomBytes(2 + 8), nonceTPM(2 + 32) */
+    const int attrPos = TPM2_HEADER_SIZE + 4 + 10 + 2 + WC_SHA256_DIGEST_SIZE;
+
+    XMEMSET(nonce, 0x6A, sizeof(nonce));
+    pos = BuildNoHandleAuditCmdAttrs(ctx, TPM_CC_GetRandom, sessH, params,
+        sizeof(params), nonce, attrs);
+    AssertIntEQ(FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0), 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 4), 8);
+
+    PutU32BE(cc, TPM_CC_GetRandom);
+    PutU32BE(rc0, TPM_RC_SUCCESS);
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cc, sizeof(cc)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, params, sizeof(params)), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, cpHash), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, rc0, sizeof(rc0)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cc, sizeof(cc)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, gRsp + TPM2_HEADER_SIZE + 4, 10), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, rpHash), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, digest, WC_SHA256_DIGEST_SIZE), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, cpHash, sizeof(cpHash)), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, rpHash, sizeof(rpHash)), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, digest), 0);
+    wc_Sha256Free(&sha);
+
+    return gRsp[attrPos];
+}
+
+/* GetRandom(8) with auditExclusive SET */
+static TPM_RC SendExclusiveGetRandom(FWTPM_CTX* ctx, UINT32 sessH, UINT8 attrs)
+{
+    static const byte params[2] = { 0x00, 0x08 };
+    byte nonce[WC_SHA256_DIGEST_SIZE];
+    int pos, rspSize = 0;
+
+    XMEMSET(nonce, 0x6B, sizeof(nonce));
+    pos = BuildNoHandleAuditCmdAttrs(ctx, TPM_CC_GetRandom, sessH, params,
+        sizeof(params), nonce, (UINT8)(attrs | TPMA_SESSION_auditExclusive));
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* Session audit: the digest chain, the exclusive status and auditReset */
+static void test_fwtpm_session_audit(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess = NULL;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    UINT32 sessH;
+    UINT8 attrs;
+    int i, rspSize, cmdSz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    AssertIntNE(sessH, 0);
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx.sessions[i].used && ctx.sessions[i].handle == sessH) {
+            sess = &ctx.sessions[i];
+        }
+    }
+    AssertNotNull(sess);
+
+    /* auditExclusive fails until the session is exclusive, so it cannot
+     * start the audit, and the failure leaves the session unchanged */
+    AssertIntEQ(SendExclusiveGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession), TPM_RC_EXCLUSIVE);
+    AssertIntEQ(SendExclusiveGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_auditReset | TPMA_SESSION_continueSession),
+        TPM_RC_EXCLUSIVE);
+    AssertIntEQ(sess->isAudit, 0);
+
+    /* First use starts the digest from zero and makes the session
+     * exclusive; auditReset is never returned in a response */
+    XMEMSET(digest, 0, sizeof(digest));
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_auditReset | TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive |
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(sess->auditDigest.size, WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive |
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    /* A command that allows sessions but runs without this one ends the
+     * exclusive status; the digest keeps extending */
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_GetRandom);
+    PutU16BE(gCmd + cmdSz, 8); cmdSz += 2;
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_continueSession);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    /* auditReset restarts the digest and the exclusive status */
+    XMEMSET(digest, 0, sizeof(digest));
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_auditReset | TPMA_SESSION_continueSession, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive |
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(XMEMCMP(sess->auditDigest.buffer, digest, sizeof(digest)), 0);
+
+    /* The exclusive session may require that it is */
+    AssertIntEQ(SendExclusiveGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession), TPM_RC_SUCCESS);
+
+    /* Ending the session, by a flush or without continueSession, ends its
+     * exclusive status */
+    AssertIntEQ(ctx.auditExclusive, sessH);
+    FlushHandle(&ctx, sessH);
+    AssertIntEQ(ctx.auditExclusive, 0);
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    XMEMSET(digest, 0, sizeof(digest));
+    attrs = RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit, digest);
+    AssertIntEQ(attrs, TPMA_SESSION_audit | TPMA_SESSION_auditExclusive);
+    AssertIntEQ(ctx.auditExclusive, 0);
+
+#ifndef FWTPM_NO_CONTEXT
+    /* A saved session keeps the status until it is flushed */
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
+    XMEMSET(digest, 0, sizeof(digest));
+    (void)RunAuditedGetRandom(&ctx, sessH, TPMA_SESSION_audit |
+        TPMA_SESSION_continueSession, digest);
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + cmdSz, sessH); cmdSz += 4;
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.auditExclusive, sessH);
+    FlushHandle(&ctx, sessH);
+    AssertIntEQ(ctx.auditExclusive, 0);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Session audit digest and exclusivity:", 0);
+}
+#endif /* !FWTPM_NO_AUDIT */
 
 static void CheckNoHandleAuditReply(TPM_CC code, int rspSize,
     const byte* nonceCaller, const byte* expectedParams, int expectedSz)
@@ -12477,7 +12726,7 @@ static void test_fwtpm_session_parameter_area(TPM_CC code)
     AssertIntEQ(parameter_error_reply(&ctx, pos),
         TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1);
     PutU16BE(params, code == TPM_CC_StirRandom ?
-        MAX_SYM_DATA + 1 : FWTPM_MAX_DATA_BUF + 1);
+        MAX_SYM_DATA + 1 : FWTPM_MAX_INPUT_BUFFER + 1);
     pos = BuildNoHandleAuditCmd(&ctx, code, sessH, params, 2, nonce);
     AssertIntEQ(parameter_error_reply(&ctx, pos),
         TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
@@ -13464,7 +13713,7 @@ static void test_fwtpm_policy_template_create_only(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     /* Nor CreatePrimary with a different template */
     pos = BuildCreatePrimaryCmd(gCmd, alg);
@@ -13472,7 +13721,7 @@ static void test_fwtpm_policy_template_create_only(void)
     PutU32BE(gCmd + 39, GetU32BE(gCmd + 39) ^ TPMA_OBJECT_noDA);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     /* It does authorize CreatePrimary with the bound template */
     pos = BuildCreatePrimaryCmd(gCmd, alg);
@@ -14521,7 +14770,7 @@ static void test_fwtpm_policy_transport_spdm_enforced(void)
     PutU32BE(gCmd + 18, sessH); /* replace TPM_RS_PW with the policy session */
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL | TPM_RC_S | TPM_RC_1);
 
     /* Same command marked as arriving inside an SPDM session */
     ctx.activeCmdOverSpdm = 1;
@@ -14560,7 +14809,8 @@ static void test_fwtpm_policy_transport_spdm_enforced(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     ctx.activeCmdOverSpdm = 0;
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL_KEY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_CHANNEL_KEY | TPM_RC_S |
+        TPM_RC_1);
     FlushHandle(&ctx, sessH);
 
     /* Undefine the NV index created over the SPDM session */
@@ -14686,13 +14936,88 @@ static void test_fwtpm_policy_cphash_enforced(void)
     PutU32BE(gCmd + 18, sessH);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     FlushHandle(&ctx, sessH);
     FWTPM_Cleanup(&ctx);
     printf("Test fwTPM:\tPolicyCpHash enforced:\tPassed\n");
 }
 #endif /* !FWTPM_NO_NV */
+
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && MAX_RSA_KEY_BITS >= 4096
+/* Offset of TPMS_RSA_PARMS.keyBits in a BuildCreatePrimaryCmd RSA command */
+#define FW_TEST_RSA_KEYBITS_POS 53
+
+/* A build that stores RSA 4096 keys creates one as a primary key and as an
+ * ordinary key, and loads the ordinary one. */
+static void test_fwtpm_rsa_4096_create(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 primaryH, childH;
+    static byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
+    int cmdSz, pos, blobSz, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    AssertIntEQ(GetU16BE(gCmd + FW_TEST_RSA_KEYBITS_POS), 2048);
+    PutU16BE(gCmd + FW_TEST_RSA_KEYBITS_POS, 4096);
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    primaryH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* sensitiveDataOrigin|userWithAuth|noDA|decrypt|sign, no scheme */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Create);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 4); pos += 2; /* inSensitive */
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU16BE(gCmd + pos, 22 + 512); pos += 2; /* inPublic */
+    PutU16BE(gCmd + pos, TPM_ALG_RSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, 0x00060460); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* symmetric */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* scheme */
+    PutU16BE(gCmd + pos, 4096); pos += 2; /* keyBits */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* exponent */
+    /* unique: a modulus of zeros, as the client library sends it */
+    PutU16BE(gCmd + pos, 512); pos += 2;
+    memset(gCmd + pos, 0, 512); pos += 512;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* outsideInfo */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* creationPCR */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE + 4;
+    blobSz = 2 + GetU16BE(gRsp + pos); /* outPrivate */
+    /* outPublic: a 4096-bit modulus */
+    AssertIntGT(GetU16BE(gRsp + pos + blobSz), 512);
+    blobSz += 2 + GetU16BE(gRsp + pos + blobSz);
+    AssertIntLE(blobSz, (int)sizeof(blobs));
+    memcpy(blobs, gRsp + pos, (size_t)blobSz);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Load);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, blobs, (size_t)blobSz); pos += blobSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    childH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    FlushHandle(&ctx, childH);
+    FlushHandle(&ctx, primaryH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA 4096 key creation:", 0);
+}
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN && MAX_RSA_KEY_BITS >= 4096 */
 
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* Create a child under parent; copy its outPrivate and raw outPublic. */
@@ -14743,6 +15068,625 @@ static TPM_RC SendLoadCmd(FWTPM_CTX* ctx, UINT32 parent,
     return GetRspRC(gRsp);
 }
 
+/* Two outPrivate and the outPublic of one RSA 2048 storage key, made by a
+ * build that kept the whole private key in the blob. Their parent is the RSA
+ * primary key of BuildCreatePrimaryCmd under an owner seed of 0x5A bytes.
+ * The d of the first is the inverse of e modulo lcm(p-1, q-1), as wolfCrypt
+ * makes it without WC_RSA_BLINDING, and that of the second the inverse
+ * modulo (p-1)(q-1). */
+static const byte gFwRsaWholeLcmPriv[1285] = {
+    0x00, 0x20, 0x1F, 0x9A, 0x98, 0x93, 0xAE, 0xE9, 0x9B, 0xDA, 0x27, 0xA2,
+    0x39, 0x14, 0x08, 0x88, 0x5E, 0xC3, 0x6F, 0x80, 0x9D, 0x96, 0x59, 0xF7,
+    0x65, 0xEE, 0x9A, 0xB1, 0xC7, 0x50, 0x03, 0xA8, 0x0F, 0xCA, 0x3D, 0xBF,
+    0xBD, 0x66, 0xAC, 0x75, 0x0B, 0xE7, 0xF8, 0x83, 0x1D, 0x71, 0xF1, 0x3D,
+    0x21, 0x85, 0x04, 0xD1, 0xFB, 0x9D, 0xB6, 0xF5, 0xD1, 0x1C, 0x48, 0xC5,
+    0x3D, 0xB7, 0x3B, 0x8D, 0xCF, 0xF2, 0xA0, 0x0A, 0x68, 0xC2, 0xB7, 0xF9,
+    0xFF, 0xE3, 0x9C, 0x6C, 0x9D, 0x29, 0xA9, 0x74, 0xB6, 0x60, 0x33, 0x71,
+    0x53, 0x1E, 0xF6, 0xED, 0xAC, 0x6D, 0xA9, 0x95, 0x54, 0xD0, 0xF6, 0xE7,
+    0x77, 0x34, 0xBB, 0x99, 0x08, 0xC4, 0xD5, 0x64, 0xC7, 0x21, 0xEE, 0x9D,
+    0xFC, 0x8E, 0x73, 0xC0, 0x50, 0x50, 0x4E, 0x53, 0x19, 0x94, 0x38, 0x1B,
+    0x36, 0x1D, 0xAE, 0xCF, 0x23, 0x5D, 0x15, 0xA5, 0x1E, 0x40, 0xDE, 0x93,
+    0x2B, 0x90, 0x9F, 0x7D, 0xF9, 0x91, 0x5A, 0x84, 0xD2, 0x30, 0x3A, 0x19,
+    0xE6, 0xEC, 0xDA, 0xC1, 0xF6, 0xCC, 0x19, 0x7B, 0x1F, 0x86, 0x73, 0x5D,
+    0xA0, 0x0D, 0x89, 0x74, 0x1D, 0x49, 0x68, 0x5C, 0xC8, 0xC6, 0x57, 0x29,
+    0x09, 0x2F, 0x56, 0x3E, 0x49, 0xEE, 0x26, 0xD3, 0xD7, 0x01, 0x44, 0x92,
+    0xE7, 0x37, 0x16, 0xF8, 0x68, 0x23, 0xC5, 0xE1, 0x5A, 0x73, 0xE4, 0xF9,
+    0x66, 0x1E, 0x97, 0x59, 0xDF, 0xA3, 0x5D, 0xE8, 0xFC, 0x79, 0xD9, 0x50,
+    0x39, 0x57, 0xF2, 0x78, 0x6E, 0x6D, 0x56, 0x1F, 0x9E, 0xBB, 0xA8, 0x03,
+    0x70, 0xED, 0x2F, 0x64, 0xF7, 0x72, 0x9D, 0x99, 0x1A, 0xAE, 0xA6, 0x11,
+    0xBC, 0x9A, 0x52, 0xEB, 0xF9, 0xA0, 0x40, 0x6D, 0x18, 0x80, 0x59, 0x6A,
+    0xDE, 0x44, 0x2C, 0x0F, 0x68, 0xB2, 0x3E, 0x3F, 0x50, 0x6F, 0x02, 0x52,
+    0xB6, 0x1C, 0x39, 0xE7, 0x24, 0x0C, 0x28, 0xDC, 0x61, 0x5E, 0x72, 0x14,
+    0x1A, 0x78, 0x5F, 0xD0, 0x86, 0x71, 0x05, 0xB3, 0x4E, 0xAB, 0x18, 0x0E,
+    0x45, 0x0C, 0xAC, 0xDB, 0xB2, 0x34, 0x6E, 0x5B, 0xBC, 0x61, 0x64, 0x66,
+    0x24, 0xD7, 0xB4, 0x00, 0x9B, 0x02, 0x75, 0x3F, 0x11, 0x61, 0xEE, 0xFF,
+    0x8C, 0xA6, 0x04, 0x0F, 0xE8, 0x53, 0x0B, 0xE8, 0x74, 0xC3, 0x0F, 0x9A,
+    0x26, 0xC6, 0x88, 0x6E, 0x4A, 0x4F, 0xCF, 0xA2, 0x3F, 0xD2, 0x30, 0x97,
+    0x00, 0x23, 0x50, 0x42, 0x11, 0xD4, 0x92, 0x11, 0x0E, 0x05, 0xBC, 0xAD,
+    0xB2, 0xD2, 0xD9, 0x87, 0xE5, 0x36, 0xF8, 0x88, 0x5C, 0x1C, 0x7F, 0x5A,
+    0x68, 0xB2, 0x43, 0x0B, 0x12, 0x60, 0x94, 0x55, 0x6E, 0x4E, 0x6D, 0x1A,
+    0x98, 0xC4, 0x67, 0xCD, 0x24, 0xC9, 0xB2, 0x6C, 0x74, 0xA1, 0x74, 0x76,
+    0x51, 0xBE, 0x28, 0xE6, 0xB7, 0x3E, 0x9E, 0xF6, 0xA3, 0x5C, 0x17, 0xB9,
+    0xFE, 0x9B, 0xCA, 0xB9, 0x72, 0x9F, 0x2B, 0x59, 0x4C, 0xDA, 0x25, 0x48,
+    0x39, 0xA3, 0x04, 0x1B, 0x32, 0x0E, 0x2F, 0x18, 0x78, 0x1C, 0xC5, 0xF3,
+    0x18, 0xA2, 0x13, 0xA4, 0x68, 0x46, 0x63, 0x17, 0x47, 0x67, 0x36, 0x26,
+    0x26, 0xE9, 0x12, 0x36, 0x3B, 0xF0, 0xC8, 0x7A, 0xC3, 0x5B, 0xAE, 0x86,
+    0xAD, 0x5E, 0x69, 0x95, 0xE2, 0x3D, 0x64, 0xFF, 0xC4, 0x10, 0xFF, 0x2A,
+    0x8E, 0x79, 0x3B, 0x88, 0x2B, 0x28, 0x38, 0xC5, 0xAE, 0xFE, 0x57, 0x46,
+    0x34, 0x0A, 0x2F, 0x2C, 0xBC, 0x8E, 0xA5, 0x60, 0xAC, 0x6C, 0x2B, 0xCE,
+    0x7A, 0xEA, 0x6B, 0x17, 0x40, 0x33, 0xA6, 0x19, 0xF4, 0xD8, 0x5A, 0x00,
+    0x35, 0x87, 0xFA, 0x11, 0x21, 0xFE, 0xEE, 0xE3, 0x56, 0xA8, 0xDA, 0x79,
+    0xCA, 0x32, 0xCA, 0xB7, 0x07, 0xF8, 0x10, 0x62, 0xFC, 0xDC, 0xB1, 0xEC,
+    0x30, 0x32, 0x0E, 0x49, 0x5E, 0x6F, 0xCC, 0x24, 0x11, 0xB9, 0x65, 0x5B,
+    0x08, 0x95, 0x5C, 0xD7, 0x7C, 0x65, 0xA6, 0xBE, 0x83, 0xA7, 0xB7, 0xC6,
+    0x95, 0xA3, 0x44, 0xAD, 0x85, 0xB2, 0xA0, 0x3F, 0x14, 0x4A, 0x15, 0x91,
+    0x84, 0x52, 0x78, 0x9B, 0xB5, 0x21, 0xD3, 0xB0, 0x81, 0x39, 0x92, 0xE3,
+    0xC9, 0x89, 0x68, 0x57, 0xD8, 0xD4, 0x7D, 0xC4, 0x25, 0xC3, 0xE9, 0x2C,
+    0xA7, 0x4F, 0x16, 0x01, 0xFD, 0xF0, 0x28, 0x8D, 0x29, 0xC8, 0x0A, 0x64,
+    0x07, 0x58, 0xA2, 0x18, 0xB9, 0x8A, 0x9A, 0x65, 0x8F, 0x2D, 0xC6, 0xA5,
+    0xA6, 0xC1, 0xB8, 0x31, 0x31, 0x32, 0x82, 0x46, 0x47, 0x42, 0xD4, 0xDE,
+    0x6D, 0x9C, 0xA7, 0xA2, 0x29, 0x7E, 0x69, 0xF3, 0x14, 0x38, 0x26, 0x42,
+    0xD0, 0x3B, 0xF3, 0xC9, 0x9A, 0xA7, 0x7A, 0xE5, 0x26, 0x0D, 0x3C, 0x2E,
+    0xB7, 0xAB, 0xF9, 0xF3, 0x10, 0xDC, 0x64, 0x53, 0xB5, 0xBF, 0x2A, 0xD9,
+    0x52, 0x98, 0xB4, 0x13, 0x27, 0xA6, 0x38, 0x1B, 0x9D, 0xB0, 0xDA, 0x11,
+    0x60, 0xAF, 0xF3, 0x1E, 0x26, 0x8A, 0x67, 0x0D, 0x87, 0x31, 0x03, 0xBE,
+    0x1C, 0x11, 0xEA, 0x12, 0x6E, 0x05, 0x49, 0x44, 0x5E, 0x7D, 0x78, 0x4F,
+    0x4D, 0x87, 0x27, 0xA1, 0x2B, 0xB6, 0x15, 0xC4, 0xF5, 0x97, 0x36, 0x49,
+    0x33, 0xFA, 0x4C, 0x80, 0xE7, 0x2F, 0x6A, 0x70, 0x79, 0xF6, 0x17, 0x39,
+    0x7C, 0x4E, 0x94, 0xE9, 0xBF, 0xA3, 0x09, 0x37, 0xB1, 0xC2, 0x7F, 0x54,
+    0x17, 0x00, 0x30, 0xF3, 0x8D, 0x7A, 0xBF, 0x86, 0xCA, 0x54, 0x1B, 0xB3,
+    0xF5, 0x22, 0x85, 0xA8, 0x56, 0xC9, 0xF2, 0x8A, 0xB2, 0x9B, 0x09, 0x00,
+    0x5E, 0x8C, 0xF3, 0x8E, 0x9C, 0x54, 0xFF, 0x88, 0x4A, 0xF9, 0x87, 0x5A,
+    0xCF, 0x8D, 0x36, 0xF6, 0xB5, 0xFF, 0x1D, 0xFC, 0xD2, 0x80, 0xB4, 0x7E,
+    0xFE, 0x24, 0x11, 0x03, 0x25, 0x47, 0xE8, 0xFB, 0x62, 0x56, 0xDF, 0xB2,
+    0xBD, 0x84, 0x69, 0xBE, 0x34, 0xF1, 0x33, 0x02, 0x98, 0x88, 0x68, 0x87,
+    0x21, 0x03, 0x09, 0x16, 0xF0, 0xBA, 0xB7, 0x20, 0x2D, 0xBD, 0x72, 0x5C,
+    0x50, 0x60, 0x31, 0xC9, 0xDE, 0x3C, 0x85, 0x16, 0xF8, 0xAE, 0xD2, 0x69,
+    0x9C, 0xB6, 0x23, 0x5B, 0xCB, 0xDC, 0x6B, 0x5B, 0x30, 0x64, 0xAA, 0xE1,
+    0x6B, 0xDC, 0x56, 0x94, 0x31, 0x40, 0xFC, 0x0B, 0x15, 0x16, 0x06, 0x1D,
+    0x50, 0x1B, 0xCB, 0x88, 0x53, 0x7E, 0xFD, 0xBE, 0x69, 0x5C, 0x0D, 0x80,
+    0x50, 0x03, 0x76, 0xDF, 0xF1, 0x2E, 0x61, 0x4B, 0x83, 0xAA, 0xD5, 0x3F,
+    0x42, 0xCE, 0x76, 0xE1, 0xD6, 0xD4, 0x22, 0xDC, 0x4A, 0x3E, 0xFD, 0x9D,
+    0xB2, 0x66, 0x13, 0x15, 0x78, 0xF2, 0xF9, 0x3B, 0xD3, 0xB9, 0x2E, 0xA2,
+    0x9B, 0xFB, 0x9B, 0x6B, 0x2A, 0x8D, 0x95, 0x2A, 0xF2, 0x4F, 0x90, 0x17,
+    0x5C, 0xC8, 0xDF, 0x7E, 0x59, 0x9A, 0x74, 0xC7, 0x8B, 0xC6, 0xCB, 0x2B,
+    0xB6, 0x27, 0x2E, 0x46, 0x1D, 0xBF, 0x1B, 0x58, 0xFC, 0xD6, 0xDA, 0x68,
+    0x11, 0xE3, 0x25, 0x8A, 0xFB, 0x42, 0xF1, 0x5A, 0x2C, 0x84, 0x7B, 0xBE,
+    0x49, 0xEF, 0xA3, 0x86, 0x18, 0x84, 0xBE, 0xDD, 0xAE, 0xA3, 0xC8, 0xDD,
+    0xB9, 0x42, 0x5D, 0xDB, 0xA1, 0xC3, 0x9A, 0x49, 0x3C, 0xC3, 0x5D, 0x91,
+    0xA5, 0xF2, 0xD2, 0x39, 0x08, 0xB6, 0xD5, 0xC6, 0xE3, 0x0B, 0x0E, 0x17,
+    0xD4, 0x0D, 0x4A, 0x2E, 0x41, 0x42, 0xB9, 0x99, 0x60, 0xB2, 0x0B, 0x25,
+    0x1F, 0x37, 0xFA, 0xB4, 0xF5, 0x1E, 0x6C, 0xD0, 0x6C, 0x88, 0x81, 0x35,
+    0x4B, 0xF9, 0x13, 0x3E, 0xDF, 0x6A, 0x28, 0x8C, 0xE3, 0x80, 0x12, 0x0B,
+    0x0F, 0x1E, 0x87, 0x68, 0x19, 0x27, 0x5B, 0x3E, 0x74, 0xFC, 0x47, 0x56,
+    0x5B, 0x71, 0x06, 0x18, 0x0A, 0x0B, 0x7F, 0x6A, 0xD8, 0xB0, 0xA6, 0xDB,
+    0x3F, 0x46, 0xF9, 0xB9, 0x26, 0xE0, 0x20, 0xCB, 0xE1, 0xF1, 0xCF, 0xF0,
+    0x74, 0x22, 0x4D, 0x55, 0x7B, 0xA0, 0xC2, 0xF4, 0x10, 0xED, 0xC4, 0x02,
+    0x6E, 0x33, 0xF8, 0x61, 0x75, 0x21, 0xF7, 0x60, 0x3B, 0xEB, 0xD7, 0xCC,
+    0xAB, 0x0E, 0xD5, 0x10, 0xE5, 0x8F, 0xB0, 0xF4, 0x70, 0x93, 0x60, 0xD8,
+    0x5F, 0x1E, 0x9D, 0x39, 0x5A, 0x93, 0xE3, 0x65, 0x42, 0x49, 0xF2, 0x35,
+    0xE1, 0x60, 0x52, 0xDD, 0xE3, 0x7C, 0x3C, 0x9C, 0xEC, 0xDB, 0x20, 0x20,
+    0x52, 0x7E, 0xE7, 0x07, 0x7C, 0x91, 0x84, 0xA6, 0x95, 0xB7, 0xA4, 0x75,
+    0xB9, 0xA1, 0xB6, 0x8E, 0x53, 0xF5, 0x8F, 0xD8, 0x59, 0x38, 0xA2, 0x76,
+    0xF4, 0x2B, 0x67, 0xA4, 0x0D, 0x74, 0x4D, 0x94, 0xE0, 0xA6, 0xB9, 0xB3,
+    0xE5, 0x69, 0x74, 0xAA, 0xD7, 0x3F, 0x28, 0x2B, 0xB0, 0xCB, 0x8F, 0x9C,
+    0x0E, 0xE0, 0x22, 0xF8, 0xEB, 0x38, 0xDE, 0x89, 0xDE, 0x7B, 0x9C, 0xB0,
+    0x6B, 0x3F, 0x87, 0x22, 0xB1, 0x87, 0xF9, 0x8E, 0xB6, 0xC2, 0x82, 0xDB,
+    0x4F, 0xD9, 0x59, 0x0F, 0x2B, 0xE7, 0xBC, 0x13, 0x66, 0xB5, 0x97, 0xE3,
+    0xF6, 0xFD, 0xFD, 0x50, 0xA4, 0x8D, 0x9C, 0x9B, 0x6A, 0xD6, 0x04, 0x1F,
+    0x35, 0x83, 0xDE, 0xC5, 0x92, 0x92, 0xDB, 0xCC, 0x16, 0xD9, 0x06, 0xED,
+    0x26, 0xF8, 0x85, 0x4F, 0xE3, 0x8D, 0x4C, 0x26, 0x7B, 0xC7, 0xF9, 0x60,
+    0x62, 0x89, 0x6E, 0x91, 0x79, 0xDB, 0xDC, 0xBD, 0xAF, 0x40, 0xBF, 0x02,
+    0x5A, 0xD7, 0x5A, 0xC0, 0x6D, 0x05, 0xDA, 0xF7, 0x9D, 0x1C, 0x4F, 0x9C,
+    0xA0, 0x58, 0x9E, 0x64, 0x41, 0x5A, 0x81, 0xED, 0x08, 0x04, 0x6D, 0xD8,
+    0x88, 0x39, 0x77, 0xC6, 0xCC, 0x0B, 0x36, 0x13, 0x23, 0x29, 0xFB, 0x4F,
+    0x13, 0x33, 0x33, 0xBB, 0x75, 0xDF, 0xB9, 0x1E, 0x65, 0xE2, 0x8F, 0x02,
+    0xB1, 0x86, 0x07, 0x16, 0x5A, 0x82, 0xFA, 0xBB, 0x43, 0x14, 0x51, 0xDF,
+    0xF1,
+};
+static const byte gFwRsaWholePriv[1285] = {
+    0x00, 0x20, 0xF7, 0x0E, 0x0E, 0x78, 0xD6, 0xD5, 0xA6, 0xAB, 0xAB, 0xDE,
+    0x28, 0x64, 0x8E, 0xC7, 0x8A, 0x6A, 0x11, 0x82, 0xC9, 0x98, 0x95, 0x4E,
+    0x67, 0xF6, 0x03, 0x08, 0x9B, 0xAF, 0xA8, 0xCD, 0xCB, 0xFB, 0x82, 0x48,
+    0xEB, 0x76, 0x61, 0xA5, 0x8B, 0xEA, 0xD7, 0xB3, 0xF7, 0x51, 0xF6, 0xA9,
+    0x71, 0x9A, 0x04, 0xD1, 0x19, 0xC0, 0x3A, 0x17, 0x86, 0x4B, 0x9D, 0xE9,
+    0xFF, 0xF7, 0xF7, 0x85, 0x59, 0xC3, 0x92, 0xC9, 0x1B, 0x23, 0x4C, 0x9D,
+    0x6F, 0xD9, 0xAC, 0x57, 0x69, 0x18, 0x49, 0x73, 0x75, 0x66, 0xC3, 0xF1,
+    0x62, 0x07, 0xA2, 0x0C, 0xD8, 0xB9, 0x8B, 0x34, 0x6B, 0x5A, 0xBD, 0x68,
+    0x28, 0xDB, 0xF3, 0x7A, 0x57, 0x0D, 0xBD, 0x19, 0xDD, 0x83, 0x11, 0x5F,
+    0x73, 0x20, 0xE6, 0x0F, 0xED, 0x80, 0xC2, 0x96, 0x06, 0xB1, 0xDA, 0x74,
+    0xD9, 0x6A, 0x1D, 0x77, 0x17, 0x46, 0xA7, 0xD5, 0x02, 0x38, 0x56, 0x06,
+    0x7A, 0xD6, 0x5A, 0xE4, 0x39, 0x17, 0x98, 0x61, 0x6A, 0x05, 0x48, 0x73,
+    0x06, 0x02, 0x27, 0x2C, 0xC4, 0xCD, 0x2F, 0xA8, 0x51, 0xD1, 0x72, 0x02,
+    0xAE, 0xD6, 0x90, 0x8A, 0xD2, 0x64, 0x83, 0xD7, 0x3B, 0xEA, 0x0D, 0x32,
+    0xD7, 0x8B, 0xC2, 0x7E, 0x12, 0x87, 0x5C, 0x9E, 0xC3, 0x6C, 0x59, 0xE1,
+    0x5F, 0xFB, 0x9C, 0x2B, 0x46, 0x32, 0xC2, 0xF8, 0xFD, 0x28, 0xBB, 0x57,
+    0xB9, 0xB0, 0x4E, 0x08, 0x27, 0x3B, 0xF6, 0xAC, 0x25, 0xEC, 0xD2, 0xFE,
+    0x9C, 0xD0, 0x00, 0x9E, 0x70, 0xEF, 0xD4, 0x29, 0x43, 0xF5, 0xB7, 0x0D,
+    0x3A, 0x99, 0x69, 0x48, 0xD2, 0x2E, 0x3A, 0xA3, 0xAE, 0x2C, 0x7B, 0x97,
+    0x9A, 0x30, 0xFD, 0x65, 0x26, 0x33, 0xC3, 0x63, 0x41, 0xA4, 0x9A, 0x60,
+    0x34, 0x4F, 0xC4, 0xF4, 0x7E, 0x26, 0x20, 0x53, 0x69, 0xDA, 0xDF, 0x0B,
+    0x6B, 0xE5, 0x8D, 0x47, 0xCD, 0x58, 0x98, 0xD6, 0xC0, 0x56, 0x86, 0x95,
+    0xDC, 0x3A, 0x60, 0xDC, 0xC8, 0x0D, 0xFE, 0xA0, 0x66, 0x6D, 0x12, 0x47,
+    0xC8, 0xE8, 0xE2, 0x84, 0x9C, 0xC4, 0x46, 0xB3, 0xB0, 0x18, 0x8D, 0x87,
+    0x53, 0xD3, 0xB9, 0xC7, 0x5D, 0xC2, 0x4F, 0x64, 0x6C, 0x1F, 0x72, 0x74,
+    0x9B, 0xFE, 0xC2, 0x1F, 0x2D, 0x19, 0xC9, 0xEF, 0xEA, 0x26, 0xC3, 0xCD,
+    0x40, 0xF3, 0xFC, 0x6F, 0xDB, 0x2A, 0x74, 0x6D, 0x00, 0xFB, 0x19, 0x2F,
+    0x43, 0xE9, 0x48, 0x70, 0x46, 0x33, 0xF9, 0x2A, 0xD3, 0x56, 0xE8, 0x94,
+    0xAA, 0xD7, 0xFC, 0x66, 0x11, 0xA5, 0x0C, 0xCC, 0x44, 0x94, 0x1E, 0x82,
+    0x26, 0xF9, 0x08, 0xB0, 0xEE, 0x4A, 0x66, 0x4D, 0x0C, 0xAA, 0xCB, 0x5E,
+    0x5F, 0xD5, 0x5C, 0x79, 0x8D, 0xEF, 0xD9, 0x22, 0x40, 0x07, 0x4E, 0x70,
+    0x98, 0xC5, 0x12, 0x07, 0x6B, 0xBB, 0x80, 0xB2, 0x56, 0x60, 0x48, 0xDB,
+    0x88, 0xBB, 0x03, 0x4B, 0xDF, 0x1D, 0x11, 0xD3, 0x05, 0xC4, 0x61, 0xC1,
+    0x4C, 0xF5, 0x17, 0xA5, 0x1B, 0x75, 0x66, 0x53, 0xAE, 0x9C, 0x46, 0xBB,
+    0xDD, 0x2E, 0x37, 0xA3, 0x14, 0xC6, 0x8E, 0x10, 0xE5, 0x7B, 0x8D, 0x75,
+    0xFC, 0x2C, 0x03, 0xB4, 0xBF, 0x48, 0x88, 0x40, 0x34, 0xF0, 0xF4, 0x70,
+    0x19, 0xFB, 0xE7, 0x29, 0x11, 0x11, 0x53, 0x9D, 0x34, 0x37, 0xA8, 0x98,
+    0x1C, 0x18, 0x7F, 0x1A, 0x86, 0x89, 0xF4, 0xC8, 0x44, 0x27, 0x0A, 0xF5,
+    0xED, 0xC1, 0x14, 0x60, 0x7F, 0x54, 0x7B, 0x13, 0xD1, 0x0B, 0xF4, 0x4F,
+    0xAE, 0x2A, 0xF8, 0x60, 0x86, 0x06, 0x55, 0x10, 0x79, 0x2E, 0xAF, 0x15,
+    0x1C, 0x0D, 0xF7, 0xA9, 0x12, 0xF5, 0xAC, 0xA9, 0xB7, 0xA1, 0x5B, 0xE3,
+    0xC7, 0x7B, 0xD3, 0x89, 0xC6, 0x51, 0x71, 0xD0, 0xE7, 0xE2, 0xDC, 0x38,
+    0x41, 0xBA, 0x1E, 0x17, 0x55, 0x1F, 0x25, 0xB3, 0xA7, 0x3B, 0x00, 0x68,
+    0x51, 0x0A, 0x84, 0x3E, 0x4F, 0x59, 0x24, 0x22, 0x6E, 0xDF, 0xE1, 0x98,
+    0xD7, 0xA3, 0xC9, 0x7D, 0x94, 0xA1, 0xC4, 0x73, 0x5B, 0xE2, 0xCE, 0x81,
+    0x14, 0x57, 0x2C, 0x80, 0x5D, 0x37, 0x98, 0x74, 0x5D, 0x33, 0x3C, 0x74,
+    0xFA, 0xB7, 0x54, 0xC8, 0x93, 0x81, 0xEB, 0xFE, 0x37, 0x62, 0xDA, 0x48,
+    0x19, 0x90, 0x82, 0xED, 0x76, 0x13, 0xC1, 0xEC, 0xFB, 0xE8, 0xE6, 0x45,
+    0xE7, 0xC6, 0xDB, 0x4E, 0x63, 0x0C, 0x6F, 0xAE, 0xAA, 0xF0, 0x02, 0xB0,
+    0x88, 0x41, 0x0A, 0x76, 0x9B, 0x34, 0xD9, 0x5A, 0x50, 0x62, 0x07, 0x82,
+    0x50, 0x32, 0x29, 0x43, 0x20, 0xE1, 0xE2, 0xBE, 0x5D, 0x69, 0xCE, 0x59,
+    0xDC, 0xF1, 0xAB, 0x6F, 0x33, 0x50, 0x7A, 0xEA, 0x8F, 0x0C, 0x3E, 0xFA,
+    0xD3, 0x09, 0x19, 0xC0, 0x8C, 0xB7, 0x6F, 0x9D, 0x35, 0xC4, 0x9B, 0x2B,
+    0x48, 0x91, 0x71, 0x89, 0x10, 0x65, 0xF3, 0xA1, 0xEE, 0xD5, 0x6E, 0x8A,
+    0x27, 0x2D, 0x4D, 0x0C, 0x6F, 0x30, 0x0A, 0xC2, 0x08, 0xCB, 0x05, 0xB4,
+    0x3E, 0x42, 0xD2, 0x4F, 0x81, 0x8A, 0x00, 0x91, 0x6C, 0x42, 0xF8, 0x47,
+    0x44, 0x45, 0x36, 0xC2, 0x70, 0x61, 0xCD, 0xE9, 0xED, 0x7A, 0x26, 0x37,
+    0xB4, 0x0D, 0x5B, 0x50, 0xB6, 0x7A, 0x72, 0xF5, 0xF6, 0x4C, 0x71, 0xE7,
+    0xF7, 0x9F, 0x7C, 0x7E, 0x61, 0x7A, 0x38, 0xC8, 0x7A, 0x9C, 0x66, 0x5F,
+    0x54, 0xC2, 0x32, 0x25, 0x4D, 0x10, 0xC3, 0x24, 0x89, 0x7A, 0x02, 0x09,
+    0x14, 0xD0, 0xD5, 0x66, 0x91, 0xCD, 0x96, 0xB7, 0xC4, 0x75, 0x5B, 0x83,
+    0xE8, 0x17, 0x9D, 0x74, 0x9B, 0xA8, 0xA3, 0x65, 0x77, 0xC1, 0x1B, 0x4F,
+    0xE7, 0x22, 0x9C, 0xEC, 0x5B, 0x60, 0x8B, 0x22, 0x78, 0xFF, 0x99, 0x5B,
+    0x00, 0xD7, 0xA8, 0xB1, 0xE2, 0x39, 0x0E, 0x92, 0xC8, 0x92, 0x28, 0x45,
+    0xB7, 0xDD, 0xEB, 0x7E, 0x9D, 0xCC, 0xDF, 0x4C, 0x17, 0xB3, 0x05, 0x70,
+    0xB0, 0x09, 0x91, 0x89, 0xD4, 0x85, 0x85, 0xE8, 0x16, 0x89, 0x6B, 0xBE,
+    0x0C, 0x15, 0x17, 0x51, 0x66, 0x32, 0xA2, 0xAF, 0xC1, 0xFC, 0x87, 0xF5,
+    0x7C, 0x8E, 0xDF, 0xFD, 0x52, 0x32, 0x9D, 0x17, 0x41, 0xF8, 0x54, 0xF1,
+    0x10, 0x34, 0x3B, 0x31, 0x21, 0x4B, 0x11, 0xC8, 0xAD, 0x76, 0xF1, 0xB9,
+    0x4A, 0x95, 0x08, 0x25, 0x9A, 0x30, 0xDD, 0x2C, 0xD8, 0x68, 0x57, 0x62,
+    0x2A, 0xCF, 0xAC, 0x03, 0xBB, 0xEE, 0x58, 0xF5, 0xDA, 0xD3, 0x2C, 0x6E,
+    0x94, 0xCD, 0x04, 0xD7, 0xD5, 0x96, 0x2B, 0xB3, 0xA0, 0xA3, 0x3D, 0x1B,
+    0xFC, 0x6E, 0x5D, 0x76, 0x8E, 0xCF, 0x41, 0xA6, 0xAB, 0x06, 0xD2, 0x3B,
+    0xA0, 0xDD, 0x70, 0x3B, 0x02, 0xCB, 0x28, 0xEA, 0x2A, 0xFC, 0x65, 0x3B,
+    0x9B, 0x59, 0xEA, 0xA2, 0xBA, 0x97, 0xAD, 0x66, 0x3B, 0xE8, 0x79, 0x85,
+    0x8E, 0x9A, 0x81, 0x32, 0x0C, 0x8C, 0x92, 0x2D, 0x22, 0x0D, 0x02, 0x9F,
+    0x03, 0xD7, 0x6A, 0xE8, 0x29, 0xC8, 0xEF, 0x7B, 0x8C, 0xC3, 0xA3, 0x69,
+    0x41, 0x17, 0x86, 0x48, 0x8E, 0x34, 0x1C, 0x34, 0xB8, 0xEB, 0x35, 0x04,
+    0xAB, 0x2F, 0xBC, 0xD0, 0x2C, 0x77, 0x96, 0xE7, 0x00, 0x38, 0x35, 0x86,
+    0x67, 0xEB, 0x58, 0xEF, 0x07, 0x92, 0x3D, 0xF6, 0xFC, 0x7A, 0x92, 0x09,
+    0x1D, 0x1A, 0xA1, 0xFE, 0x8E, 0x47, 0xBB, 0x73, 0xA6, 0xBE, 0xC7, 0x50,
+    0x6B, 0x31, 0x34, 0xFB, 0xBC, 0x95, 0xB8, 0x10, 0x70, 0xFD, 0xBB, 0x32,
+    0x29, 0xDE, 0x00, 0xB4, 0xA0, 0x49, 0x31, 0x4F, 0x84, 0x0A, 0xA9, 0x01,
+    0xB3, 0xA3, 0x66, 0xCA, 0x6E, 0x37, 0x86, 0x50, 0x98, 0x43, 0x32, 0x23,
+    0x5C, 0x33, 0x21, 0xC0, 0x8B, 0x37, 0x7E, 0x2C, 0xC2, 0x06, 0x77, 0x85,
+    0x5F, 0xAF, 0x97, 0x31, 0xDD, 0xF5, 0x3A, 0x22, 0x5F, 0xD9, 0x51, 0xA8,
+    0x84, 0x9B, 0xCD, 0xB2, 0xD0, 0xBE, 0x98, 0xC6, 0x51, 0xA1, 0xBE, 0x16,
+    0x7E, 0x75, 0x72, 0x4A, 0xC4, 0xAB, 0x88, 0x59, 0x8D, 0xD9, 0x94, 0xB6,
+    0x6A, 0x2B, 0x9C, 0x4B, 0xE4, 0xD3, 0x1F, 0x4D, 0xAC, 0x18, 0x09, 0xC7,
+    0x83, 0xD6, 0xD1, 0x41, 0xA9, 0x90, 0x15, 0x41, 0xA6, 0x20, 0xDC, 0x32,
+    0x91, 0x89, 0x1A, 0x57, 0x38, 0xA5, 0x93, 0xB4, 0x25, 0xD1, 0x57, 0x4D,
+    0x39, 0x91, 0x78, 0x98, 0x53, 0x7B, 0xF3, 0x4B, 0x6B, 0x52, 0x42, 0x5F,
+    0xA0, 0xAE, 0x7D, 0x2A, 0x09, 0x55, 0xD1, 0x88, 0x6B, 0xF9, 0x83, 0xED,
+    0x91, 0xB6, 0x78, 0x95, 0xD9, 0x34, 0x27, 0x93, 0xFF, 0x43, 0x66, 0x8A,
+    0x70, 0x6B, 0xB6, 0x85, 0x66, 0xF0, 0x14, 0x34, 0x63, 0xE2, 0x98, 0x75,
+    0xC6, 0x7F, 0xBC, 0x9E, 0x94, 0xFB, 0x8E, 0xCF, 0xD3, 0x00, 0x47, 0xE0,
+    0xBB, 0x1F, 0xCA, 0x82, 0x26, 0x5B, 0x7A, 0x64, 0xA0, 0xF6, 0x6D, 0x4D,
+    0xF1, 0x2D, 0x12, 0xC0, 0x07, 0xCE, 0x74, 0xCD, 0xA3, 0x28, 0x70, 0xE7,
+    0xE1, 0x20, 0xD3, 0x1E, 0xF9, 0xCE, 0x78, 0xEE, 0x87, 0xA4, 0x22, 0x14,
+    0xDE, 0x1D, 0x17, 0x20, 0x06, 0x48, 0xE0, 0x9E, 0xB0, 0x7A, 0x18, 0x20,
+    0x8B, 0x96, 0xFB, 0xDD, 0x1D, 0xD9, 0xEC, 0x11, 0x65, 0x77, 0xF1, 0xA4,
+    0x9A, 0x84, 0xD4, 0x2F, 0x09, 0xDE, 0x56, 0x49, 0x09, 0x2E, 0xAD, 0x36,
+    0x2D, 0x98, 0xF7, 0xAC, 0xA6, 0x90, 0x3A, 0x1E, 0xF6, 0x5F, 0xAA, 0xEF,
+    0x5E, 0x5A, 0x8D, 0xFC, 0x44, 0x22, 0x7F, 0x58, 0xED, 0xD4, 0xD6, 0xCC,
+    0x8E, 0x99, 0xA7, 0xBB, 0x74, 0xA4, 0x25, 0xD2, 0x56, 0xF0, 0xF5, 0xB0,
+    0x7F, 0xB6, 0xFF, 0xAA, 0x5C, 0xE1, 0x30, 0xFB, 0xC7, 0x12, 0x90, 0xB0,
+    0x9A, 0x16, 0x85, 0x00, 0x2B, 0x86, 0x75, 0x33, 0xA2, 0xB3, 0xA2, 0x43,
+    0xD1,
+};
+static const byte gFwRsaWholePub[284] = {
+    0x01, 0x1A, 0x00, 0x01, 0x00, 0x0B, 0x00, 0x03, 0x04, 0x72, 0x00, 0x00,
+    0x00, 0x06, 0x00, 0x80, 0x00, 0x43, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0xDB, 0x75, 0xDE, 0xC5, 0x41, 0x41, 0x32, 0xDA,
+    0xD3, 0x6D, 0xF5, 0x6F, 0x64, 0x62, 0x52, 0x81, 0xC1, 0x56, 0x5C, 0x6E,
+    0xEF, 0x13, 0xD9, 0x38, 0x0D, 0x79, 0x3F, 0xEB, 0x53, 0xD4, 0xED, 0x21,
+    0x40, 0xA5, 0x85, 0x9A, 0xBA, 0xD4, 0xBA, 0xA9, 0xD2, 0xF6, 0x24, 0x58,
+    0x49, 0xF3, 0x0E, 0x30, 0x27, 0xC0, 0xA4, 0x24, 0x01, 0x4A, 0x01, 0x91,
+    0x06, 0x80, 0x23, 0x5B, 0xCF, 0xF0, 0xE3, 0x46, 0x0A, 0xAA, 0x3D, 0xF1,
+    0x40, 0x56, 0xB5, 0xB3, 0xB2, 0xE8, 0xC5, 0x69, 0x1C, 0x72, 0xE2, 0x24,
+    0x0D, 0x77, 0x6E, 0xD8, 0xF3, 0x35, 0x9F, 0x73, 0x1A, 0xF5, 0x67, 0x32,
+    0x81, 0x0E, 0x3B, 0x72, 0x18, 0xFA, 0xEA, 0xCC, 0xAD, 0x5B, 0x69, 0xF7,
+    0x39, 0xCD, 0xC4, 0x35, 0x11, 0xD1, 0xC3, 0x5A, 0xD2, 0x71, 0xCA, 0xA6,
+    0x43, 0xF7, 0x3A, 0xFD, 0x7F, 0x40, 0xC5, 0xFF, 0xB6, 0x57, 0xD3, 0x87,
+    0xEA, 0xFE, 0xEF, 0xD4, 0x27, 0x23, 0x5E, 0xD9, 0x4F, 0xB8, 0x6A, 0xF3,
+    0x3E, 0xED, 0xE0, 0xF6, 0x74, 0x61, 0xA7, 0x67, 0x18, 0x4F, 0x3D, 0x30,
+    0xB9, 0x4F, 0x7A, 0xEE, 0x76, 0x3B, 0x5F, 0x3D, 0xDD, 0x24, 0xA4, 0xCD,
+    0x84, 0x9A, 0x3C, 0xAC, 0x74, 0xF8, 0xF1, 0x7A, 0x9B, 0x13, 0x9E, 0xD7,
+    0xF7, 0xCB, 0x0A, 0x04, 0x0D, 0xAC, 0x80, 0x05, 0x3B, 0x33, 0x0A, 0x7E,
+    0xA6, 0xC8, 0x6C, 0xA5, 0x11, 0xCB, 0x40, 0x87, 0x49, 0x6E, 0x05, 0x4B,
+    0x95, 0xDE, 0x93, 0x66, 0x29, 0xFD, 0x36, 0xD3, 0x88, 0x0A, 0xC2, 0x6E,
+    0x16, 0xCF, 0xEE, 0x20, 0x65, 0x92, 0x52, 0xC9, 0x8E, 0xD7, 0x04, 0xBC,
+    0x9F, 0x19, 0x58, 0x54, 0x1E, 0x5D, 0x59, 0x20, 0xB1, 0x5C, 0xA0, 0xBC,
+    0xFF, 0xA8, 0x81, 0xC5, 0x5E, 0xB5, 0x44, 0xC8, 0xF4, 0x93, 0x66, 0xF9,
+    0x5D, 0xB8, 0x1E, 0x81, 0x24, 0x5C, 0xF8, 0x49,
+};
+
+/* Load a key and give its handle */
+static UINT32 LoadChild(FWTPM_CTX* ctx, UINT32 parent, const byte* priv,
+    UINT16 privSz, const byte* pub, UINT16 pubSz)
+{
+    AssertIntEQ(SendLoadCmd(ctx, parent, priv, privSz, pub, pubSz),
+        TPM_RC_SUCCESS);
+    return GetU32BE(gRsp + TPM2_HEADER_SIZE);
+}
+
+/* ObjectChangeAuth to an empty auth value; gives the new outPrivate */
+static void ChangeAuthBlob(FWTPM_CTX* ctx, UINT32 objectH, UINT32 parentH,
+    byte* priv, UINT16* privSz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_ObjectChangeAuth);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, objectH); pos += 4;
+    PutU32BE(gCmd + pos, parentH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    *privSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 4);
+    AssertIntLE(*privSz, sizeof(TPM2B_PRIVATE));
+    memcpy(priv, gRsp + TPM2_HEADER_SIZE + 6, *privSz);
+}
+
+/* The private key of an object signs what its public key verifies */
+static void AssertRsaKeyOk(FWTPM_CTX* ctx, const FWTPM_Object* obj)
+{
+    RsaKey key;
+    word32 idx = 0;
+    byte msg[32];
+    static byte sig[MAX_RSA_KEY_BYTES], out[MAX_RSA_KEY_BYTES];
+    int sigSz;
+
+    memset(msg, 0x3C, sizeof(msg));
+    AssertIntEQ(wc_InitRsaKey(&key, NULL), 0);
+    AssertIntEQ(wc_RsaPrivateKeyDecode(obj->privKey, &idx, &key,
+        (word32)obj->privKeySize), 0);
+#ifdef WC_RSA_BLINDING
+    AssertIntEQ(wc_RsaSetRNG(&key, &ctx->rng), 0);
+#endif
+    sigSz = wc_RsaSSL_Sign(msg, sizeof(msg), sig, sizeof(sig), &key,
+        &ctx->rng);
+    AssertIntEQ(sigSz, obj->pub.unique.rsa.size);
+    AssertIntEQ(wc_RsaSSL_Verify(sig, (word32)sigSz, out, sizeof(out), &key),
+        (int)sizeof(msg));
+    AssertIntEQ(memcmp(out, msg, sizeof(msg)), 0);
+    wc_FreeRsaKey(&key);
+}
+
+#ifdef FWTPM_NV_COMPAT_4_2
+#define AssertRsaBlobSz(sz)  AssertIntGT((sz), 1024) /* the whole key */
+#else
+#define AssertRsaBlobSz(sz)  AssertIntLE((sz), 255)  /* one prime */
+#endif
+
+/* The private blob of an RSA key keeps one prime, and Load makes the same
+ * key of it each time, so the children of a storage key stay loadable. A
+ * blob that keeps the whole key still loads, and is not rewritten to a key
+ * that would differ. */
+static void test_fwtpm_rsa_private_prime(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 srk, child, again, grand;
+    static byte priv[sizeof(TPM2B_PRIVATE)], pub[sizeof(TPM2B_PUBLIC)];
+    static byte gpriv[sizeof(TPM2B_PRIVATE)], gpub[sizeof(TPM2B_PUBLIC)];
+    static byte der[FWTPM_MAX_PRIVKEY_DER];
+    UINT16 privSz = 0, pubSz = 0, gprivSz = 0, gpubSz = 0;
+    int derSz, cmdSz, pos, rspSize = 0;
+    FWTPM_Object* obj;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    memset(ctx.ownerSeed, 0x5A, FWTPM_SEED_SIZE);
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    srk = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* Create: one prime, and a response a small-stack client holds */
+    CreateChildBlobs(&ctx, srk, priv, &privSz, pub, &pubSz);
+    AssertRsaBlobSz(privSz);
+#ifndef FWTPM_NV_COMPAT_4_2
+    AssertIntLE(GetU32BE(gRsp + 2), 1350);
+#endif
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    obj = TransientObj(&ctx, child);
+    AssertRsaKeyOk(&ctx, obj);
+    derSz = obj->privKeySize;
+    memcpy(der, obj->privKey, (size_t)derSz);
+    again = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    obj = TransientObj(&ctx, again);
+    AssertIntEQ(obj->privKeySize, derSz);
+    AssertIntEQ(memcmp(obj->privKey, der, (size_t)derSz), 0);
+    FlushHandle(&ctx, again);
+
+    /* its child loads under each load of it, also after ObjectChangeAuth */
+    CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+    AssertRsaBlobSz(privSz);
+    FlushHandle(&ctx, child);
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
+    AssertRsaKeyOk(&ctx, TransientObj(&ctx, grand));
+    FlushHandle(&ctx, grand);
+    FlushHandle(&ctx, child);
+
+    /* CreateLoaded: the object is the key that its blob loads as */
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA) - 6;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+    PutU32BE(gCmd + 6, TPM_CC_CreateLoaded);
+    PutU32BE(gCmd + 10, srk);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    child = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = TPM2_HEADER_SIZE + 4 + 4;
+    privSz = GetU16BE(gRsp + pos); pos += 2;
+    AssertRsaBlobSz(privSz);
+    memcpy(priv, gRsp + pos, privSz); pos += privSz;
+    pubSz = GetU16BE(gRsp + pos);
+    memcpy(pub, gRsp + pos, (size_t)(2 + pubSz));
+    obj = TransientObj(&ctx, child);
+    derSz = obj->privKeySize;
+    memcpy(der, obj->privKey, (size_t)derSz);
+    again = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    obj = TransientObj(&ctx, again);
+    AssertIntEQ(obj->privKeySize, derSz);
+    AssertIntEQ(memcmp(obj->privKey, der, (size_t)derSz), 0);
+    FlushHandle(&ctx, again);
+    FlushHandle(&ctx, child);
+
+    /* a blob with the whole key: its key is the one a prime gives, and the
+     * next blob keeps the prime */
+    pubSz = GetU16BE(gFwRsaWholePub);
+    child = LoadChild(&ctx, srk, gFwRsaWholePriv,
+        (UINT16)sizeof(gFwRsaWholePriv), gFwRsaWholePub, pubSz);
+    obj = TransientObj(&ctx, child);
+    AssertRsaKeyOk(&ctx, obj);
+    derSz = obj->privKeySize;
+    memcpy(der, obj->privKey, (size_t)derSz);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+    AssertRsaBlobSz(privSz);
+    FlushHandle(&ctx, child);
+    child = LoadChild(&ctx, srk, priv, privSz, gFwRsaWholePub, pubSz);
+    obj = TransientObj(&ctx, child);
+    AssertIntEQ(obj->privKeySize, derSz);
+    AssertIntEQ(memcmp(obj->privKey, der, (size_t)derSz), 0);
+    FlushHandle(&ctx, child);
+
+    /* a blob with the whole key and another d: it stays whole, so that the
+     * key and with it the protection of its children stays the same */
+    child = LoadChild(&ctx, srk, gFwRsaWholeLcmPriv,
+        (UINT16)sizeof(gFwRsaWholeLcmPriv), gFwRsaWholePub, pubSz);
+    obj = TransientObj(&ctx, child);
+    AssertRsaKeyOk(&ctx, obj);
+    AssertIntNE(memcmp(obj->privKey, der, (size_t)derSz), 0);
+    derSz = obj->privKeySize;
+    memcpy(der, obj->privKey, (size_t)derSz);
+    CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
+    AssertRsaBlobSz(gprivSz);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+#ifdef FWTPM_NV_COMPAT_4_2
+    AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv));
+#else
+    /* that blob has no padding for its empty authValue and no IV size */
+    AssertIntEQ(privSz, (int)sizeof(gFwRsaWholeLcmPriv) +
+        WC_SHA256_DIGEST_SIZE + 2);
+#endif
+    FlushHandle(&ctx, child);
+    child = LoadChild(&ctx, srk, priv, privSz, gFwRsaWholePub, pubSz);
+    obj = TransientObj(&ctx, child);
+    AssertIntEQ(obj->privKeySize, derSz);
+    AssertIntEQ(memcmp(obj->privKey, der, (size_t)derSz), 0);
+    grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
+    FlushHandle(&ctx, grand);
+    FlushHandle(&ctx, child);
+
+    FlushHandle(&ctx, srk);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA private blob keeps one prime:", 0);
+}
+
+#ifdef HAVE_ECC
+/* The private key of an object is the DER der */
+static void AssertPrivKeyIs(FWTPM_CTX* ctx, UINT32 handle, const byte* der,
+    int derSz)
+{
+    FWTPM_Object* obj = TransientObj(ctx, handle);
+
+    AssertIntEQ(obj->privKeySize, derSz);
+    AssertIntEQ(memcmp(obj->privKey, der, (size_t)derSz), 0);
+}
+
+#ifndef FWTPM_NV_COMPAT_4_2
+/* Make the blob one of a release that gives the IV no size */
+static void DropIvSize(byte* priv, UINT16* privSz)
+{
+    AssertIntEQ(GetU16BE(priv + 2 + WC_SHA256_DIGEST_SIZE), AES_BLOCK_SIZE);
+    *privSz -= 2;
+    memmove(priv + 2 + WC_SHA256_DIGEST_SIZE,
+        priv + 2 + WC_SHA256_DIGEST_SIZE + 2,
+        (size_t)(*privSz - (2 + WC_SHA256_DIGEST_SIZE)));
+}
+#endif
+
+#ifndef FWTPM_NV_COMPAT_4_2
+/* Make the blob one that gives the IV no size, with an IV and ciphertext that
+ * read as the sizes of a blob that does. */
+static void AliasIvSize(FWTPM_CTX* ctx, UINT32 parent, const TPM2B_NAME* name,
+    byte* priv, UINT16* privSz)
+{
+    byte aesKey[32], macKey[WC_SHA256_DIGEST_SIZE], iv[AES_BLOCK_SIZE];
+    byte sens[256], enc[256];
+    byte* p = priv + 2 + WC_SHA256_DIGEST_SIZE;
+    int sensSz = GetU16BE(p + 2 + AES_BLOCK_SIZE);
+    UINT32 i;
+    Aes aes;
+    Hmac hmac;
+
+    AssertIntLE(sensSz, (int)sizeof(sens));
+    AssertIntEQ(FwDeriveWrapKey(ctx, TransientObj(ctx, parent), name, aesKey,
+        macKey), 0);
+    AssertIntEQ(wc_AesInit(&aes, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_AesSetKey(&aes, aesKey, sizeof(aesKey), p + 2,
+        AES_ENCRYPTION), 0);
+    AssertIntEQ(wc_AesCfbDecrypt(&aes, sens, p + 2 + AES_BLOCK_SIZE + 2,
+        (word32)sensSz), 0);
+
+    memset(iv, 0, sizeof(iv));
+    iv[1] = AES_BLOCK_SIZE;
+    for (i = 0; i < 0x400000; i++) {
+        PutU32BE(iv + 4, i);
+        AssertIntEQ(wc_AesSetKey(&aes, aesKey, sizeof(aesKey), iv,
+            AES_ENCRYPTION), 0);
+        AssertIntEQ(wc_AesCfbEncrypt(&aes, enc, sens, (word32)sensSz), 0);
+        if (GetU16BE(enc) == sensSz - 2) {
+            break;
+        }
+    }
+    wc_AesFree(&aes);
+    AssertIntEQ(GetU16BE(enc), sensSz - 2);
+
+    AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, macKey, sizeof(macKey)), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, iv, sizeof(iv)), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, enc, (word32)sensSz), 0);
+    AssertIntEQ(wc_HmacFinal(&hmac, priv + 2), 0);
+    wc_HmacFree(&hmac);
+    memcpy(p, iv, sizeof(iv));
+    PutU16BE(p + AES_BLOCK_SIZE, (UINT16)sensSz);
+    memcpy(p + AES_BLOCK_SIZE + 2, enc, (size_t)sensSz);
+    *privSz -= 2;
+}
+#endif
+
+/* The private blob of an ECC key keeps the scalar, and Load makes the same
+ * key of it each time, so the children of a storage key stay loadable. A
+ * blob without the size of the IV or with the whole key still loads. */
+static void test_fwtpm_ecc_private_scalar(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Object* obj;
+    UINT32 srk, child, grand;
+    static TPM2B_PRIVATE blob;
+    static byte priv[sizeof(TPM2B_PRIVATE)], pub[sizeof(TPM2B_PUBLIC)];
+    static byte gpriv[sizeof(TPM2B_PRIVATE)], gpub[sizeof(TPM2B_PUBLIC)];
+    static byte der[FWTPM_MAX_PRIVKEY_DER];
+    TPM2B_NAME name;
+    TPM2B_AUTH auth;
+    TPM2B_DIGEST seed;
+    UINT16 privSz, pubSz, gprivSz = 0, gpubSz = 0;
+    int derSz, cmdSz, pos, i, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    srk = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+    AssertIntNE(srk, 0);
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + 6, TPM_CC_Create);
+    PutU32BE(gCmd + 10, srk);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE + 4;
+    privSz = GetU16BE(gRsp + pos); pos += 2;
+    memcpy(priv, gRsp + pos, privSz); pos += privSz;
+    pubSz = GetU16BE(gRsp + pos);
+    memcpy(pub, gRsp + pos, (size_t)(2 + pubSz));
+#ifndef FWTPM_NV_COMPAT_4_2
+    /* integrity, IV, size, then type, auth, scalar and seedValue */
+    AssertIntEQ(privSz, 34 + 18 + 2 + 2 + 34 + 34 + 34);
+#endif
+
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    obj = TransientObj(&ctx, child);
+    derSz = obj->privKeySize;
+    memcpy(der, obj->privKey, (size_t)derSz);
+    memcpy(&name, &obj->name, sizeof(name));
+    memcpy(&seed, &obj->seedValue, sizeof(seed));
+    memset(&auth, 0, sizeof(auth));
+    AssertIntGT(derSz, 66);
+    CreateChildBlobs(&ctx, child, gpriv, &gprivSz, gpub, &gpubSz);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+    FlushHandle(&ctx, child);
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
+    FlushHandle(&ctx, grand);
+    FlushHandle(&ctx, child);
+
+#ifndef FWTPM_NV_COMPAT_4_2
+    /* no bit of what stands before the sensitive area can change */
+    for (i = 0; i < 2 + WC_SHA256_DIGEST_SIZE + 2 + AES_BLOCK_SIZE + 2; i++) {
+        priv[i] ^= 0x01;
+        AssertIntNE(SendLoadCmd(&ctx, srk, priv, privSz, pub, pubSz),
+            TPM_RC_SUCCESS);
+        priv[i] ^= 0x01;
+    }
+    memcpy(blob.buffer, priv, privSz);
+    blob.size = privSz;
+    AliasIvSize(&ctx, srk, &name, blob.buffer, &blob.size);
+    child = LoadChild(&ctx, srk, blob.buffer, blob.size, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    FlushHandle(&ctx, child);
+    DropIvSize(priv, &privSz);
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    FlushHandle(&ctx, child);
+#endif
+
+    /* the whole key, as older releases wrote it */
+    AssertIntEQ(FwWrapPrivateStored(&ctx, TransientObj(&ctx, srk), &ctx.rng,
+        &name, TPM_ALG_ECC, &auth, der, derSz, &seed, &blob), 0);
+    privSz = blob.size;
+    memcpy(priv, blob.buffer, privSz);
+#ifndef FWTPM_NV_COMPAT_4_2
+    DropIvSize(priv, &privSz);
+#endif
+    child = LoadChild(&ctx, srk, priv, privSz, pub, pubSz);
+    AssertPrivKeyIs(&ctx, child, der, derSz);
+    grand = LoadChild(&ctx, child, gpriv, gprivSz, gpub, gpubSz);
+    FlushHandle(&ctx, grand);
+    ChangeAuthBlob(&ctx, child, srk, priv, &privSz);
+#ifndef FWTPM_NV_COMPAT_4_2
+    AssertIntEQ(privSz, 34 + 18 + 2 + 2 + 34 + 34 + 34);
+#endif
+    FlushHandle(&ctx, child);
+
+    /* a key with another encoding than Load would give stays whole */
+    memset(der + derSz, 0, 1);
+    AssertIntEQ(FwEccDerToScalar(der, derSz + 1, priv, &i), 0);
+    AssertIntEQ(i, 0);
+    AssertIntEQ(FwEccDerToScalar(der, derSz, priv, &i), 0);
+    AssertIntEQ(i, 32);
+
+    FlushHandle(&ctx, srk);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECC private blob keeps the scalar:", 0);
+}
+#endif /* HAVE_ECC */
+
 /* Two children wrapped under one parent must not share an IV, so identical
  * leading sensitive bytes never produce identical leading ciphertext. */
 static void test_fwtpm_wrap_private_unique_iv(void)
@@ -14752,7 +15696,11 @@ static void test_fwtpm_wrap_private_unique_iv(void)
     byte priv[2][sizeof(TPM2B_PRIVATE)];
     byte pub[2][sizeof(TPM2B_PUBLIC)];
     UINT16 privSz[2], pubSz[2];
+#ifdef FWTPM_NV_COMPAT_4_2
     int ivOff = 2 + 32;                               /* after integrity */
+#else
+    int ivOff = 2 + 32 + 2;                           /* after IV size */
+#endif
     int encOff = ivOff + 16 + 2;                      /* after IV + size */
 
     memset(&ctx, 0, sizeof(ctx));
@@ -15143,7 +16091,7 @@ static void test_fwtpm_admin_authorization_requires_policy(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
         TPM_CC_PolicyCommandCode);
@@ -15510,7 +16458,7 @@ static void test_fwtpm_policy_assertions_enforced(void)
     sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyCommandCode,
         params, 4, NULL);
     AssertIntEQ(SendNvAccessCmd(&ctx, ccIdx, sessH, NULL, 0, 0),
-        TPM_RC_POLICY_CC);
+        TPM_RC_POLICY_CC | TPM_RC_S | TPM_RC_1);
     AssertIntEQ(SendNvAccessCmd(&ctx, ccIdx, sessH, NULL, 0, 1),
         TPM_RC_SUCCESS);
     FlushHandle(&ctx, sessH);
@@ -15531,7 +16479,8 @@ static void test_fwtpm_policy_assertions_enforced(void)
         sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyNvWritten,
             params, 1, NULL);
         AssertIntEQ(SendNvAccessCmd(&ctx, writtenIdx, sessH, NULL, 0, 1),
-            (i == 0) ? TPM_RC_SUCCESS : TPM_RC_POLICY_FAIL);
+            (i == 0) ? TPM_RC_SUCCESS :
+                (TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1));
         FlushHandle(&ctx, sessH);
     }
 
@@ -15570,7 +16519,7 @@ static void test_fwtpm_policy_assertions_enforced(void)
     sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyNameHash,
         params, sizeof(params), NULL);
     AssertIntEQ(SendNvOwnerPolicyWrite(&ctx, otherIdx, sessH),
-        TPM_RC_POLICY_FAIL);
+        TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     AssertIntEQ(SendNvOwnerPolicyWrite(&ctx, nameIdx, sessH),
         TPM_RC_SUCCESS);
     FlushHandle(&ctx, sessH);
@@ -15995,6 +16944,68 @@ static void TnvSetHal(FWTPM_CTX* ctx)
     ctx->nvHal.get_integrity_key = TnvKey;
 }
 
+/* Where things are in a journal image, whichever format it has. A format 5
+ * image is walked up to its last commit record. */
+static int NvImgIsFormat5(const byte* img)
+{
+    return FwLoadU32LE(img) == FWTPM_NV5_MAGIC;
+}
+
+static word32 NvImgFirstEntry(const byte* img)
+{
+    word32 align;
+
+    if (!NvImgIsFormat5(img)) {
+        return (word32)sizeof(FWTPM_NV_HEADER);
+    }
+    align = FwLoadU16LE(img + 16);
+    return ((32 + align - 1) / align) * align + ((4 + align - 1) / align) *
+        align;
+}
+
+/* The record that seals a full save, or with last the latest commit: its
+ * offset, and where it ends. A HAL without an erase callback leaves older
+ * records behind a full save, so last is for media that were erased. */
+static word32 NvImgSeal(const byte* img, word32 size, int last, word32* end)
+{
+    word32 pos = NvImgFirstEntry(img);
+    word32 seal = 0;
+    word32 len;
+
+    if (!NvImgIsFormat5(img)) {
+        seal = FwLoadU32LE(img + 8);
+        if (end != NULL) {
+            *end = seal + WC_SHA256_DIGEST_SIZE;
+        }
+        return seal;
+    }
+    while (pos + 4 <= size && FwLoadU16LE(img + pos) != FWTPM_NV_TAG_FREE) {
+        len = FwLoadU16LE(img + pos + 2);
+        if (pos + 4 + len > size) {
+            break;
+        }
+        if (FwLoadU16LE(img + pos) == FWTPM_NV_TAG_COMMIT) {
+            seal = pos;
+            if (end != NULL) {
+                *end = pos + 4 + len;
+            }
+            if (!last) {
+                break;
+            }
+        }
+        pos += 4 + len;
+    }
+    return seal;
+}
+
+/* The MAC of the journal */
+static word32 NvImgMac(const byte* img, word32 size, int last)
+{
+    word32 seal = NvImgSeal(img, size, last, NULL);
+
+    return NvImgIsFormat5(img) ? seal + 4 : seal;
+}
+
 /* A storage read error at start-up must fail FWTPM_Init and leave the journal
  * untouched, not be taken for an empty journal and regenerated. */
 static word32 gTnvFailOff;
@@ -16027,8 +17038,7 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
     memcpy(snap, gTnvBuf, sizeof(snap));
 
     failOffs[0] = 0; /* header */
-    failOffs[1] = (word32)gTnvBuf[8] | ((word32)gTnvBuf[9] << 8) |
-        ((word32)gTnvBuf[10] << 16) | ((word32)gTnvBuf[11] << 24); /* MAC */
+    failOffs[1] = NvImgMac(gTnvBuf, sizeof(gTnvBuf), 0);
     for (i = 0; i < 2; i++) {
         TnvSetHal(&ctx);
         ctx.nvHal.read = TnvReadFail;
@@ -16394,6 +17404,13 @@ static void test_fwtpm_nv_counter(void)
 }
 
 #ifndef FWTPM_NO_ATTESTATION
+/* Result of an ECDAA signature with a count that has no TPM2_Commit */
+#ifndef FWTPM_NO_ECDAA
+    #define FW_ECDAA_NO_COMMIT_RC TPM_RC_RANGE
+#else
+    #define FW_ECDAA_NO_COMMIT_RC TPM_RC_SCHEME
+#endif
+
 #ifdef HAVE_ECC
 /* TPMT_SIG_SCHEME parser must consume the extra UINT16 count field for
  * TPMS_SCHEME_ECDAA per Part 2 Sec. 11.2.1.5. Sending a Quote with
@@ -16443,7 +17460,7 @@ static void test_fwtpm_quote_ecdaa_scheme(void)
     XMEMSET(gCmd + pos, 0, PCR_SELECT_MAX); pos += PCR_SELECT_MAX;
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SCHEME);
+    AssertIntEQ(GetRspRC(gRsp), FW_ECDAA_NO_COMMIT_RC);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -16551,9 +17568,8 @@ static void test_fwtpm_sign_ecdaa_scheme(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    /* The ticket parsed, so the command got as far as the ECDAA signature,
-     * which is not implemented */
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SCHEME);
+    /* The ticket parsed, so the command got as far as the ECDAA signature */
+    AssertIntEQ(GetRspRC(gRsp), FW_ECDAA_NO_COMMIT_RC);
 
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
@@ -17344,6 +18360,14 @@ static void test_fwtpm_test_parms(void)
     AssertIntEQ(GetU16BE(gCmd + 53), TPM_ECC_NIST_P256);
     AssertCreateTemplateRc(&ctx, TPM_ALG_ECC, parentH, 53, 0x7F7F,
         TPM_RC_CURVE | TPM_RC_P | TPM_RC_2);
+
+    /* The symmetric definition unmarshals first, so its error wins. */
+    pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU16BE(gCmd + 49, 0x7F7F); /* symmetric.mode */
+    PutU16BE(gCmd + 53, 0x7F7F); /* curveID */
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_MODE | TPM_RC_P | TPM_RC_2);
 
     /* The DHKEM shape used by Encapsulate/Decapsulate must be accepted. */
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_TestParms);
@@ -18801,16 +19825,16 @@ static void test_fwtpm_hierarchy_control(void)
     AssertIntEQ(ctx.objects[0].used, 0);
     AssertIntEQ(ctx.objects[1].used, 1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_OWNER, TPM_RH_OWNER, 1),
-        TPM_RC_HIERARCHY);
+        TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_ENDORSEMENT, TPM_RH_OWNER,
         1), TPM_RC_AUTH_TYPE);
     cmdSz = BuildNvDefineCmd(gCmd, ownerIdx + 2, 1,
         TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD | TPMA_NV_NO_DA);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HIERARCHY);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ownerIdx, ownerIdx, 0),
-        TPM_RC_HANDLE);
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ppIdx, ppIdx, 0),
         TPM_RC_SUCCESS);
     AssertIntEQ(ctx.shDisabled, 1);
@@ -18825,7 +19849,7 @@ static void test_fwtpm_hierarchy_control(void)
     AssertIntEQ(ctx.ehDisabled, 1);
     AssertIntEQ(ctx.objects[1].used, 0);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_ENDORSEMENT,
-        TPM_RH_ENDORSEMENT, 1), TPM_RC_HIERARCHY);
+        TPM_RH_ENDORSEMENT, 1), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM,
         TPM_RH_ENDORSEMENT, 1), TPM_RC_SUCCESS);
     AssertIntEQ(ctx.ehDisabled, 0);
@@ -18835,7 +19859,7 @@ static void test_fwtpm_hierarchy_control(void)
         TPM_RH_PLATFORM_NV, 0), TPM_RC_SUCCESS);
     AssertIntEQ(ctx.phNvDisabled, 1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ppIdx, ppIdx, 0),
-        TPM_RC_HANDLE);
+        TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
     AssertIntEQ(SendNvHandleAccessCmd(&ctx, ownerIdx, ownerIdx, 0),
         TPM_RC_SUCCESS);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM,
@@ -18860,7 +19884,7 @@ static void test_fwtpm_hierarchy_control(void)
         0), TPM_RC_SUCCESS);
     AssertIntEQ(ctx.phDisabled, 1);
     AssertIntEQ(SendHierarchyControl(&ctx, TPM_RH_PLATFORM, TPM_RH_PLATFORM,
-        1), TPM_RC_HIERARCHY);
+        1), TPM_RC_HIERARCHY | TPM_RC_H | TPM_RC_1);
     FWTPM_Cleanup(&ctx);
 
     memset(&ctx, 0, sizeof(ctx));
@@ -19453,6 +20477,55 @@ static void test_fwtpm_sessions_short_authcount_rejected(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SESSIONS two-auth one-entry (AUTH_MISSING):", 0);
 }
+
+/* EventSequenceComplete extends every allocated bank, and the update counter
+ * advances once per bank */
+static void test_fwtpm_event_sequence_update_counter(void)
+{
+    FWTPM_CTX ctx;
+    int rspSize, pos, b;
+    UINT32 seqH, counter;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_HashSequenceStart);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    counter = ctx.pcrUpdateCounter;
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx.pcrAllocatedBanks & (1u << b)) != 0u) {
+            counter++;
+        }
+    }
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_EventSequenceComplete);
+    PutU32BE(gCmd + pos, FW_TEST_PCR); pos += 4;
+    PutU32BE(gCmd + pos, seqH); pos += 4;
+    PutU32BE(gCmd + pos, 18); pos += 4;  /* two empty password sessions */
+    for (b = 0; b < 2; b++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;   /* buffer */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("EventSequenceComplete update counter:", 0);
+}
 #endif /* !FWTPM_NO_HASH_CMDS */
 
 /* A SESSIONS command that ends before its authorizationSize field is malformed
@@ -19544,6 +20617,30 @@ static void test_fwtpm_da_parameters_and_reset(void)
     AssertIntEQ(SendSimpleSessionCmd(&ctx, TPM_CC_DictionaryAttackLockReset,
         TPM_RH_LOCKOUT), TPM_RC_SUCCESS);
 
+#if FWTPM_DA_MAX_TRIES_LIMIT == 0xFFFFFFFFUL
+    /* The largest newMaxTries is accepted and survives a restart */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_DictionaryAttackParameters);
+    PutU32BE(gCmd + pos, TPM_RH_LOCKOUT); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + pos, 0xFFFFFFFFUL); pos += 4; /* newMaxTries */
+    PutU32BE(gCmd + pos, 60); pos += 4;  /* newRecoveryTime */
+    PutU32BE(gCmd + pos, 300); pos += 4; /* lockoutRecovery */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+#ifndef FWTPM_NO_NV
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#endif
+    AssertTrue(ctx.daMaxTries == 0xFFFFFFFFUL);
+
+    /* Put back a low limit for the tests that follow */
+    ctx.daMaxTries = 10;
+#endif
+
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("DA Parameters/LockReset:", 0);
 }
@@ -19594,6 +20691,7 @@ static void test_fwtpm_da_getcap_properties(void)
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_MAX_AUTH_FAIL), 5);
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_INTERVAL), 120);
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_RECOVERY), 600);
+    AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_NV_WRITE_RECOVERY), 0);
     AssertIntEQ((int)DaGetCapProp(&ctx, TPM_PT_LOCKOUT_COUNTER), 0);
     AssertFalse(DaGetCapProp(&ctx, TPM_PT_PERMANENT) &
         TPMA_PERMANENT_inLockout);
@@ -21635,6 +22733,74 @@ static void test_fwtpm_wrap_private_max_sensitive(void)
     fwtpm_pass("Private blob maximum sensitive:", 0);
 }
 
+/* The size of a private blob does not depend on the length of the authValue,
+ * other than in one for wolfTPM 4.2.0, and unwrapping gives the authValue
+ * back without the padding. */
+static void test_fwtpm_wrap_private_auth_padding(void)
+{
+    static const UINT16 authSizes[] = { 0, 1, 31, 32 };
+    FWTPM_CTX ctx;
+    FWTPM_Object* parent;
+    UINT32 parentH;
+    byte key[20];
+    static byte keyOut[FWTPM_MAX_PRIVKEY_DER];
+    static TPM2B_PRIVATE priv;
+    TPM2B_NAME name;
+    TPM2B_AUTH auth, authOut;
+    TPM2B_DIGEST seed, seedOut;
+    UINT16 sensType, blobSz = 0;
+    int keyOutSz;
+    size_t i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#ifdef HAVE_ECC
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+#else
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(parentH, 0);
+    parent = TransientObj(&ctx, parentH);
+
+    memset(&name, 0, sizeof(name));
+    name.size = 2 + WC_SHA256_DIGEST_SIZE;
+    PutU16BE(name.name, TPM_ALG_SHA256);
+    memset(key, 0x47, sizeof(key));
+    memset(&seed, 0, sizeof(seed));
+
+    for (i = 0; i < sizeof(authSizes) / sizeof(authSizes[0]); i++) {
+        memset(&auth, 0, sizeof(auth));
+        auth.size = authSizes[i];
+        memset(auth.buffer, 0xA1, auth.size);
+        AssertIntEQ(FwWrapPrivate(&ctx, parent, &ctx.rng, &name,
+            TPM_ALG_KEYEDHASH, &auth, key, (int)sizeof(key), &seed, &priv),
+            TPM_RC_SUCCESS);
+        if (i == 0) {
+            blobSz = priv.size;
+        }
+    #ifdef FWTPM_NV_COMPAT_4_2
+        AssertIntEQ(priv.size, blobSz + auth.size);
+    #else
+        AssertIntEQ(priv.size, blobSz);
+    #endif
+
+        sensType = 0;
+        keyOutSz = 0;
+        memset(&authOut, 0xFF, sizeof(authOut));
+        memset(&seedOut, 0, sizeof(seedOut));
+        AssertIntEQ(FwUnwrapPrivate(&ctx, parent, &name, &priv, &sensType,
+            &authOut, keyOut, &keyOutSz, &seedOut), TPM_RC_SUCCESS);
+        AssertIntEQ(authOut.size, auth.size);
+        AssertIntEQ(memcmp(authOut.buffer, auth.buffer, auth.size), 0);
+        AssertIntEQ(keyOutSz, (int)sizeof(key));
+        AssertIntEQ(memcmp(keyOut, key, sizeof(key)), 0);
+    }
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Private blob authValue padding:", 0);
+}
+
 #if !defined(FWTPM_NO_KEY_MIGRATION) && !defined(FWTPM_NO_POLICY)
 static TPM_RC SendDuplicateCmd(FWTPM_CTX* ctx, UINT32 objH,
     UINT32 newParentH, UINT32 sessH, UINT16 symAlg)
@@ -21762,7 +22928,7 @@ static void test_fwtpm_duplicate_needs_command_code(void)
         sizeof(obj->pub.authPolicy));
 
     AssertIntEQ(SendDuplicateToNullCmd(&ctx, keyH, sessH, TPM_ALG_NULL),
-        TPM_RC_POLICY_FAIL);
+        TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     FlushHandle(&ctx, sessH);
     FlushHandle(&ctx, keyH);
@@ -22909,7 +24075,7 @@ static void test_fwtpm_import_empty_keyedhash_auth(void)
     sessH = StartSessionHelper(&ctx, TPM_SE_POLICY);
     AssertIntNE(sessH, 0);
     AssertIntEQ(SendUnseal(&ctx, objH, sessH, NULL, 0, &dataSz),
-        TPM_RC_POLICY_FAIL);
+        TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
         TPM_CC_PolicyCommandCode);
     PutU32BE(gCmd + pos, sessH); pos += 4;
@@ -23298,6 +24464,71 @@ static void test_fwtpm_hash_sequence(void)
     fwtpm_pass("HashSequence (Start/Upd/Comp):", 0);
 }
 
+/* TPM_PT_INPUT_BUFFER is the largest buffer SequenceComplete accepts, so a
+ * client sizing its chunks from it can finish a sequence in one command. */
+static void test_fwtpm_hash_sequence_input_buffer(void)
+{
+    FWTPM_CTX ctx;
+    int pos, rspSize, i;
+    UINT32 seqH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_GetCapability);
+    PutU32BE(gCmd + pos, TPM_CAP_TPM_PROPERTIES); pos += 4;
+    PutU32BE(gCmd + pos, TPM_PT_INPUT_BUFFER); pos += 4;
+    PutU32BE(gCmd + pos, 1); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 9), TPM_PT_INPUT_BUFFER);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 13),
+        FWTPM_MAX_INPUT_BUFFER);
+
+    for (i = 0; i < 2; i++) {
+        int dataSz = FWTPM_MAX_INPUT_BUFFER + i;
+
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+            TPM_CC_HashSequenceStart);
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+            TPM_CC_SequenceComplete);
+        PutU32BE(gCmd + pos, seqH); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU16BE(gCmd + pos, (UINT16)dataSz); pos += 2;
+        memset(gCmd + pos, 0x5A, (size_t)dataSz); pos += dataSz;
+        PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        if (i == 0) {
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+            AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 4),
+                WC_SHA256_DIGEST_SIZE);
+            memset(gCmd, 0x5A, (size_t)dataSz);
+            AssertIntEQ(wc_Sha256Hash(gCmd, (word32)dataSz, digest), 0);
+            AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 6, digest,
+                sizeof(digest)), 0);
+        }
+        else {
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE);
+        }
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("HashSequence input buffer size:", 0);
+}
+
 #if !defined(FWTPM_NO_PARAM_ENC) && FWTPM_MAX_SESSIONS >= 2
 /* Start an unsalted, unbound session; optionally return nonceTPM */
 static UINT32 StartParamEncSessionHelper(FWTPM_CTX* ctx, UINT8 sessType,
@@ -23361,6 +24592,132 @@ static UINT32 CreateHmacKeyHelper(FWTPM_CTX* ctx)
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     if (GetRspRC(gRsp) != TPM_RC_SUCCESS) return 0;
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
+}
+
+static int BuildHmacSignCmd(UINT32 keyH, const byte* digest, UINT16 scheme)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Sign);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
+    if (scheme != TPM_ALG_NULL) {
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    }
+    PutU16BE(gCmd + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+static int BuildHmacVerifyCmd(UINT32 keyH, const byte* digest,
+    UINT16 hashAlg, const byte* mac, int macSz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_VerifySignature);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, TPM_ALG_HMAC); pos += 2;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    memcpy(gCmd + pos, mac, (size_t)macSz); pos += macSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+/* A keyed-hash signing key signs and verifies HMAC signatures, and holds a
+ * verifier to its own scheme and hash (Part 1 Sec.11.2.6). */
+static void test_fwtpm_hmac_sign_verify(void)
+{
+    static const byte hmacKey[] = "param-enc-hmac-key";
+    FWTPM_CTX ctx;
+    Hmac hmac;
+    UINT32 keyH;
+    int pos, rspSize;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte expected[WC_SHA256_DIGEST_SIZE];
+    byte mac[TPM_SHA384_DIGEST_SIZE];
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x3C, sizeof(digest));
+    memset(mac, 0x11, sizeof(mac));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    keyH = CreateHmacKeyHelper(&ctx);
+    AssertIntNE(keyH, 0);
+
+    AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
+    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, hmacKey,
+        (word32)sizeof(hmacKey) - 1), 0);
+    AssertIntEQ(wc_HmacUpdate(&hmac, digest, sizeof(digest)), 0);
+    AssertIntEQ(wc_HmacFinal(&hmac, expected), 0);
+    wc_HmacFree(&hmac);
+
+    /* A NULL inScheme takes the key's HMAC-SHA256 scheme */
+    pos = BuildHmacSignCmd(keyH, digest, TPM_ALG_NULL);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 4), TPM_ALG_HMAC);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE + 6), TPM_ALG_SHA256);
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 8, expected,
+        sizeof(expected)), 0);
+
+    pos = BuildHmacSignCmd(keyH, digest, TPM_ALG_RSASSA);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA256, expected,
+        (int)sizeof(expected));
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    expected[0] ^= 0x01;
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA256, expected,
+        (int)sizeof(expected));
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+
+    /* The key's SHA-256 scheme refuses a signature made with another hash */
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA384, mac,
+        TPM_SHA384_DIGEST_SIZE);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+
+    /* A public-only keyed-hash object has no key to verify with */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    PutU16BE(gCmd + pos, 48); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_KEYEDHASH); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, 0x00040040); pos += 4; /* userWithAuth|sign */
+    PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(gCmd + pos, TPM_ALG_HMAC); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memset(gCmd + pos, 0x47, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = BuildHmacVerifyCmd(keyH, digest, TPM_ALG_SHA256, mac,
+        WC_SHA256_DIGEST_SIZE);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("HMAC Sign/VerifySignature:", 0);
 }
 
 static int AppendSessEntry(byte* buf, int pos, UINT32 sessHandle,
@@ -23566,6 +24923,7 @@ static void test_fwtpm_param_enc_entity_auth(void)
         TPM_ALG_SHA256;
     obj->authValue.size = 4;
     XMEMCPY(obj->authValue.buffer, "pass", 4);
+    obj->privKey = ctx.objectPrivKey[0];
     obj->privKeySize = 3;
     XMEMCPY(obj->privKey, "key", 3);
     AssertIntEQ(FwComputePublicName(&obj->pub, &obj->name), 0);
@@ -23914,6 +25272,10 @@ static void test_fwtpm_session_hmac_sweep(void)
         { TPM_CC_ContextSave,  TPM_RC_AUTH_CONTEXT, TPM_RC_AUTH_CONTEXT },
         { TPM_CC_FlushContext, TPM_RC_AUTH_CONTEXT, TPM_RC_AUTH_CONTEXT },
         { TPM_CC_GetTime,      TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+    #ifndef FWTPM_NO_AUDIT
+        { TPM_CC_GetCommandAuditDigest, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+        { TPM_CC_GetSessionAuditDigest, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
+    #endif
         { TPM_CC_NV_Certify,   TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
         { TPM_CC_EventSequenceComplete, TPM_RC_AUTH_MISSING, TPM_RC_BAD_AUTH },
     #ifdef WOLFTPM_MLDSA_SIGN
@@ -24088,6 +25450,9 @@ static void test_fwtpm_session_hmac_sweep(void)
                         break;
                     case FW_HK_PCR_NULL:
                         handles[h] = PCR_FIRST;
+                        break;
+                    case FW_HK_HMAC_SESSION:
+                        handles[h] = sessionH;
                         break;
                     default:
                         break;
@@ -25016,14 +26381,14 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
     byte data[TPM2_HEADER_SIZE];
     byte digest[TPM_MAX_DIGEST_SIZE];
     int digestSz = 0;
-#ifndef FWTPM_NO_POLICY
+    byte params[2];
+    byte nonce[WC_SHA256_DIGEST_SIZE];
     UINT32 sessH;
-    int authStart;
+    int allocs;
     int pos;
     int rspSize;
     int rc;
     int i;
-#endif
 
     XMEMSET(&ctx, 0, sizeof(ctx));
     XMEMSET(&sess, 0, sizeof(sess));
@@ -25049,28 +26414,34 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
         0, NULL, NULL, 0, digest, &digestSz), TPM_RC_MEMORY);
     AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
 
-#ifndef FWTPM_NO_POLICY
+    /* A response that cannot be authenticated fails the command closed. The
+     * last allocation of an audited command is on the response side. */
     XMEMSET(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), TPM_RC_SUCCESS);
-    sessH = StartSessionHelper(&ctx, TPM_SE_POLICY);
+    sessH = StartSessionHelper(&ctx, TPM_SE_HMAC);
     AssertIntNE(sessH, 0);
+    PutU16BE(params, 8);
+    XMEMSET(nonce, 0x5C, sizeof(nonce));
 
-    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
-        TPM_CC_PolicyGetDigest);
-    PutU32BE(gCmd + pos, sessH); pos += 4;
-    authStart = pos;
-    pos += 4;
-    PutU32BE(gCmd + pos, sessH); pos += 4;
-    PutU16BE(gCmd + pos, (UINT16)sizeof(data)); pos += 2;
-    XMEMCPY(gCmd + pos, data, sizeof(data)); pos += sizeof(data);
-    gCmd[pos++] = TPMA_SESSION_continueSession | TPMA_SESSION_audit;
-    PutU16BE(gCmd + pos, 0); pos += 2;
-    PutU32BE(gCmd + authStart, (UINT32)(pos - authStart - 4));
-    PutU32BE(gCmd + 2, (UINT32)pos);
+    pos = BuildNoHandleAuditCmd(&ctx, TPM_CC_GetRandom, sessH, params,
+        (int)sizeof(params), nonce);
+    gFwtpmTestAllocCount = 0;
+    gFwtpmTestFailAllocAt = 0;
+    AssertIntEQ(wolfSSL_SetAllocators(test_fwtpm_fail_malloc, oldFree,
+        oldRealloc), 0);
+    rspSize = FWTPM_MAX_COMMAND_SIZE;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    allocs = gFwtpmTestAllocCount;
+    AssertIntGT(allocs, 0);
 
+    pos = BuildNoHandleAuditCmd(&ctx, TPM_CC_GetRandom, sessH, params,
+        (int)sizeof(params), nonce);
     XMEMSET(gRsp, 0xA5, 64);
     gFwtpmTestAllocCount = 0;
-    gFwtpmTestFailAllocAt = 1;
+    gFwtpmTestFailAllocAt = allocs;
     AssertIntEQ(wolfSSL_SetAllocators(test_fwtpm_fail_malloc, oldFree,
         oldRealloc), 0);
     rspSize = FWTPM_MAX_COMMAND_SIZE;
@@ -25078,16 +26449,16 @@ static void test_fwtpm_command_crypto_allocation_failure(void)
     AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
     AssertIntEQ(rc, TPM_RC_FAILURE);
     AssertIntEQ(rspSize, 0);
-    for (i = 0; i < TPM2_HEADER_SIZE + 4 + 2 + WC_SHA256_DIGEST_SIZE; i++) {
+    for (i = 0; i < TPM2_HEADER_SIZE + 4 + 2 + 8; i++) {
         AssertIntEQ(gRsp[i], 0);
     }
 
+    /* The failed command also flushed the session */
     rspSize = FWTPM_MAX_COMMAND_SIZE;
     AssertIntEQ(FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0),
         TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_H0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_S0);
     FWTPM_Cleanup(&ctx);
-#endif
 
     fwtpm_pass("Command crypto allocation failures:", 0);
 }
@@ -25580,6 +26951,7 @@ static void test_fwtpm_context_object_roundtrip(void)
     UINT32 keyH, loadedH;
     byte savedObj[MAX_CONTEXT_SIZE];
     FWTPM_Object original;
+    byte originalKey[FWTPM_MAX_PRIVKEY_DER];
     int slot;
 
     memset(&ctx, 0, sizeof(ctx));
@@ -25600,6 +26972,7 @@ static void test_fwtpm_context_object_roundtrip(void)
     memcpy(savedObj, gRsp + TPM2_HEADER_SIZE, ctxSz);
 
     original = *TransientObj(&ctx, keyH);
+    XMEMCPY(originalKey, original.privKey, (size_t)original.privKeySize);
     FlushHandle(&ctx, keyH);
     /* Occupy the original slot: loading must restore the saved object into
      * another slot, rather than alias this replacement object. */
@@ -25618,7 +26991,7 @@ static void test_fwtpm_context_object_roundtrip(void)
     slot = (int)(TransientObj(&ctx, loadedH) - ctx.objects);
     AssertIntLE(slot, FWTPM_MAX_OBJECTS - 1);
     AssertIntEQ(ctx.objects[slot].privKeySize, original.privKeySize);
-    AssertIntEQ(XMEMCMP(ctx.objects[slot].privKey, original.privKey,
+    AssertIntEQ(XMEMCMP(ctx.objects[slot].privKey, originalKey,
         original.privKeySize), 0);
     AssertIntEQ(ctx.objects[slot].name.size, original.name.size);
     AssertIntEQ(XMEMCMP(ctx.objects[slot].name.name, original.name.name,
@@ -25816,6 +27189,7 @@ static void test_fwtpm_context_rsa_max(void)
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
     obj = &ctx.objects[0];
     obj->used = 1;
+    obj->privKey = ctx.objectPrivKey[0];
     obj->handle = TRANSIENT_FIRST;
     obj->hierarchy = TPM_RH_OWNER;
     obj->pub.type = TPM_ALG_RSA;
@@ -25828,7 +27202,7 @@ static void test_fwtpm_context_rsa_max(void)
     obj->authValue.size = 4;
     XMEMCPY(obj->authValue.buffer, "pass", 4);
     AssertIntEQ(FwGenerateRsaKey(&ctx.rng, MAX_RSA_KEY_BITS, WC_RSA_EXPONENT,
-        &obj->pub.unique.rsa, obj->privKey, sizeof(obj->privKey),
+        &obj->pub.unique.rsa, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
         &obj->privKeySize), 0);
     AssertIntEQ(FwComputePublicName(&obj->pub, &obj->name), 0);
     AssertIntEQ(FwImportRsaKey(obj, &key), 0);
@@ -26484,13 +27858,14 @@ static int mock_nv_key(void* c, byte* key, word32* keySz)
     return 0;
 }
 
-/* Fail only the trailing journal header write (offset 0). This models an
- * entry whose bytes landed but whose commit did not, exercising the
- * append-atomicity rollback. */
+/* Fail only the write that commits: the journal header at offset 0, or the
+ * commit record of a format 5 journal. This models an entry whose bytes
+ * landed but whose commit did not, exercising the append-atomicity
+ * rollback. */
 static int mock_nv_write_failhdr(void* c, word32 off, const byte* buf,
     word32 sz)
 {
-    if (off == 0) {
+    if (off == 0 || (sz == 4 && FwLoadU16LE(buf) == FWTPM_NV_TAG_COMMIT)) {
         if (gMockNvFailHeader ||
                 (gMockNvCompactSeen && gMockNvCtx != NULL &&
                  !gMockNvCtx->nvCompacting)) {
@@ -27392,6 +28767,7 @@ static void test_fwtpm_nv_seed_records_required(void)
     int mode, rspSize, cmdSz;
     UINT16 tag;
 
+    FWTPM_NV_TestFormat4(1);
     memset(zero, 0, sizeof(zero));
     gMockNvFailHeader = 0;
     gMockNvFailAfterCompact = 0;
@@ -27435,11 +28811,11 @@ static void test_fwtpm_nv_seed_records_required(void)
     }
     TPM2_ForceZero(seed, sizeof(seed));
     TPM2_ForceZero(store, sizeof(store));
+    FWTPM_NV_TestFormat4(0);
     fwtpm_pass("NV seed records required:", 0);
 }
 
-#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM) && \
-    !defined(_WIN32)
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
 /* Power cut tests for the file backend. They run in a directory of their own.
  * The fault hook stops the backend before a chosen step, the context is
  * dropped with the backend still stopped, and a new context is started on the
@@ -27458,6 +28834,7 @@ static void test_fwtpm_nv_seed_records_required(void)
 #define PL_FRESH    0x08 /* other seeds: the state is lost */
 #define PL_NOSTART  0x10 /* FWTPM_Init fails */
 #define PL_OTHER    0x20
+#define PL_CLOCK    0x40 /* an allowed one, but for the clock */
 
 /* What a sequence is */
 #define PL_F_FIRST   0x01 /* starts the context itself, without a journal */
@@ -27480,6 +28857,7 @@ static void test_fwtpm_nv_seed_records_required(void)
     #define PL_FIRST_OK  (PL_BEFORE | PL_AFTER | PL_FRESH | PL_NOSTART)
 #endif
 
+#ifndef NO_FILESYSTEM
 typedef struct PlDir {
     int nvSz; /* -1 when the file is not there */
     int keySz;
@@ -27490,6 +28868,7 @@ typedef struct PlDir {
     byte key[PL_KEY_MAX];
     byte keyNew[PL_KEY_MAX];
 } PlDir;
+#endif /* !NO_FILESYSTEM */
 
 typedef struct PlState {
     byte ownerSeed[FWTPM_SEED_SIZE];
@@ -27509,6 +28888,9 @@ typedef struct PlState {
     TPM2B_DIGEST ownerPolicy;
     byte flags[3];
     byte cacheHash[WC_SHA256_DIGEST_SIZE];
+    byte persistentKey[32];
+    byte nvData[8];
+    byte keysHash[WC_SHA256_DIGEST_SIZE];
 } PlState;
 
 typedef struct PlField {
@@ -27524,7 +28906,8 @@ static const PlField gPlFields[] = {
     PL_FIELD(lockoutAuth), PL_FIELD(nvIndex), PL_FIELD(persistent),
     PL_FIELD(clock), PL_FIELD(pcrDigest), PL_FIELD(pcrUpdateCounter),
     PL_FIELD(pcrAuth), PL_FIELD(pcrBanks), PL_FIELD(ownerPolicy),
-    PL_FIELD(flags), PL_FIELD(cacheHash)
+    PL_FIELD(flags), PL_FIELD(cacheHash), PL_FIELD(persistentKey),
+    PL_FIELD(nvData), PL_FIELD(keysHash)
 };
 #define PL_FIELD_COUNT ((int)(sizeof(gPlFields) / sizeof(gPlFields[0])))
 
@@ -27532,21 +28915,27 @@ typedef int (*PlOp)(FWTPM_CTX* ctx);
 
 static FWTPM_CTX gPlRun;
 static FWTPM_CTX gPlLoad;
+#ifndef NO_FILESYSTEM
 static PlDir gPlBase;
 static PlDir gPlCut;
 static PlDir gPlNow;
+#endif /* !NO_FILESYSTEM */
 static PlState gPlBefore;
 static PlState gPlAfter;
 static PlState gPlWant;
 static PlState gPlGot;
 static UINT64 gPlClockMs;
 static int gPlArg;
+#ifndef NO_FILESYSTEM
 static int gPlCutAt;
 static int gPlSteps;
 static int gPlCutStep;
+#endif /* !NO_FILESYSTEM */
 static FWTPM_CTX* gPlLive;
 static byte gPlLiveSeeds[3][FWTPM_SEED_SIZE];
+#ifndef NO_FILESYSTEM
 static byte gPlTrace[256];
+#endif /* !NO_FILESYSTEM */
 
 static UINT64 PlClock(void* c)
 {
@@ -27554,6 +28943,7 @@ static UINT64 PlClock(void* c)
     return gPlClockMs;
 }
 
+#ifndef NO_FILESYSTEM
 static int PlFileLoad(const char* path, byte* buf, int maxSz)
 {
     int fd = open(path, O_RDONLY);
@@ -27634,6 +29024,7 @@ static int PlDirBlank(const PlDir* d)
     }
     return 1;
 }
+#endif /* !NO_FILESYSTEM */
 
 static int PlNvSlot(FWTPM_CTX* ctx)
 {
@@ -27665,6 +29056,7 @@ static int PlPersSlot(FWTPM_CTX* ctx)
 static void PlCapture(FWTPM_CTX* ctx, PlState* st)
 {
     int i;
+    wc_Sha256 sha;
 
     memset(st, 0, sizeof(*st));
     memcpy(st->ownerSeed, ctx->ownerSeed, FWTPM_SEED_SIZE);
@@ -27678,10 +29070,37 @@ static void PlCapture(FWTPM_CTX* ctx, PlState* st)
     i = PlNvSlot(ctx);
     if (i >= 0) {
         memcpy(&st->nvIndex, &ctx->nvIndices[i], sizeof(st->nvIndex));
+        /* The data are somewhere in the pool: compare what they are */
+        st->nvIndex.data = NULL;
+        AssertTrue(st->nvIndex.nvPublic.dataSize <= sizeof(st->nvData));
+        memcpy(st->nvData, ctx->nvIndices[i].data,
+            st->nvIndex.nvPublic.dataSize);
     }
+    /* what the pool keeps of every other persistent key, and in which form */
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx->persistent[i].used &&
+                ctx->persistent[i].handle != PL_PERSISTENT) {
+            byte hdr[5];
+
+            PutU32BE(hdr, ctx->persistent[i].handle);
+            hdr[4] = (byte)ctx->persistent[i].privKeyPrime;
+            AssertIntEQ(wc_Sha256Update(&sha, hdr, sizeof(hdr)), 0);
+            AssertIntEQ(wc_Sha256Update(&sha, ctx->persistent[i].privKey,
+                (word32)ctx->persistent[i].privKeySize), 0);
+        }
+    }
+    AssertIntEQ(wc_Sha256Final(&sha, st->keysHash), 0);
+    wc_Sha256Free(&sha);
     i = PlPersSlot(ctx);
     if (i >= 0) {
         memcpy(&st->persistent, &ctx->persistent[i], sizeof(st->persistent));
+        /* The key is somewhere in the pool: compare what it is */
+        st->persistent.privKey = NULL;
+        AssertTrue(st->persistent.privKeySize <=
+            (int)sizeof(st->persistentKey));
+        memcpy(st->persistentKey, ctx->persistent[i].privKey,
+            (size_t)st->persistent.privKeySize);
     }
     st->clock = ctx->clockNvValue;
     memcpy(st->pcrDigest, ctx->pcrDigest, sizeof(st->pcrDigest));
@@ -27710,6 +29129,7 @@ static void PlLiveSeeds(FWTPM_CTX* ctx)
     memcpy(gPlLiveSeeds[2], ctx->platformSeed, FWTPM_SEED_SIZE);
 }
 
+#ifndef NO_FILESYSTEM
 static int PlHook(int step)
 {
     if (gPlSteps < (int)sizeof(gPlTrace)) {
@@ -27766,8 +29186,10 @@ static void PlDrop(FWTPM_CTX* ctx)
     (void)FWTPM_Cleanup(ctx);
     FWTPM_NV_TestFileHook(NULL, 0);
 }
+#endif /* !NO_FILESYSTEM */
 
 #ifdef FWTPM_TEST_NV_CUT_REPORT
+#ifndef NO_FILESYSTEM
 static const char* PlStepName(int step)
 {
     switch (step) {
@@ -27788,6 +29210,7 @@ static const char* PlStepName(int step)
     }
     return "?";
 }
+#endif /* !NO_FILESYSTEM */
 
 static const char* PlResultName(int res)
 {
@@ -27797,12 +29220,14 @@ static const char* PlResultName(int res)
         case PL_PART:    return "part of the change";
         case PL_FRESH:   return "STATE LOST, fresh seeds";
         case PL_NOSTART: return "INIT FAILS";
+        case PL_CLOCK:   return "other clock";
         default: break;
     }
     return "OTHER STATE";
 }
 #endif
 
+#ifndef NO_FILESYSTEM
 /* Start a new context on the files as they are and say what it loaded */
 static int PlRestart(PlState* got)
 {
@@ -27815,6 +29240,7 @@ static int PlRestart(PlState* got)
     PlDrop(&gPlLoad);
     return 0;
 }
+#endif /* !NO_FILESYSTEM */
 
 static int PlClassify(const PlState* got, const PlState* before,
     const PlState* after)
@@ -27847,6 +29273,7 @@ static int PlClassify(const PlState* got, const PlState* before,
     return isPart ? PL_PART : PL_OTHER;
 }
 
+#ifndef NO_FILESYSTEM
 /* Restart after a cut. A sequence that generates seeds is committed with the
  * ones the cut context was writing. */
 static int PlCutResult(int flags)
@@ -28012,6 +29439,7 @@ static void PlRunCuts(const char* name, PlOp op, int flags, int allowed)
     printf("  %-22s %d cut points\n", name, total);
 #endif
 }
+#endif /* !NO_FILESYSTEM */
 
 static int PlOpSeeds(FWTPM_CTX* ctx)
 {
@@ -28118,15 +29546,17 @@ static int PlOpPrimaryCache(FWTPM_CTX* ctx)
 {
     int slot = PlPersSlot(ctx);
     FWTPM_PrimaryCache* cache = &ctx->primaryCache[0];
+    byte key[16];
 
     AssertIntNE(slot, -1);
-    memset(cache, 0, sizeof(*cache));
+    FwPrimaryCacheFree(cache);
     cache->used = 1;
     cache->hierarchy = TPM_RH_OWNER;
     memset(cache->templateHash, 0x91, sizeof(cache->templateHash));
     memcpy(&cache->pub, &ctx->persistent[slot].pub, sizeof(cache->pub));
-    cache->privKeySize = 16;
-    memset(cache->privKey, 0x92, 16);
+    memset(key, 0x92, sizeof(key));
+    AssertIntEQ(FwPrivKeyStore(ctx, &cache->privKey, &cache->privKeySize,
+        key, (int)sizeof(key)), 0);
     return FWTPM_NV_SavePrimaryCache(ctx, 0);
 }
 
@@ -28183,24 +29613,19 @@ static int PlOpPcrAllocate(FWTPM_CTX* ctx)
     return (rc != 0) ? rc : (int)GetRspRC(gRsp);
 }
 
+#ifndef NO_FILESYSTEM
 static int PlOpFirstStart(FWTPM_CTX* ctx)
 {
     return FWTPM_Init(ctx);
 }
+#endif /* !NO_FILESYSTEM */
 
-/* Give the context a state with every kind of record and save it as the base
- * files of the sequences */
-static void PlMakeBase(void)
+/* Give the context a state with every kind of record */
+static void PlFillBase(FWTPM_CTX* ctx)
 {
-    static PlDir none;
-    FWTPM_CTX* ctx = &gPlRun;
     FWTPM_NvIndex* nv;
     FWTPM_Object* obj;
-
-    PlDirEmpty(&none);
-    PlDirStore(&none);
-    gPlClockMs = 1000;
-    AssertIntEQ(PlStart(ctx, 1), 0);
+    byte key[32];
 
     ctx->ownerAuth.size = 4;
     memset(ctx->ownerAuth.buffer, 0x11, 4);
@@ -28210,7 +29635,7 @@ static void PlMakeBase(void)
     memset(ctx->lockoutAuth.buffer, 0x13, 6);
 
     nv = &ctx->nvIndices[0];
-    memset(nv, 0, sizeof(*nv));
+    FwNvIndexFree(nv);
     nv->inUse = 1;
     nv->nvPublic.nvIndex = PL_NV_INDEX;
     nv->nvPublic.nameAlg = TPM_ALG_SHA256;
@@ -28220,10 +29645,11 @@ static void PlMakeBase(void)
     nv->authValue.size = 3;
     memset(nv->authValue.buffer, 0x21, 3);
     nv->written = 1;
+    AssertIntEQ(FwNvDataAlloc(ctx, nv), 0);
     memset(nv->data, 0x22, 8);
 
     obj = &ctx->persistent[0];
-    memset(obj, 0, sizeof(*obj));
+    FwPersistentFree(obj);
     obj->used = 1;
     obj->handle = PL_PERSISTENT;
     obj->hierarchy = TPM_RH_OWNER;
@@ -28236,12 +29662,27 @@ static void PlMakeBase(void)
     memset(obj->pub.unique.keyedHash.buffer, 0x31, TPM_SHA256_DIGEST_SIZE);
     obj->authValue.size = 2;
     memset(obj->authValue.buffer, 0x32, 2);
-    obj->privKeySize = 32;
-    memset(obj->privKey, 0x33, 32);
+    memset(key, 0x33, sizeof(key));
+    AssertIntEQ(FwPrivKeyStore(ctx, &obj->privKey, &obj->privKeySize, key,
+        (int)sizeof(key)), 0);
     obj->name.size = 2 + TPM_SHA256_DIGEST_SIZE;
     obj->name.name[1] = TPM_ALG_SHA256;
     memset(obj->name.name + 2, 0x34, TPM_SHA256_DIGEST_SIZE);
     memcpy(&obj->qualifiedName, &obj->name, sizeof(obj->name));
+}
+
+#ifndef NO_FILESYSTEM
+/* ... and save it as the base files of the sequences */
+static void PlMakeBase(void)
+{
+    static PlDir none;
+    FWTPM_CTX* ctx = &gPlRun;
+
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    gPlClockMs = 1000;
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    PlFillBase(ctx);
 
     AssertIntEQ(FWTPM_NV_Save(ctx), 0);
     PlDrop(ctx);
@@ -28959,6 +30400,7 @@ static void test_fwtpm_nv_file_damaged(void)
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV file damaged journal:", 0);
 }
+#endif /* !NO_FILESYSTEM */
 
 /* Journal and key file written by the release before the atomic replace
  * (upstream edf1a1cf, default configure): a full save of a known state and
@@ -29019,6 +30461,7 @@ static const byte gPlFixtureKey[] = {
     0x24, 0x05, 0xA5, 0xF7, 0x80, 0x8C, 0xB2, 0xBB
 };
 
+#ifndef NO_FILESYSTEM
 /* A journal of the earlier release loads, takes an append and a full save,
  * and stays in the format that release reads. */
 static void test_fwtpm_nv_file_compat(void)
@@ -29030,7 +30473,8 @@ static void test_fwtpm_nv_file_compat(void)
     byte want[FWTPM_SEED_SIZE];
     int slot;
     int oldEnd;
-    int skip = (sizeof(ctx->pcrDigest) + 4 != PL_FIXTURE_PCR_SZ);
+    int skip = (IMPLEMENTATION_PCR * FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE +
+        4 != PL_FIXTURE_PCR_SZ);
 
 #ifdef FWTPM_NO_DA
     /* The fixture is from a build with dictionary attack protection. Its
@@ -29110,7 +30554,2983 @@ static void test_fwtpm_nv_file_compat(void)
     PlLeaveDir(cwd, dir);
     fwtpm_pass("NV file journal of earlier release:", 0);
 }
-#endif /* WOLFTPM_FWTPM_UNIT_TEST && !NO_FILESYSTEM && !_WIN32 */
+
+/* Journal and key file written by the release before the shared key and NV
+ * data storage (upstream 0d39545d, default configure): a full save with PCR
+ * values in every bank, three NV indices, two persistent objects and two
+ * primary cache entries. Runs are packed: a count below 0x80 is followed by
+ * that many plus one bytes, any other by one byte that is repeated the count
+ * less 0x7D times. */
+static const byte gPlLayoutJournal[] = {
+    0x04,
+    0x50, 0x54, 0x77, 0x66, 0x04,
+    0x80, 0x00,
+    0x01,
+    0x47, 0x23,
+    0x81, 0x00,
+    0x05,
+    0x02, 0x00, 0x01, 0x00, 0x30, 0x00,
+    0xAD, 0xA1,
+    0x03,
+    0x02, 0x00, 0x30, 0x00,
+    0xAD, 0xA2,
+    0x03,
+    0x03, 0x00, 0x30, 0x00,
+    0xAD, 0xA3,
+    0x05,
+    0x10, 0x00, 0x06, 0x00, 0x04, 0x00,
+    0x82, 0x11,
+    0x01,
+    0x00, 0x02,
+    0x80, 0x00,
+    0x02,
+    0x12, 0x00, 0x02,
+    0x80, 0x00,
+    0x05,
+    0x13, 0x00, 0x08, 0x00, 0x06, 0x00,
+    0x83, 0x13,
+    0x03,
+    0x20, 0x00, 0x04, 0x12,
+    0x9C, 0x50,
+    0x00,
+    0xF0,
+    0x9D, 0x00, 0xAC, 0x51,
+    0x00,
+    0xF1,
+    0x8D, 0x00, 0x90, 0x52,
+    0x00,
+    0xF2,
+    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x97, 0x00, 0x9C, 0x54,
+    0x00,
+    0xF4,
+    0x9D, 0x00, 0xAC, 0x55,
+    0x00,
+    0xF5,
+    0x8D, 0x00, 0x90, 0x56,
+    0x00,
+    0xF6,
+    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xBD, 0x00, 0x9C, 0x58,
+    0x00,
+    0xF8,
+    0x9D, 0x00, 0xAC, 0x59,
+    0x00,
+    0xF9,
+    0x8D, 0x00, 0x90, 0x5A,
+    0x00,
+    0xFA,
+    0xA9, 0x00,
+    0x09,
+    0x04, 0x03, 0x02, 0x01, 0x30, 0x00, 0x23, 0x00, 0x04, 0x20,
+    0x80, 0x00,
+    0x08,
+    0x58, 0x02, 0x00, 0x00, 0x80, 0x51, 0x01, 0x00, 0x01,
+    0x84, 0x00,
+    0x00,
+    0x01,
+    0x82, 0x00,
+    0x00,
+    0x2A,
+    0x84, 0x00,
+    0x05,
+    0x38, 0x00, 0x08, 0x00, 0xE8, 0x03,
+    0x83, 0x00,
+    0x13,
+    0x40, 0x00, 0x6E, 0x02, 0x20, 0x00, 0x50, 0x01, 0x0B, 0x00, 0x02, 0x00,
+    0x02, 0x22, 0x00, 0x00, 0x58, 0x02, 0x03, 0x00,
+    0x80, 0x21,
+    0x03,
+    0x01, 0x58, 0x02, 0x20,
+    0xFF, 0x22, 0xFF, 0x22, 0xFF, 0x22, 0xFF, 0x22, 0xCB, 0x22,
+    0x11,
+    0x2F, 0x40, 0x00, 0x1B, 0x00, 0x21, 0x00, 0x50, 0x01, 0x0B, 0x00, 0x12,
+    0x00, 0x02, 0x22, 0x00, 0x00, 0x08,
+    0x80, 0x00,
+    0x01,
+    0x01, 0x08,
+    0x85, 0x00,
+    0x0D,
+    0x2A, 0x40, 0x00, 0x33, 0x00, 0x22, 0x00, 0x50, 0x01, 0x0B, 0x00, 0x04,
+    0x00, 0x04,
+    0x80, 0x00,
+    0x00,
+    0x20,
+    0x81, 0x00,
+    0x00,
+    0x20,
+    0x9E, 0x00,
+    0x11,
+    0x50, 0x00, 0xA9, 0x00, 0x20, 0x00, 0x00, 0x81, 0x00, 0x2E, 0x00, 0x08,
+    0x00, 0x0B, 0x00, 0x04, 0x00, 0x52,
+    0x80, 0x00,
+    0x02,
+    0x10, 0x00, 0x20,
+    0x9D, 0x31,
+    0x05,
+    0x02, 0x00, 0x32, 0x32, 0x20, 0x00,
+    0x9D, 0x33,
+    0x03,
+    0x22, 0x00, 0x00, 0x0B,
+    0x9D, 0x34,
+    0x07,
+    0x01, 0x00, 0x00, 0x40, 0x22, 0x00, 0x00, 0x0B,
+    0x9D, 0x34, 0x80, 0x00,
+    0x11,
+    0x50, 0x00, 0x54, 0x06, 0x21, 0x00, 0x00, 0x81, 0x01, 0x1A, 0x00, 0x01,
+    0x00, 0x0B, 0x00, 0x03, 0x00, 0x72,
+    0x80, 0x00,
+    0x07,
+    0x06, 0x00, 0x80, 0x00, 0x43, 0x00, 0x10, 0x08,
+    0x82, 0x00,
+    0x01,
+    0x01, 0x00,
+    0xFF, 0x61, 0xFB, 0x61,
+    0x04,
+    0x00, 0x00, 0xC1, 0x04, 0x30,
+    0xFF, 0x62, 0xFF, 0x62, 0xFF, 0x62, 0xFF, 0x62, 0xFF, 0x62, 0xFF, 0x62,
+    0xFF, 0x62, 0xFF, 0x62, 0xFF, 0x62, 0xAA, 0x62,
+    0x04,
+    0x6F, 0x22, 0x00, 0x00, 0x0B,
+    0x9D, 0x64,
+    0x07,
+    0x0B, 0x00, 0x00, 0x40, 0x22, 0x00, 0x00, 0x0B,
+    0x80, 0x64,
+    0x00,
+    0x65,
+    0x99, 0x64,
+    0x01,
+    0x20, 0x00,
+    0x9D, 0x66,
+    0x08,
+    0x00, 0x60, 0x00, 0x03, 0x06, 0x0B, 0x00, 0x00, 0x40,
+    0x9D, 0x91,
+    0x09,
+    0x01, 0x1A, 0x00, 0x01, 0x00, 0x0B, 0x00, 0x03, 0x00, 0x72,
+    0x80, 0x00,
+    0x07,
+    0x06, 0x00, 0x80, 0x00, 0x43, 0x00, 0x10, 0x08,
+    0x82, 0x00,
+    0x01,
+    0x01, 0x00,
+    0xFF, 0x61, 0xFB, 0x61,
+    0x02,
+    0xC1, 0x04, 0x30,
+    0xFF, 0x92, 0xFF, 0x92, 0xFF, 0x92, 0xFF, 0x92, 0xFF, 0x92, 0xFF, 0x92,
+    0xFF, 0x92, 0xFF, 0x92, 0xFF, 0x92, 0xAA, 0x92,
+    0x08,
+    0x9F, 0x60, 0x00, 0x66, 0x00, 0x01, 0x00, 0x00, 0x40,
+    0x9D, 0x93,
+    0x09,
+    0x00, 0x2E, 0x00, 0x08, 0x00, 0x0B, 0x00, 0x04, 0x00, 0x52,
+    0x80, 0x00,
+    0x02,
+    0x10, 0x00, 0x20,
+    0x9D, 0x31,
+    0x01,
+    0x10, 0x00,
+    0x8D, 0x94,
+    0x1F,
+    0x2E, 0xA2, 0x99, 0x2C, 0xD2, 0x86, 0x00, 0x1F, 0x48, 0x04, 0xAA, 0x88,
+    0x91, 0x2A, 0xFA, 0xF2, 0xB2, 0x08, 0xF2, 0x29, 0xAD, 0x0C, 0x64, 0x5F,
+    0x9F, 0xC1, 0xFD, 0x88, 0xB4, 0x02, 0x69, 0x02,
+};
+static const byte gPlLayoutKey[] = {
+    0x82, 0x01, 0xC8, 0xF5, 0x08, 0xEC, 0x99, 0xE8, 0x07, 0xC7, 0xB2, 0xFD,
+    0x38, 0x73, 0x5C, 0x5D, 0xE1, 0x17, 0x0D, 0xB9, 0xEA, 0x97, 0xA1, 0xB5,
+    0xC6, 0x83, 0xE4, 0x41, 0x09, 0x1F, 0xE6, 0xD5,
+};
+
+static int PlLayoutUnpack(const byte* in, int inSz, byte* out, int outMax)
+{
+    int i = 0;
+    int n = 0;
+    int run;
+
+    while (i < inSz) {
+        if (in[i] < 0x80) {
+            run = in[i] + 1;
+            AssertTrue(i + 1 + run <= inSz && n + run <= outMax);
+            memcpy(out + n, in + i + 1, (size_t)run);
+            i += 1 + run;
+        }
+        else {
+            run = in[i] - 0x7D;
+            AssertTrue(i + 2 <= inSz && n + run <= outMax);
+            memset(out + n, in[i + 1], (size_t)run);
+            i += 2;
+        }
+        n += run;
+    }
+    return n;
+}
+
+static void PlLayoutBlock(const byte* p, int sz, byte first, byte fill,
+    byte last)
+{
+    int i;
+
+    AssertIntEQ(p[0], first);
+    for (i = 1; i < sz - 1; i++) {
+        AssertIntEQ(p[i], fill);
+    }
+    AssertIntEQ(p[sz - 1], last);
+}
+
+/* A journal of the earlier release loads into the storage of this one, every
+ * value where it was, and a full save writes the same bytes again. */
+static void test_fwtpm_nv_layout_compat(void)
+{
+    char dir[40];
+    int cwd;
+    PlDir* d = &gPlCut;
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NvIndex* nv;
+    FWTPM_Object* obj;
+    FWTPM_PrimaryCache* cache;
+    static const int pcrs[3] = { 0, 7, 23 };
+    static const int dsz[3] = { 32, 48, 20 };
+    byte zero[TPM_MAX_DIGEST_SIZE];
+    int p;
+    int b;
+    int n;
+    int skip = (IMPLEMENTATION_PCR != 24 || FWTPM_PCR_BANKS != 3 ||
+        FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 600 ||
+        FWTPM_MAX_PERSISTENT < 2 || FWTPM_MAX_PRIMARY_CACHE < 2 ||
+        FWTPM_MAX_PRIVKEY_DER < 1217 || FWTPM_PRIVKEY_POOL_SIZE < 2482 ||
+        FWTPM_NV_DATA_POOL_SIZE < 640);
+
+#if defined(FWTPM_NO_DA) || defined(NO_RSA)
+    /* The flags record of the fixture has the DA fields and one of its
+     * objects is an RSA key */
+    skip = 1;
+#endif
+    if (skip) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "NV journal of earlier storage layout:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    memset(zero, 0, sizeof(zero));
+
+    PlDirEmpty(d);
+    d->nvSz = PlLayoutUnpack(gPlLayoutJournal, (int)sizeof(gPlLayoutJournal),
+        d->nv, (int)sizeof(d->nv));
+    memcpy(d->key, gPlLayoutKey, sizeof(gPlLayoutKey));
+    d->keySz = (int)sizeof(gPlLayoutKey);
+    PlJournalCheck(d);
+    PlDirStore(d);
+
+    gPlClockMs = 0;
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertIntEQ(ctx->ownerSeed[0], 0xA1);
+    AssertIntEQ(ctx->platformSeed[FWTPM_SEED_SIZE - 1], 0xA3);
+    AssertIntEQ(ctx->lockoutAuth.size, 6);
+
+    for (p = 0; p < IMPLEMENTATION_PCR; p++) {
+        for (b = 0; b < 3; b++) {
+            if (p == pcrs[0] || p == pcrs[1] || p == pcrs[2]) {
+                n = (p == pcrs[0]) ? 0 : ((p == pcrs[1]) ? 1 : 2);
+                PlLayoutBlock(FWTPM_PCR_DIGEST(ctx, p, b), dsz[b],
+                    (byte)(0x50 + n * 4 + b), (byte)(0x50 + n * 4 + b),
+                    (byte)(0xF0 + n * 4 + b));
+            }
+            else {
+                AssertIntEQ(memcmp(FWTPM_PCR_DIGEST(ctx, p, b), zero,
+                    (size_t)dsz[b]), 0);
+            }
+        }
+    }
+    AssertTrue(ctx->pcrUpdateCounter == 0x01020304);
+
+    nv = &ctx->nvIndices[0];
+    AssertTrue(nv->inUse && nv->nvPublic.nvIndex == 0x01500020);
+    AssertIntEQ(nv->nvPublic.dataSize, 600);
+    AssertIntEQ(nv->authValue.size, 3);
+    AssertIntEQ(nv->written, 1);
+    PlLayoutBlock(nv->data, 600, 0x20, 0x22, 0x2F);
+    nv = &ctx->nvIndices[1];
+    AssertTrue(nv->inUse && nv->nvPublic.nvIndex == 0x01500021);
+    AssertIntEQ(nv->nvPublic.dataSize, 8);
+    PlLayoutBlock(nv->data, 8, 0, 0, 42);
+    AssertTrue(ctx->nvCounterMax == 42);
+    nv = &ctx->nvIndices[2];
+    AssertTrue(nv->inUse && nv->nvPublic.nvIndex == 0x01500022);
+    AssertIntEQ(nv->nvPublic.dataSize, 32);
+    AssertIntEQ(nv->written, 0);
+    AssertIntEQ(memcmp(nv->data, zero, 32), 0);
+
+    obj = &ctx->persistent[0];
+    AssertTrue(obj->used && obj->handle == 0x81000020);
+    AssertIntEQ(obj->pub.type, TPM_ALG_KEYEDHASH);
+    AssertIntEQ(obj->privKeySize, 32);
+    PlLayoutBlock(obj->privKey, 32, 0x33, 0x33, 0x33);
+    obj = &ctx->persistent[1];
+    AssertTrue(obj->used && obj->handle == 0x81000021);
+    AssertIntEQ(obj->pub.type, TPM_ALG_RSA);
+    AssertTrue(obj->hierarchy == TPM_RH_ENDORSEMENT);
+    AssertIntEQ(obj->pub.unique.rsa.size, 256);
+    AssertIntEQ(obj->privKeySize, 1217);
+    PlLayoutBlock(obj->privKey, 1217, 0x30, 0x62, 0x6F);
+    AssertIntEQ(obj->name.name[2], 0x64);
+    AssertIntEQ(obj->qualifiedName.name[5], 0x65);
+    AssertIntEQ(obj->seedValue.size, 32);
+    AssertIntEQ(obj->seedValue.buffer[31], 0x66);
+
+    cache = &ctx->primaryCache[0];
+    AssertTrue(cache->used && cache->hierarchy == TPM_RH_ENDORSEMENT);
+    AssertIntEQ(cache->templateHash[0], 0x91);
+    AssertIntEQ(cache->pub.type, TPM_ALG_RSA);
+    AssertIntEQ(cache->privKeySize, 1217);
+    PlLayoutBlock(cache->privKey, 1217, 0x30, 0x92, 0x9F);
+    cache = &ctx->primaryCache[1];
+    AssertTrue(cache->used && cache->hierarchy == TPM_RH_OWNER);
+    AssertIntEQ(cache->templateHash[0], 0x93);
+    AssertIntEQ(cache->privKeySize, 16);
+    PlLayoutBlock(cache->privKey, 16, 0x94, 0x94, 0x94);
+
+    /* The same state is written as the same bytes */
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    PlJournalCheck(&gPlNow);
+    AssertIntEQ(gPlNow.nvSz, d->nvSz);
+    AssertIntEQ(memcmp(gPlNow.nv, d->nv, (size_t)d->nvSz), 0);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV journal of earlier storage layout:", 0);
+}
+#endif /* !NO_FILESYSTEM */
+
+static UINT32 resource_property(FWTPM_CTX* ctx, UINT32 property);
+
+static int PlEvict(FWTPM_CTX* ctx, UINT32 object, UINT32 persistent)
+{
+    int rspSize = 0;
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_EvictControl);
+
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + pos, object); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + pos, persistent); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return (int)GetRspRC(gRsp);
+}
+
+#ifndef NO_FILESYSTEM
+/* Private keys of persistent objects and of the primary cache share one
+ * pool: a key takes the bytes it has, a freed key gives them back, and a key
+ * the pool has no room for is refused without a change to the others. */
+static void test_fwtpm_privkey_pool(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_Object* a;
+    FWTPM_Object* b;
+    FWTPM_Object* c;
+    static byte key[FWTPM_PRIVKEY_POOL_SIZE];
+    byte* stray;
+    int straySz;
+    int rest;
+    int i;
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
+    UINT32 object;
+    byte saved[FWTPM_MAX_PRIVKEY_DER];
+    int savedSz;
+#endif
+
+    if (FWTPM_MAX_PERSISTENT < 3 || FWTPM_PRIVKEY_POOL_SIZE < 450) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "", "Private key pool:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), FWTPM_PRIVKEY_POOL_SIZE);
+
+    a = &ctx->persistent[0];
+    b = &ctx->persistent[1];
+    c = &ctx->persistent[2];
+    memset(key, 0xA1, 100);
+    AssertIntEQ(FwPrivKeyStore(ctx, &a->privKey, &a->privKeySize, key, 100),
+        0);
+    memset(key, 0xB2, 300);
+    AssertIntEQ(FwPrivKeyStore(ctx, &b->privKey, &b->privKeySize, key, 300),
+        0);
+    memset(key, 0xC3, 50);
+    AssertIntEQ(FwPrivKeyStore(ctx, &c->privKey, &c->privKeySize, key, 50),
+        0);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), FWTPM_PRIVKEY_POOL_SIZE - 450);
+    AssertTrue(a->privKey == ctx->privKeyPool);
+    AssertTrue(c->privKey == ctx->privKeyPool + 400);
+
+    /* A key that is in the pool is not a source: storing moves it */
+    AssertIntNE(FwPrivKeyStore(ctx, &stray, &straySz, a->privKey, 100), 0);
+    AssertTrue(stray == NULL);
+
+    /* The bytes of a freed key are zeroized and used again: the key behind
+     * it moves up, and one that takes all that is left fits */
+    FwPersistentFree(b);
+    AssertTrue(b->privKey == NULL);
+    for (i = 0; i < 300; i++) {
+        AssertIntEQ(ctx->privKeyPool[100 + i], 0);
+    }
+    rest = FWTPM_PRIVKEY_POOL_SIZE - 150;
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), rest);
+    memset(key, 0xD4, sizeof(key));
+    AssertIntEQ(FwPrivKeyStore(ctx, &b->privKey, &b->privKeySize, key, rest),
+        0);
+    AssertTrue(c->privKey == ctx->privKeyPool + 100);
+    AssertTrue(b->privKey == ctx->privKeyPool + 150);
+    AssertIntEQ(b->privKeySize, rest);
+    for (i = 0; i < 100; i++) {
+        AssertIntEQ(a->privKey[i], 0xA1);
+    }
+    for (i = 0; i < 50; i++) {
+        AssertIntEQ(c->privKey[i], 0xC3);
+    }
+    AssertIntEQ(b->privKey[0], 0xD4);
+    AssertIntEQ(b->privKey[rest - 1], 0xD4);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), 0);
+
+    /* One byte more does not fit, and nothing else changes */
+    AssertIntEQ(FwPrivKeyStore(ctx, &stray, &straySz, key, 1),
+        TPM_RC_OBJECT_MEMORY);
+    AssertTrue(stray == NULL);
+    AssertIntEQ(straySz, 0);
+    AssertIntEQ(a->privKey[99], 0xA1);
+    AssertIntEQ(c->privKey[49], 0xC3);
+
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
+    /* With the pool full a primary key is made but not cached, and it cannot
+     * be made persistent */
+    a->used = 1;
+    a->handle = PERSISTENT_FIRST + 0x10;
+    c->used = 1;
+    c->handle = PERSISTENT_FIRST + 0x11;
+    b->used = 1;
+    b->handle = PERSISTENT_FIRST + 0x12;
+#ifdef HAVE_ECC
+    object = CreatePrimaryHelper(ctx, TPM_ALG_ECC);
+#else
+    object = CreatePrimaryHelper(ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(object, 0);
+    for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+        AssertIntEQ(ctx->primaryCache[i].used, 0);
+    }
+    AssertIntEQ(resource_property(ctx, TPM_PT_HR_PERSISTENT_AVAIL), 0);
+    AssertIntEQ(PlEvict(ctx, object, PERSISTENT_FIRST), TPM_RC_NV_SPACE);
+    for (i = 3; i < FWTPM_MAX_PERSISTENT; i++) {
+        AssertIntEQ(ctx->persistent[i].used, 0);
+    }
+    AssertIntEQ(b->privKey[rest - 1], 0xD4);
+
+    /* With the large key gone it is, and it is there after a restart */
+    FwPersistentFree(b);
+    AssertIntGT(resource_property(ctx, TPM_PT_HR_PERSISTENT_AVAIL), 0);
+    AssertIntEQ(PlEvict(ctx, object, PERSISTENT_FIRST), TPM_RC_SUCCESS);
+    savedSz = TransientObj(ctx, object)->privKeySize;
+    AssertIntGT(savedSz, 0);
+    memcpy(saved, TransientObj(ctx, object)->privKey, (size_t)savedSz);
+    AssertIntEQ(b->privKeySize, savedSz);
+    AssertTrue(b->privKey == ctx->privKeyPool + 150);
+    AssertIntEQ(memcmp(b->privKey, saved, (size_t)savedSz), 0);
+    FwPersistentFree(a);
+    FwPersistentFree(c);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertTrue(a->used && a->handle == PERSISTENT_FIRST);
+    AssertIntEQ(a->privKeySize, savedSz);
+    AssertTrue(a->privKey == ctx->privKeyPool);
+    AssertIntEQ(memcmp(a->privKey, saved, (size_t)savedSz), 0);
+#endif
+    PlDrop(ctx);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("Private key pool:", 0);
+}
+
+/* A journal whose keys do not fit the pool of this build is not loaded in
+ * part: the start fails and the journal stays as it is. */
+static void test_fwtpm_privkey_pool_journal(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_Object* obj;
+    static byte key[FWTPM_MAX_PRIVKEY_DER];
+    int count = FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER + 1;
+    int i;
+
+    if (count > FWTPM_MAX_PERSISTENT) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Private key pool smaller than a journal:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    /* Keys from outside the pool, as a build with a larger one has them */
+    memset(key, 0x77, sizeof(key));
+    for (i = 0; i < count; i++) {
+        obj = &ctx->persistent[i];
+        obj->used = 1;
+        obj->handle = PERSISTENT_FIRST + (UINT32)i;
+        obj->hierarchy = TPM_RH_OWNER;
+        obj->pub.type = TPM_ALG_KEYEDHASH;
+        obj->pub.nameAlg = TPM_ALG_SHA256;
+        obj->pub.parameters.keyedHashDetail.scheme.scheme = TPM_ALG_NULL;
+        obj->privKey = key;
+        obj->privKeySize = (int)sizeof(key);
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    for (i = 0; i < count; i++) {
+        memset(&ctx->persistent[i], 0, sizeof(ctx->persistent[i]));
+    }
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    PlJournalCheck(&gPlBase);
+
+    AssertIntNE(PlStart(ctx, 0), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlNow, &gPlBase));
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("Private key pool smaller than a journal:", 0);
+}
+#endif /* !NO_FILESYSTEM */
+
+#if !defined(NO_FILESYSTEM) || defined(FWTPM_FULL_POOLS)
+static FWTPM_NvIndex* PlNvFind(FWTPM_CTX* ctx, UINT32 nvIndex)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+        if (ctx->nvIndices[i].inUse &&
+                ctx->nvIndices[i].nvPublic.nvIndex == nvIndex) {
+            return &ctx->nvIndices[i];
+        }
+    }
+    return NULL;
+}
+
+static int PlNvDefine(FWTPM_CTX* ctx, UINT32 nvIndex, UINT16 size)
+{
+    int rspSize = 0;
+    int pos = BuildNvDefineCmd(gCmd, nvIndex, size,
+        TPMA_NV_OWNERREAD | TPMA_NV_OWNERWRITE | TPMA_NV_NO_DA);
+
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return (int)GetRspRC(gRsp);
+}
+#endif
+
+#ifndef NO_FILESYSTEM
+/* The data of the NV indices share one pool: an index takes its dataSize,
+ * an undefined index gives it back, and an index the pool has no room for
+ * is refused without a change to the others. */
+static void test_fwtpm_nv_data_pool(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_NvIndex* a;
+    FWTPM_NvIndex* c;
+    FWTPM_NvIndex* nv;
+    UINT32 base = NV_INDEX_FIRST + 0x100;
+    int count = 3;
+    int avail;
+    int sz;
+    int i;
+
+    if (FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 300 ||
+            FWTPM_NV_DATA_POOL_SIZE < 450) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV index data pool:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), FWTPM_NV_DATA_POOL_SIZE);
+
+    AssertIntEQ(PlNvDefine(ctx, base, 100), 0);
+    AssertIntEQ(PlNvDefine(ctx, base + 1, 300), 0);
+    AssertIntEQ(PlNvDefine(ctx, base + 2, 50), 0);
+    a = PlNvFind(ctx, base);
+    nv = PlNvFind(ctx, base + 1);
+    c = PlNvFind(ctx, base + 2);
+    AssertTrue(a != NULL && nv != NULL && c != NULL);
+    AssertTrue(a->data == ctx->nvDataPool);
+    AssertTrue(nv->data == ctx->nvDataPool + 100);
+    AssertTrue(c->data == ctx->nvDataPool + 400);
+    for (i = 0; i < 300; i++) {
+        AssertIntEQ(nv->data[i], 0);
+    }
+    memset(a->data, 0xA1, 100);
+    memset(nv->data, 0xB2, 300);
+    memset(c->data, 0xC3, 50);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), FWTPM_NV_DATA_POOL_SIZE - 450);
+
+    /* Fill what is left. One byte more is then refused, with an index slot
+     * still free, and no counter can be defined. */
+    avail = FWTPM_NV_DATA_POOL_SIZE - 450;
+    while (avail > 0 && count < FWTPM_MAX_NV_INDICES - 1) {
+        sz = (avail > FWTPM_MAX_NV_DATA) ? FWTPM_MAX_NV_DATA : avail;
+        AssertIntEQ(PlNvDefine(ctx, base + (UINT32)count, (UINT16)sz), 0);
+        nv = PlNvFind(ctx, base + (UINT32)count);
+        AssertNotNull(nv);
+        memset(nv->data, 0xD0 + count, (size_t)sz);
+        avail -= sz;
+        count++;
+    }
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), avail);
+    if (avail == 0) {
+        AssertIntEQ(PlNvDefine(ctx, base + 0x40, 1), TPM_RC_NV_SPACE);
+        AssertTrue(PlNvFind(ctx, base + 0x40) == NULL);
+        AssertIntEQ(resource_property(ctx, TPM_PT_NV_COUNTERS_AVAIL), 0);
+        AssertIntEQ(resource_property(ctx, TPM_PT_HR_NV_INDEX), count);
+    }
+
+    /* The bytes of an undefined index are used again: the data behind them
+     * move up */
+    AssertIntEQ(SendNvLockCmd(ctx, TPM_CC_NV_UndefineSpace, base + 1), 0);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), avail + 300);
+    AssertIntEQ(PlNvDefine(ctx, base + 1, 300), 0);
+    AssertTrue(a->data == ctx->nvDataPool);
+    AssertTrue(c->data == ctx->nvDataPool + 100);
+    for (i = 0; i < 100; i++) {
+        AssertIntEQ(a->data[i], 0xA1);
+    }
+    for (i = 0; i < 50; i++) {
+        AssertIntEQ(c->data[i], 0xC3);
+    }
+    nv = PlNvFind(ctx, base + 1);
+    AssertNotNull(nv);
+    AssertTrue(nv->data == ctx->nvDataPool + FWTPM_NV_DATA_POOL_SIZE -
+        avail - 300);
+    for (i = 0; i < 300; i++) {
+        AssertIntEQ(nv->data[i], 0);
+    }
+    for (i = 3; i < count; i++) {
+        nv = PlNvFind(ctx, base + (UINT32)i);
+        AssertNotNull(nv);
+        AssertIntEQ(nv->data[0], 0xD0 + i);
+        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], 0xD0 + i);
+    }
+
+    /* All of it is there after a restart */
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PlDrop(ctx);
+    AssertIntEQ(PlStart(ctx, 0), 0);
+    AssertIntEQ((int)FwNvDataPoolAvail(ctx), avail);
+    a = PlNvFind(ctx, base);
+    c = PlNvFind(ctx, base + 2);
+    AssertTrue(a != NULL && c != NULL);
+    AssertIntEQ(a->data[99], 0xA1);
+    AssertIntEQ(c->data[49], 0xC3);
+    for (i = 3; i < count; i++) {
+        nv = PlNvFind(ctx, base + (UINT32)i);
+        AssertNotNull(nv);
+        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], 0xD0 + i);
+    }
+    PlDrop(ctx);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV index data pool:", 0);
+}
+
+/* A journal whose NV data do not fit the pool of this build is not loaded in
+ * part: the start fails and the journal stays as it is. */
+static void test_fwtpm_nv_data_pool_journal(void)
+{
+    char dir[40];
+    int cwd;
+    FWTPM_CTX* ctx = &gPlRun;
+    PlDir none;
+    FWTPM_NvIndex* nv;
+    static byte data[FWTPM_MAX_NV_DATA];
+    int count = FWTPM_NV_DATA_POOL_SIZE / FWTPM_MAX_NV_DATA + 1;
+    int i;
+
+    if (count > FWTPM_MAX_NV_INDICES) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "NV index data pool smaller than a journal:");
+        return;
+    }
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&none);
+    PlDirStore(&none);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    /* Data from outside the pool, as a build with a larger one has them */
+    memset(data, 0x78, sizeof(data));
+    for (i = 0; i < count; i++) {
+        nv = &ctx->nvIndices[i];
+        nv->inUse = 1;
+        nv->nvPublic.nvIndex = NV_INDEX_FIRST + 0x200 + (UINT32)i;
+        nv->nvPublic.nameAlg = TPM_ALG_SHA256;
+        nv->nvPublic.attributes = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+            TPMA_NV_NO_DA | TPMA_NV_WRITTEN;
+        nv->nvPublic.dataSize = (UINT16)sizeof(data);
+        nv->written = 1;
+        nv->data = data;
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    for (i = 0; i < count; i++) {
+        memset(&ctx->nvIndices[i], 0, sizeof(ctx->nvIndices[i]));
+    }
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    PlJournalCheck(&gPlBase);
+
+    AssertIntNE(PlStart(ctx, 0), 0);
+    PlDrop(ctx);
+    PlDirLoad(&gPlNow);
+    AssertTrue(PlDirSame(&gPlNow, &gPlBase));
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV index data pool smaller than a journal:", 0);
+}
+#endif /* !NO_FILESYSTEM */
+
+/* Power cut tests for a custom NV HAL. The HAL keeps the journal in a RAM
+ * image and counts its writes and erases. It stops at a chosen one, as the
+ * file hook does: that operation and every later one do not reach the image.
+ * The context is dropped with the HAL stopped and a new one is started on
+ * the image as the cut left it. */
+#define RN_SIZE    (32 * 1024)
+#define RN_SECTOR  1024
+
+/* What the operation that is cut leaves behind */
+#define RN_TEAR_NONE    0 /* nothing */
+#define RN_TEAR_PREFIX  1 /* the first half of it */
+#define RN_TEAR_BITS    2 /* some of its bits */
+#define RN_TEAR_COUNT   3
+
+/* Cuts of one restart in an append-only build, see RnCutStride */
+#ifndef RN_CUT_SAMPLES
+#define RN_CUT_SAMPLES  8
+#endif
+
+/* The HAL of a run */
+#define RN_F_KEY      0x01
+#define RN_F_HOOKS    0x02 /* begin and commit */
+#define RN_F_APPEND   0x04 /* write-once, append-only */
+#define RN_F_NOERASE  0x08
+#define RN_F_FIXKEY   0x10 /* the key of the journal fixture */
+#define RN_F_TWO      0x20 /* two regions */
+#define RN_F_FLIP     0x40 /* the base image is in the other region */
+#define RN_F_COUNTER  0x80 /* a rollback counter */
+
+typedef struct RnHal {
+    byte img[RN_SIZE];
+    byte atBegin[RN_SIZE];
+    int flags;
+    word32 align;
+    int tear;
+    int ops;
+    int cutAt;
+    int fired;
+    int dead;
+    int inCommit;
+    int badProgram;
+    word32 rnd;
+} RnHal;
+
+typedef struct RnSeq {
+    const char* name;
+    PlOp op;
+    int flags;
+    int arg;
+    int fullSave;
+} RnSeq;
+
+static RnHal gRn;
+static word32 gRnCounter;
+static word32 gRnCounterBase;
+static int gRnCounterFail;
+static byte gRnBase[RN_SIZE];
+static byte gRnCut[RN_SIZE];
+static int gRnCuts;
+static int gRnSecondCuts;
+
+static int RnRead(void* c, word32 off, byte* buf, word32 sz)
+{
+    (void)c;
+    if ((size_t)off + sz > RN_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    memcpy(buf, gRn.img + off, sz);
+    return TPM_RC_SUCCESS;
+}
+
+static byte RnRand(void)
+{
+    gRn.rnd = gRn.rnd * 1103515245U + 12345U;
+    return (byte)(gRn.rnd >> 16);
+}
+
+/* Count one operation. Returns 1 when this is the one that is cut. */
+static int RnStep(void)
+{
+    gRn.ops++;
+    if (gRn.cutAt == 0 || gRn.ops != gRn.cutAt) {
+        return 0;
+    }
+    gRn.dead = 1;
+    gRn.fired = 1;
+    if (gPlLive != NULL) {
+        PlLiveSeeds(gPlLive);
+    }
+    /* A commit that was not finished did not happen */
+    if (gRn.inCommit) {
+        memcpy(gRn.img, gRn.atBegin, sizeof(gRn.img));
+    }
+    return 1;
+}
+
+static int RnWrite(void* c, word32 off, const byte* buf, word32 sz)
+{
+    word32 i;
+    word32 n = sz;
+    int cut;
+    byte v, r;
+
+    (void)c;
+    if (gRn.dead || (size_t)off + sz > RN_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    cut = RnStep();
+    if (cut) {
+        if (gRn.inCommit || gRn.tear == RN_TEAR_NONE) {
+            return TPM_RC_FAILURE;
+        }
+        if (gRn.tear == RN_TEAR_PREFIX) {
+            n = sz / 2;
+        }
+    }
+    if ((gRn.flags & RN_F_APPEND) && gRn.align > 1 &&
+            ((off % gRn.align) != 0 || (sz % gRn.align) != 0)) {
+        gRn.badProgram++;
+    }
+    for (i = 0; i < n; i++) {
+        v = buf[i];
+        if (gRn.flags & RN_F_APPEND) {
+            /* a program only clears bits */
+            if ((gRn.img[off + i] & v) != v) {
+                gRn.badProgram++;
+            }
+            v &= gRn.img[off + i];
+        }
+        if (cut && gRn.tear == RN_TEAR_BITS) {
+            r = RnRand();
+            v = (byte)((gRn.img[off + i] & ~r) | (v & r));
+        }
+        gRn.img[off + i] = v;
+    }
+    return cut ? TPM_RC_FAILURE : TPM_RC_SUCCESS;
+}
+
+static int RnErase(void* c, word32 off, word32 sz)
+{
+    word32 i;
+    word32 n = sz;
+    int cut;
+
+    (void)c;
+    if (gRn.dead || (size_t)off + sz > RN_SIZE) {
+        return TPM_RC_FAILURE;
+    }
+    if ((off % RN_SECTOR) != 0) {
+        gRn.badProgram++;
+    }
+    cut = RnStep();
+    if (cut) {
+        if (gRn.inCommit || gRn.tear == RN_TEAR_NONE) {
+            return TPM_RC_FAILURE;
+        }
+        /* some of the sectors, and one of them only in part */
+        n = (sz / 2 / RN_SECTOR) * RN_SECTOR;
+        if (gRn.tear == RN_TEAR_BITS) {
+            for (i = n; i < n + RN_SECTOR && i < sz; i++) {
+                gRn.img[off + i] |= RnRand();
+            }
+        }
+    }
+    memset(gRn.img + off, 0xFF, n);
+    return cut ? TPM_RC_FAILURE : TPM_RC_SUCCESS;
+}
+
+static int RnKey(void* c, byte* key, word32* keySz)
+{
+    (void)c;
+    memset(key, 0x5A, 32);
+    if (gRn.flags & RN_F_FIXKEY) {
+        memcpy(key, gPlFixtureKey, 32);
+    }
+    *keySz = 32;
+    return 0;
+}
+
+static int RnBegin(void* c)
+{
+    (void)c;
+    if (gRn.dead || gRn.inCommit) {
+        return TPM_RC_FAILURE;
+    }
+    memcpy(gRn.atBegin, gRn.img, sizeof(gRn.atBegin));
+    gRn.inCommit = 1;
+    return TPM_RC_SUCCESS;
+}
+
+static int RnCommit(void* c, int aborted)
+{
+    (void)c;
+    if (gRn.dead || !gRn.inCommit) {
+        return TPM_RC_FAILURE;
+    }
+    gRn.inCommit = 0;
+    if (aborted) {
+        memcpy(gRn.img, gRn.atBegin, sizeof(gRn.img));
+    }
+    return TPM_RC_SUCCESS;
+}
+
+static int RnReadCounter(void* c, word32* value)
+{
+    (void)c;
+    *value = gRnCounter;
+    return TPM_RC_SUCCESS;
+}
+
+static int RnAdvanceCounter(void* c, word32 value)
+{
+    (void)c;
+    if (gRnCounterFail || value <= gRnCounter) {
+        return TPM_RC_FAILURE;
+    }
+    gRnCounter = value;
+    return TPM_RC_SUCCESS;
+}
+
+static void RnSetHal(FWTPM_CTX* ctx)
+{
+    FWTPM_NV_HAL hal;
+
+    memset(&hal, 0, sizeof(hal));
+    hal.read = RnRead;
+    hal.write = RnWrite;
+    if (!(gRn.flags & RN_F_NOERASE)) {
+        hal.erase = RnErase;
+    }
+    if (gRn.flags & RN_F_KEY) {
+        hal.get_integrity_key = RnKey;
+    }
+    if (gRn.flags & RN_F_HOOKS) {
+        hal.begin = RnBegin;
+        hal.commit = RnCommit;
+    }
+    if (gRn.flags & RN_F_COUNTER) {
+        hal.read_counter = RnReadCounter;
+        hal.advance_counter = RnAdvanceCounter;
+    }
+    hal.maxSize = RN_SIZE;
+    hal.writeAlign = gRn.align;
+    hal.appendOnly = (gRn.flags & RN_F_APPEND) ? 1 : 0;
+    hal.twoRegions = (gRn.flags & RN_F_TWO) ? 1 : 0;
+    AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+    AssertIntEQ(FWTPM_Clock_SetHAL(ctx, PlClock, NULL), 0);
+}
+
+/* Cut before operation cutAt, counted from here */
+static void RnArm(FWTPM_CTX* live, int cutAt)
+{
+    gPlLive = live;
+    gRn.ops = 0;
+    gRn.cutAt = cutAt;
+    gRn.fired = 0;
+    gRn.dead = 0;
+    gRn.inCommit = 0;
+}
+
+static int RnStart(FWTPM_CTX* ctx, int startup)
+{
+    int rc;
+    int rspSize = 0;
+    int cmdSz;
+
+    memset(ctx, 0, sizeof(*ctx));
+    RnSetHal(ctx);
+    rc = FWTPM_Init(ctx);
+    if (rc == 0 && startup) {
+        cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Startup);
+        PutU16BE(gCmd + cmdSz, TPM_SU_CLEAR);
+        cmdSz += 2;
+        rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        if (rc == 0) {
+            rc = (int)GetRspRC(gRsp);
+        }
+    }
+    return rc;
+}
+
+/* Drop a context with the HAL stopped */
+static void RnDrop(FWTPM_CTX* ctx)
+{
+    gRn.dead = 1;
+    (void)FWTPM_Cleanup(ctx);
+    gRn.dead = 0;
+    gRn.cutAt = 0;
+    gRn.inCommit = 0;
+}
+
+static int RnRestart(PlState* got)
+{
+    int rc;
+
+    RnArm(NULL, 0);
+    rc = RnStart(&gPlLoad, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    PlCapture(&gPlLoad, got);
+    RnDrop(&gPlLoad);
+    AssertIntEQ(gRn.badProgram, 0);
+    return 0;
+}
+
+static int RnOpFirstStart(FWTPM_CTX* ctx)
+{
+    RnSetHal(ctx);
+    return FWTPM_Init(ctx);
+}
+
+/* The state is the one a first start leaves, whichever seeds it has. The
+ * three seeds come first. */
+static int RnIsFirstState(const PlState* got)
+{
+    int i;
+
+    for (i = 3; i < PL_FIELD_COUNT; i++) {
+        if (memcmp((const byte*)got + gPlFields[i].off,
+                (const byte*)&gPlAfter + gPlFields[i].off,
+                gPlFields[i].sz) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Restart on the image as the cut left it */
+static int RnCutResult(int flags)
+{
+    int res, ok;
+    UINT64 clock;
+
+    memcpy(gRnCut, gRn.img, sizeof(gRnCut));
+    if (RnRestart(&gPlGot) != 0) {
+        return PL_NOSTART;
+    }
+    memcpy(&gPlWant, &gPlAfter, sizeof(gPlWant));
+    if (flags & PL_F_SEED_O) {
+        memcpy(gPlWant.ownerSeed, gPlLiveSeeds[0], FWTPM_SEED_SIZE);
+    }
+    if (flags & PL_F_SEED_E) {
+        memcpy(gPlWant.endorsementSeed, gPlLiveSeeds[1], FWTPM_SEED_SIZE);
+    }
+    if (flags & PL_F_SEED_P) {
+        memcpy(gPlWant.platformSeed, gPlLiveSeeds[2], FWTPM_SEED_SIZE);
+    }
+    res = PlClassify(&gPlGot, (flags & PL_F_FIRST) ? NULL : &gPlBefore,
+        &gPlWant);
+    if (res == PL_OTHER) {
+        /* with the clock of the state before or after, what a sequence may
+         * leave */
+        clock = gPlGot.clock;
+        ok = PL_BEFORE | PL_AFTER | ((flags & PL_F_MULTI) ? PL_PART : 0);
+        gPlGot.clock = gPlBefore.clock;
+        if (PlClassify(&gPlGot, &gPlBefore, &gPlWant) & ok) {
+            res = PL_CLOCK;
+        }
+        gPlGot.clock = gPlWant.clock;
+        if (PlClassify(&gPlGot, &gPlBefore, &gPlWant) & ok) {
+            res = PL_CLOCK;
+        }
+        gPlGot.clock = clock;
+    }
+    /* There was no state before a first start: a restart that does not have
+     * the state after it has started for the first time itself */
+    if ((flags & PL_F_FIRST) && res != PL_AFTER) {
+        res = RnIsFirstState(&gPlGot) ? PL_BEFORE : PL_OTHER;
+    }
+    return res;
+}
+
+/* Run a sequence on the base image, cut before operation cutAt (0 for no
+ * cut). The HAL is left stopped. */
+static int RnRunOp(PlOp op, int flags, int cutAt, int* isLive)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    int rc;
+
+    gPlClockMs = 1000;
+    if (flags & PL_F_FIRST) {
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        memset(ctx, 0, sizeof(*ctx));
+        RnArm(ctx, cutAt);
+        rc = op(ctx);
+        *isLive = (rc == 0);
+    }
+    else {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        AssertIntEQ(RnStart(ctx, flags & PL_F_STARTUP), 0);
+        RnArm(ctx, cutAt);
+        rc = op(ctx);
+        *isLive = 1;
+    }
+    if (cutAt == 0) {
+        PlLiveSeeds(ctx);
+    }
+    gRn.dead = 1;
+    return rc;
+}
+
+static void RnRunDrop(int isLive)
+{
+    if (isLive) {
+        RnDrop(&gPlRun);
+    }
+    gRn.dead = 0;
+    gRn.cutAt = 0;
+    gRn.inCommit = 0;
+}
+
+static void RnCheck(const RnSeq* seq, int n, int total, int m, int res,
+    int allowed)
+{
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    int i;
+
+    (void)allowed;
+    if (res == PL_OTHER) {
+        for (i = 0; i < PL_FIELD_COUNT; i++) {
+            if (memcmp((const byte*)&gPlGot + gPlFields[i].off,
+                    (const byte*)&gPlBefore + gPlFields[i].off,
+                    gPlFields[i].sz) != 0 &&
+                memcmp((const byte*)&gPlGot + gPlFields[i].off,
+                    (const byte*)&gPlWant + gPlFields[i].off,
+                    gPlFields[i].sz) != 0) {
+                printf("    other: %s\n", gPlFields[i].name);
+            }
+        }
+    }
+    if (m == 0) {
+        printf("  %-22s tear %d cut %2d/%-2d -> %s\n", seq->name, gRn.tear,
+            n, total, PlResultName(res));
+    }
+    else {
+        printf("  %-22s tear %d cut %2d/%-2d, restart cut %d -> %s\n",
+            seq->name, gRn.tear, n, total, m, PlResultName(res));
+    }
+#else
+    (void)seq;
+    (void)n;
+    (void)total;
+    (void)m;
+    AssertIntNE(res & allowed, 0);
+#endif
+}
+
+/* How far apart the cuts of a restart that has total operations are: 1, for
+ * every one of them. An append-only build restarts with many more, so it
+ * takes the first, the last and about RN_CUT_SAMPLES between them, a prime
+ * apart so that they are not at the same write of each record.
+ * FWTPM_TEST_NV_CUT_ALL has it take every one as well. */
+static int RnCutStride(int total)
+{
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_TEST_NV_CUT_ALL)
+    int p = total / RN_CUT_SAMPLES;
+    int d;
+
+    if (p < 2) {
+        return 1;
+    }
+    for (p |= 1; ; p += 2) {
+        for (d = 3; d * d <= p && p % d != 0; d += 2) {
+        }
+        if (d * d > p) {
+            return p;
+        }
+    }
+#else
+    (void)total;
+    return 1;
+#endif
+}
+
+/* The cut after m, in the restart of the image that cut n left. The second
+ * one moves with n so that the images are not all cut at the same writes. */
+static int RnNextCut(int m, int stride, int total, int n)
+{
+    int next = (m == 1) ? 2 + n % stride : m + stride;
+
+    return (m < total && next > total) ? total : next;
+}
+
+/* Cut a sequence before each of its writes and erases and restart. Then cut
+ * that restart before each of its own and restart again. */
+static void RnRunCuts(const RnSeq* seq, int allowed)
+{
+    static byte afterCut[RN_SIZE];
+    int flags = seq->flags;
+    int n, m, mTotal, mStep, total, isLive, rc, fired, res;
+
+    gPlArg = seq->arg;
+    if (flags & PL_F_MULTI) {
+        allowed |= PL_PART;
+    }
+    if (!(flags & PL_F_FIRST)) {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        AssertIntEQ(RnStart(&gPlRun, flags & PL_F_STARTUP), 0);
+        RnDrop(&gPlRun);
+        AssertIntEQ(RnRestart(&gPlBefore), 0);
+    }
+
+    AssertIntEQ(RnRunOp(seq->op, flags, 0, &isLive), 0);
+    total = gRn.ops;
+    RnRunDrop(isLive);
+    AssertIntGT(total, 0);
+    AssertIntEQ(RnRestart(&gPlAfter), 0);
+    if (!(flags & PL_F_FIRST)) {
+        AssertIntNE(memcmp(&gPlBefore, &gPlAfter, sizeof(gPlAfter)), 0);
+    }
+
+    for (n = 1; n <= total; n++) {
+        (void)RnRunOp(seq->op, flags, n, &isLive);
+        AssertIntEQ(gRn.fired, 1);
+        RnRunDrop(isLive);
+        res = RnCutResult(flags);
+        RnCheck(seq, n, total, 0, res, allowed);
+        gRnCuts++;
+        memcpy(afterCut, gRnCut, sizeof(afterCut));
+        mTotal = gRn.ops;
+        mStep = RnCutStride(mTotal);
+
+        for (m = 1; m < RN_SIZE; m = RnNextCut(m, mStep, mTotal, n)) {
+            memcpy(gRn.img, afterCut, sizeof(gRn.img));
+            gPlClockMs = 1000;
+            memset(&gPlRun, 0, sizeof(gPlRun));
+            RnArm((flags & PL_F_FIRST) ? &gPlRun : NULL, m);
+            RnSetHal(&gPlRun);
+            rc = FWTPM_Init(&gPlRun);
+            fired = gRn.fired;
+            gRn.dead = 1;
+            RnRunDrop(rc == 0);
+            if (!fired) {
+                break;
+            }
+            res = RnCutResult(flags);
+            RnCheck(seq, n, total, m, res, allowed);
+            gRnSecondCuts++;
+        }
+        AssertIntLE(m, RN_SIZE - 1);
+    }
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  %-22s tear %d: %d cut points\n", seq->name, gRn.tear, total);
+#endif
+}
+
+static const RnSeq gRnSeqs[] = {
+    { "seeds", PlOpSeeds, PL_F_MULTI, 0, 0 },
+    { "owner auth", PlOpAuth, 0, (int)TPM_RH_OWNER, 0 },
+    { "endorsement auth", PlOpAuth, 0, (int)TPM_RH_ENDORSEMENT, 0 },
+    { "platform auth", PlOpAuth, 0, (int)TPM_RH_PLATFORM, 0 },
+    { "lockout auth", PlOpAuth, 0, (int)TPM_RH_LOCKOUT, 0 },
+    { "PCR state", PlOpPcrState, 0, 0, 0 },
+    { "PCR auth", PlOpPcrAuth, 0, 0, 0 },
+    { "flags", PlOpFlags, 0, 0, 0 },
+    { "configs", PlOpConfigs, 0, 0, 0 },
+    { "clock", PlOpClock, 0, 0, 0 },
+    { "hierarchy policy", PlOpPolicy, 0, 0, 0 },
+    { "NV index", PlOpNvIndex, 0, 0, 0 },
+    { "NV index delete", PlOpNvDelete, 0, 0, 0 },
+    { "NV global lock", PlOpNvGlobalLock, 0, 0, 0 },
+    { "persistent", PlOpPersistent, 0, 0, 0 },
+    { "persistent delete", PlOpPersistentDelete, 0, 0, 0 },
+    { "primary cache", PlOpPrimaryCache, 0, 0, 0 },
+    { "full save", PlOpSave, 0, 0, 1 },
+    { "journal full", PlOpFull, 0, 0, 1 },
+    { "journal full, delete", PlOpFullDelete, 0, 0, 1 },
+    { "Shutdown", PlOpShutdown, PL_F_STARTUP, 0, 1 },
+    { "Clear", PlOpPlatformCmd, PL_F_STARTUP | PL_F_MULTI | PL_F_SEED_O,
+        (int)TPM_CC_Clear, 1 },
+    { "ChangeEPS", PlOpPlatformCmd, PL_F_STARTUP | PL_F_SEED_E,
+        (int)TPM_CC_ChangeEPS, 1 },
+    { "ChangePPS", PlOpPlatformCmd, PL_F_STARTUP | PL_F_SEED_P,
+        (int)TPM_CC_ChangePPS, 1 },
+    { "PCR_Allocate", PlOpPcrAllocate, PL_F_STARTUP, 0, 1 },
+    { "first start", RnOpFirstStart,
+        PL_F_FIRST | PL_F_SEED_O | PL_F_SEED_E | PL_F_SEED_P, 0, 1 }
+};
+#define RN_SEQ_COUNT ((int)(sizeof(gRnSeqs) / sizeof(gRnSeqs[0])))
+
+/* Select the HAL of the runs that follow and give it the base image */
+static void RnMakeBase(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = flags;
+    gRn.align = align;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRnCounter = 0;
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    if (flags & RN_F_FLIP) {
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    }
+    RnDrop(ctx);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+    gRnCounterBase = gRnCounter;
+
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.ownerAuth.size, 4);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+    AssertIntEQ((int)gPlGot.clock, 1000);
+}
+
+/* What a restart may find after a cut. A HAL with commit boundaries keeps
+ * the state before the commit or the one after it. Without them a cut in an
+ * append costs that append at most, and a cut in a full save, which erases
+ * the one region there is, can lose the journal. A format 4 journal is lost
+ * by a cut in any commit, and an append-only one that is rewritten to drop a
+ * torn tail gets a new Clock checkpoint. With two regions a full save keeps
+ * the state as well; only the first start has none to keep. */
+static int RnAllowed(const RnSeq* seq)
+{
+    int allowed = PL_BEFORE | PL_AFTER;
+
+    if (gRn.flags & RN_F_HOOKS) {
+        return allowed;
+    }
+#ifdef FWTPM_NV_FORMAT4
+    allowed |= PL_FRESH;
+#else
+    if (gRn.flags & RN_F_TWO) {
+        return (seq->flags & PL_F_FIRST) ? (allowed | PL_FRESH) : allowed;
+    }
+#endif
+    if (seq->fullSave) {
+        allowed |= PL_FRESH;
+    }
+#ifdef FWTPM_NV_FORMAT4
+    if (gRn.flags & RN_F_APPEND) {
+        allowed |= PL_CLOCK;
+    }
+#endif
+    return allowed;
+}
+
+static void RnRunAll(const char* what, int flags, word32 align, int tears)
+{
+    int i, t;
+
+    RnMakeBase(flags, align);
+    for (t = 0; t < RN_TEAR_COUNT; t++) {
+        if (!(tears & (1 << t))) {
+            continue;
+        }
+        gRn.tear = t;
+        for (i = 0; i < RN_SEQ_COUNT; i++) {
+            /* these make the journal full by moving the end of the HAL */
+            if ((flags & RN_F_TWO) && (gRnSeqs[i].op == PlOpFull ||
+                    gRnSeqs[i].op == PlOpFullDelete)) {
+                continue;
+            }
+            RnRunCuts(&gRnSeqs[i], RnAllowed(&gRnSeqs[i]));
+        }
+    }
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  == %s: %d cuts, %d second cuts so far\n", what, gRnCuts,
+        gRnSecondCuts);
+#else
+    (void)what;
+#endif
+}
+
+/* A custom HAL gets a format 5 journal: a header that is written once, the
+ * entries of the full save and its commit record. An append adds an entry
+ * and a commit record behind that and changes no byte before them. */
+static void test_fwtpm_nv_format5_layout(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    static byte before[RN_SIZE];
+    FWTPM_CTX* ctx = &gPlRun;
+    byte seed[FWTPM_SEED_SIZE];
+    word32 first, seal, end, end2 = 0;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV5_VERSION);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 8), 2); /* the second full save */
+    AssertIntEQ(FwLoadU32LE(gRn.img + 12), RN_SIZE);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 16), 1);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 20), 0);
+    first = NvImgFirstEntry(gRn.img);
+    AssertIntEQ(first, 36);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 32), 0xFFFFFFFFUL); /* retire slot */
+    AssertIntEQ(FwLoadU16LE(gRn.img + first), FWTPM_NV_TAG_OWNER_SEED);
+    seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
+    AssertIntGT(seal, first);
+    AssertIntEQ(end, seal + 4 + WC_SHA256_DIGEST_SIZE + 4);
+    AssertIntEQ(FwLoadU32LE(gRn.img + seal + 4 + WC_SHA256_DIGEST_SIZE),
+        ctx->nvGen);
+    AssertIntEQ(end, ctx->nvWritePos);
+    AssertIntEQ(FwLoadU16LE(gRn.img + end), FWTPM_NV_TAG_FREE);
+
+    memcpy(before, gRn.img, sizeof(before));
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(memcmp(before, gRn.img, end), 0);
+    AssertIntEQ(FwLoadU16LE(gRn.img + end), FWTPM_NV_TAG_FLAGS);
+    AssertIntEQ(NvImgSeal(gRn.img, RN_SIZE, 1, &end2), end + 4 +
+        FwLoadU16LE(gRn.img + end + 2));
+    AssertIntEQ(end2, ctx->nvWritePos);
+    memcpy(seed, ctx->ownerSeed, sizeof(seed));
+    RnDrop(ctx);
+
+    /* Damage in a later commit costs that commit and what follows it; the
+     * next append is written over them */
+    memcpy(before, gRn.img, sizeof(before));
+    gRn.img[end + 4] ^= 0x01;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    AssertIntEQ(ctx->disableClear, 0);
+    AssertIntEQ(ctx->nvWritePos, end);
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    RnDrop(ctx);
+    AssertIntEQ(memcmp(before, gRn.img, sizeof(before)), 0);
+    /* Damage in the header or in the first commit leaves no journal */
+    gRn.img[first + 4] ^= 0x01;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    RnDrop(ctx);
+    memcpy(gRn.img, before, sizeof(before));
+    gRn.img[9] ^= 0x01;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntNE(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    RnDrop(ctx);
+
+    /* The same HAL kept on format 4 does not read the journal, and keeps it */
+    FWTPM_NV_TestFormat4(1);
+    memcpy(gRn.img, before, sizeof(before));
+    AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+    AssertIntEQ(memcmp(before, gRn.img, sizeof(before)), 0);
+    RnDrop(ctx);
+    FWTPM_NV_TestFormat4(0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    RnDrop(ctx);
+    fwtpm_pass("NV format 5 journal layout:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV format 5 journal layout:");
+#endif
+}
+
+#ifndef FWTPM_NV_FORMAT4
+/* Clear the lowest set bit of a byte, as write-once flash can */
+static void RnClearBit(word32 at)
+{
+    byte b = gRn.img[at];
+
+    AssertIntNE(b, 0);
+    gRn.img[at] = (byte)(b & (b - 1));
+}
+
+/* A journal put back, or a newest commit made to read as a cut one, is
+ * behind the counter and does not load */
+static void RnCounterRun(int flags, word32 align)
+{
+    static byte older[RN_SIZE];
+    static byte cur[RN_SIZE];
+    FWTPM_CTX* ctx = &gPlRun;
+    byte seed[FWTPM_SEED_SIZE];
+    word32 seal;
+    word32 end;
+    int i;
+    int rc;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = flags | RN_F_COUNTER;
+    gRn.align = align;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRnCounter = 5;
+    gRnCounterFail = 0;
+
+    /* A new journal goes on from the counter */
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 6);
+    AssertIntEQ(ctx->nvGen, 6);
+    memcpy(seed, ctx->ownerSeed, sizeof(seed));
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 7);
+    memcpy(older, gRn.img, sizeof(older));
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 8);
+    RnDrop(ctx);
+    memcpy(cur, gRn.img, sizeof(cur));
+
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+    AssertIntEQ(ctx->disableClear, 0);
+    AssertIntEQ(ctx->nvGen, 8);
+    RnDrop(ctx);
+
+    /* An earlier journal put back */
+    memcpy(gRn.img, older, sizeof(older));
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memcpy(gRn.img, cur, sizeof(cur));
+
+    /* Bits cleared in the tag or the length of the newest commit */
+    seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
+    RnClearBit(seal);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memcpy(gRn.img, cur, sizeof(cur));
+    RnClearBit(seal + 2);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memcpy(gRn.img, cur, sizeof(cur));
+
+    /* A counter two behind is not a cut */
+    gRnCounter = 6;
+    AssertIntNE(RnStart(ctx, 0), 0);
+
+    /* One behind is a cut between the commit and the advance */
+    gRnCounter = 7;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 8);
+    AssertIntEQ(ctx->disableClear, 0);
+
+    /* A change whose advance fails is saved. Nothing more is written until
+     * the counter has moved. */
+    gRnCounterFail = 1;
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 8);
+    memcpy(cur, gRn.img, sizeof(cur));
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(FWTPM_NV_Save(ctx), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(memcmp(cur, gRn.img, sizeof(cur)), 0);
+    AssertIntEQ(ctx->nvGen, 9);
+    RnDrop(ctx);
+
+    /* A start that cannot count it loads it, and writes nothing */
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 8);
+    AssertIntEQ(ctx->disableClear, 1);
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(memcmp(cur, gRn.img, sizeof(cur)), 0);
+    gRnCounterFail = 0;
+    RnDrop(ctx);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRnCounter, 9);
+    AssertIntEQ(ctx->disableClear, 1);
+    AssertIntEQ(memcmp(ctx->ownerSeed, seed, sizeof(seed)), 0);
+
+    /* ... or until the next change moves it first */
+    gRnCounterFail = 1;
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 9);
+    gRnCounterFail = 0;
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntEQ(gRnCounter, 11);
+    AssertIntEQ(ctx->nvGen, 11);
+    RnDrop(ctx);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(ctx->disableClear, 1);
+
+    /* A change that finds the journal full is a full save and then its own
+     * record: the save is made and the record is held back */
+    for (i = 0; i < 2 && !(flags & RN_F_TWO); i++) {
+        gRnCounterFail = 1;
+        ctx->nvHal.maxSize = ctx->nvWritePos + WC_SHA256_DIGEST_SIZE + 2;
+        if (i == 0) {
+            rc = FWTPM_NV_GlobalWriteLock(ctx);
+        }
+        else {
+            rc = FWTPM_NV_DeletePersistent(ctx, 0);
+        }
+        AssertIntEQ(rc, TPM_RC_NV_UNAVAILABLE);
+        AssertIntEQ(ctx->nvGen, 12 + i);
+        AssertIntEQ(gRnCounter, 11 + i);
+        RnDrop(ctx);
+        gRnCounterFail = 0;
+        AssertIntEQ(RnStart(ctx, 0), 0);
+        AssertIntEQ(gRnCounter, 12 + i);
+        AssertIntEQ(ctx->disableClear, 1);
+    }
+    RnDrop(ctx);
+
+    /* Without the counter the same bit clear goes back a commit */
+    memcpy(cur, gRn.img, sizeof(cur));
+    seal = NvImgSeal(gRn.img, RN_SIZE, 1, &end);
+    RnClearBit(seal);
+    gRn.flags &= ~RN_F_COUNTER;
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(ctx->disableClear, 0);
+    RnDrop(ctx);
+    memcpy(gRn.img, cur, sizeof(cur));
+}
+#endif /* !FWTPM_NV_FORMAT4 */
+
+#ifndef FWTPM_NV_FORMAT4
+/* Offset behind the last byte of an image that is not erased */
+static word32 RnLastUsed(const byte* img)
+{
+    word32 used = 0;
+    word32 i;
+
+    for (i = 0; i < RN_SIZE; i++) {
+        if (img[i] != 0xFF) {
+            used = i + 1;
+        }
+    }
+    return used;
+}
+
+/* Start on the image as it is with the HAL kept on format 4, which leaves a
+ * format 4 journal as it is, and say what it holds */
+static void RnState4(PlState* st)
+{
+    static byte img[RN_SIZE];
+
+    memcpy(img, gRn.img, sizeof(img));
+    FWTPM_NV_TestFormat4(1);
+    AssertIntEQ(RnRestart(st), 0);
+    FWTPM_NV_TestFormat4(0);
+    memcpy(gRn.img, img, sizeof(gRn.img));
+}
+
+/* Give the HAL a format 4 journal with the base state. With fill it has so
+ * many appended records that no full save fits behind them. */
+static void RnMakeBase4(int flags, word32 align, int fill)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    FWTPM_NV_TestFormat4(1);
+    RnMakeBase(flags, align);
+    if (fill) {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        AssertIntEQ(RnStart(ctx, 0), 0);
+        while (ctx->nvWritePos < RN_SIZE - 1024) {
+            AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+        }
+        RnDrop(ctx);
+        memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+    }
+    FWTPM_NV_TestFormat4(0);
+    AssertIntEQ(FwLoadU32LE(gRnBase), FWTPM_NV_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRnBase + 4), FWTPM_NV_VERSION);
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnState4(&gPlBefore);
+}
+
+static void RnAssertSame(const PlState* got, const PlState* want)
+{
+    int i;
+
+    for (i = 0; i < PL_FIELD_COUNT; i++) {
+        if (memcmp((const byte*)got + gPlFields[i].off,
+                (const byte*)want + gPlFields[i].off, gPlFields[i].sz) != 0) {
+            printf("  state differs: %s\n", gPlFields[i].name);
+        }
+    }
+    AssertIntEQ(memcmp(got, want, sizeof(*got)), 0);
+}
+
+/* Start on the image and stop before operation cutAt of that start */
+static int RnStartCut(int cutAt)
+{
+    int rc;
+    int fired;
+
+    gPlClockMs = 1000;
+    memset(&gPlRun, 0, sizeof(gPlRun));
+    RnArm(NULL, cutAt);
+    RnSetHal(&gPlRun);
+    rc = FWTPM_Init(&gPlRun);
+    fired = gRn.fired;
+    gRn.dead = 1;
+    RnRunDrop(rc == 0);
+    return fired;
+}
+
+/* The first start on a format 4 journal converts it. Cut that start before
+ * each of its writes, and the start after it too: every restart has the
+ * state of the format 4 journal. */
+static void RnMigrateCuts(int tears)
+{
+    static byte afterCut[RN_SIZE];
+    word32 counterAfterCut;
+    int n, m, mTotal, mStep, t, total;
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    gRnCounter = gRnCounterBase;
+    AssertIntEQ(RnStartCut(0), 0);
+    total = gRn.ops;
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    RnAssertSame(&gPlGot, &gPlBefore);
+
+    for (t = 0; t < RN_TEAR_COUNT; t++) {
+        if (!(tears & (1 << t))) {
+            continue;
+        }
+        gRn.tear = t;
+        for (n = 1; n <= total; n++) {
+            memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+            gRnCounter = gRnCounterBase;
+            AssertIntEQ(RnStartCut(n), 1);
+            memcpy(afterCut, gRn.img, sizeof(afterCut));
+            counterAfterCut = gRnCounter;
+            AssertIntEQ(RnRestart(&gPlGot), 0);
+            RnAssertSame(&gPlGot, &gPlBefore);
+            gRnCuts++;
+            mTotal = gRn.ops;
+            mStep = RnCutStride(mTotal);
+
+            for (m = 1; m < RN_SIZE; m = RnNextCut(m, mStep, mTotal, n)) {
+                memcpy(gRn.img, afterCut, sizeof(gRn.img));
+                gRnCounter = counterAfterCut;
+                if (!RnStartCut(m)) {
+                    break;
+                }
+                AssertIntEQ(RnRestart(&gPlGot), 0);
+                RnAssertSame(&gPlGot, &gPlBefore);
+                gRnSecondCuts++;
+            }
+        }
+    }
+    gRn.tear = RN_TEAR_NONE;
+#ifdef FWTPM_TEST_NV_CUT_REPORT
+    printf("  migration, HAL flags %d align %d: %d writes; %d cuts, "
+        "%d second cuts so far\n", gRn.flags, (int)gRn.align, total, gRnCuts,
+        gRnSecondCuts);
+#endif
+}
+
+/* A format 4 journal with room behind it is converted by a format 5 image
+ * written there. The format 4 journal is not written to. Appends go to the
+ * image, and the next full save moves the journal to the start. */
+static void RnMigrateStaged(int flags, word32 align, int tears)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    word32 end4;
+
+    RnMakeBase4(flags, align, 0);
+    RnMigrateCuts(tears);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    end4 = RnLastUsed(gRnBase);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntGT(gRn.ops, 0);
+    AssertIntEQ(ctx->nvFmt5, 1);
+    AssertIntEQ(ctx->nvStaged, 1);
+    AssertTrue(ctx->nvBase >= end4);
+    AssertIntEQ(memcmp(gRn.img, gRnBase, end4), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + ctx->nvBase), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU16LE(gRn.img + ctx->nvBase + 18) &
+        FWTPM_NV5_FLAG_STAGED, FWTPM_NV5_FLAG_STAGED);
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    RnDrop(ctx);
+
+    /* A restart finds the image and writes nothing */
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRn.ops, 0);
+    AssertIntEQ(ctx->nvStaged, 1);
+    AssertIntEQ(ctx->disableClear, 1);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvStaged, 0);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.flags[0], 1);
+    AssertIntEQ(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+}
+
+/* A format 4 journal that leaves no room for a full save behind it. A HAL
+ * with commit boundaries rewrites it as one commit. Any other stays on
+ * format 4, with nothing written, until its next full save. */
+static void RnMigrateNoRoom(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    RnMakeBase4(flags, align, 1);
+    RnMigrateCuts(0x1);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    if (flags & RN_F_HOOKS) {
+        AssertIntGT(gRn.ops, 0);
+        AssertIntEQ(ctx->nvFmt5, 1);
+        AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    }
+    else {
+        AssertIntEQ(gRn.ops, 0);
+        AssertIntEQ(ctx->nvFmt5, 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+        /* the journal is in use as it was */
+        ctx->disableClear = 1;
+        AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+        AssertIntEQ(ctx->nvFmt5, 0);
+        AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV_MAGIC);
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+        AssertIntEQ(ctx->nvFmt5, 1);
+        AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    }
+    AssertIntEQ(ctx->nvStaged, 0);
+    AssertIntEQ(ctx->nvBase, 0);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        FWTPM_SEED_SIZE), 0);
+    AssertIntEQ(gPlGot.nvIndex.inUse, 1);
+    AssertIntEQ(gPlGot.persistent.used, 1);
+}
+
+/* A two-region journal whose region is full: the append makes a full save
+ * to the other region first. */
+static void RnRunRegionFull(int flags, word32 align, int tears)
+{
+    static const RnSeq full = { "region full", PlOpFlags, 0, 0, 1 };
+    FWTPM_CTX* ctx = &gPlRun;
+    word32 limit, step, base;
+    int t;
+
+    RnMakeBase(flags, align);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    base = ctx->nvBase;
+    limit = base + RN_SIZE / 2;
+    step = ctx->nvWritePos;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    step = ctx->nvWritePos - step;
+    while (limit - ctx->nvWritePos >= step) {
+        AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    }
+    AssertIntEQ(ctx->nvBase, base);
+    RnDrop(ctx);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(PlOpFlags(ctx), 0);
+    AssertIntNE(ctx->nvBase, base);
+    RnDrop(ctx);
+
+    for (t = 0; t < RN_TEAR_COUNT; t++) {
+        if (tears & (1 << t)) {
+            gRn.tear = t;
+            RnRunCuts(&full, PL_BEFORE | PL_AFTER);
+        }
+    }
+    gRn.tear = RN_TEAR_NONE;
+}
+
+/* A format 4 journal that fits a region is converted by an image in region
+ * 1, and a full save to region 0 then removes it. */
+static void RnMigrateTwo(int flags, word32 align, int tears)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    const word32 half = RN_SIZE / 2;
+
+    RnMakeBase4(flags | RN_F_TWO, align, 0);
+    RnMigrateCuts(tears);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntGT(gRn.ops, 0);
+    AssertIntEQ(ctx->nvFmt5, 1);
+    AssertIntEQ(ctx->nvTwo, 1);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(ctx->nvSeq, 2);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18) & FWTPM_NV5_FLAG_TWO_REGIONS,
+        FWTPM_NV5_FLAG_TWO_REGIONS);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 8), 1);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gRn.ops, 0);
+    RnAssertSame(&gPlGot, &gPlBefore);
+}
+
+/* A format 5 journal of a HAL that had one region goes to two regions the
+ * same way. */
+static void RnOneToTwo(int flags, word32 align, int tears)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    RnMakeBase(flags, align);
+    AssertIntEQ(RnRestart(&gPlBefore), 0);
+    AssertIntEQ(FwLoadU16LE(gRnBase + 18) & FWTPM_NV5_FLAG_TWO_REGIONS, 0);
+    gRn.flags |= RN_F_TWO;
+    RnMigrateCuts(tears);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+    gRnCounter = gRnCounterBase;
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntGT(gRn.ops, 0);
+    AssertIntEQ(ctx->nvTwo, 1);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18) & FWTPM_NV5_FLAG_TWO_REGIONS,
+        FWTPM_NV5_FLAG_TWO_REGIONS);
+    RnDrop(ctx);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gRn.ops, 0);
+    RnAssertSame(&gPlGot, &gPlBefore);
+}
+#endif /* !FWTPM_NV_FORMAT4 */
+
+static void test_fwtpm_nv_rollback_counter(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    RnCounterRun(RN_F_KEY, 0);
+    RnCounterRun(RN_F_KEY | RN_F_HOOKS, 0);
+    RnCounterRun(RN_F_KEY | RN_F_TWO, 0);
+    /* the sizing pass of the move to two regions does not count */
+    RnOneToTwo(RN_F_KEY | RN_F_COUNTER, 0, 0x7);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnCounterRun(RN_F_KEY | RN_F_APPEND, 16);
+    RnCounterRun(RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16);
+#endif
+    fwtpm_pass("NV rollback counter:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV rollback counter:");
+#endif
+}
+
+#ifndef FWTPM_NV_FORMAT4
+/* An image that a conversion wrote behind a format 4 journal */
+static void RnRefuseStaged(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    RnMakeBase4(flags, align, 0);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    RnDrop(ctx);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 4), FWTPM_NV_VERSION);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+    FWTPM_NV_TestFormat4(1);
+    AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+    RnDrop(ctx);
+    FWTPM_NV_TestFormat4(0);
+    AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+}
+#endif
+
+/* A build that keeps format 4 fails the start over a format 5 journal and
+ * leaves it as it is */
+static void test_fwtpm_nv_format5_refused(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    RnRefuseStaged(RN_F_KEY, 0);
+    RnRefuseStaged(0, 0);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnRefuseStaged(RN_F_KEY | RN_F_APPEND, 16);
+#endif
+#else
+    static const byte hdr[8] = { 0x66, 0x57, 0x54, 0x35, 5, 0, 0, 0 };
+    FWTPM_CTX* ctx = &gPlRun;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        memset(&gRn, 0, sizeof(gRn));
+        gRn.flags = RN_F_KEY | RN_F_TWO;
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        memcpy(gRn.img + i * (RN_SIZE / 2), hdr, sizeof(hdr));
+        memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+        AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+        RnDrop(ctx);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+    }
+#endif
+    fwtpm_pass("NV format 5 journal in a format 4 build:", 0);
+}
+
+/* A HAL with two regions: a full save writes the region that is not in use
+ * and then retires the other, so a power loss in it keeps the state. A
+ * journal that no power loss leaves behind is not replaced. */
+static void test_fwtpm_nv_two_regions(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    static byte keep[RN_SIZE];
+    FWTPM_CTX* ctx = &gPlRun;
+    const word32 half = RN_SIZE / 2;
+    byte seed[FWTPM_SEED_SIZE];
+
+    gRnCuts = 0;
+    gRnSecondCuts = 0;
+    RnRunAll("two regions, byte", RN_F_KEY | RN_F_TWO, 0, 0x7);
+    RnRunAll("two regions, byte, region 0", RN_F_KEY | RN_F_TWO | RN_F_FLIP,
+        0, 0x1);
+    RnRunAll("two regions, byte, no key", RN_F_TWO, 1, 0x1);
+    RnRunAll("two regions, byte, commit hooks",
+        RN_F_KEY | RN_F_TWO | RN_F_HOOKS, 0, 0x1);
+    RnRunRegionFull(RN_F_KEY | RN_F_TWO, 0, 0x7);
+    RnMigrateTwo(RN_F_KEY, 0, 0x7);
+    RnMigrateTwo(0, 0, 0x1);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_TWO, 0);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_TWO | RN_F_HOOKS, 0);
+    RnOneToTwo(RN_F_KEY, 0, 0x7);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnRunAll("two regions, append-only 1",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND, 1, 0x7);
+    RnRunAll("two regions, append-only 16",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16, 0x7);
+    RnRunAll("two regions, append-only 16, region 0",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND | RN_F_FLIP, 16, 0x1);
+    RnRunAll("two regions, append-only 64",
+        RN_F_KEY | RN_F_TWO | RN_F_APPEND, 64, 0x7);
+    RnRunAll("two regions, append-only 16, no key",
+        RN_F_TWO | RN_F_APPEND, 16, 0x1);
+    RnRunRegionFull(RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16, 0x7);
+    RnMigrateTwo(RN_F_KEY | RN_F_APPEND, 16, 0x7);
+    RnMigrateTwo(RN_F_KEY | RN_F_APPEND, 64, 0x1);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_TWO | RN_F_APPEND, 16);
+    RnOneToTwo(RN_F_KEY | RN_F_APPEND, 16, 0x7);
+#endif
+    AssertIntGT(gRnCuts, 0);
+
+    /* The first image is in region 0, the next in region 1 */
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY | RN_F_TWO;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(ctx->nvTwo, 1);
+    AssertIntEQ(FwLoadU32LE(gRn.img), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 8), 1);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 12), half);
+    AssertIntEQ(FwLoadU16LE(gRn.img + 18), FWTPM_NV5_FLAG_TWO_REGIONS);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 20), 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half), 0xFFFFFFFFUL);
+    memcpy(seed, ctx->ownerSeed, sizeof(seed));
+
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvBase, half);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half), FWTPM_NV5_MAGIC);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 8), 2);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 12), half);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 20), half);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 32), 0xFFFFFFFFUL);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 32), 0); /* region 0 is retired */
+    ctx->disableClear = 1;
+    AssertIntEQ(FWTPM_NV_SaveFlags(ctx), 0);
+    AssertIntGT(ctx->nvWritePos, half);
+
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvBase, 0);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 8), 3);
+    AssertIntEQ(FwLoadU32LE(gRn.img + 32), 0xFFFFFFFFUL);
+    AssertIntEQ(FwLoadU32LE(gRn.img + half + 32), 0);
+
+    /* Region 1 gets the next one. With its retirement undone region 0 is a
+     * complete earlier image: the later one is loaded, and region 0 is
+     * retired again. */
+    ctx->disableClear = 0;
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntEQ(ctx->nvBase, half);
+    RnDrop(ctx);
+    memcpy(keep, gRn.img, sizeof(keep));
+    memset(gRn.img + 32, 0xFF, 4);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.flags[0], 0);
+    AssertIntEQ(memcmp(gPlGot.ownerSeed, seed, sizeof(seed)), 0);
+    AssertIntEQ(memcmp(gRn.img, keep, sizeof(keep)), 0);
+
+    /* Damage to the image in use is not answered with the retired one, or
+     * with a new state */
+    gRn.img[half + 9] ^= 0x01;
+    AssertIntNE(RnStart(ctx, 0), 0);
+    gRn.img[half + 9] ^= 0x01;
+    gRn.img[half + 40] ^= 0x10;
+    memcpy(keep, gRn.img, sizeof(keep));
+    AssertIntNE(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(gRn.img, keep, sizeof(keep)), 0);
+    /* It would be with one that is not retired, which is what the retire
+     * slot is for */
+    memset(gRn.img + 32, 0xFF, 4);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntEQ(gPlGot.flags[0], 1);
+
+    /* Neither blank nor a journal */
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    memset(gRn.img + 100, 0x5A, 10);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    memset(gRn.img + half + 100, 0x5A, 10);
+    AssertIntNE(RnStart(ctx, 0), 0);
+    /* A header that was cut, on media that are blank otherwise, is the
+     * first start */
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    memset(gRn.img, 0x5A, 10);
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, seed, sizeof(seed)), 0);
+
+    /* A format 4 journal that does not load */
+    RnMakeBase4(RN_F_KEY | RN_F_TWO, 0, 0);
+    gRn.img[NvImgFirstEntry(gRn.img) + 5] ^= 0x01;
+    memcpy(keep, gRn.img, sizeof(keep));
+    AssertIntNE(RnStart(ctx, 0), 0);
+    AssertIntEQ(memcmp(gRn.img, keep, sizeof(keep)), 0);
+    gRn.flags &= ~RN_F_TWO;
+    AssertIntEQ(RnRestart(&gPlGot), 0);
+    AssertIntNE(memcmp(gPlGot.ownerSeed, gPlBefore.ownerSeed,
+        sizeof(seed)), 0);
+
+    /* The regions need an erase callback and a size that divides */
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRn.flags = RN_F_KEY | RN_F_TWO | RN_F_NOERASE;
+    AssertIntEQ(RnStart(ctx, 0), BAD_FUNC_ARG);
+    fwtpm_pass("NV two regions:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV two regions:");
+#endif
+}
+
+/* The format 4 journal of a custom HAL is converted to format 5 by its first
+ * start, with no state lost wherever that start is cut. */
+static void test_fwtpm_nv_format4_migration(void)
+{
+#ifndef FWTPM_NV_FORMAT4
+    int skip = (IMPLEMENTATION_PCR * FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE +
+        4 != PL_FIXTURE_PCR_SZ);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    word32 end4;
+#endif
+    byte want[FWTPM_SEED_SIZE];
+
+    gRnCuts = 0;
+    gRnSecondCuts = 0;
+    RnMigrateStaged(RN_F_KEY, 0, 0x7);
+    RnMigrateStaged(0, 1, 0x1);
+    RnMigrateStaged(RN_F_KEY | RN_F_NOERASE, 0, 0x1);
+    RnMigrateStaged(RN_F_KEY | RN_F_HOOKS, 0, 0x1);
+    RnMigrateNoRoom(RN_F_KEY, 0);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_HOOKS, 0);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnMigrateStaged(RN_F_KEY | RN_F_APPEND, 1, 0x7);
+    RnMigrateStaged(RN_F_KEY | RN_F_APPEND, 16, 0x7);
+    RnMigrateStaged(RN_F_KEY | RN_F_APPEND, 64, 0x7);
+    RnMigrateStaged(RN_F_APPEND, 16, 0x1);
+    RnMigrateNoRoom(RN_F_KEY | RN_F_APPEND, 16);
+
+    /* The tail of a format 4 commit that was cut: the image goes behind it */
+    RnMakeBase4(RN_F_KEY | RN_F_APPEND, 16, 0);
+    end4 = RnLastUsed(gRnBase);
+    memset(gRnBase + end4, 0x5A, 16);
+    RnMigrateCuts(0x7);
+    AssertIntEQ(RnStartCut(0), 0);
+    AssertIntEQ(memcmp(gRn.img, gRnBase, end4 + 16), 0);
+#endif
+    AssertIntGT(gRnCuts, 0);
+
+    /* The journal of an earlier release, as its file backend wrote it */
+#ifdef FWTPM_NO_DA
+    skip = 1;
+#endif
+    if (!skip) {
+        memset(&gRn, 0, sizeof(gRn));
+        gRn.flags = RN_F_KEY | RN_F_FIXKEY;
+        memset(gRnBase, 0xFF, sizeof(gRnBase));
+        memcpy(gRnBase, gPlFixtureHead, sizeof(gPlFixtureHead));
+        memcpy(gRnBase + sizeof(gPlFixtureHead) + PL_FIXTURE_PCR_SZ,
+            gPlFixtureTail, sizeof(gPlFixtureTail));
+        memset(gRnBase + sizeof(gPlFixtureHead), 0, PL_FIXTURE_PCR_SZ);
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnState4(&gPlBefore);
+        memset(want, 0xA1, sizeof(want));
+        AssertIntEQ(memcmp(gPlBefore.ownerSeed, want, sizeof(want)), 0);
+        AssertIntEQ(gPlBefore.ownerAuth.size, 4);
+        AssertIntEQ(gPlBefore.nvIndex.inUse, 1);
+        AssertIntEQ(gPlBefore.persistent.used, 1);
+        AssertIntEQ((int)gPlBefore.clock, 5000);
+        gPlClockMs = 5000;
+        RnMigrateCuts(0x1);
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        AssertIntEQ(RnStartCut(0), 0);
+        AssertIntGT(gRn.ops, 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gPlFixtureHead) +
+            PL_FIXTURE_PCR_SZ + sizeof(gPlFixtureTail)), 0);
+    }
+    fwtpm_pass("NV format 4 journal converted:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV format 4 journal converted:");
+#endif
+}
+
+static void test_fwtpm_nv_hal_power_cut(void)
+{
+    gRnCuts = 0;
+    gRnSecondCuts = 0;
+    RnRunAll("byte, keyed", RN_F_KEY, 0, 0x7);
+    RnRunAll("byte, no key", 0, 1, 0x1);
+    RnRunAll("byte, no erase", RN_F_KEY | RN_F_NOERASE, 0, 0x1);
+    RnRunAll("byte, commit hooks", RN_F_KEY | RN_F_HOOKS, 0, 0x1);
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    RnRunAll("append-only 1", RN_F_KEY | RN_F_APPEND, 1, 0x7);
+    RnRunAll("append-only 16", RN_F_KEY | RN_F_APPEND, 16, 0x7);
+    RnRunAll("append-only 64", RN_F_KEY | RN_F_APPEND, 64, 0x7);
+    RnRunAll("append-only 16, no key", RN_F_APPEND, 16, 0x1);
+#endif
+    AssertIntGT(gRnCuts, 0);
+    fwtpm_pass("NV HAL power cut:", 0);
+}
+
+/* A journal on a custom HAL whose keys do not fit the pool of this build is
+ * not loaded in part and is not set aside as a torn one: the start fails
+ * and the image stays as it is, with one region and with two. */
+static void test_fwtpm_privkey_pool_journal_hal(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_Object* obj;
+    static byte key[FWTPM_MAX_PRIVKEY_DER];
+    int count = FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER + 1;
+    int i, two, ran = 0;
+
+    memset(key, 0x77, sizeof(key));
+    for (two = 0; two < 2 && count <= FWTPM_MAX_PERSISTENT; two++) {
+        /* room for the keys, their public areas and the rest of the state */
+        if ((word32)count * (sizeof(key) + 128) + 6144 >
+                (word32)(two ? RN_SIZE / 2 : RN_SIZE)) {
+            continue;
+        }
+        memset(&gRn, 0, sizeof(gRn));
+        gRn.flags = RN_F_KEY | (two ? RN_F_TWO : 0);
+        gRn.rnd = 1;
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        gPlClockMs = 1000;
+        AssertIntEQ(RnStart(ctx, 1), 0);
+        /* Keys from outside the pool, as a build with a larger one has */
+        for (i = 0; i < count; i++) {
+            obj = &ctx->persistent[i];
+            obj->used = 1;
+            obj->handle = PERSISTENT_FIRST + (UINT32)i;
+            obj->hierarchy = TPM_RH_OWNER;
+            obj->pub.type = TPM_ALG_KEYEDHASH;
+            obj->pub.nameAlg = TPM_ALG_SHA256;
+            obj->pub.parameters.keyedHashDetail.scheme.scheme = TPM_ALG_NULL;
+            obj->privKey = key;
+            obj->privKeySize = (int)sizeof(key);
+        }
+        AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+        for (i = 0; i < count; i++) {
+            memset(&ctx->persistent[i], 0, sizeof(ctx->persistent[i]));
+        }
+        RnDrop(ctx);
+        memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+
+        RnArm(NULL, 0);
+        AssertIntNE(RnStart(&gPlLoad, 0), 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+        AssertIntEQ(gRn.ops, 0);
+        ran++;
+    }
+    if (ran == 0) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Private key pool and a custom HAL journal:");
+        return;
+    }
+    fwtpm_pass("Private key pool and a custom HAL journal:", 0);
+}
+
+#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+/* PlFillBase has one persistent object of its own */
+#define PR_KEYS  ((FWTPM_MAX_PERSISTENT < 9) ? FWTPM_MAX_PERSISTENT - 1 : 8)
+
+/* An RSA 2048 storage key as two private keys that differ in d: [0] is the
+ * one its prime p gives, [1] has d modulo lcm(p-1, q-1). Each has a child. */
+static FWTPM_Object gPrObj;
+static byte gPrDer[2][FWTPM_MAX_PRIVKEY_DER];
+static int gPrDerSz[2];
+static byte gPrChildPriv[2][sizeof(TPM2B_PRIVATE)];
+static byte gPrChildPub[2][sizeof(TPM2B_PUBLIC)];
+static UINT16 gPrChildPrivSz[2], gPrChildPubSz[2];
+
+static void PrMakeKeys(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    static byte priv[sizeof(TPM2B_PRIVATE)], pub[sizeof(TPM2B_PUBLIC)];
+    UINT16 privSz = 0, pubSz = 0;
+    UINT32 srk, h = 0;
+    FWTPM_Object* obj = NULL;
+    RsaKey key;
+    mp_int a, b, g, l;
+    word32 idx;
+    int cmdSz, rspSize = 0, tries, differs = 0;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    srk = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    for (tries = 0; tries < 64 && !differs; tries++) {
+        if (h != 0) {
+            FlushHandle(ctx, h);
+        }
+        CreateChildBlobs(ctx, srk, priv, &privSz, pub, &pubSz);
+        h = LoadChild(ctx, srk, priv, privSz, pub, pubSz);
+        obj = TransientObj(ctx, h);
+        gPrDerSz[0] = obj->privKeySize;
+        memcpy(gPrDer[0], obj->privKey, (size_t)obj->privKeySize);
+
+        idx = 0;
+        AssertIntEQ(wc_InitRsaKey(&key, NULL), 0);
+        AssertIntEQ(wc_RsaPrivateKeyDecode(gPrDer[0], &idx, &key,
+            (word32)gPrDerSz[0]), 0);
+        AssertIntEQ(mp_init_multi(&a, &b, &g, &l, NULL, NULL), 0);
+        AssertIntEQ(mp_sub_d(&key.p, 1, &a), 0);
+        AssertIntEQ(mp_sub_d(&key.q, 1, &b), 0);
+        AssertIntEQ(mp_gcd(&a, &b, &g), 0);
+        AssertIntEQ(mp_mul(&a, &b, &l), 0);
+        AssertIntEQ(mp_div(&l, &g, &l, NULL), 0);
+        AssertIntEQ(mp_mod(&key.d, &l, &a), 0);
+        differs = (mp_cmp(&a, &key.d) != MP_EQ);
+        if (differs) {
+            AssertIntEQ(mp_copy(&a, &key.d), 0);
+            gPrDerSz[1] = wc_RsaKeyToDer(&key, gPrDer[1], sizeof(gPrDer[1]));
+            AssertIntGT(gPrDerSz[1], 0);
+        }
+        mp_clear(&a);
+        mp_clear(&b);
+        mp_clear(&g);
+        mp_clear(&l);
+        wc_FreeRsaKey(&key);
+    }
+    AssertTrue(differs);
+    memcpy(&gPrObj, obj, sizeof(gPrObj));
+
+    CreateChildBlobs(ctx, h, gPrChildPriv[0], &gPrChildPrivSz[0],
+        gPrChildPub[0], &gPrChildPubSz[0]);
+    memcpy(obj->privKey, gPrDer[1], (size_t)gPrDerSz[1]);
+    obj->privKeySize = gPrDerSz[1];
+    CreateChildBlobs(ctx, h, gPrChildPriv[1], &gPrChildPrivSz[1],
+        gPrChildPub[1], &gPrChildPubSz[1]);
+    RnDrop(ctx);
+}
+
+/* Give a started context PR_KEYS persistent copies of the key with the whole
+ * private key each, the second one with the other d. Their keys are outside
+ * the pool, so a save writes the records a build without the one-prime form
+ * wrote. */
+static void PrFillWhole(FWTPM_CTX* ctx)
+{
+    FWTPM_Object* obj;
+    int i;
+
+    for (i = 0; i < PR_KEYS; i++) {
+        obj = &ctx->persistent[FWTPM_MAX_PERSISTENT - 1 - i];
+        AssertIntEQ(obj->used, 0);
+        memcpy(obj, &gPrObj, sizeof(*obj));
+        obj->handle = PERSISTENT_FIRST + (UINT32)i;
+        obj->hierarchy = TPM_RH_OWNER;
+        obj->privKey = gPrDer[i == 1];
+        obj->privKeySize = gPrDerSz[i == 1];
+        obj->privKeyPrime = 0;
+    }
+}
+
+static void PrDropWhole(FWTPM_CTX* ctx)
+{
+    int i;
+
+    for (i = 0; i < PR_KEYS; i++) {
+        memset(&ctx->persistent[FWTPM_MAX_PERSISTENT - 1 - i], 0,
+            sizeof(FWTPM_Object));
+    }
+}
+
+static FWTPM_Object* PrFind(FWTPM_CTX* ctx, UINT32 handle)
+{
+    int i;
+
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx->persistent[i].used && ctx->persistent[i].handle == handle) {
+            return &ctx->persistent[i];
+        }
+    }
+    return NULL;
+}
+
+#ifdef FWTPM_NV_COMPAT_4_2
+#define PR_WHOLE  1
+#else
+#define PR_WHOLE  0
+#endif
+
+/* The keys as a start leaves them: in the pool, whole or one prime, and the
+ * key with the other d always whole */
+static void PrCheckKeys(FWTPM_CTX* ctx, int first)
+{
+    FWTPM_Object* obj;
+    int i;
+
+    for (i = first; i < PR_KEYS; i++) {
+        obj = PrFind(ctx, PERSISTENT_FIRST + (UINT32)i);
+        AssertNotNull(obj);
+        AssertTrue((uintptr_t)obj->privKey - (uintptr_t)ctx->privKeyPool <
+            sizeof(ctx->privKeyPool));
+        if (i == 1 || PR_WHOLE) {
+            AssertIntEQ(obj->privKeyPrime, 0);
+            AssertIntEQ(obj->privKeySize, gPrDerSz[i == 1]);
+            AssertIntEQ(memcmp(obj->privKey, gPrDer[i == 1],
+                (size_t)gPrDerSz[i == 1]), 0);
+        }
+        else {
+            AssertIntEQ(obj->privKeyPrime, 1);
+            AssertIntEQ(obj->privKeySize,
+                (int)gPrObj.pub.unique.rsa.size / 2);
+        }
+    }
+}
+
+/* Each child loads under the key it was made with, and under no other */
+static void PrCheckChildren(FWTPM_CTX* ctx)
+{
+    UINT32 h;
+
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    FlushHandle(ctx, h);
+    h = LoadChild(ctx, PERSISTENT_FIRST + 1, gPrChildPriv[1],
+        gPrChildPrivSz[1], gPrChildPub[1], gPrChildPubSz[1]);
+    FlushHandle(ctx, h);
+    AssertIntNE(SendLoadCmd(ctx, PERSISTENT_FIRST, gPrChildPriv[1],
+        gPrChildPrivSz[1], gPrChildPub[1], gPrChildPubSz[1]),
+        TPM_RC_SUCCESS);
+    if (PR_KEYS > 2) {
+        h = LoadChild(ctx, PERSISTENT_FIRST + 2, gPrChildPriv[0],
+            gPrChildPrivSz[0], gPrChildPub[0], gPrChildPubSz[0]);
+        FlushHandle(ctx, h);
+    }
+}
+
+#ifndef FWTPM_NV_COMPAT_4_2
+static void PrMakeBase(int flags, word32 align)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = flags;
+    gRn.align = align;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    PrFillWhole(ctx);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PrDropWhole(ctx);
+    RnDrop(ctx);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+}
+#endif
+
+#ifdef FWTPM_NV_COMPAT_4_2
+/* How often the journal has the key as one prime */
+static int PrCountPrimes(const byte* prime, int primeSz)
+{
+    int count = 0;
+    int i;
+
+    for (i = 0; i + 2 + primeSz <= RN_SIZE; i++) {
+        if (FwLoadU16LE(gRn.img + i) == (0x8000 | primeSz) &&
+                memcmp(gRn.img + i + 2, prime, (size_t)primeSz) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Keys that a journal has as primes load whole, and are whole in the next
+ * journal and in private blobs, as wolfTPM 4.2.0 reads them */
+static void test_fwtpm_compat42_keys(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_Object* obj;
+    TPM2B_PRIVATE blob;
+    TPM2B_AUTH auth;
+    TPM2B_DIGEST seed;
+    TPM2B_NAME name;
+    byte prime[MAX_RSA_KEY_BYTES / 2];
+    int primeSz = 0;
+    int i;
+
+    PrMakeKeys();
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    PrFillWhole(ctx);
+    AssertIntEQ(FwRsaDerToPrime(gPrDer[0], gPrDerSz[0], &ctx->rng, prime,
+        &primeSz), 0);
+    AssertIntGT(primeSz, 0);
+    for (i = 0; i < PR_KEYS; i++) {
+        if (i != 1) {
+            obj = PrFind(ctx, PERSISTENT_FIRST + (UINT32)i);
+            obj->privKey = prime;
+            obj->privKeySize = primeSz;
+            obj->privKeyPrime = 1;
+        }
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PrDropWhole(ctx);
+    RnDrop(ctx);
+    AssertIntEQ(PrCountPrimes(prime, primeSz), PR_KEYS - 1);
+
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    RnDrop(ctx);
+    AssertIntEQ(PrCountPrimes(prime, primeSz), 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    PrCheckChildren(ctx);
+
+    memset(&auth, 0, sizeof(auth));
+    memset(&seed, 0, sizeof(seed));
+    memset(&name, 0, sizeof(name));
+    name.size = 34;
+    AssertIntEQ(FwWrapPrivate(ctx, PrFind(ctx, PERSISTENT_FIRST), &ctx->rng,
+        &name, TPM_ALG_RSA, &auth, gPrDer[0], gPrDerSz[0], &seed, &blob), 0);
+    AssertIntGT(blob.size, gPrDerSz[0]);
+    RnDrop(ctx);
+    fwtpm_pass("Whole RSA keys for wolfTPM 4.2.0:", 0);
+}
+#else
+/* A persistent RSA key is one prime in the pool and in the journal, where
+ * that prime gives the key back exactly, and the whole key otherwise. A
+ * journal that has whole keys loads, also with more of them than the pool
+ * holds whole, and the next save writes the primes. The key of a command is
+ * the whole one, so the children of a persistent storage key keep loading. */
+static void test_fwtpm_persistent_rsa_prime(void)
+{
+    static const RnSeq save = { "first save, one prime", PlOpSave, 0, 0, 1 };
+#ifndef NO_FILESYSTEM
+    char dir[40];
+    int cwd;
+#endif
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_Object* obj;
+    word32 avail;
+
+    /* the tests load under the keys at three handles, and the pool holds
+     * the primes, one whole key and the 32-byte key of PlFillBase */
+    if (PR_KEYS < 3 || FWTPM_PRIVKEY_POOL_SIZE < (PR_KEYS - 1) *
+            (MAX_RSA_KEY_BYTES / 2) + FWTPM_MAX_PRIVKEY_DER + 32) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Persistent RSA key as one prime:");
+        return;
+    }
+    PrMakeKeys();
+
+    /* a journal with whole keys */
+    PrMakeBase(RN_F_KEY | RN_F_HOOKS, 0);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    AssertIntEQ(gRn.ops, 0);
+    PrCheckKeys(ctx, 0);
+    /* the primes, the one whole key and the 32-byte key of PlFillBase: with
+     * RSA 2048 as the largest key that is about 2,000 bytes of a pool of
+     * 6,912, where the whole keys are about 8,350 */
+    AssertIntEQ((int)(sizeof(ctx->privKeyPool) - FwPrivKeyPoolAvail(ctx)),
+        (PR_KEYS - 1) * (gPrObj.pub.unique.rsa.size / 2) + gPrDerSz[1] + 32);
+    RnDrop(ctx);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    PrCheckChildren(ctx);
+    /* a command leaves the pool as it was */
+    PrCheckKeys(ctx, 0);
+
+    /* an object that a command frees gives its prime back */
+    ctx->ownerAuth.size = 0;
+    avail = FwPrivKeyPoolAvail(ctx);
+    AssertIntEQ(PlEvict(ctx, PERSISTENT_FIRST, PERSISTENT_FIRST),
+        TPM_RC_SUCCESS);
+    AssertTrue(PrFind(ctx, PERSISTENT_FIRST) == NULL);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx),
+        (int)avail + gPrObj.pub.unique.rsa.size / 2);
+    PrCheckKeys(ctx, 1);
+
+    /* a loaded key that is made persistent is one prime as well */
+    AssertIntEQ(SendLoadCmd(ctx, PERSISTENT_FIRST + 2, gPrChildPriv[0],
+        gPrChildPrivSz[0], gPrChildPub[0], gPrChildPubSz[0]),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(PlEvict(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE),
+        PERSISTENT_FIRST + 0x40), TPM_RC_SUCCESS);
+    obj = PrFind(ctx, PERSISTENT_FIRST + 0x40);
+    AssertNotNull(obj);
+    AssertIntEQ(obj->privKeyPrime, 1);
+
+    /* the journal after a full save: the same keys in the same forms */
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    AssertIntNE(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+    RnDrop(ctx);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 1);
+    obj = PrFind(ctx, PERSISTENT_FIRST + 0x40);
+    AssertNotNull(obj);
+    AssertIntEQ(obj->privKeyPrime, 1);
+    AssertIntEQ(SendLoadCmd(ctx, PERSISTENT_FIRST + 1, gPrChildPriv[1],
+        gPrChildPrivSz[1], gPrChildPub[1], gPrChildPubSz[1]),
+        TPM_RC_SUCCESS);
+    RnDrop(ctx);
+
+    /* a power cut in the first save after such a start */
+    PrMakeBase(RN_F_KEY | RN_F_HOOKS, 0);
+    RnRunCuts(&save, RnAllowed(&save));
+    PrMakeBase(RN_F_KEY, 0);
+    RnRunCuts(&save, RnAllowed(&save));
+#ifndef FWTPM_NV_FORMAT4
+    PrMakeBase(RN_F_KEY | RN_F_TWO, 0);
+    RnRunCuts(&save, RnAllowed(&save));
+#endif
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+    PrMakeBase(RN_F_KEY | RN_F_APPEND, 16);
+    RnRunCuts(&save, RnAllowed(&save));
+#endif
+
+#ifndef NO_FILESYSTEM
+    /* ... and in the NV file */
+    cwd = PlEnterDir(dir, sizeof(dir));
+    PlDirEmpty(&gPlNow);
+    PlDirStore(&gPlNow);
+    gPlClockMs = 1000;
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    PlFillBase(ctx);
+    PrFillWhole(ctx);
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    PrDropWhole(ctx);
+    PlDrop(ctx);
+    PlDirLoad(&gPlBase);
+    PlRunCuts("first save, one prime", PlOpSave, 0, PL_CUT_OK);
+    PlDirStore(&gPlBase);
+    AssertIntEQ(PlStart(ctx, 1), 0);
+    PrCheckKeys(ctx, 0);
+    PrCheckChildren(ctx);
+    PlDrop(ctx);
+    PlLeaveDir(cwd, dir);
+#endif
+
+    fwtpm_pass("Persistent RSA key as one prime:", 0);
+}
+#endif /* FWTPM_NV_COMPAT_4_2 */
+
+#if defined(WOLFTPM_SMALL_STACK) && !defined(FWTPM_NV_COMPAT_4_2)
+#define PR_CHILD  (PERSISTENT_FIRST + 0x41)
+
+/* What the pool keeps of a persistent object: where, how much, in which form
+ * and what */
+typedef struct PrKept {
+    byte* privKey;
+    int privKeySize;
+    int privKeyPrime;
+    byte key[MAX_RSA_KEY_BYTES / 2];
+} PrKept;
+
+static void PrKeep(FWTPM_CTX* ctx, UINT32 handle, PrKept* kept)
+{
+    FWTPM_Object* obj = PrFind(ctx, handle);
+
+    AssertNotNull(obj);
+    AssertIntEQ(obj->privKeyPrime, 1);
+    AssertTrue(obj->privKeySize <= (int)sizeof(kept->key));
+    kept->privKey = obj->privKey;
+    kept->privKeySize = obj->privKeySize;
+    kept->privKeyPrime = obj->privKeyPrime;
+    memcpy(kept->key, obj->privKey, (size_t)obj->privKeySize);
+}
+
+static void PrAssertKept(FWTPM_CTX* ctx, UINT32 handle, const PrKept* kept)
+{
+    FWTPM_Object* obj = PrFind(ctx, handle);
+    int i;
+
+    AssertNotNull(obj);
+    AssertTrue(obj->privKey == kept->privKey);
+    AssertIntEQ(obj->privKeySize, kept->privKeySize);
+    AssertIntEQ(obj->privKeyPrime, kept->privKeyPrime);
+    AssertIntEQ(memcmp(obj->privKey, kept->key, (size_t)kept->privKeySize),
+        0);
+    for (i = 0; i < FWTPM_MAX_KEY_EXPAND; i++) {
+        AssertTrue(ctx->keyExpand[i].obj == NULL);
+    }
+}
+
+static TPM_RC PrChangeAuth(FWTPM_CTX* ctx, UINT32 objectH, UINT32 parentH)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_ObjectChangeAuth);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, objectH); pos += 4;
+    PutU32BE(gCmd + pos, parentH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* The key of a persistent RSA object is rebuilt on the heap for a command.
+ * When that allocation fails the command returns TPM_RC_MEMORY and the
+ * objects and the pool are as before it, with one such object in the command
+ * and with two, where the second allocation fails after the first key was
+ * rebuilt. The command then succeeds. */
+static void test_fwtpm_persistent_rsa_alloc_failure(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    PrKept parent, child;
+    word32 avail;
+    UINT32 h;
+    int n, rc;
+
+    if (PR_KEYS < 3) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Persistent RSA key allocation failure:");
+        return;
+    }
+    PrMakeBase(RN_F_KEY | RN_F_HOOKS, 0);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    ctx->ownerAuth.size = 0;
+    /* a slot for the child */
+    AssertIntEQ(PlEvict(ctx, PERSISTENT_FIRST + 2, PERSISTENT_FIRST + 2),
+        TPM_RC_SUCCESS);
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    AssertIntEQ(PlEvict(ctx, h, PR_CHILD), TPM_RC_SUCCESS);
+    FlushHandle(ctx, h);
+    PrKeep(ctx, PERSISTENT_FIRST, &parent);
+    PrKeep(ctx, PR_CHILD, &child);
+    avail = FwPrivKeyPoolAvail(ctx);
+
+    /* one persistent RSA object: Load under it */
+    fwtpm_test_fail_alloc_at(1);
+    AssertIntEQ(SendLoadCmd(ctx, PERSISTENT_FIRST, gPrChildPriv[0],
+        gPrChildPrivSz[0], gPrChildPub[0], gPrChildPubSz[0]),
+        TPM_RC_MEMORY);
+    AssertIntEQ(gFwTpmAllocFailCount, 0);
+    PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    FlushHandle(ctx, h);
+    PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+
+    /* two: ObjectChangeAuth of a persistent child of a persistent parent */
+    for (n = 1; n <= 2; n++) {
+        fwtpm_test_fail_alloc_at(n);
+        AssertIntEQ(PrChangeAuth(ctx, PR_CHILD, PERSISTENT_FIRST),
+            TPM_RC_MEMORY);
+        AssertIntEQ(gFwTpmAllocFailCount, 0);
+        PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+        PrAssertKept(ctx, PR_CHILD, &child);
+        AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+    }
+    AssertIntEQ(PrChangeAuth(ctx, PR_CHILD, PERSISTENT_FIRST),
+        TPM_RC_SUCCESS);
+    PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+    PrAssertKept(ctx, PR_CHILD, &child);
+    AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+
+    /* EvictControl that makes an RSA key persistent */
+    AssertIntEQ(PlEvict(ctx, PR_CHILD, PR_CHILD), TPM_RC_SUCCESS);
+    h = LoadChild(ctx, PERSISTENT_FIRST, gPrChildPriv[0], gPrChildPrivSz[0],
+        gPrChildPub[0], gPrChildPubSz[0]);
+    avail = FwPrivKeyPoolAvail(ctx);
+    rc = TPM_RC_SUCCESS;
+    for (n = 1; n < 64; n++) {
+        fwtpm_test_fail_alloc_at(n);
+        rc = PlEvict(ctx, h, PR_CHILD);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntEQ(rc, TPM_RC_MEMORY);
+        AssertTrue(PrFind(ctx, PR_CHILD) == NULL);
+        AssertIntEQ((int)FwPrivKeyPoolAvail(ctx), (int)avail);
+        PrAssertKept(ctx, PERSISTENT_FIRST, &parent);
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntGT(n, 3);
+    AssertNotNull(PrFind(ctx, PR_CHILD));
+    AssertIntEQ(PrFind(ctx, PR_CHILD)->privKeyPrime, 1);
+    FlushHandle(ctx, h);
+
+    RnDrop(ctx);
+    fwtpm_pass("Persistent RSA key allocation failure:", 0);
+}
+#endif /* WOLFTPM_SMALL_STACK && !FWTPM_NV_COMPAT_4_2 */
+#endif /* !FWTPM_NO_POLICY && !NO_RSA && WOLFSSL_KEY_GEN */
+
+#ifdef FWTPM_FULL_POOLS
+/* With FWTPM_FULL_POOLS a journal loads whose NV indices of the largest size
+ * are more than the default NV data pool holds. */
+static void test_fwtpm_full_pools_journal(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NvIndex* nv;
+    const int count = 6;
+    int i;
+
+    /* a pool size given explicitly takes precedence over FWTPM_FULL_POOLS */
+    if ((int)FWTPM_NV_DATA_POOL_SIZE != (int)FWTPM_NV_DATA_POOL_MAX ||
+            (int)FWTPM_PRIVKEY_POOL_SIZE != (int)FWTPM_PRIVKEY_POOL_MAX ||
+            FWTPM_MAX_NV_INDICES < count) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "FWTPM_FULL_POOLS journal:");
+        return;
+    }
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY;
+    gRn.rnd = 1;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gPlClockMs = 1000;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    for (i = 0; i < count; i++) {
+        AssertIntEQ(PlNvDefine(ctx, NV_INDEX_FIRST + 0x200 + (UINT32)i,
+            FWTPM_MAX_NV_DATA), TPM_RC_SUCCESS);
+    }
+    AssertIntEQ(FWTPM_NV_Save(ctx), 0);
+    RnDrop(ctx);
+    RnArm(NULL, 0);
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    for (i = 0; i < count; i++) {
+        nv = PlNvFind(ctx, NV_INDEX_FIRST + 0x200 + (UINT32)i);
+        AssertNotNull(nv);
+        AssertIntEQ(nv->nvPublic.dataSize, FWTPM_MAX_NV_DATA);
+    }
+    RnDrop(ctx);
+    fwtpm_pass("FWTPM_FULL_POOLS journal:", 0);
+}
+#endif /* FWTPM_FULL_POOLS */
+
+#ifdef WOLFTPM_SMALL_STACK
+/* An allocation that fails while a journal is read fails the start and
+ * leaves the journal as it is, in the NV file and on a custom HAL. The
+ * start with nothing left to fail has the whole state. */
+static void test_fwtpm_nv_load_alloc_failure(void)
+{
+#ifndef NO_FILESYSTEM
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+#endif
+    int n, rc = 0;
+
+#ifndef NO_FILESYSTEM
+    PlMakeBase();
+    AssertIntEQ(PlStartOn(&gPlBase), 0);
+    memcpy(&gPlBefore, &gPlGot, sizeof(gPlBefore));
+    for (n = 1; n < 64; n++) {
+        PlDirStore(&gPlBase);
+        PlArm(NULL, 0);
+        fwtpm_test_fail_alloc_at(n);
+        rc = PlStart(&gPlLoad, 0);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(rc, 0);
+        PlDirLoad(&gPlNow);
+        AssertTrue(PlDirSame(&gPlNow, &gPlBase));
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, 0);
+    /* a public area for each of the NV index, object and cache records */
+    AssertIntGT(n, 3);
+    PlCapture(&gPlLoad, &gPlGot);
+    PlDrop(&gPlLoad);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+    PlLeaveDir(cwd, dir);
+#endif
+
+    RnMakeBase(RN_F_KEY, 0);
+    memcpy(&gPlBefore, &gPlGot, sizeof(gPlBefore));
+    for (n = 1; n < 64; n++) {
+        memcpy(gRn.img, gRnBase, sizeof(gRn.img));
+        RnArm(NULL, 0);
+        fwtpm_test_fail_alloc_at(n);
+        rc = RnStart(&gPlLoad, 0);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(rc, 0);
+        AssertIntEQ(memcmp(gRn.img, gRnBase, sizeof(gRnBase)), 0);
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, 0);
+    AssertIntGT(n, 3);
+    PlCapture(&gPlLoad, &gPlGot);
+    RnDrop(&gPlLoad);
+    AssertIntEQ(memcmp(&gPlGot, &gPlBefore, sizeof(gPlGot)), 0);
+
+    fwtpm_pass("NV journal load allocation failure:", 0);
+}
+#endif /* WOLFTPM_SMALL_STACK */
+#endif /* WOLFTPM_FWTPM_UNIT_TEST && !_WIN32 */
 #endif /* !FWTPM_NO_NV */
 
 /* Register a mock NV HAL before FWTPM_Init and verify that NV writes
@@ -29266,11 +33686,14 @@ static void test_fwtpm_nv_flash_append_only(void)
     byte hdrBuf[sizeof(FWTPM_NV_HEADER)];
     word32 tornAt;
     word32 p1;
+    word32 p2;
+    byte b;
     int rc;
     int eraseBase;
     int progBase;
     int i;
     int allZero;
+    int isFmt5;
     /* TLV header (tag + length) is 4 bytes on the wire. */
     const word32 tlvHdrSize = 4;
 
@@ -29317,19 +33740,54 @@ static void test_fwtpm_nv_flash_append_only(void)
     rc = flash_write(NULL, tornAt, bogus, FNV_PROG);
     AssertIntEQ(rc, 0);
 
-    /* Boot 3: the torn tail is ignored, committed state survives, and the
-     * recovery path rewrites cleanly (an erase happens). */
+    /* Boot 3: the torn tail is ignored and committed state survives. A
+     * format 5 journal goes on behind a void record, with no erase; a format
+     * 4 journal is rewritten (an erase happens). */
     eraseBase = gFlashEraseCnt;
+    isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
     AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
     AssertIntEQ((int)ctx.disableClear, 1);
-    AssertIntGT(gFlashEraseCnt, eraseBase);   /* recovery compaction erased */
+    if (isFmt5) {
+        AssertIntEQ(gFlashEraseCnt, eraseBase);
+        AssertIntEQ(FwLoadU16LE(gFlashNv + tornAt + FNV_PROG),
+            FWTPM_NV_TAG_VOID);
+        AssertIntEQ(FwLoadU32LE(gFlashNv + tornAt + FNV_PROG + 4), tornAt);
+        AssertIntEQ(FwLoadU32LE(gFlashNv + tornAt + FNV_PROG + 8),
+            tornAt + FNV_PROG);
+        /* An append behind the void record, and a restart that needs no
+         * second one */
+        ctx.disableClear = 0;
+        AssertIntEQ(FWTPM_NV_SaveFlags(&ctx), 0);
+        p1 = ctx.nvWritePos;
+        wc_FreeRng(&ctx.rng);
+        rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
+        AssertIntEQ(rc, 0);
+        AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+        AssertIntEQ((int)ctx.disableClear, 0);
+        AssertIntEQ(ctx.nvWritePos, p1);
+        AssertIntEQ(gFlashEraseCnt, eraseBase);
+        /* The MAC of a void record does not cover its length: one that
+         * was changed fails the start instead of moving the replay */
+        wc_FreeRng(&ctx.rng);
+        b = gFlashNv[tornAt + FNV_PROG + 2];
+        AssertIntEQ(b & 0x04, 0x04);
+        gFlashNv[tornAt + FNV_PROG + 2] = (byte)(b & ~0x04);
+        AssertIntNE(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+        gFlashNv[tornAt + FNV_PROG + 2] = b;
+        rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
+        AssertIntEQ(rc, 0);
+        AssertIntEQ((int)ctx.disableClear, 0);
+    }
+    else {
+        AssertIntGT(gFlashEraseCnt, eraseBase);
+    }
     FWTPM_Cleanup(&ctx);
 
-    /* Tamper: flip a committed byte after the header. The checkpoint MAC must
-     * fail, so the journal is discarded and fresh seeds generated. */
-    gFlashNv[sizeof(FWTPM_NV_HEADER) + 1] ^= 0xFF;
+    /* Tamper: flip a byte of the full save. Its MAC must fail, so there is
+     * no commit to go back to and fresh seeds are generated. */
+    gFlashNv[NvImgFirstEntry(gFlashNv) + 5] ^= 0xFF;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
     AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
@@ -29388,10 +33846,10 @@ static void test_fwtpm_nv_flash_append_only(void)
     AssertIntEQ((int)ctx.disableClear, 1);    /* last write was i=1999 -> 1 */
     FWTPM_Cleanup(&ctx);
 
-    /* Anti-rollback: two committed checkpoints, then tamper a byte covered by
-     * the later checkpoint (but after the first). The loader must reject and
-     * regenerate fresh state rather than silently rolling back to the first
-     * checkpoint. */
+    /* Two commits, then tamper a byte covered by the later one (but after
+     * the first). The commit record of the later one is written whole, so
+     * this is not a cut: a format 5 journal fails the start and is kept, a
+     * format 4 journal is rejected and fresh state generated. */
     XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
     gFlashEraseCnt = 0; gFlashProgCnt = 0;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
@@ -29404,18 +33862,36 @@ static void test_fwtpm_nv_flash_append_only(void)
     ctx.disableClear = 0;
     rc = FWTPM_NV_SaveFlags(&ctx);            /* checkpoint 2 */
     AssertIntEQ(rc, 0);
+    p2 = ctx.nvWritePos;                       /* aligned end of checkpoint 2 */
     wc_FreeRng(&ctx.rng);                      /* drop ctx, keep flash layout */
     /* Flip a byte in the second FLAGS entry value: covered by checkpoint 2,
      * not by checkpoint 1, so checkpoint 1 stays valid. */
     gFlashNv[p1 + tlvHdrSize] ^= 0xFF;
+    isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
-    AssertIntEQ(rc, 0);
-    AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+    if (isFmt5) {
+        AssertIntNE(rc, 0);
+        AssertIntEQ(NvImgIsFormat5(gFlashNv), 1);
+        /* A commit record cut while its MAC was written has its last MAC
+         * granule and its seal erased: the journal goes back to the commit
+         * before it */
+        gFlashNv[p1 + tlvHdrSize] ^= 0xFF;
+        XMEMSET(gFlashNv + p2 - 2 * FNV_PROG, 0xFF, 2 * FNV_PROG);
+        rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
+        AssertIntEQ(rc, 0);
+        AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+        AssertIntEQ((int)ctx.disableClear, 1);
+    }
+    else {
+        AssertIntEQ(rc, 0);
+        AssertIntNE(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
+    }
     FWTPM_Cleanup(&ctx);
 
     /* Partial-header torn write at the append offset: tag programmed but length
      * still erased (0xFFFF). The scan must treat it as a dirty tail, recover
-     * committed state, compact, and leave the append offset writable. */
+     * committed state, set the tail aside (format 4: compact), and leave the
+     * append offset writable. */
     XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
     gFlashEraseCnt = 0; gFlashProgCnt = 0;
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
@@ -29435,11 +33911,18 @@ static void test_fwtpm_nv_flash_append_only(void)
     rc = flash_write(NULL, tornAt, bogus, FNV_PROG);
     AssertIntEQ(rc, 0);
     eraseBase = gFlashEraseCnt;
+    isFmt5 = NvImgIsFormat5(gFlashNv);
     rc = flash_boot(&ctx, &hal, FNV_PROG, 1);
     AssertIntEQ(rc, 0);
     AssertIntEQ(XMEMCMP(ctx.ownerSeed, savedSeed, FWTPM_SEED_SIZE), 0);
     AssertIntEQ((int)ctx.disableClear, 1);
-    AssertIntGT(gFlashEraseCnt, eraseBase);    /* dirty tail compacted */
+    if (isFmt5) {
+        AssertIntEQ(gFlashEraseCnt, eraseBase);
+        AssertIntGT(ctx.nvWritePos, tornAt + FNV_PROG);
+    }
+    else {
+        AssertIntGT(gFlashEraseCnt, eraseBase); /* dirty tail compacted */
+    }
     rc = FWTPM_NV_SaveFlags(&ctx);             /* append offset is writable */
     AssertIntEQ(rc, 0);
     FWTPM_Cleanup(&ctx);
@@ -30173,8 +34656,8 @@ static void fwtpm_rsa_max_pub(TPMT_PUBLIC* pub, byte fill)
     XMEMSET(pub->unique.rsa.buffer, fill, modSz);
 }
 
-/* A public area too large for the buffer, which stays in bounds because
- * MAX_RSA_KEY_BYTES is twice the modulus width. */
+/* A public area too large for the buffer, which stays in bounds where
+ * MAX_RSA_KEY_BYTES is wider than the largest key the fwTPM stores. */
 static void fwtpm_rsa_oversize_pub(TPMT_PUBLIC* pub, byte fill)
 {
     fwtpm_rsa_max_pub(pub, fill);
@@ -30198,8 +34681,8 @@ static void test_fwtpm_public_name_rsa_overflow(void)
     pkt.size = (int)sizeof(bufA);
     TPM2_Packet_AppendPublicArea(&pkt, &pub);
     if (!pkt.overflow) {
-        /* A PQC build sizes this buffer for ML-DSA, so no RSA public area
-         * the build can represent is large enough to overflow it. */
+        /* No RSA public area the build can represent is large enough to
+         * overflow this buffer. */
         printf("Test fwTPM: %-6s %-42s Skipped\n", "",
             "Public name refuses an oversized area:");
         return;
@@ -30272,6 +34755,7 @@ static void test_fwtpm_ecdsa_signature_padding(void)
     };
     FWTPM_CTX ctx;
     FWTPM_Object obj;
+    byte privKey[FWTPM_MAX_PRIVKEY_DER];
     TPM2_Packet packet;
     TPMT_SIGNATURE sig;
     byte digest[TPM_SHA256_DIGEST_SIZE];
@@ -30287,15 +34771,16 @@ static void test_fwtpm_ecdsa_signature_padding(void)
         XMEMSET(&obj, 0, sizeof(obj));
         obj.pub.type = TPM_ALG_ECC;
         obj.pub.parameters.eccDetail.curveID = curves[i];
+        obj.privKey = privKey;
         AssertIntEQ(FwGenerateEccKey(&ctx.rng, curves[i], &obj.pub.unique.ecc,
-            obj.privKey, sizeof(obj.privKey), &obj.privKeySize), 0);
+            obj.privKey, sizeof(privKey), &obj.privKeySize), 0);
         for (j = 0; j < 64; j++) {
             XMEMSET(digest, j + 1, sizeof(digest));
             XMEMSET(&packet, 0, sizeof(packet));
             packet.buf = gRsp;
             packet.size = sizeof(gRsp);
             AssertIntEQ(FwSignDigestAndAppend(&ctx, &obj, TPM_ALG_ECDSA,
-                TPM_ALG_SHA256, digest, sizeof(digest), &packet), 0);
+                TPM_ALG_SHA256, 0, digest, sizeof(digest), &packet), 0);
             AssertFalse(packet.overflow);
             packet.pos = 0;
             XMEMSET(&sig, 0, sizeof(sig));
@@ -30306,6 +34791,7 @@ static void test_fwtpm_ecdsa_signature_padding(void)
                 &sig), TPM_RC_SUCCESS);
         }
     }
+    wc_ForceZero(privKey, sizeof(privKey));
     wc_ForceZero(&obj, sizeof(obj));
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ECDSA fixed-width verified signatures:", 0);
@@ -30413,6 +34899,7 @@ static void test_fwtpm_rsa_hash_interop(UINT16 hashAlg,
     AssertIntEQ(fwtpm_test_startup(&ctx), TPM_RC_SUCCESS);
     obj = &ctx.objects[0];
     obj->used = 1;
+    obj->privKey = ctx.objectPrivKey[0];
     obj->handle = TRANSIENT_FIRST;
     obj->hierarchy = TPM_RH_OWNER;
     obj->pub.type = TPM_ALG_RSA;
@@ -30423,7 +34910,7 @@ static void test_fwtpm_rsa_hash_interop(UINT16 hashAlg,
     obj->pub.parameters.rsaDetail.symmetric.algorithm = TPM_ALG_NULL;
     obj->pub.parameters.rsaDetail.scheme.scheme = TPM_ALG_NULL;
     AssertIntEQ(FwGenerateRsaKey(&ctx.rng, 2048, WC_RSA_EXPONENT,
-        &obj->pub.unique.rsa, obj->privKey, sizeof(obj->privKey),
+        &obj->pub.unique.rsa, obj->privKey, FWTPM_MAX_PRIVKEY_DER,
         &obj->privKeySize), TPM_RC_SUCCESS);
     AssertIntEQ(FwComputePublicName(&obj->pub, &obj->name), TPM_RC_SUCCESS);
     AssertIntEQ(FwImportRsaKey(obj, &key), TPM_RC_SUCCESS);
@@ -30477,7 +34964,7 @@ static void test_fwtpm_rsa_hash_interop(UINT16 hashAlg,
     packet.buf = signatureBuf;
     packet.size = sizeof(signatureBuf);
     AssertIntEQ(FwSignDigestAndAppend(&ctx, obj, TPM_ALG_RSAPSS, hashAlg,
-        digest, digestSz, &packet), TPM_RC_SUCCESS);
+        0, digest, digestSz, &packet), TPM_RC_SUCCESS);
     AssertIntEQ(packet.overflow, 0);
     AssertIntEQ(packet.pos, 6 + 256);
     cipherSz = GetU16BE(signatureBuf + 4);
@@ -30526,7 +35013,7 @@ static void test_fwtpm_rsa_sha3_no_mgf(void)
     packet.size = sizeof(signatureBuf);
     AssertIntEQ(FwGetMgfType(TPM_ALG_SHA3_256), WC_MGF1NONE);
     AssertIntEQ(FwSignDigestAndAppend(&ctx, obj, TPM_ALG_RSAPSS,
-        TPM_ALG_SHA3_256, digest, sizeof(digest), &packet), TPM_RC_SCHEME);
+        TPM_ALG_SHA3_256, 0, digest, sizeof(digest), &packet), TPM_RC_SCHEME);
     XMEMSET(&sig, 0, sizeof(sig));
     sig.sigAlg = TPM_ALG_RSAPSS;
     sig.signature.rsapss.hash = TPM_ALG_SHA3_256;
@@ -31399,8 +35886,11 @@ static void test_fwtpm_resource_properties(void)
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(resource_property(&ctx, TPM_PT_HR_PERSISTENT), 1);
-    AssertIntEQ(resource_property(&ctx, TPM_PT_HR_PERSISTENT_AVAIL),
-        FWTPM_MAX_PERSISTENT - 1);
+    i = FWTPM_MAX_PERSISTENT - 1;
+    if (i > (int)(FwPrivKeyPoolAvail(&ctx) / FWTPM_MAX_PRIVKEY_DER)) {
+        i = (int)(FwPrivKeyPoolAvail(&ctx) / FWTPM_MAX_PRIVKEY_DER);
+    }
+    AssertIntEQ(resource_property(&ctx, TPM_PT_HR_PERSISTENT_AVAIL), i);
 #endif
     FlushHandle(&ctx, object);
     AssertIntEQ(resource_property(&ctx, TPM_PT_HR_TRANSIENT_AVAIL),
@@ -31523,7 +36013,7 @@ static void test_fwtpm_fixed_properties_complete(void)
         }
         else if (prop == TPM_PT_HR_PERSISTENT_MIN) {
         #ifndef FWTPM_NO_NV
-            AssertIntEQ(value, FWTPM_MAX_PERSISTENT);
+            AssertIntEQ(value, FWTPM_PERSISTENT_MIN);
         #else
             AssertIntEQ(value, 0);
         #endif
@@ -33100,6 +37590,209 @@ static void test_fwtpm_set_capability_persists(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SetCapability survives reload and Clear:", 0);
 }
+
+#ifndef FWTPM_NO_AUDIT
+static int fwtpm_build_set_cc_audit(UINT16 auditAlg, UINT32 setCc,
+    UINT32 clearCc)
+{
+    int pos = 0;
+
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_SetCommandCodeAuditStatus); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, auditAlg); pos += 2;
+    PutU32BE(gCmd + pos, setCc != 0 ? 1 : 0); pos += 4;
+    if (setCc != 0) {
+        PutU32BE(gCmd + pos, setCc); pos += 4;
+    }
+    PutU32BE(gCmd + pos, clearCc != 0 ? 1 : 0); pos += 4;
+    if (clearCc != 0) {
+        PutU32BE(gCmd + pos, clearCc); pos += 4;
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    return pos;
+}
+
+/* GetCapability(TPM_CAP_AUDIT_COMMANDS) into ccs, returns the count */
+static int fwtpm_get_audit_cmds(FWTPM_CTX* ctx, UINT32* ccs, int maxCcs)
+{
+    int cmdSz, rspSize = 0, rc, pos, count, i;
+
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_GetCapability);
+    PutU32BE(gCmd + cmdSz, TPM_CAP_AUDIT_COMMANDS); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, TPM_CC_FIRST); cmdSz += 4;
+    PutU32BE(gCmd + cmdSz, (UINT32)maxCcs); cmdSz += 4;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    if (rc != TPM_RC_SUCCESS || GetRspRC(gRsp) != TPM_RC_SUCCESS) {
+        return -1;
+    }
+    /* moreData(1) | capability(4) | count(4) | TPM_CC[] */
+    pos = TPM2_HEADER_SIZE + 1 + 4;
+    count = (int)GetU32BE(gRsp + pos);
+    pos += 4;
+    if (count > maxCcs || pos + count * 4 > rspSize) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        ccs[i] = GetU32BE(gRsp + pos + i * 4);
+    }
+    return count;
+}
+
+/* GetCommandAuditDigest with an unsigned (TPM_RH_NULL) attestation. Returns
+ * the offset of TPMS_COMMAND_AUDIT_INFO in gRsp, or -1. */
+static int fwtpm_get_cc_audit_info(FWTPM_CTX* ctx)
+{
+    int pos = 0, rspSize = 0, rc, i;
+
+    PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_GetCommandAuditDigest); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_ENDORSEMENT); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + pos, 18); pos += 4; /* two empty password sessions */
+    for (i = 0; i < 2; i++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;             /* qualifyingData */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;  /* inScheme */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rc = FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (rc != TPM_RC_SUCCESS || GetRspRC(gRsp) != TPM_RC_SUCCESS) {
+        return -1;
+    }
+    /* parameterSize(4) | TPM2B_ATTEST size(2) | magic(4) | type(2) */
+    pos = TPM2_HEADER_SIZE + 4 + 2 + 4;
+    if (GetU16BE(gRsp + pos) != TPM_ST_ATTEST_COMMAND_AUDIT) {
+        return -1;
+    }
+    pos += 2;
+    pos += 2 + GetU16BE(gRsp + pos);   /* qualifiedSigner */
+    pos += 2 + GetU16BE(gRsp + pos);   /* extraData */
+    pos += 17 + 8;                     /* clockInfo, firmwareVersion */
+    return (pos < rspSize) ? pos : -1;
+}
+
+static void fwtpm_audit_get_random(FWTPM_CTX* ctx)
+{
+    int cmdSz, rspSize = 0, rc;
+
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_GetRandom);
+    PutU16BE(gCmd + cmdSz, 8); cmdSz += 2;
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+
+/* Command audit: the audited list and its limits, the audit counter and
+ * digest, and which of them survive a TPM Reset. */
+static void test_fwtpm_command_audit(void)
+{
+    FWTPM_CTX ctx;
+    int i, rc, rspSize, cmdSz, pos;
+    UINT32 ccs[8];
+    byte ccList[8];
+    byte expected[WC_SHA256_DIGEST_SIZE];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+
+    memset(&ctx, 0, sizeof(ctx));
+    rc = fwtpm_test_startup(&ctx);
+    AssertIntEQ(rc, 0);
+
+    /* Only SetCommandCodeAuditStatus is audited by default */
+    AssertIntEQ(fwtpm_get_audit_cmds(&ctx, ccs, 8), 1);
+    AssertIntEQ(ccs[0], TPM_CC_SetCommandCodeAuditStatus);
+
+    /* Shutdown is never audited */
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_NULL, TPM_CC_GetRandom, 0);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_NULL, TPM_CC_Shutdown, 0);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    /* SetCommandCodeAuditStatus cannot be removed */
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_NULL, 0,
+        TPM_CC_SetCommandCodeAuditStatus);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(fwtpm_get_audit_cmds(&ctx, ccs, 8), 2);
+    AssertIntEQ(ccs[0], TPM_CC_SetCommandCodeAuditStatus);
+    AssertIntEQ(ccs[1], TPM_CC_GetRandom);
+
+    /* The algorithm and the list cannot change together */
+    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_SHA1, TPM_CC_GetTime, 0);
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+
+    /* The first audited command started a new digest: counter 1 */
+    fwtpm_audit_get_random(&ctx);
+    pos = fwtpm_get_cc_audit_info(&ctx);
+    AssertIntGT(pos, 0);
+    AssertIntEQ(GetU32BE(gRsp + pos), 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + 4), 1);
+    pos += 8;
+    AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_SHA256);
+    pos += 2;
+    AssertIntEQ(GetU16BE(gRsp + pos), WC_SHA256_DIGEST_SIZE);
+    memcpy(digest, gRsp + pos + 2, sizeof(digest));
+    pos += 2 + WC_SHA256_DIGEST_SIZE;
+    /* commandDigest: the audited command codes in ascending order */
+    AssertIntEQ(GetU16BE(gRsp + pos), WC_SHA256_DIGEST_SIZE);
+    PutU32BE(ccList, TPM_CC_SetCommandCodeAuditStatus);
+    PutU32BE(ccList + 4, TPM_CC_GetRandom);
+    AssertIntEQ(wc_Sha256Hash(ccList, sizeof(ccList), expected), 0);
+    AssertIntEQ(memcmp(gRsp + pos + 2, expected, sizeof(expected)), 0);
+
+    /* An unsigned read leaves the digest running */
+    fwtpm_audit_get_random(&ctx);
+    pos = fwtpm_get_cc_audit_info(&ctx);
+    AssertIntGT(pos, 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + 4), 1);
+    AssertIntNE(memcmp(gRsp + pos + 12, digest, sizeof(digest)), 0);
+
+    /* TPM Resume and TPM Restart keep the digest, the counter with it */
+    for (i = 0; i < 2; i++) {
+        memcpy(digest, ctx.auditDigest.buffer, sizeof(digest));
+        rc = fwtpm_test_cycle(&ctx, TPM_SU_STATE,
+            (i == 0) ? TPM_SU_STATE : TPM_SU_CLEAR);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(ctx.auditDigest.size, WC_SHA256_DIGEST_SIZE);
+        AssertIntEQ(memcmp(ctx.auditDigest.buffer, digest, sizeof(digest)),
+            0);
+        fwtpm_audit_get_random(&ctx);
+        pos = fwtpm_get_cc_audit_info(&ctx);
+        AssertIntGT(pos, 0);
+        AssertIntEQ(GetU32BE(gRsp + pos + 4), 1);
+    }
+
+    /* TPM Reset clears the digest; the list and the counter persist */
+    rc = fwtpm_test_cycle(&ctx, TPM_SU_CLEAR, TPM_SU_CLEAR);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(fwtpm_get_audit_cmds(&ctx, ccs, 8), 2);
+    fwtpm_audit_get_random(&ctx);
+    pos = fwtpm_get_cc_audit_info(&ctx);
+    AssertIntGT(pos, 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + 4), 2);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Command audit list, counter and digest:", 0);
+}
+#endif /* !FWTPM_NO_AUDIT */
 #else
 /* Without an NV backend the command is not offered at all, so the dispatcher
  * must refuse it rather than report a lock it could never keep. */
@@ -34096,7 +38789,7 @@ static void test_fwtpm_policy_parameters_enforced(void)
     PutU32BE(gCmd + 18, sessH);
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     FlushHandle(&ctx, sessH);
 
     FWTPM_Cleanup(&ctx);
@@ -34227,13 +38920,15 @@ static TPM_RC SendPcrExtendAlgs(FWTPM_CTX* ctx, const UINT16* algs, int count)
 }
 
 /* The SHA-1 bank is implemented but not allocated by default, so a digest
- * for it is skipped while the allocated banks are extended. */
+ * for it is skipped while the allocated banks are extended. The update
+ * counter advances once per bank extended. */
 static void test_fwtpm_pcr_extend_unallocated_bank(void)
 {
     FWTPM_CTX ctx;
     UINT16 algs[2];
     byte zero[TPM_MAX_DIGEST_SIZE];
     int pcr = FW_TEST_PCR - PCR_FIRST;
+    UINT32 counter;
 
     memset(&ctx, 0, sizeof(ctx));
     memset(zero, 0, sizeof(zero));
@@ -34243,11 +38938,19 @@ static void test_fwtpm_pcr_extend_unallocated_bank(void)
 
     algs[0] = TPM_ALG_SHA1;
     algs[1] = TPM_ALG_SHA256;
+    counter = ctx.pcrUpdateCounter;
     AssertIntEQ(SendPcrExtendAlgs(&ctx, algs, 2), TPM_RC_SUCCESS);
-    AssertIntEQ(memcmp(ctx.pcrDigest[pcr][FWTPM_PCR_BANK_SHA1], zero,
-        sizeof(zero)), 0);
-    AssertIntNE(memcmp(ctx.pcrDigest[pcr][FWTPM_PCR_BANK_SHA256], zero,
-        sizeof(zero)), 0);
+    AssertIntEQ(memcmp(FWTPM_PCR_DIGEST(&ctx, pcr, FWTPM_PCR_BANK_SHA1), zero,
+        TPM_SHA_DIGEST_SIZE), 0);
+    AssertIntNE(memcmp(FWTPM_PCR_DIGEST(&ctx, pcr, FWTPM_PCR_BANK_SHA256), zero,
+        TPM_SHA256_DIGEST_SIZE), 0);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter + 1);
+
+    algs[1] = TPM_ALG_SHA256;
+    AssertIntEQ(SendPcrExtendAlgs(&ctx, &algs[1], 1), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter + 2);
+    AssertIntEQ(SendPcrExtendAlgs(&ctx, algs, 1), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter + 2);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Extend skips unallocated bank:", 0);
@@ -34352,6 +39055,347 @@ static void test_fwtpm_pcr_allocate_unlisted_bank(void)
     fwtpm_pass("PCR_Allocate keeps unlisted banks:", 0);
 }
 #endif /* WOLFSSL_SHA384 */
+
+#ifndef FWTPM_NO_NV
+/* Allocate every SHA-256 PCR, or all but the last one */
+static void PcrAllocateSha256(FWTPM_CTX* ctx, int dropLast)
+{
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    UINT16 alg = TPM_ALG_SHA256;
+    UINT32 needed = 0;
+    int rspSize = 0;
+    int b;
+    int cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, &alg, 1, 1);
+
+    if (dropLast) {
+        gCmd[cmdSz - PCR_SELECT_MAX + lastPcr / 8] &=
+            (byte)~(1u << (lastPcr % 8));
+    }
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx->pcrAllocatedBanks & (1u << b)) != 0u) {
+            needed += (UINT32)(IMPLEMENTATION_PCR * FWTPM_PCR_BANK_SIZE(b));
+        }
+    }
+    if (dropLast) {
+        needed -= TPM_SHA256_DIGEST_SIZE;
+    }
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1); /* allocationSuccess */
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 9), needed);
+}
+
+/* Extend the last SHA-256 PCR with 0x11 octets */
+static void PcrExtendLastSha256(FWTPM_CTX* ctx)
+{
+    int rspSize = 0;
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Extend);
+
+    PutU32BE(gCmd + pos, IMPLEMENTATION_PCR - 1); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU32BE(gCmd + pos, 1); pos += 4;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    memset(gCmd + pos, 0x11, TPM_SHA256_DIGEST_SIZE);
+    pos += TPM_SHA256_DIGEST_SIZE;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+
+#ifndef FWTPM_NO_POLICY
+/* The policyDigest after PolicyPCR of the last SHA-256 PCR, or of no PCR */
+static void PcrPolicyLastSha256(FWTPM_CTX* ctx, int selectLast, byte* digest)
+{
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    int i, pos, rspSize = 0;
+    UINT32 sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
+    FWTPM_Session* sess = NULL;
+
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx->sessions[i].used && ctx->sessions[i].handle == sessH) {
+            sess = &ctx->sessions[i];
+        }
+    }
+    AssertNotNull(sess);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicyPCR);
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* pcrDigest */
+    PutU32BE(gCmd + pos, 1); pos += 4;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    gCmd[pos++] = PCR_SELECT_MAX;
+    memset(gCmd + pos, 0, PCR_SELECT_MAX);
+    if (selectLast) {
+        gCmd[pos + lastPcr / 8] = (byte)(1u << (lastPcr % 8));
+    }
+    pos += PCR_SELECT_MAX;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(sess->policyDigest.size, TPM_SHA256_DIGEST_SIZE);
+    memcpy(digest, sess->policyDigest.buffer, TPM_SHA256_DIGEST_SIZE);
+    FlushHandle(ctx, sessH);
+}
+#endif /* !FWTPM_NO_POLICY */
+
+/* The last SHA-256 PCR is left out of its bank: PCR_Read drops it from the
+ * returned selection, while PCR_Event and EventSequenceComplete still return
+ * its bank's digest but extend only the other allocated banks. */
+static void PcrCheckLastSha256LeftOut(FWTPM_CTX* ctx)
+{
+    static const byte zero[TPM_SHA256_DIGEST_SIZE] = { 0 };
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    byte* pcr = FWTPM_PCR_DIGEST(ctx, lastPcr, FWTPM_PCR_BANK_SHA256);
+    UINT32 counter, banks = 0;
+    int b, pos, rspSize = 0;
+#ifndef FWTPM_NO_HASH_CMDS
+    UINT32 seqH;
+#endif
+
+    for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+        if ((ctx->pcrAllocatedBanks & (1u << b)) != 0u) {
+            banks++;
+        }
+    }
+
+    pos = BuildPcrReadCmd(gCmd, (UINT32)lastPcr);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* updateCounter(4) count(4) hash(2) sizeofSelect(1) */
+    pos = TPM2_HEADER_SIZE + 11;
+    AssertIntEQ(memcmp(gRsp + pos, zero, PCR_SELECT_MAX), 0);
+    AssertIntEQ(GetU32BE(gRsp + pos + PCR_SELECT_MAX), 0);
+
+    counter = ctx->pcrUpdateCounter;
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Event);
+    PutU32BE(gCmd + pos, PCR_FIRST + lastPcr); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 4); pos += 2;
+    memset(gCmd + pos, 0xAB, 4); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 4), banks);
+    AssertIntEQ(memcmp(pcr, zero, sizeof(zero)), 0);
+    AssertIntEQ(ctx->pcrUpdateCounter, counter + banks - 1);
+
+#ifndef FWTPM_NO_HASH_CMDS
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_HashSequenceStart);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    counter = ctx->pcrUpdateCounter;
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_EventSequenceComplete);
+    PutU32BE(gCmd + pos, PCR_FIRST + lastPcr); pos += 4;
+    PutU32BE(gCmd + pos, seqH); pos += 4;
+    PutU32BE(gCmd + pos, 18); pos += 4;  /* two empty password sessions */
+    for (b = 0; b < 2; b++) {
+        PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+        gCmd[pos++] = 0;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, 0); pos += 2;   /* buffer */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 4), FWTPM_PCR_BANKS);
+    AssertIntEQ(memcmp(pcr, zero, sizeof(zero)), 0);
+    AssertIntEQ(ctx->pcrUpdateCounter, counter + banks - 1);
+#endif /* !FWTPM_NO_HASH_CMDS */
+}
+
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
+/* Quote and creation data that select only the last SHA-256 PCR, which is left
+ * out of its bank, report no PCR and the digest of none. */
+static void PcrAttestLastSha256LeftOut(FWTPM_CTX* ctx)
+{
+    static const byte none[PCR_SELECT_MAX] = { 0 };
+    static const byte emptyHash[TPM_SHA256_DIGEST_SIZE] = {
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+    };
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    UINT32 keyH;
+    int pos, rspSize = 0;
+
+    /* creationPCR is the last parameter */
+    pos = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472);
+    PutU32BE(gCmd + pos - 4, 1);
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    gCmd[pos++] = PCR_SELECT_MAX;
+    memset(gCmd + pos, 0, PCR_SELECT_MAX);
+    gCmd[pos + lastPcr / 8] = (byte)(1u << (lastPcr % 8));
+    pos += PCR_SELECT_MAX;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = TPM2_HEADER_SIZE + 4 + 4;
+    pos += 2 + GetU16BE(gRsp + pos);     /* outPublic */
+    pos += 2 + 4 + 2 + 1;                /* creationData, up to pcrSelect */
+    AssertIntEQ(memcmp(gRsp + pos, none, PCR_SELECT_MAX), 0);
+    pos += PCR_SELECT_MAX;
+    AssertIntEQ(GetU16BE(gRsp + pos), sizeof(emptyHash));
+    AssertIntEQ(memcmp(gRsp + pos + 2, emptyHash, sizeof(emptyHash)), 0);
+
+    /* pcrSelect is the end of the command */
+    pos = BuildQuoteCmd(gCmd, keyH);
+    gCmd[pos - PCR_SELECT_MAX + lastPcr / 8] = (byte)(1u << (lastPcr % 8));
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* paramSize(4) attest size(2) magic(4) type(2) */
+    pos = TPM2_HEADER_SIZE + 12;
+    pos += 2 + GetU16BE(gRsp + pos);     /* qualifiedSigner */
+    pos += 2 + GetU16BE(gRsp + pos);     /* extraData */
+    pos += 17 + 8 + 4 + 2 + 1;           /* up to pcrSelect */
+    AssertIntEQ(memcmp(gRsp + pos, none, PCR_SELECT_MAX), 0);
+    pos += PCR_SELECT_MAX;
+    AssertIntEQ(GetU16BE(gRsp + pos), sizeof(emptyHash));
+    AssertIntEQ(memcmp(gRsp + pos + 2, emptyHash, sizeof(emptyHash)), 0);
+
+    FlushHandle(ctx, keyH);
+}
+#endif /* HAVE_ECC && !FWTPM_NO_ATTESTATION */
+
+/* A PCR left out of an allocated bank is not extended, is not reported, and
+ * stays out across a restart. */
+static void test_fwtpm_pcr_allocate_single_pcr(void)
+{
+    static const byte zero[TPM_SHA256_DIGEST_SIZE] = { 0 };
+    const int lastPcr = IMPLEMENTATION_PCR - 1;
+    FWTPM_CTX ctx;
+    byte* pcr;
+    byte implemented;
+    UINT32 counter;
+    int i, pos, rspSize;
+#ifndef FWTPM_NO_POLICY
+    byte withPcr[TPM_SHA256_DIGEST_SIZE];
+    byte noPcr[TPM_SHA256_DIGEST_SIZE];
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    pcr = FWTPM_PCR_DIGEST(&ctx, lastPcr, FWTPM_PCR_BANK_SHA256);
+
+    /* Staged only: the PCR is still allocated */
+    PcrAllocateSha256(&ctx, 1);
+    PcrExtendLastSha256(&ctx);
+    AssertIntNE(memcmp(pcr, zero, sizeof(zero)), 0);
+
+    /* The first pass applies the change; the second loads it back */
+    for (i = 0; i < 2; i++) {
+        FWTPM_Cleanup(&ctx);
+        memset(&ctx, 0, sizeof(ctx));
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+            TPM_CC_GetCapability);
+        PutU32BE(gCmd + pos, TPM_CAP_PCRS); pos += 4;
+        PutU32BE(gCmd + pos, 0); pos += 4;
+        PutU32BE(gCmd + pos, 1); pos += 4;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        /* moreData(1) capability(4) count(4), then SHA-256 first */
+        pos = TPM2_HEADER_SIZE + 9;
+        AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_SHA256);
+        implemented = (byte)(0xFF >> (7 - (lastPcr % 8)));
+        AssertIntEQ(gRsp[pos + 3 + lastPcr / 8],
+            implemented & ~(1u << (lastPcr % 8)));
+        AssertIntEQ(gRsp[pos + 3], (lastPcr < 8) ?
+            (implemented & ~(1u << (lastPcr % 8))) : 0xFF);
+
+        counter = ctx.pcrUpdateCounter;
+        PcrExtendLastSha256(&ctx);
+        pcr = FWTPM_PCR_DIGEST(&ctx, lastPcr, FWTPM_PCR_BANK_SHA256);
+        AssertIntEQ(memcmp(pcr, zero, sizeof(zero)), 0);
+        AssertIntEQ(ctx.pcrUpdateCounter, counter);
+    }
+
+    PcrCheckLastSha256LeftOut(&ctx);
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
+    PcrAttestLastSha256LeftOut(&ctx);
+#endif
+#ifndef FWTPM_NO_POLICY
+    PcrPolicyLastSha256(&ctx, 1, withPcr);
+    PcrPolicyLastSha256(&ctx, 0, noPcr);
+    AssertIntEQ(memcmp(withPcr, noPcr, sizeof(noPcr)), 0);
+#endif
+
+    /* Restore the whole bank for the tests that follow */
+    PcrAllocateSha256(&ctx, 0);
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    PcrExtendLastSha256(&ctx);
+    AssertIntNE(memcmp(FWTPM_PCR_DIGEST(&ctx, lastPcr,
+        FWTPM_PCR_BANK_SHA256), zero, sizeof(zero)), 0);
+#ifndef FWTPM_NO_POLICY
+    PcrPolicyLastSha256(&ctx, 1, withPcr);
+    PcrPolicyLastSha256(&ctx, 0, noPcr);
+    AssertIntNE(memcmp(withPcr, noPcr, sizeof(noPcr)), 0);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PCR_Allocate of single PCR:", 0);
+}
+
+/* The octets a partial first write leaves out read 0xFF, or zero in an
+ * orderly index. A later write does not erase them again. */
+static void test_fwtpm_nv_partial_first_write(void)
+{
+    static const byte data[] = { 'a', 'b', 'c', 'd' };
+    static const byte more[] = { 'z' };
+    FWTPM_CTX ctx;
+    UINT32 nvIndex = 0x014000A0;
+    UINT32 attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_NO_DA;
+    byte expected[8];
+    int i, rspSize, cmdSz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < 2; i++) {
+        cmdSz = BuildNvDefineCmd(gCmd, nvIndex + (UINT32)i, 8,
+            (i == 0) ? attrs : (attrs | TPMA_NV_ORDERLY));
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+        AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Write,
+            nvIndex + (UINT32)i, data, sizeof(data), 2), TPM_RC_SUCCESS);
+        AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Write,
+            nvIndex + (UINT32)i, more, sizeof(more), 7), TPM_RC_SUCCESS);
+        AssertIntEQ(SendNvOwnerCmd(&ctx, TPM_CC_NV_Read,
+            nvIndex + (UINT32)i, NULL, sizeof(expected), 0),
+            TPM_RC_SUCCESS);
+        memset(expected, (i == 0) ? 0xFF : 0x00, sizeof(expected));
+        memcpy(expected + 2, data, sizeof(data));
+        expected[7] = 'z';
+        /* parameterSize(4) + TPM2B size(2) */
+        AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 6, expected,
+            sizeof(expected)), 0);
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace,
+            nvIndex + (UINT32)i), TPM_RC_SUCCESS);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("NV partial first write:", 0);
+}
+#endif /* !FWTPM_NO_NV */
 
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
 static UINT32 CreatePrimaryInHierarchy(FWTPM_CTX* ctx, UINT32 hierarchy)
@@ -35037,9 +40081,9 @@ static void test_fwtpm_da_recovery_zero_disables(void)
 #endif /* !FWTPM_NO_DA && HAVE_ECC */
 
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
-/* ECC P-256 signing primary; sigScheme TPM_ALG_NULL leaves the scheme open */
-static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
-    UINT16 sigScheme, UINT16 sigHashAlg)
+/* ECC signing primary; sigScheme TPM_ALG_NULL leaves the scheme open */
+static UINT32 CreateEccSignPrimaryCurve(FWTPM_CTX* ctx, UINT32 attributes,
+    UINT16 sigScheme, UINT16 sigHashAlg, UINT16 curve)
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_CreatePrimary);
     int pubStart, rspSize = 0;
@@ -35060,7 +40104,10 @@ static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
     if (sigScheme != TPM_ALG_NULL) {
         PutU16BE(gCmd + pos, sigHashAlg); pos += 2;
     }
-    PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+    if (sigScheme == TPM_ALG_ECDAA) {
+        PutU16BE(gCmd + pos, 0); pos += 2; /* count */
+    }
+    PutU16BE(gCmd + pos, curve); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
     PutU16BE(gCmd + pos, 0); pos += 2; /* x */
     PutU16BE(gCmd + pos, 0); pos += 2; /* y */
@@ -35071,6 +40118,13 @@ static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
+}
+
+static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
+    UINT16 sigScheme, UINT16 sigHashAlg)
+{
+    return CreateEccSignPrimaryCurve(ctx, attributes, sigScheme, sigHashAlg,
+        TPM_ECC_NIST_P256);
 }
 
 /* TPM2_Sign with an ECC key. On success r and s (32 octets each) are
@@ -35273,8 +40327,744 @@ static void test_fwtpm_x509sign_load_import(void)
 }
 #endif /* WOLFTPM_V185 */
 
+#ifndef FWTPM_NO_ECDAA
+/* A P-256 point for TPM2_Commit: x is the SHA-256 of commitS2 */
+static const byte commitS2[8] = {
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01
+};
+static const byte commitX2[32] = {
+    0x04, 0xAB, 0xC8, 0x82, 0x1A, 0x06, 0xE5, 0xA3,
+    0x09, 0x37, 0x96, 0x7D, 0x11, 0xAD, 0x10, 0x22,
+    0x1C, 0xB5, 0xAC, 0x3B, 0x52, 0x73, 0xE4, 0x34,
+    0xF1, 0x28, 0x4E, 0xE8, 0x71, 0x29, 0xA0, 0x61
+};
+static const byte commitY2[32] = {
+    0x57, 0x86, 0xE9, 0x7A, 0x9D, 0x0E, 0x06, 0x84,
+    0xAD, 0xDE, 0xC9, 0x17, 0xC4, 0x13, 0x64, 0x15,
+    0x1B, 0x45, 0x10, 0xA5, 0xBF, 0xB7, 0xD4, 0x2C,
+    0x8E, 0xE4, 0x3E, 0x86, 0x90, 0xF7, 0x98, 0x28
+};
+
+/* TPM2_Commit. P1 is absent when p1x is NULL, s2 and y2 when their size is
+ * 0. The response is in gRsp. */
+static TPM_RC SendCommit(FWTPM_CTX* ctx, UINT32 keyH, const byte* p1x,
+    const byte* p1y, int p1Sz, int s2Sz, int y2Sz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Commit);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, (UINT16)(4 + 2 * p1Sz)); pos += 2;
+    PutU16BE(gCmd + pos, (UINT16)p1Sz); pos += 2;
+    if (p1Sz > 0) {
+        memcpy(gCmd + pos, p1x, p1Sz); pos += p1Sz;
+    }
+    PutU16BE(gCmd + pos, (UINT16)p1Sz); pos += 2;
+    if (p1Sz > 0) {
+        memcpy(gCmd + pos, p1y, p1Sz); pos += p1Sz;
+    }
+    PutU16BE(gCmd + pos, (UINT16)s2Sz); pos += 2;
+    memcpy(gCmd + pos, commitS2, s2Sz); pos += s2Sz;
+    PutU16BE(gCmd + pos, (UINT16)y2Sz); pos += 2;
+    memcpy(gCmd + pos, commitY2, y2Sz); pos += y2Sz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* Copy out the point of a TPM2B_ECC_POINT. sz is 0 for an Empty Point.
+ * Returns the position after it. */
+static int GetCommitPoint(int pos, int sz, byte* x, byte* y)
+{
+    AssertIntEQ(GetU16BE(gRsp + pos), 4 + 2 * sz);
+    AssertIntEQ(GetU16BE(gRsp + pos + 2), sz);
+    AssertIntEQ(GetU16BE(gRsp + pos + 4 + sz), sz);
+    if (sz > 0) {
+        memcpy(x, gRsp + pos + 4, sz);
+        memcpy(y, gRsp + pos + 6 + sz, sz);
+    }
+    return pos + 6 + 2 * sz;
+}
+
+/* A commit of E = [r]G, which returns its counter */
+static UINT16 SendCommitG(FWTPM_CTX* ctx, UINT32 keyH, int sz, byte* ex,
+    byte* ey)
+{
+    int pos = TPM2_HEADER_SIZE + 4;
+
+    AssertIntEQ(SendCommit(ctx, keyH, NULL, NULL, 0, 0, 0), TPM_RC_SUCCESS);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, sz, ex, ey);
+    return GetU16BE(gRsp + pos);
+}
+
+/* Copy out an ECDAA TPMT_SIGNATURE */
+static void GetEcdaaSig(int pos, int sz, byte* k, byte* s)
+{
+    AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_ECDAA);
+    AssertIntEQ(GetU16BE(gRsp + pos + 2), TPM_ALG_SHA256);
+    AssertIntEQ(GetU16BE(gRsp + pos + 4), sz);
+    memcpy(k, gRsp + pos + 6, sz);
+    AssertIntEQ(GetU16BE(gRsp + pos + 6 + sz), sz);
+    memcpy(s, gRsp + pos + 8 + sz, sz);
+}
+
+/* TPM2_Sign with ECDAA and SHA-256 */
+static TPM_RC SendEcdaaSign(FWTPM_CTX* ctx, UINT32 keyH, UINT16 hashAlg,
+    UINT16 count, const byte* digest, int sz, byte* k, byte* s)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Sign);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, TPM_ALG_ECDAA); pos += 2;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    PutU16BE(gCmd + pos, count); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        GetEcdaaSig(TPM2_HEADER_SIZE + 4, sz, k, s);
+    }
+    return GetRspRC(gRsp);
+}
+
+/* out = H(a || b) with SHA-256. out can be b. */
+static void HashTwo(const byte* a, int aSz, const byte* b, int bSz, byte* out)
+{
+    wc_Sha256 sha;
+
+    AssertIntEQ(wc_InitSha256(&sha), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, a, (word32)aSz), 0);
+    AssertIntEQ(wc_Sha256Update(&sha, b, (word32)bSz), 0);
+    AssertIntEQ(wc_Sha256Final(&sha, out), 0);
+    wc_Sha256Free(&sha);
+}
+
+#if defined(ECC_SHAMIR) && !defined(WOLFSSL_SP_MATH)
+/* 1 if [s]B == E + [H(k || digest)]Q on the curve, as for ECDAA. B is the
+ * generator when bx is NULL. */
+static int EcdaaCheck(int wcCurve, int sz, const byte* bx, const byte* by,
+    const byte* qx, const byte* qy, const byte* ex, const byte* ey,
+    const byte* digest, const byte* k, const byte* s)
+{
+    const ecc_set_type* dp =
+        wc_ecc_get_curve_params(wc_ecc_get_curve_idx(wcCurve));
+    ecc_point* B = wc_ecc_new_point();
+    ecc_point* Q = wc_ecc_new_point();
+    ecc_point* R = wc_ecc_new_point();
+    mp_int a, p, n, t, u;
+    byte hash[WC_SHA256_DIGEST_SIZE];
+    byte out[66];
+    int ok;
+
+    AssertTrue(B != NULL && Q != NULL && R != NULL);
+    AssertIntEQ(mp_init_multi(&a, &p, &n, &t, &u, NULL), 0);
+    AssertIntEQ(mp_read_radix(&a, dp->Af, MP_RADIX_HEX), 0);
+    AssertIntEQ(mp_read_radix(&p, dp->prime, MP_RADIX_HEX), 0);
+    AssertIntEQ(mp_read_radix(&n, dp->order, MP_RADIX_HEX), 0);
+    if (bx != NULL) {
+        AssertIntEQ(mp_read_unsigned_bin(B->x, bx, sz), 0);
+        AssertIntEQ(mp_read_unsigned_bin(B->y, by, sz), 0);
+    }
+    else {
+        AssertIntEQ(mp_read_radix(B->x, dp->Gx, MP_RADIX_HEX), 0);
+        AssertIntEQ(mp_read_radix(B->y, dp->Gy, MP_RADIX_HEX), 0);
+    }
+    AssertIntEQ(mp_set(B->z, 1), 0);
+    AssertIntEQ(mp_read_unsigned_bin(Q->x, qx, sz), 0);
+    AssertIntEQ(mp_read_unsigned_bin(Q->y, qy, sz), 0);
+    AssertIntEQ(mp_set(Q->z, 1), 0);
+
+    HashTwo(k, sz, digest, WC_SHA256_DIGEST_SIZE, hash);
+    AssertIntEQ(mp_read_unsigned_bin(&t, hash, sizeof(hash)), 0);
+    AssertIntEQ(mp_mod(&t, &n, &t), 0);
+    AssertIntEQ(mp_sub(&n, &t, &t), 0);
+    AssertIntEQ(mp_read_unsigned_bin(&u, s, sz), 0);
+    AssertIntEQ(ecc_mul2add(B, &u, Q, &t, R, &a, &p, NULL), 0);
+    AssertIntEQ(mp_to_unsigned_bin_len(R->x, out, sz), 0);
+    ok = memcmp(out, ex, sz) == 0;
+    AssertIntEQ(mp_to_unsigned_bin_len(R->y, out, sz), 0);
+    ok = ok && memcmp(out, ey, sz) == 0;
+
+    mp_clear(&a);
+    mp_clear(&p);
+    mp_clear(&n);
+    mp_clear(&t);
+    mp_clear(&u);
+    wc_ecc_del_point(B);
+    wc_ecc_del_point(Q);
+    wc_ecc_del_point(R);
+    return ok;
+}
+#else
+#define EcdaaCheck(wcCurve, sz, bx, by, qx, qy, ex, ey, digest, k, s) \
+    ((void)(qx), (void)(qy), 1)
+#endif
+
+/* An ECDAA key and its public point */
+static UINT32 CreateEcdaaKey(FWTPM_CTX* ctx, UINT32 attributes, UINT16 curve,
+    int sz, byte* qx, byte* qy)
+{
+    UINT32 keyH = CreateEccSignPrimaryCurve(ctx, attributes, TPM_ALG_ECDAA,
+        TPM_ALG_SHA256, curve);
+    /* handle, parameterSize, then TPM2B_PUBLIC up to unique */
+    int pos = TPM2_HEADER_SIZE + 4 + 4 + 24;
+
+    AssertIntEQ(GetU16BE(gRsp + pos), sz);
+    memcpy(qx, gRsp + pos + 2, sz); pos += 2 + sz;
+    AssertIntEQ(GetU16BE(gRsp + pos), sz);
+    memcpy(qy, gRsp + pos + 2, sz);
+    return keyH;
+}
+
+/* ECDAA on each curve (Part 1 Sec.44.3.3.3), and each commit signs once */
+static void test_fwtpm_ecdaa(void)
+{
+    static const UINT16 curves[] = {
+        TPM_ECC_NIST_P256, TPM_ECC_NIST_P384,
+    #ifdef FWTPM_HAVE_ECC521
+        TPM_ECC_NIST_P521,
+    #endif
+    };
+    static const int keySz[] = { 32, 48, 66 };
+    static const int wcCurve[] = {
+        ECC_SECP256R1, ECC_SECP384R1, ECC_SECP521R1
+    };
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    UINT16 count = 0;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], ex[66], ey[66], ex2[66], ey2[66], k[66], s[66];
+    int i, sz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(curves) / sizeof(curves[0])); i++) {
+        sz = keySz[i];
+        keyH = CreateEcdaaKey(&ctx, 0x00040472, curves[i], sz, qx, qy);
+        AssertIntEQ(SendCommitG(&ctx, keyH, sz, ex, ey), count);
+        /* a count that is still to come */
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+            (UINT16)(count + 1), digest, sz, k, s), TPM_RC_RANGE);
+        /* a sign that fails leaves the commit */
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA384, count, digest,
+            sz, k, s), TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, count, digest,
+            sz, k, s), TPM_RC_SUCCESS);
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 1);
+        s[sz - 1] ^= 1;
+    #if defined(ECC_SHAMIR) && !defined(WOLFSSL_SP_MATH)
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 0);
+    #endif
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, count, digest,
+            sz, k, s), TPM_RC_VALUE);
+
+        /* signed out of order */
+        AssertIntEQ(SendCommitG(&ctx, keyH, sz, ex, ey), count + 1);
+        AssertIntEQ(SendCommitG(&ctx, keyH, sz, ex2, ey2), count + 2);
+        AssertIntNE(memcmp(ex, ex2, sz), 0);
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+            (UINT16)(count + 2), digest, sz, k, s), TPM_RC_SUCCESS);
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex2, ey2,
+            digest, k, s), 1);
+        AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+            (UINT16)(count + 1), digest, sz, k, s), TPM_RC_SUCCESS);
+        AssertIntEQ(EcdaaCheck(wcCurve[i], sz, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 1);
+        count = (UINT16)(count + 3);
+
+        /* a NULL inScheme has no count */
+        AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL,
+            digest, sizeof(digest), NULL, NULL),
+            TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+        FlushHandle(&ctx, keyH);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECDAA sign:", 0);
+}
+
+/* The points of TPM2_Commit, and its errors (Part 3 Sec.19.2) */
+static void test_fwtpm_commit(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 keyH, otherH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], kx[66], ky[66], lx[66], ly[66], ex[66], ey[66];
+    byte k[66], s[66], bad[32];
+    int pos;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    memcpy(bad, commitY2, sizeof(bad));
+    bad[31] ^= 1;
+
+    /* errors, none of which uses up a count */
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 8, 0),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_3);
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 0, 32),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_3);
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 8, 31),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendCommit(&ctx, keyH, commitX2, bad, 32, 0, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+    otherH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+    AssertIntEQ(SendCommit(&ctx, otherH, NULL, NULL, 0, 0, 0),
+        TPM_RC_SCHEME | TPM_RC_H | TPM_RC_1);
+    FlushHandle(&ctx, otherH);
+    otherH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_NULL,
+        TPM_ALG_NULL);
+    AssertIntEQ(SendCommit(&ctx, otherH, NULL, NULL, 0, 0, 0),
+        TPM_RC_SCHEME | TPM_RC_H | TPM_RC_1);
+    FlushHandle(&ctx, otherH);
+    AssertTrue(ctx.commitCount == 0 && ctx.commitArray == 0);
+
+    /* P1 only: E = [r]P1 */
+    AssertIntEQ(SendCommit(&ctx, keyH, commitX2, commitY2, 32, 0, 0),
+        TPM_RC_SUCCESS);
+    pos = GetCommitPoint(TPM2_HEADER_SIZE + 4, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    pos = GetCommitPoint(pos, 32, ex, ey);
+    AssertIntEQ(GetU16BE(gRsp + pos), 0);
+
+    /* s2 and y2 only: K = [d]P2 and L = [r]P2 */
+    AssertIntEQ(SendCommit(&ctx, keyH, NULL, NULL, 0, 8, 32),
+        TPM_RC_SUCCESS);
+    pos = GetCommitPoint(TPM2_HEADER_SIZE + 4, 32, kx, ky);
+    pos = GetCommitPoint(pos, 32, lx, ly);
+    pos = GetCommitPoint(pos, 0, NULL, NULL);
+    AssertIntEQ(GetU16BE(gRsp + pos), 1);
+    AssertIntNE(memcmp(lx, ex, 32), 0);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, 1, digest, 32, k,
+        s), TPM_RC_SUCCESS);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, commitX2, commitY2, kx, ky, lx,
+        ly, digest, k, s), 1);
+
+    /* both, with P1 = P2 */
+    AssertIntEQ(SendCommit(&ctx, keyH, commitX2, commitY2, 32, 8, 32),
+        TPM_RC_SUCCESS);
+    pos = GetCommitPoint(TPM2_HEADER_SIZE + 4, 32, kx, ky);
+    pos = GetCommitPoint(pos, 32, lx, ly);
+    pos = GetCommitPoint(pos, 32, ex, ey);
+    AssertIntEQ(GetU16BE(gRsp + pos), 2);
+    AssertIntEQ(memcmp(lx, ex, 32), 0);
+    AssertIntEQ(memcmp(ly, ey, 32), 0);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Commit:", 0);
+}
+
+/* Startup(CLEAR) after Shutdown(shutdownType) */
+static void CommitStartup(FWTPM_CTX* ctx, UINT16 shutdownType)
+{
+    int pos, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Shutdown);
+    PutU16BE(gCmd + pos, shutdownType); pos += 2;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    ctx->wasStarted = 0;
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Startup);
+    PutU16BE(gCmd + pos, TPM_SU_CLEAR); pos += 2;
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+
+/* How long a commit lasts (Part 1 Sec.44.2.5) */
+static void test_fwtpm_commit_window(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], ex[66], ey[66], first[66], firstY[66];
+    byte k[66], s[66];
+    int i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    /* across the wrap of the 16-bit counter */
+    ctx.commitCount = 0x1FFFE;
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), 0xFFFE);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, first, firstY), 0xFFFF);
+    for (i = 0; i < FWTPM_SPLIT_MAX - 1; i++) {
+        AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), i);
+    }
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, 0xFFFE, digest, 32,
+        k, s), TPM_RC_RANGE);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256, 0xFFFF, digest, 32,
+        k, s), TPM_RC_SUCCESS);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, first,
+        firstY, digest, k, s), 1);
+
+    /* TPM Restart keeps the commits, for the same key made again */
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), FWTPM_SPLIT_MAX - 1);
+    CommitStartup(&ctx, TPM_SU_STATE);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+        FWTPM_SPLIT_MAX - 1, digest, 32, k, s), TPM_RC_SUCCESS);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, ex, ey,
+        digest, k, s), 1);
+
+    /* TPM Reset drops them, and the same count makes another point */
+    CommitStartup(&ctx, TPM_SU_CLEAR);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendEcdaaSign(&ctx, keyH, TPM_ALG_SHA256,
+        FWTPM_SPLIT_MAX - 2, digest, 32, k, s), TPM_RC_RANGE);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, first, firstY), 0);
+    CommitStartup(&ctx, TPM_SU_CLEAR);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    AssertIntEQ(SendCommitG(&ctx, keyH, 32, ex, ey), 0);
+    AssertIntNE(memcmp(first, ex, 32), 0);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Commit lifetime:", 0);
+}
+
+/* An attestation with ECDAA names neither the signer nor the caller's data,
+ * which is signed apart from it (Part 1 Sec.44.3.3.3) */
+static void test_fwtpm_attest_ecdaa(void)
+{
+    static const byte data[5] = { 1, 2, 3, 4, 5 };
+    FWTPM_CTX ctx;
+    UINT32 keyH, cc;
+    UINT16 count;
+    byte qx[66], qy[66], ex[66], ey[66], k[66], s[66];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    int i, pos, sz, dataSz, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    keyH = CreateEcdaaKey(&ctx, 0x00050472, TPM_ECC_NIST_P256, 32, qx, qy);
+
+    for (i = 0; i < 4; i++) {
+        cc = (i & 1) ? TPM_CC_Certify : TPM_CC_Quote;
+        dataSz = (i & 2) ? (int)sizeof(data) : 0;
+        count = SendCommitG(&ctx, keyH, 32, ex, ey);
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+        PutU32BE(gCmd + pos, keyH); pos += 4;
+        if (cc == TPM_CC_Certify) {
+            PutU32BE(gCmd + pos, keyH); pos += 4;
+            PutU32BE(gCmd + pos, 18); pos += 4;
+            PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+            PutU32BE(gCmd + pos, 0); pos += 4; /* nonce, attributes, hmac */
+            gCmd[pos++] = 0;
+            PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
+            PutU32BE(gCmd + pos, 0); pos += 4;
+            gCmd[pos++] = 0;
+        }
+        else {
+            pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        }
+        PutU16BE(gCmd + pos, (UINT16)dataSz); pos += 2;
+        memcpy(gCmd + pos, data, dataSz); pos += dataSz;
+        PutU16BE(gCmd + pos, TPM_ALG_ECDAA); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU16BE(gCmd + pos, count); pos += 2;
+        if (cc == TPM_CC_Quote) {
+            PutU32BE(gCmd + pos, 0); pos += 4;
+        }
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+        pos = TPM2_HEADER_SIZE + 4;
+        sz = GetU16BE(gRsp + pos); pos += 2;
+        AssertIntEQ(GetU16BE(gRsp + pos + 6), 0); /* qualifiedSigner */
+        AssertIntEQ(GetU16BE(gRsp + pos + 8), 0); /* extraData */
+        if (cc == TPM_CC_Certify) {
+            AssertIntEQ(GetU16BE(gRsp + pos + 35), 34); /* name */
+            AssertIntEQ(GetU16BE(gRsp + pos + 71), 0); /* qualifiedName */
+            AssertIntEQ(sz, 73);
+        }
+        AssertIntEQ(wc_Sha256Hash(gRsp + pos, (word32)sz, digest), 0);
+        if (dataSz > 0) {
+            HashTwo(data, dataSz, digest, sizeof(digest), digest);
+        }
+        GetEcdaaSig(pos + sz, 32, k, s);
+        AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, ex, ey,
+            digest, k, s), 1);
+
+        /* the commit is used up */
+        FWTPM_ProcessCommand(&ctx, gCmd, (int)GetU32BE(gCmd + 2), gRsp,
+            &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    }
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Quote and Certify with ECDAA:", 0);
+}
+
+#ifdef WOLFTPM_MLDSA_SIGN
+/* TPM2_SignDigest takes the count from its signature context */
+static void test_fwtpm_signdigest_ecdaa(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    UINT16 count;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte qx[66], qy[66], ex[66], ey[66], k[66], s[66];
+    int pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    keyH = CreateEcdaaKey(&ctx, 0x00040472, TPM_ECC_NIST_P256, 32, qx, qy);
+    (void)SendCommitG(&ctx, keyH, 32, ex, ey);
+    count = SendCommitG(&ctx, keyH, 32, ex, ey);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_SignDigest);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 2); pos += 2; /* context */
+    PutU16BE(gCmd + pos, count); pos += 2;
+    PutU16BE(gCmd + pos, sizeof(digest)); pos += 2;
+    memcpy(gCmd + pos, digest, sizeof(digest)); pos += sizeof(digest);
+    PutU16BE(gCmd + pos, TPM_ST_HASHCHECK); pos += 2;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    GetEcdaaSig(TPM2_HEADER_SIZE + 4, 32, k, s);
+    AssertIntEQ(EcdaaCheck(ECC_SECP256R1, 32, NULL, NULL, qx, qy, ex, ey,
+        digest, k, s), 1);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("SignDigest with ECDAA:", 0);
+}
+#endif /* WOLFTPM_MLDSA_SIGN */
+#endif /* !FWTPM_NO_ECDAA */
+
+/* Results of signing and of verifying with ECSCHNORR where an ECDSA
+ * signature or key is used */
+#ifndef FWTPM_NO_ECSCHNORR
+    #define FW_ECSCHNORR_RC        TPM_RC_SUCCESS
+    #define FW_ECSCHNORR_VERIFY_RC (TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2)
+#else
+    #define FW_ECSCHNORR_RC        TPM_RC_SCHEME
+    #define FW_ECSCHNORR_VERIFY_RC (TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2)
+#endif
+
+#ifndef FWTPM_NO_ECSCHNORR
+/* TPM2_VerifySignature of an ECSCHNORR signature */
+static TPM_RC SendSchnorrVerify(FWTPM_CTX* ctx, UINT32 keyH, UINT16 hashAlg,
+    const byte* digest, int digestSz, const byte* r, const byte* s, int sz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_VerifySignature);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, (UINT16)digestSz); pos += 2;
+    memcpy(gCmd + pos, digest, digestSz); pos += digestSz;
+    PutU16BE(gCmd + pos, TPM_ALG_ECSCHNORR); pos += 2;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    PutU16BE(gCmd + pos, (UINT16)sz); pos += 2;
+    memcpy(gCmd + pos, r, sz); pos += sz;
+    PutU16BE(gCmd + pos, (UINT16)sz); pos += 2;
+    memcpy(gCmd + pos, s, sz); pos += sz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* An ECSCHNORR key signs and verifies on each curve (Part 1 Sec.44.3.4) */
+static void test_fwtpm_ecschnorr(void)
+{
+    static const UINT16 curves[] = {
+        TPM_ECC_NIST_P256, TPM_ECC_NIST_P384,
+    #ifdef FWTPM_HAVE_ECC521
+        TPM_ECC_NIST_P521,
+    #endif
+    };
+    static const int keySz[] = { 32, 48, 66 };
+    const TPM_RC bad = TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2;
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte r[66], s[66], other[66];
+    int i, n, pos, sz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(curves) / sizeof(curves[0])); i++) {
+        sz = keySz[i];
+        keyH = CreateEccSignPrimaryCurve(&ctx, 0x00040472, TPM_ALG_ECSCHNORR,
+            TPM_ALG_SHA256, curves[i]);
+        /* the scheme of the key, then the same one in inScheme */
+        for (n = 0; n < 2; n++) {
+            AssertIntEQ(SendEccSign(&ctx, keyH,
+                n ? TPM_ALG_ECSCHNORR : TPM_ALG_NULL, TPM_ALG_SHA256,
+                digest, sizeof(digest), NULL, NULL), TPM_RC_SUCCESS);
+            pos = TPM2_HEADER_SIZE + 4;
+            AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_ECSCHNORR);
+            AssertIntEQ(GetU16BE(gRsp + pos + 2), TPM_ALG_SHA256);
+            AssertIntEQ(GetU16BE(gRsp + pos + 4), sz);
+            memcpy(r, gRsp + pos + 6, sz); pos += 6 + sz;
+            AssertIntEQ(GetU16BE(gRsp + pos), sz);
+            memcpy(s, gRsp + pos + 2, sz);
+            AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+                sizeof(digest), r, s, sz), TPM_RC_SUCCESS);
+        }
+
+        r[sz - 1] ^= 1;
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), bad);
+        r[sz - 1] ^= 1;
+        s[sz - 1] ^= 1;
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), bad);
+        s[sz - 1] ^= 1;
+        digest[0] ^= 1;
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), bad);
+        digest[0] ^= 1;
+        /* another signature over the digest has its own r */
+        AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL,
+            digest, sizeof(digest), NULL, NULL), TPM_RC_SUCCESS);
+        AssertIntNE(memcmp(r, gRsp + TPM2_HEADER_SIZE + 4 + 6, sz), 0);
+        /* out of range */
+        memset(other, 0, sizeof(other));
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, other, sz), bad);
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), other, s, sz), bad);
+        memset(other, 0xFF, sizeof(other));
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, other, sz), bad);
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), TPM_RC_SUCCESS);
+        FlushHandle(&ctx, keyH);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECSCHNORR sign and verify:", 0);
+}
+
+#ifdef WOLFSSL_SHA384
+/* A fixed P-256 signature with SHA-384: the hash is cut to the size of the
+ * curve order, and the x coordinate it covers starts with a zero octet. */
+static void test_fwtpm_ecschnorr_vector(void)
+{
+    static const byte x[32] = {
+        0xCF, 0x8F, 0xAD, 0x59, 0x9D, 0xCF, 0x92, 0xE2,
+        0xC4, 0x74, 0x39, 0x7A, 0xAF, 0xBB, 0x1A, 0x08,
+        0xE0, 0xAC, 0xE1, 0x64, 0x57, 0xBC, 0x94, 0x7D,
+        0x34, 0x15, 0x05, 0xA1, 0x9D, 0xCE, 0xE4, 0x2E
+    };
+    static const byte y[32] = {
+        0x8B, 0x40, 0x68, 0x83, 0xD9, 0x64, 0x67, 0xD1,
+        0xFC, 0x6B, 0x19, 0x2B, 0x2F, 0xD2, 0x75, 0x2B,
+        0xF5, 0x15, 0x3F, 0x6D, 0xE3, 0x6B, 0x50, 0x42,
+        0x33, 0x8E, 0x18, 0xBE, 0xEC, 0x54, 0x3D, 0x2D
+    };
+    static const byte r[32] = {
+        0x38, 0xC1, 0x61, 0x02, 0xA2, 0xE5, 0x28, 0xA7,
+        0x8C, 0x31, 0x79, 0x46, 0x63, 0x30, 0xCB, 0xE8,
+        0xB1, 0x8B, 0xC3, 0xBE, 0xCB, 0x2C, 0x04, 0xA7,
+        0x1A, 0xB1, 0x20, 0xF6, 0x22, 0xE0, 0x05, 0x7F
+    };
+    static const byte s[32] = {
+        0x89, 0xE7, 0x39, 0xFB, 0x0F, 0x69, 0x86, 0xBB,
+        0xC0, 0x21, 0x97, 0x1C, 0xB2, 0xE7, 0x61, 0x2B,
+        0x2D, 0x1F, 0x78, 0xBD, 0x42, 0x29, 0xB9, 0x8B,
+        0x9F, 0x5D, 0x23, 0x51, 0x7E, 0x53, 0xD5, 0x5C
+    };
+    static const byte order[32] = {
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84,
+        0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51
+    };
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    byte digest[TPM_SHA384_DIGEST_SIZE];
+    byte r33[33], s33[33];
+    int i, carry, pos, pubStart, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    pubStart = pos;
+    pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_ECC); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, 0x00040040); pos += 4; /* userWithAuth|sign */
+    PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* symmetric */
+    PutU16BE(gCmd + pos, TPM_ALG_ECSCHNORR); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA384); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, x, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, y, 32); pos += 32;
+    PutU16BE(gCmd + pubStart, (UINT16)(pos - pubStart - 2));
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA384, digest,
+        sizeof(digest), r, s, 32), TPM_RC_SUCCESS);
+
+    /* s = n is refused */
+    AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA384, digest,
+        sizeof(digest), r, order, 32),
+        TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+    /* r + n is the same scalar but not the same r; it fits 33 octets */
+    for (i = 31, carry = 0; i >= 0; i--) {
+        carry += r[i] + order[i];
+        r33[i + 1] = (byte)carry;
+        carry >>= 8;
+    }
+    r33[0] = (byte)carry;
+    s33[0] = 0;
+    memcpy(s33 + 1, s, 32);
+    AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA384, digest,
+        sizeof(digest), r33, s33, 33), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECSCHNORR fixed vector:", 0);
+}
+#endif /* WOLFSSL_SHA384 */
+#endif /* !FWTPM_NO_ECSCHNORR */
+
 /* TPM2_Sign takes an inScheme that agrees with the scheme of the key, and
- * an ECC key signs with ECDSA only (Part 3 Sec.20.2). */
+ * an ECC key without one takes any implemented scheme (Part 3 Sec.20.2). */
 static void test_fwtpm_ecc_sign_scheme(void)
 {
     FWTPM_CTX ctx;
@@ -35293,7 +41083,7 @@ static void test_fwtpm_ecc_sign_scheme(void)
     openH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_NULL,
         TPM_ALG_NULL);
     AssertIntEQ(SendEccSign(&ctx, openH, TPM_ALG_ECSCHNORR, TPM_ALG_SHA256,
-        digest, WC_SHA256_DIGEST_SIZE, NULL, NULL), TPM_RC_SCHEME);
+        digest, WC_SHA256_DIGEST_SIZE, NULL, NULL), FW_ECSCHNORR_RC);
     AssertIntEQ(SendEccSign(&ctx, openH, TPM_ALG_ECDSA, TPM_ALG_SHA256,
         digest, WC_SHA256_DIGEST_SIZE, NULL, NULL), TPM_RC_SUCCESS);
     FlushHandle(&ctx, openH);
@@ -35368,7 +41158,7 @@ static void test_fwtpm_ecc_verify_scheme(void)
         rspSize = 0;
         FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
         AssertIntEQ(GetRspRC(gRsp), (i == 0) ?
-            (TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2) : TPM_RC_SUCCESS);
+            FW_ECSCHNORR_VERIFY_RC : TPM_RC_SUCCESS);
     }
 
     /* A changed digest, r or s does not verify. */
@@ -35981,6 +41771,63 @@ static void test_fwtpm_policysecret_ticket(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PolicySecret expiration and ticket:", 0);
 }
+
+#ifndef FWTPM_NO_HASH_CMDS
+/* A sequence object has no nameAlg, so its Name is the Empty Buffer and it
+ * can be the bind entity of a session or the authHandle of PolicySecret. */
+static void test_fwtpm_sequence_entity_name(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess = NULL;
+    UINT32 seqH, sessH;
+    byte buf[WC_SHA256_DIGEST_SIZE + 4];
+    byte expected[WC_SHA256_DIGEST_SIZE];
+    int i, pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14,
+        TPM_CC_HashSequenceStart);
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seqH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    pos = BuildStartAuthSessionCmd(gCmd, TPM_SE_HMAC, TPM_ALG_SHA256);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE + 4, seqH);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    sessH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    for (i = 0; i < FWTPM_MAX_SESSIONS; i++) {
+        if (ctx.sessions[i].used && ctx.sessions[i].handle == sessH) {
+            sess = &ctx.sessions[i];
+        }
+    }
+    AssertNotNull(sess);
+    AssertIntEQ(sess->isBound, 1);
+    AssertIntEQ(sess->bindName.size, 0);
+    FlushHandle(&ctx, sessH);
+
+    /* policyDigest = H(H(0 || TPM_CC_PolicySecret || Name) || policyRef) */
+    sess = StartPolicySecretSession(&ctx, TPM_SE_TRIAL);
+    AssertIntEQ(SendPolicySecretAuth(&ctx, seqH, sess->handle, NULL, 0, 0),
+        TPM_RC_SUCCESS);
+    memset(buf, 0, WC_SHA256_DIGEST_SIZE);
+    PutU32BE(buf + WC_SHA256_DIGEST_SIZE, TPM_CC_PolicySecret);
+    AssertIntEQ(wc_Sha256Hash(buf, sizeof(buf), expected), 0);
+    AssertIntEQ(wc_Sha256Hash(expected, WC_SHA256_DIGEST_SIZE, expected), 0);
+    AssertIntEQ(sess->policyDigest.size, WC_SHA256_DIGEST_SIZE);
+    AssertIntEQ(memcmp(sess->policyDigest.buffer, expected,
+        sizeof(expected)), 0);
+    FlushHandle(&ctx, sess->handle);
+
+    FlushHandle(&ctx, seqH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Sequence object Name is empty:", 0);
+}
+#endif /* !FWTPM_NO_HASH_CMDS */
 
 /* authHandle is an entity with an authValue: TPM_RH_NULL, a session and a
  * permanent handle that is no hierarchy are not (Part 3 Sec.23.4). */
@@ -36706,7 +42553,7 @@ static void test_fwtpm_policy_session_needs_auth_policy(void)
     pos = AppendAuth(gCmd, pos, sessH, TPMA_SESSION_continueSession, NULL, 0);
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
     FlushHandle(&ctx, objH);
 #endif
 
@@ -36720,7 +42567,7 @@ static void test_fwtpm_policy_session_needs_auth_policy(void)
     pos += WC_SHA256_DIGEST_SIZE;
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_POLICY_FAIL | TPM_RC_S | TPM_RC_1);
 
     /* The missing authPolicy is reported ahead of a stale PolicyPCR */
     AssertIntEQ(SendPolicyPcrCmd(&ctx, sessH, NULL, 0), TPM_RC_SUCCESS);
@@ -36953,6 +42800,7 @@ static void test_fwtpm_nv_persistent_without_public_only_flag(void)
     word32 recPos;
     int i, slot = -1, pos, rspSize = 0;
 
+    FWTPM_NV_TestFormat4(1);
     memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
     gMockNvFailHeader = 0;
     gMockNvFailAfterCompact = 0;
@@ -37012,6 +42860,7 @@ static void test_fwtpm_nv_persistent_without_public_only_flag(void)
     AssertIntEQ(ctx.persistent[slot].publicOnly, 1);
 
     FWTPM_Cleanup(&ctx);
+    FWTPM_NV_TestFormat4(0);
     fwtpm_pass("NV persistent object without flag:", 0);
 }
 #endif /* !FWTPM_NO_NV */
@@ -37202,7 +43051,7 @@ static void ReadNames(FWTPM_CTX* ctx, UINT32 handle, TPM2B_NAME* name,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
-    AssertTrue(rspSize <= (int)sizeof(gRsp));
+    AssertTrue(rspSize < (int)sizeof(gRsp));
     pos = TPM2_HEADER_SIZE;
     AssertTrue(rspSize - pos >= 2);
     pubSz = GetU16BE(gRsp + pos); pos += 2; /* outPublic */
@@ -37737,6 +43586,198 @@ static void test_fwtpm_evictcontrol_stclear_public_only(void)
     fwtpm_pass("EvictControl stClear and public-only:", 0);
 }
 #endif /* !FWTPM_NO_NV */
+
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK) && \
+    !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_CONTEXT)
+/* Send the cmdSz octets in gCmd once for each of their allocations, with
+ * that allocation failing: the command fails, with TPM_RC_MEMORY for the
+ * first memAllocs of them, which are the ones of the handler itself, and it
+ * succeeds once it has no allocation left to fail. */
+static void AllocFailSweep(FWTPM_CTX* ctx, int cmdSz, int memAllocs)
+{
+    static byte cmd[FWTPM_MAX_COMMAND_SIZE];
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int n, rspSize;
+
+    AssertIntLE(cmdSz, (int)sizeof(cmd));
+    memcpy(cmd, gCmd, (size_t)cmdSz);
+    for (n = 1; n < 64; n++) {
+        memcpy(gCmd, cmd, (size_t)cmdSz);
+        fwtpm_test_fail_alloc_at(n);
+        rspSize = 0;
+        FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        rc = GetRspRC(gRsp);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(rc, TPM_RC_SUCCESS);
+        if (n <= memAllocs) {
+            AssertIntEQ(rc, TPM_RC_MEMORY);
+        }
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntGT(n, memAllocs);
+}
+
+/* The handlers that keep their large parameters on the heap in a small
+ * stack build report an allocation that fails as TPM_RC_MEMORY. */
+static void test_fwtpm_handler_alloc_failure(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    UINT32 primaryH, keyH, childH, sessH;
+    byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
+    byte saved[MAX_CONTEXT_SIZE];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte r[32], s[32];
+    int cmdSz, pos, blobSz, savedSz, rspSize = 0;
+    int i, j, n;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x3C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    primaryH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(primaryH, 0);
+    /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
+    keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
+        TPM_ALG_SHA256);
+
+    /* Load: inPrivate and inPublic */
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + 6, TPM_CC_Create);
+    PutU32BE(gCmd + 10, primaryH);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE + 4;
+    blobSz = 2 + GetU16BE(gRsp + pos); /* outPrivate */
+    blobSz += 2 + GetU16BE(gRsp + pos + blobSz); /* outPublic */
+    AssertIntLE(blobSz, (int)sizeof(blobs));
+    memcpy(blobs, gRsp + pos, (size_t)blobSz);
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Load);
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, blobs, (size_t)blobSz); pos += blobSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 2);
+    childH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* ObjectChangeAuth: outPrivate */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ObjectChangeAuth);
+    PutU32BE(gCmd + pos, childH); pos += 4;
+    PutU32BE(gCmd + pos, primaryH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* newAuth */
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 1);
+    FlushHandle(&ctx, childH);
+
+    /* LoadExternal: inPublic, here the one of the child */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    blobSz = 2 + GetU16BE(blobs); /* outPrivate */
+    memcpy(gCmd + pos, blobs + blobSz, (size_t)(2 + GetU16BE(blobs + blobSz)));
+    pos += 2 + GetU16BE(blobs + blobSz);
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 3);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+    /* VerifySignature: signature */
+    AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL, digest,
+        sizeof(digest), r, s), TPM_RC_SUCCESS);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_VerifySignature);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, sizeof(digest)); pos += 2;
+    memcpy(gCmd + pos, digest, sizeof(digest)); pos += sizeof(digest);
+    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, r, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, s, 32); pos += 32;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 1);
+
+    /* PolicySigned: auth */
+    sess = StartPolicySignedSession(&ctx, keyH, 0, r, s);
+    sessH = sess->handle;
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicySigned);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU16BE(gCmd + pos, sess->nonceTPM.size); pos += 2;
+    memcpy(gCmd + pos, sess->nonceTPM.buffer, sess->nonceTPM.size);
+    pos += sess->nonceTPM.size;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* cpHashA */
+    PutU16BE(gCmd + pos, 0); pos += 2; /* policyRef */
+    PutU32BE(gCmd + pos, 0); pos += 4; /* expiration */
+    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, r, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, s, 32); pos += 32;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 1);
+
+    /* ContextLoad of a session: the session and its wrapped image. A load
+     * that fails leaves the saved context loadable. */
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, sessH);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    savedSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(savedSz, (int)sizeof(saved));
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, (size_t)savedSz);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+    memcpy(gCmd + pos, saved, (size_t)savedSz); pos += savedSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    AllocFailSweep(&ctx, pos, 2);
+    AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE), sessH);
+
+    /* ContextLoad of an object: a load that fails leaves none of the key in
+     * the key buffer of the slot it took */
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, keyH);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    savedSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(savedSz, (int)sizeof(saved));
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, (size_t)savedSz);
+    for (n = 1; n < 64; n++) {
+        pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+        memcpy(gCmd + pos, saved, (size_t)savedSz); pos += savedSz;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        fwtpm_test_fail_alloc_at(n);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        if (gFwTpmAllocFailCount != 0) {
+            break;
+        }
+        AssertIntNE(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
+            if (!ctx.objects[i].used) {
+                for (j = 0; j < (int)sizeof(ctx.objectPrivKey[i]); j++) {
+                    AssertIntEQ(ctx.objectPrivKey[i][j], 0);
+                }
+            }
+        }
+    }
+    gFwTpmAllocFailCount = 0;
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntGT(n, 1);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+    FlushHandle(&ctx, sessH);
+    FlushHandle(&ctx, keyH);
+    FlushHandle(&ctx, primaryH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Handler allocation failure:", 0);
+}
+#endif /* WOLFTPM_FWTPM_UNIT_TEST && WOLFTPM_SMALL_STACK && !FWTPM_NO_POLICY &&
+        * !FWTPM_NO_CONTEXT */
 #endif /* HAVE_ECC */
 
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
@@ -39432,6 +45473,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     #ifndef FWTPM_NO_NV
         test_fwtpm_set_capability();
         test_fwtpm_set_capability_persists();
+        #ifndef FWTPM_NO_AUDIT
+        test_fwtpm_command_audit();
+        #endif
     #else
         test_fwtpm_set_capability_absent();
     #endif
@@ -39493,11 +45537,53 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_file_mode();
         test_fwtpm_nv_file_damaged();
         test_fwtpm_nv_file_compat();
+        test_fwtpm_nv_layout_compat();
+        test_fwtpm_privkey_pool();
+        test_fwtpm_privkey_pool_journal();
+        test_fwtpm_nv_data_pool();
+        test_fwtpm_nv_data_pool_journal();
+        return 0;
+    }
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32) && \
+    !defined(FWTPM_NO_NV)
+    if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
+        test_fwtpm_nv_format5_layout();
+        test_fwtpm_nv_rollback_counter();
+        test_fwtpm_nv_format5_refused();
+        test_fwtpm_nv_hal_power_cut();
+        test_fwtpm_nv_format4_migration();
+        test_fwtpm_nv_two_regions();
+        test_fwtpm_privkey_pool_journal_hal();
+    #if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && \
+        defined(WOLFSSL_KEY_GEN)
+        #ifdef FWTPM_NV_COMPAT_4_2
+        test_fwtpm_compat42_keys();
+        #else
+        test_fwtpm_persistent_rsa_prime();
+        #endif
+        #if defined(WOLFTPM_SMALL_STACK) && !defined(FWTPM_NV_COMPAT_4_2)
+        test_fwtpm_persistent_rsa_alloc_failure();
+        #endif
+    #endif
+    #ifdef FWTPM_FULL_POOLS
+        test_fwtpm_full_pools_journal();
+    #endif
+    #ifdef WOLFTPM_SMALL_STACK
+        test_fwtpm_nv_load_alloc_failure();
+    #endif
         return 0;
     }
 #endif
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
+#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && \
+    defined(WOLFSSL_KEY_GEN) && MAX_RSA_KEY_BITS >= 4096
+    if (argc == 2 && XSTRCMP(argv[1], "rsa-4096") == 0) {
+        test_fwtpm_rsa_4096_create();
+        return 0;
+    }
+#endif
     if (argc == 2 && XSTRCMP(argv[1], "mssim-hash-data") == 0) {
         test_fwtpm_mssim_hash_data_framing();
         return 0;
@@ -39685,6 +45771,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_no_handle_session_commands();
     test_fwtpm_startauthsession_session_tagged();
+#ifndef FWTPM_NO_AUDIT
+    test_fwtpm_session_audit();
+#endif
 
     /* GetCapability */
     test_fwtpm_getcap_algorithms();
@@ -39701,6 +45790,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_bank_allocated_response();
     test_fwtpm_pcr_allocate();
     test_fwtpm_getcap_paging();
+    test_fwtpm_getcap_alg_attributes();
     test_fwtpm_getcap_ecc_curves();
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH) && \
     defined(WOLFTPM_FWTPM_UNIT_TEST)
@@ -39848,8 +45938,14 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
-    test_fwtpm_signdigest_classical_ecdsa_roundtrip();
-    test_fwtpm_signsequence_classical_ecdsa_roundtrip();
+    test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECDSA);
+#ifndef FWTPM_NO_ECSCHNORR
+    test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
+#endif
+    test_fwtpm_signsequence_classical_ecc_roundtrip(TPM_ALG_ECDSA);
+#ifndef FWTPM_NO_ECSCHNORR
+    test_fwtpm_signsequence_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
+#endif
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
     test_fwtpm_signdigest_null_scheme_rejected();
@@ -40033,6 +46129,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_loadexternal_keyedhash();
     test_fwtpm_load_private_seed_value();
     test_fwtpm_wrap_private_max_sensitive();
+    test_fwtpm_wrap_private_auth_padding();
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
     test_fwtpm_ecc_unpadded_values();
 #endif
@@ -40088,6 +46185,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifndef FWTPM_NO_HASH_CMDS
     test_fwtpm_hash();
     test_fwtpm_hash_sequence();
+    test_fwtpm_hash_sequence_input_buffer();
     test_fwtpm_read_public_sequence();
     test_fwtpm_hashcheck_ticket_generated_prefix();
 #if !defined(FWTPM_NO_PARAM_ENC) && FWTPM_MAX_SESSIONS >= 2
@@ -40095,6 +46193,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_hmac_start_no_crypto_dev();
 #endif
     test_fwtpm_param_enc_session_selection();
+    test_fwtpm_hmac_sign_verify();
     test_fwtpm_param_enc_entity_auth();
     test_fwtpm_param_enc_pcr_zero();
     test_fwtpm_session_hmac_sweep();
@@ -40187,7 +46286,14 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policy_pcr_change_invalidates();
 #endif
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+#if MAX_RSA_KEY_BITS >= 4096
+    test_fwtpm_rsa_4096_create();
+#endif
     test_fwtpm_wrap_private_unique_iv();
+    test_fwtpm_rsa_private_prime();
+#ifdef HAVE_ECC
+    test_fwtpm_ecc_private_scalar();
+#endif
     test_fwtpm_load_private_bound_to_public();
     test_fwtpm_clear_revokes_endorsement_child();
 #ifndef FWTPM_NO_NV
@@ -40295,6 +46401,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef WOLFSSL_SHA384
     test_fwtpm_pcr_allocate_unlisted_bank();
 #endif
+#ifndef FWTPM_NO_NV
+    test_fwtpm_pcr_allocate_single_pcr();
+    test_fwtpm_nv_partial_first_write();
+#endif
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
     test_fwtpm_change_seed_evicts_persistent();
     test_fwtpm_evictcontrol_platform_evicts_owner();
@@ -40320,6 +46430,21 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_x509sign_load_import();
 #endif
     test_fwtpm_ecc_sign_scheme();
+#ifndef FWTPM_NO_ECDAA
+    test_fwtpm_ecdaa();
+    test_fwtpm_commit();
+    test_fwtpm_commit_window();
+    test_fwtpm_attest_ecdaa();
+#ifdef WOLFTPM_MLDSA_SIGN
+    test_fwtpm_signdigest_ecdaa();
+#endif
+#endif
+#ifndef FWTPM_NO_ECSCHNORR
+    test_fwtpm_ecschnorr();
+#ifdef WOLFSSL_SHA384
+    test_fwtpm_ecschnorr_vector();
+#endif
+#endif
     test_fwtpm_ecc_verify_scheme();
 #ifndef FWTPM_NO_POLICY
     test_fwtpm_policysigned();
@@ -40330,6 +46455,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_policysecret_trial_nonce_entity();
     test_fwtpm_policyticket_trial();
     test_fwtpm_policysecret_ticket();
+#ifndef FWTPM_NO_HASH_CMDS
+    test_fwtpm_sequence_entity_name();
+#endif
     test_fwtpm_policy_trial_cphash();
     test_fwtpm_policysecret_auth_handle_type();
     test_fwtpm_policy_hash_slot();
@@ -40364,6 +46492,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if !defined(FWTPM_NO_ATTESTATION) && defined(WOLFTPM_V185)
     test_fwtpm_evictcontrol_public_only_persists();
 #endif
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK) && \
+    !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_CONTEXT)
+    test_fwtpm_handler_alloc_failure();
 #endif
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
@@ -40401,6 +46533,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_sessions_trial_in_auth_slot_rejected();
 #ifndef FWTPM_NO_HASH_CMDS
     test_fwtpm_sessions_short_authcount_rejected();
+    test_fwtpm_event_sequence_update_counter();
 #endif /* !FWTPM_NO_HASH_CMDS */
     test_fwtpm_sessions_missing_authsize_command_size();
 #ifndef FWTPM_NO_NV
@@ -40444,6 +46577,36 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_file_mode();
     test_fwtpm_nv_file_damaged();
     test_fwtpm_nv_file_compat();
+    test_fwtpm_nv_layout_compat();
+    test_fwtpm_privkey_pool();
+    test_fwtpm_privkey_pool_journal();
+    test_fwtpm_nv_data_pool();
+    test_fwtpm_nv_data_pool_journal();
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
+    test_fwtpm_nv_format5_layout();
+    test_fwtpm_nv_rollback_counter();
+    test_fwtpm_nv_format5_refused();
+    test_fwtpm_nv_hal_power_cut();
+    test_fwtpm_nv_format4_migration();
+    test_fwtpm_nv_two_regions();
+    test_fwtpm_privkey_pool_journal_hal();
+#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    #ifdef FWTPM_NV_COMPAT_4_2
+    test_fwtpm_compat42_keys();
+    #else
+    test_fwtpm_persistent_rsa_prime();
+    #endif
+    #if defined(WOLFTPM_SMALL_STACK) && !defined(FWTPM_NV_COMPAT_4_2)
+    test_fwtpm_persistent_rsa_alloc_failure();
+    #endif
+#endif
+#ifdef FWTPM_FULL_POOLS
+    test_fwtpm_full_pools_journal();
+#endif
+#ifdef WOLFTPM_SMALL_STACK
+    test_fwtpm_nv_load_alloc_failure();
+#endif
 #endif
     test_fwtpm_nv_stclear_startup();
 #endif /* !FWTPM_NO_NV */

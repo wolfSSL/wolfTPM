@@ -41,7 +41,7 @@ like swtpm or the Microsoft TPM simulator.
 
 Features:
 
-* 105 TPM 2.0 commands implemented (93% of the v1.38 spec) with wolfCrypt cryptography (RSA, ECC, SHA, AES, HMAC)
+* 108 TPM 2.0 commands implemented (96% of the v1.38 spec) with wolfCrypt cryptography (RSA, ECC, SHA, AES, HMAC)
 * Socket transport (Microsoft TPM simulator protocol) compatible with tpm2-tools and the wolfTPM examples
 * TIS register-level transport over shared memory or SPI/I2C for bare-metal integration
 * HAL abstractions for IO transport and NV storage portability

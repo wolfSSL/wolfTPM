@@ -1691,7 +1691,7 @@ typedef struct TPM2B_PUBLIC_KEY_RSA {
 typedef TPM_KEY_BITS TPMI_RSA_KEY_BITS;
 typedef struct TPM2B_PRIVATE_KEY_RSA {
     UINT16 size;
-    BYTE buffer[MAX_RSA_KEY_BYTES/2];
+    BYTE buffer[MAX_RSA_PRIV_KEY_BYTES];
 } TPM2B_PRIVATE_KEY_RSA;
 
 

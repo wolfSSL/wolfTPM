@@ -84,6 +84,7 @@ typedef struct MockTeeSession* TEE_TASessionHandle;
 #define TEE_STORAGE_PRIVATE             0x00000001u
 #define TEE_DATA_FLAG_ACCESS_READ       0x00000001u
 #define TEE_DATA_FLAG_ACCESS_WRITE      0x00000002u
+#define TEE_DATA_FLAG_OVERWRITE         0x00000400u
 #define TEE_DATA_SEEK_SET               0
 #define TEE_TIMEOUT_INFINITE            0xFFFFFFFFu
 #define TEE_MALLOC_FILL_ZERO            0x00000000u
