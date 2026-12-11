@@ -382,6 +382,13 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: false
 
+          # Whole RSA keys, as wolfTPM 4.2.0 stores them, in a Create response
+          - name: fwtpm-compat42-smallstack
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-compat42 --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
+
           # Build-only: pedantic warnings with -Werror (GCC)
           - name: fwtpm-pedantic-gcc
             os: ubuntu-latest

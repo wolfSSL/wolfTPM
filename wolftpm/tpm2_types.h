@@ -973,9 +973,11 @@ typedef int64_t  INT64;
 /* Packet buffers sized for the largest command and response of a build that
  * stores RSA 2048 keys (a Create response with parameter encryption is
  * 1329 bytes). A build that stores larger RSA keys or PQC keys keeps the
- * full packet sizes. */
+ * full packet sizes, as does a fwTPM that stores whole RSA keys. */
 #ifdef WOLFTPM_SMALL_BUFFERS
-    #if MAX_RSA_KEY_BITS <= 2048 && !defined(WOLFTPM_PQC)
+    #if MAX_RSA_KEY_BITS <= 2048 && !defined(WOLFTPM_PQC) && \
+        !(defined(WOLFTPM_FWTPM_BUILD) && \
+            (defined(WOLFTPM_COMPAT_4_2) || defined(FWTPM_NV_COMPAT_4_2)))
         #ifndef MAX_COMMAND_SIZE
             #define MAX_COMMAND_SIZE 1024
         #endif

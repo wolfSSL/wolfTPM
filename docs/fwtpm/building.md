@@ -94,7 +94,7 @@ wolfTPM 4.2.0 does not read the state a default build writes: it drops RSA keys 
 - It sets `FWTPM_FULL_POOLS` and keeps RSA private keys whole, in NV and in private blobs. Keys that are stored as primes are stored whole at the next save.
 - It does not pad the authValue in a private blob, so the size of the blob tells its length, as in 4.2.0.
 
-As in 4.2.0, a whole RSA key does not fit the 1350 byte responses of `--enable-smallstack`, so creating an RSA child key fails with `TPM_RC_FAILURE`. Add `-DMAX_RESPONSE_SIZE=4096` to `CFLAGS` for such a build.
+A whole RSA key does not fit the 1350 byte responses of `--enable-smallstack`, so a fwTPM with both options keeps the full packet sizes. A client that is built on its own with `--enable-smallstack` needs `-DMAX_RESPONSE_SIZE=4096` in `CFLAGS` to create RSA child keys on it.
 
 Choose it before the upgrade from 4.2.0. A custom HAL that a default build has already converted to format 5 is not converted back: the start fails and the journal is kept. NV state in a file can still be taken back: start a compat build on it, and let it save. Private blobs a default build has created do not load in 4.2.0.
 
