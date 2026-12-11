@@ -53,6 +53,11 @@
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
 #include <fcntl.h>
 #endif
+#if defined(WOLFTPM_LINUX_DEV) || defined(WOLFTPM_LINUX_DEV_AUTODETECT)
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #ifdef WOLFTPM_SPDM
 #include <stdlib.h>
 #endif
@@ -8356,8 +8361,18 @@ static void test_TPM2_Packet_RetryRestore(void)
 }
 #endif /* !WOLFTPM_NO_RETRY */
 
-#if defined(WOLFTPM_FIRMWARE_UPGRADE) && \
-    (defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT))
+/* Transports whose commands the Cleanup test can observe */
+#if defined(WOLFTPM_LINUX_DEV) || defined(WOLFTPM_LINUX_DEV_AUTODETECT)
+    #define TEST_CLEANUP_FD
+#endif
+#if !defined(WOLFTPM_LINUX_DEV) && !defined(WOLFTPM_SWTPM) && \
+    !defined(WOLFTPM_WINAPI) && !defined(WOLFTPM_OPTEE) && \
+    !defined(WOLFTPM_PIKEOS)
+    #define TEST_CLEANUP_IOCB
+#endif
+
+#if defined(TEST_CLEANUP_IOCB) || (defined(WOLFTPM_FIRMWARE_UPGRADE) && \
+    (defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)))
 /* Counts transport calls so the test can prove nothing was transmitted */
 static int test_ovf_ioCalls;
 #ifdef WOLFTPM_USER_TRANSPORT
@@ -8388,6 +8403,10 @@ static int test_ovf_ioCb(TPM2_CTX* ctx, const BYTE* txBuf, BYTE* rxBuf,
 }
 #endif
 
+#endif
+
+#if defined(WOLFTPM_FIRMWARE_UPGRADE) && \
+    (defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT))
 /* The guard that acts on the flag. TPM2_DispatchCommand and
  * TPM2_TransmitCommand are static, so drive it through a public builder that
  * takes a caller sized payload: TPM2_ST33_FieldUpgradeCommand does
@@ -13710,6 +13729,86 @@ static void test_wolfTPM2_Reset_contract(void)
 #endif
 }
 
+#ifdef TEST_CLEANUP_FD
+/* Run a Cleanup with a socket in place of /dev/tpmX, the response already
+ * queued. Returns the command code that was sent, 0 for none. */
+static UINT32 test_cleanup_fd_cc(int useEx, int doShutdown)
+{
+    static const byte rsp[TPM2_HEADER_SIZE] = {
+        0x80, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00
+    };
+    WOLFTPM2_DEV dev;
+    byte cmd[64];
+    int sv[2];
+    ssize_t n;
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(cmd, 0, sizeof(cmd));
+    AssertIntEQ(TPM2_Init_minimal(&dev.ctx), TPM_RC_SUCCESS);
+    if (dev.ctx.fd >= 0) {
+        close(dev.ctx.fd);
+    }
+    AssertIntEQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv), 0);
+    AssertIntEQ((int)write(sv[1], rsp, sizeof(rsp)), (int)sizeof(rsp));
+    dev.ctx.fd = sv[0];
+
+    if (useEx) {
+        AssertIntEQ(wolfTPM2_Cleanup_ex(&dev, doShutdown), TPM_RC_SUCCESS);
+    }
+    else {
+        AssertIntEQ(wolfTPM2_Cleanup(&dev), TPM_RC_SUCCESS);
+    }
+
+    n = recv(sv[1], cmd, sizeof(cmd), MSG_DONTWAIT);
+    close(sv[1]);
+    if (n < TPM2_HEADER_SIZE) {
+        return 0;
+    }
+    return ((UINT32)cmd[6] << 24) | ((UINT32)cmd[7] << 16) |
+        ((UINT32)cmd[8] << 8) | cmd[9];
+}
+#endif
+
+/* wolfTPM2_Cleanup sends TPM2_Shutdown, except over an OS TPM driver */
+static void test_wolfTPM2_Cleanup_shutdown(void)
+{
+#if defined(TEST_CLEANUP_FD) || defined(TEST_CLEANUP_IOCB)
+#ifdef TEST_CLEANUP_IOCB
+    WOLFTPM2_DEV dev;
+#endif
+
+#ifdef TEST_CLEANUP_FD
+    AssertIntEQ(test_cleanup_fd_cc(1, 1), TPM_CC_Shutdown);
+    AssertIntEQ(test_cleanup_fd_cc(1, 0), 0);
+    AssertIntEQ(test_cleanup_fd_cc(0, 0), 0);
+#endif
+
+#ifdef TEST_CLEANUP_IOCB
+    XMEMSET(&dev, 0, sizeof(dev));
+    AssertIntEQ(TPM2_Init_ex(&dev.ctx, test_ovf_ioCb, NULL, 0),
+        TPM_RC_SUCCESS);
+#ifdef TEST_CLEANUP_FD
+    if (dev.ctx.fd >= 0) {
+        close(dev.ctx.fd);
+        dev.ctx.fd = -1;
+    }
+#endif
+    test_ovf_ioCalls = 0;
+    AssertIntNE(wolfTPM2_Cleanup(&dev), TPM_RC_SUCCESS);
+    AssertIntGT(test_ovf_ioCalls, 0);
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    AssertIntEQ(TPM2_Init_ex(&dev.ctx, test_ovf_ioCb, NULL, 0),
+        TPM_RC_SUCCESS);
+    test_ovf_ioCalls = 0;
+    AssertIntEQ(wolfTPM2_Cleanup_ex(&dev, 0), TPM_RC_SUCCESS);
+    AssertIntEQ(test_ovf_ioCalls, 0);
+#endif
+
+    printf("Test TPM Wrapper: %-40s Passed\n", "Cleanup Shutdown:");
+#endif
+}
+
 static void test_wolfTPM2_thread_local_storage(void)
 {
 #if defined(HAVE_THREAD_LS) && defined(HAVE_PTHREAD)
@@ -16103,6 +16202,13 @@ int unit_tests(int argc, char *argv[])
     }
 #endif
 #ifndef WOLFTPM2_NO_WRAPPER
+    /* needs no TPM */
+    if (argc == 2 && XSTRCMP(argv[1], "--cleanup-shutdown") == 0) {
+        test_wolfTPM2_Cleanup_shutdown();
+        return 0;
+    }
+#endif
+#ifndef WOLFTPM2_NO_WRAPPER
     if (argc == 2 && XSTRCMP(argv[1], "nv-read-wipe") == 0) {
         test_wolfTPM2_NVWriteChunked();
         return 0;
@@ -16150,6 +16256,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_SpdmConnectInfineonTcg();
 #endif
     test_wolfTPM2_CheckAbi();
+    test_wolfTPM2_Cleanup_shutdown();
     test_wolfTPM2_Init();
     test_wolfTPM2_OpenExisting();
     test_wolfTPM2_GetCapabilities();
