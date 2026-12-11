@@ -278,6 +278,7 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 - `FWTPM_NO_SYM_ENCRYPT`: EncryptDecrypt, EncryptDecrypt2 (2 コマンド)。`NO_AES` の内側にネストされます。AES 自体は、セッションパラメータ暗号化、AES-GCM、および (`FWTPM_NO_CONTEXT` も設定されていない場合は) コンテキスト保護のために残ります。
 - `FWTPM_NO_CLOCK`: ReadClock, ClockSet, ClockRateAdjust (3 コマンド)。GetTime はこのフラグではなく `FWTPM_NO_ATTESTATION` の対象です。
 - `FWTPM_NO_ECC_ENCRYPT`: ECC_Encrypt, ECC_Decrypt (2 コマンド、Version 184)。`FWTPM_NO_ZGEN_2PHASE` と同じ条件で、wolfCrypt が RNG でブラインドされた ECC スカラー倍算をエクスポートしない場合は自動的に設定されます。
+- `FWTPM_NO_ECSCHNORR`: EC Schnorr (`TPM_ALG_ECSCHNORR`) の署名と検証。コマンドは削除されません。wolfSSL が `WOLFSSL_PUBLIC_ECC_ADD_DBL`、`WOLFSSL_PUBLIC_MP`、`ECC_SHAMIR` を定義しない場合、および `WOLFSSL_SP_MATH` の場合は自動的に設定されます。
 - `FWTPM_NO_READONLY`: ReadOnlyControl (1 コマンド、Version 184)。ディスパッチャの読み取り専用強制、条件付きの NV チェック、`TPMA_STARTUP_CLEAR` の `readOnly` ビット、および `FWTPM_CTX` の `readOnly` フィールドも削除します。
 - `FWTPM_NO_PP`: PolicyPhysicalPresence と物理プレゼンスの強制。物理プレゼンス HAL、プラットフォームラッチ、および `FWTPM_PP_SetHAL` を削除します。
 

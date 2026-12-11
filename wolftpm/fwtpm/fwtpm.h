@@ -160,6 +160,10 @@
  *                            the same terms as FWTPM_NO_ZGEN_2PHASE, since
  *                            the Annex C construction needs the same API,
  *                            and also when wolfCrypt has no X9.63 KDF
+ *   FWTPM_NO_ECSCHNORR     - EC Schnorr signing and verification; also set
+ *                            unless wolfCrypt exports its math and ECC point
+ *                            APIs (WOLFSSL_PUBLIC_MP and
+ *                            WOLFSSL_PUBLIC_ECC_ADD_DBL)
  *   FWTPM_NO_HASH_CMDS     - Hash, HMAC, and the hash/HMAC sequence commands
  *   FWTPM_NO_CONTEXT       - ContextSave/ContextLoad (FlushContext retained)
  *   FWTPM_NO_SYM_ENCRYPT   - EncryptDecrypt/EncryptDecrypt2
@@ -219,6 +223,14 @@
 #endif
 #ifndef HAVE_ECC
     #define FWTPM_NO_ECC_ENCRYPT
+#endif
+
+/* EC Schnorr needs the wolfCrypt math and ECC point APIs */
+#if !defined(FWTPM_NO_ECSCHNORR) && \
+    (!defined(HAVE_ECC) || !defined(WOLFSSL_PUBLIC_MP) || \
+     !defined(WOLFSSL_PUBLIC_ECC_ADD_DBL) || !defined(ECC_SHAMIR) || \
+     defined(WOLFSSL_SP_MATH))
+    #define FWTPM_NO_ECSCHNORR
 #endif
 
 /* Dictionary Attack (DA) feature toggles:

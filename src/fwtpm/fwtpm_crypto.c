@@ -4244,6 +4244,269 @@ int FwEccSharedPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
     return rc;
 }
 #endif /* !FWTPM_NO_ZGEN_2PHASE || !FWTPM_NO_ECC_ENCRYPT */
+
+#ifndef FWTPM_NO_ECSCHNORR
+typedef struct FwEccNums {
+    mp_int order;
+    mp_int a;
+    mp_int b;
+} FwEccNums;
+
+/* Init nums, with the order of the curve of key */
+static TPM_RC FwEccNumsInit(FwEccNums* nums, const ecc_key* key)
+{
+    if (mp_init_multi(&nums->order, &nums->a, &nums->b, NULL, NULL,
+            NULL) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    if (mp_read_radix(&nums->order, key->dp->order, MP_RADIX_HEX) != 0) {
+        return TPM_RC_FAILURE;
+    }
+    return TPM_RC_SUCCESS;
+}
+
+/* out = H(a || b) */
+static TPM_RC FwHashPair(UINT16 hashAlg, const byte* a, int aSz,
+    const byte* b, int bSz, byte* out)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(hash, wc_HashAlg);
+    enum wc_HashType hashType = FwGetWcHashType(hashAlg);
+    int hashInit = 0;
+
+    FWTPM_ALLOC_VAR(hash, wc_HashAlg);
+
+    if (rc == 0 && hashType == WC_HASH_TYPE_NONE) {
+        rc = TPM_RC_SCHEME;
+    }
+    if (rc == 0) {
+        if (wc_HashInit(hash, hashType) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            hashInit = 1;
+        }
+    }
+    if (rc == 0 && (wc_HashUpdate(hash, hashType, a, (word32)aSz) != 0 ||
+            wc_HashUpdate(hash, hashType, b, (word32)bSz) != 0 ||
+            wc_HashFinal(hash, hashType, out) != 0)) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (hashInit) {
+        wc_HashFree(hash, hashType);
+    }
+    FWTPM_FREE_VAR(hash);
+    return rc;
+}
+
+/* s = k + e*d mod n, with k and the private scalar d of key secret. The
+ * arithmetic is not constant time, so it runs on values masked with a random
+ * b: s = (b*k + e*(b*d)) * b^-1 mod n */
+static TPM_RC FwEccSchnorrS(ecc_key* key, mp_int* k, mp_int* e, WC_RNG* rng,
+    mp_int* s)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        if (rc == 0) {
+            wcRc = wc_ecc_gen_k(rng, key->dp->size, &nums->b, &nums->order);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(&nums->b, ecc_get_k(key), &nums->order,
+                    &nums->a);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(&nums->a, e, &nums->order, &nums->a);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(&nums->b, k, &nums->order, s);
+            if (wcRc == 0)
+                wcRc = mp_add(s, &nums->a, s);
+            if (wcRc == 0)
+                wcRc = mp_mod(s, &nums->order, s);
+            if (wcRc == 0)
+                wcRc = mp_invmod(&nums->b, &nums->order, &nums->b);
+            if (wcRc == 0)
+                wcRc = mp_mulmod(s, &nums->b, &nums->order, s);
+            if (wcRc != 0)
+                rc = TPM_RC_FAILURE;
+        }
+        mp_forcezero(&nums->a);
+        mp_forcezero(&nums->b);
+        mp_clear(&nums->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    return rc;
+}
+
+/* The EC Schnorr challenge H(x || digest), cut to the size of the curve order
+ * and left-padded to it. x and r are both keySz octets and may overlap. */
+static TPM_RC FwEcSchnorrHash(UINT16 hashAlg, const byte* x, int keySz,
+    const byte* digest, int digestSz, byte* r)
+{
+    TPM_RC rc;
+    byte hash[TPM_MAX_DIGEST_SIZE];
+    int hashSz = TPM2_GetHashDigestSize(hashAlg);
+
+    rc = FwHashPair(hashAlg, x, keySz, digest, digestSz, hash);
+    if (rc == 0) {
+        if (hashSz > keySz) {
+            hashSz = keySz;
+        }
+        XMEMSET(r, 0, (size_t)keySz - (size_t)hashSz);
+        XMEMCPY(r + keySz - hashSz, hash, (size_t)hashSz);
+    }
+    return rc;
+}
+
+/* EC Schnorr sign (Part 1 Sec.44.3.4.2). r and s are the size of the curve
+ * order. */
+static TPM_RC FwEcSchnorrSign(ecc_key* key, UINT16 hashAlg,
+    const byte* digest, int digestSz, WC_RNG* rng, byte* r, byte* s)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(ephKey, ecc_key);
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+    int keySz = key->dp->size;
+    word32 xSz, ySz;
+    int retry = 1;
+
+    FWTPM_ALLOC_VAR(ephKey, ecc_key);
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        while (rc == 0 && retry) {
+            if (wc_ecc_init(ephKey) != 0) {
+                rc = TPM_RC_FAILURE;
+                break;
+            }
+            xSz = ySz = (word32)keySz;
+            if (wc_ecc_make_key_ex(rng, keySz, ephKey, key->dp->id) != 0 ||
+                    wc_ecc_export_public_raw(ephKey, r, &xSz, s, &ySz) != 0) {
+                rc = TPM_RC_FAILURE;
+            }
+            if (rc == 0) {
+                rc = FwEcSchnorrHash(hashAlg, r, keySz, digest, digestSz, r);
+            }
+            if (rc == 0 && (mp_read_unsigned_bin(&nums->a, r,
+                    (word32)keySz) != 0 ||
+                    mp_mod(&nums->a, &nums->order, &nums->a) != 0)) {
+                rc = TPM_RC_FAILURE;
+            }
+            if (rc == 0) {
+                rc = FwEccSchnorrS(key, ecc_get_k(ephKey), &nums->a, rng,
+                    &nums->b);
+            }
+            wc_ecc_free(ephKey);
+            if (rc == 0) {
+                retry = mp_iszero(&nums->a) || mp_iszero(&nums->b);
+            }
+        }
+        if (rc == 0 && mp_to_unsigned_bin_len(&nums->b, s, keySz) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        mp_clear(&nums->a);
+        mp_clear(&nums->b);
+        mp_clear(&nums->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    FWTPM_FREE_VAR(ephKey);
+    return rc;
+}
+
+/* EC Schnorr verify (Part 1 Sec.44.3.4.3) */
+static TPM_RC FwEcSchnorrVerify(ecc_key* key, const byte* digest,
+    int digestSz, const TPMS_SIGNATURE_ECC* sig)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keySz = key->dp->size;
+    ecc_point* E = NULL;
+    ecc_point* G = NULL;
+    byte x[MAX_ECC_BYTES];
+    FWTPM_DECLARE_VAR(nums, FwEccNums);
+    FWTPM_DECLARE_VAR(curve, FwEccNums);
+
+    FWTPM_CALLOC_VAR(nums, FwEccNums);
+    FWTPM_CALLOC_VAR(curve, FwEccNums);
+
+    if (rc == 0) {
+        rc = FwEccNumsInit(nums, key);
+        if (rc == 0)
+            rc = FwEccNumsInit(curve, key);
+        if (rc == 0 && (
+                mp_read_radix(&curve->a, key->dp->Af, MP_RADIX_HEX) != 0 ||
+                mp_read_radix(&curve->b, key->dp->prime, MP_RADIX_HEX) != 0 ||
+                mp_read_unsigned_bin(&nums->a, sig->signatureR.buffer,
+                    sig->signatureR.size) != 0 ||
+                mp_read_unsigned_bin(&nums->b, sig->signatureS.buffer,
+                    sig->signatureS.size) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0 && (mp_iszero(&nums->b) ||
+                mp_cmp(&nums->b, &nums->order) != MP_LT)) {
+            rc = TPM_RC_SIGNATURE;
+        }
+        /* E = [s]G + [n - r]Q */
+        if (rc == 0 && mp_mod(&nums->a, &nums->order, &nums->a) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0 && mp_iszero(&nums->a)) {
+            rc = TPM_RC_SIGNATURE;
+        }
+        if (rc == 0) {
+            E = wc_ecc_new_point();
+            G = wc_ecc_new_point();
+            if (E == NULL || G == NULL) {
+                rc = TPM_RC_MEMORY;
+            }
+        }
+        if (rc == 0) {
+            wcRc = mp_sub(&nums->order, &nums->a, &nums->a);
+            if (wcRc == 0)
+                wcRc = mp_read_radix(G->x, key->dp->Gx, MP_RADIX_HEX);
+            if (wcRc == 0)
+                wcRc = mp_read_radix(G->y, key->dp->Gy, MP_RADIX_HEX);
+            if (wcRc == 0)
+                wcRc = mp_set(G->z, 1);
+            if (wcRc == 0)
+                wcRc = ecc_mul2add(G, &nums->b, &key->pubkey, &nums->a, E,
+                    &curve->a, &curve->b, NULL);
+            if (wcRc != 0 || wc_ecc_point_is_at_infinity(E))
+                rc = TPM_RC_SIGNATURE;
+        }
+        if (rc == 0 && mp_to_unsigned_bin_len(E->x, x, keySz) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0) {
+            rc = FwEcSchnorrHash(sig->hash, x, keySz, digest, digestSz, x);
+        }
+        if (rc == 0 && (mp_read_unsigned_bin(&nums->a, x,
+                    (word32)keySz) != 0 ||
+                mp_read_unsigned_bin(&nums->b, sig->signatureR.buffer,
+                    sig->signatureR.size) != 0)) {
+            rc = TPM_RC_FAILURE;
+        }
+        if (rc == 0 && mp_cmp(&nums->a, &nums->b) != MP_EQ) {
+            rc = TPM_RC_SIGNATURE;
+        }
+        wc_ecc_del_point(E);
+        wc_ecc_del_point(G);
+        mp_clear(&nums->a);
+        mp_clear(&nums->b);
+        mp_clear(&nums->order);
+        mp_clear(&curve->a);
+        mp_clear(&curve->b);
+        mp_clear(&curve->order);
+    }
+    FWTPM_FREE_VAR(nums);
+    FWTPM_FREE_VAR(curve);
+    return rc;
+}
+#endif /* !FWTPM_NO_ECSCHNORR */
 #endif /* HAVE_ECC */
 
 #ifndef NO_RSA
@@ -4893,8 +5156,11 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             FWTPM_ALLOC_VAR(eccKey, ecc_key);
             FWTPM_ALLOC_BUF(derSig, FWTPM_MAX_DER_SIG_BUF);
 
-            /* ECDSA is the only ECC signing scheme implemented */
-            if (rc == 0 && sigScheme != TPM_ALG_ECDSA) {
+            if (rc == 0 && sigScheme != TPM_ALG_ECDSA
+            #ifndef FWTPM_NO_ECSCHNORR
+                    && sigScheme != TPM_ALG_ECSCHNORR
+            #endif
+                    ) {
                 rc = TPM_RC_SCHEME;
             }
 
@@ -4906,6 +5172,14 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
                     eccInit = 1;
             }
 
+        #ifndef FWTPM_NO_ECSCHNORR
+            if (rc == 0 && sigScheme == TPM_ALG_ECSCHNORR) {
+                rSz = sSz = (word32)eccKey->dp->size;
+                rc = FwEcSchnorrSign(eccKey, sigHashAlg, digest, digestSz,
+                    &ctx->rng, rBuf, sBuf);
+            }
+            else
+        #endif
             if (rc == 0) {
                 wcRc = wc_ecc_sign_hash(digest, digestSz,
                     derSig, &derSigSz, &ctx->rng, eccKey);
@@ -4923,7 +5197,7 @@ TPM_RC FwSignDigestAndAppend(FWTPM_CTX* ctx, FWTPM_Object* obj,
             if (eccInit)
                 wc_ecc_free(eccKey);
 
-            if (rc == 0) {
+            if (rc == 0 && sigScheme == TPM_ALG_ECDSA) {
                 wcRc = wc_ecc_sig_to_rs(derSig, derSigSz,
                     rBuf, &rSz, sBuf, &sSz);
                 if (wcRc != 0)
@@ -5115,9 +5389,12 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
             FWTPM_ALLOC_VAR(eccKey, ecc_key);
             FWTPM_ALLOC_BUF(derSig, FWTPM_MAX_DER_SIG_BUF);
 
-            /* ECDSA is the only ECC signature scheme implemented, and the
-             * other schemes share its R/S encoding */
-            if (rc == 0 && sig->sigAlg != TPM_ALG_ECDSA) {
+            /* The unimplemented schemes share the ECDSA R/S encoding */
+            if (rc == 0 && sig->sigAlg != TPM_ALG_ECDSA
+            #ifndef FWTPM_NO_ECSCHNORR
+                    && sig->sigAlg != TPM_ALG_ECSCHNORR
+            #endif
+                    ) {
                 rc = TPM_RC_SCHEME;
             }
 
@@ -5129,7 +5406,13 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
                     eccInit = 1;
             }
 
-            if (rc == 0) {
+        #ifndef FWTPM_NO_ECSCHNORR
+            if (rc == 0 && sig->sigAlg == TPM_ALG_ECSCHNORR) {
+                rc = FwEcSchnorrVerify(eccKey, digest, digestSz,
+                    &sig->signature.ecdsa);
+            }
+        #endif
+            if (rc == 0 && sig->sigAlg == TPM_ALG_ECDSA) {
                 wcRc = wc_ecc_rs_raw_to_sig(
                     sig->signature.ecdsa.signatureR.buffer,
                     sig->signature.ecdsa.signatureR.size,
@@ -5140,7 +5423,7 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
                     rc = TPM_RC_FAILURE;
             }
 
-            if (rc == 0) {
+            if (rc == 0 && sig->sigAlg == TPM_ALG_ECDSA) {
                 wcRc = wc_ecc_verify_hash(derSig, derSigSz,
                     digest, digestSz, &verified, eccKey);
                 if (wcRc != 0 || !verified)

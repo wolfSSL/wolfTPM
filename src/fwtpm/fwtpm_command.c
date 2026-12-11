@@ -2389,6 +2389,10 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             #ifdef HAVE_ECC
                 { TPM_ALG_ECDSA, TPMA_ALGORITHM_asymmetric |
                     TPMA_ALGORITHM_signing },
+            #ifndef FWTPM_NO_ECSCHNORR
+                { TPM_ALG_ECSCHNORR, TPMA_ALGORITHM_asymmetric |
+                    TPMA_ALGORITHM_signing },
+            #endif
                 { TPM_ALG_ECDH, TPMA_ALGORITHM_asymmetric |
                     TPMA_ALGORITHM_method },
             #endif
@@ -22408,6 +22412,19 @@ static TPM_RC FwSignSeqInitTicketHmac(FWTPM_CTX* ctx, FWTPM_SignSeq* seq,
 }
 #endif /* WOLFTPM_MLDSA_VERIFY */
 
+#ifdef WOLFTPM_MLDSA_VERIFY
+/* ECC signature schemes the TPM verifies */
+static int FwIsEccSigAlg(UINT16 alg)
+{
+#ifndef FWTPM_NO_ECSCHNORR
+    if (alg == TPM_ALG_ECSCHNORR) {
+        return 1;
+    }
+#endif
+    return alg == TPM_ALG_ECDSA;
+}
+#endif /* WOLFTPM_MLDSA_VERIFY */
+
 static TPM_RC FwValidateSignatureContext(const FWTPM_Object* obj,
     UINT16 contextSz)
 {
@@ -22467,9 +22484,9 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_KEY;
         }
         /* Accept ML-DSA, Hash-ML-DSA, classical RSA/ECC, and KEYEDHASH
-         * (HMAC) signing keys. Other types (SYMCIPHER, SM2, ECSCHNORR)
-         * map to TPM_RC_KEY ("not a signing key" — Part 3 Sec.17.5.1
-         * reserves TPM_RC_SCHEME for the NULL-scheme case below). */
+         * (HMAC) signing keys. Other types (SYMCIPHER) map to
+         * TPM_RC_KEY ("not a signing key" - Part 3 Sec.17.5.1 reserves
+         * TPM_RC_SCHEME for the NULL-scheme case below). */
         else if (obj->pub.type != TPM_ALG_MLDSA &&
                  obj->pub.type != TPM_ALG_HASH_MLDSA &&
                  obj->pub.type != TPM_ALG_RSA &&
@@ -23266,7 +23283,7 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_SCHEME;
             }
         }
-        else if (sigAlg == TPM_ALG_ECDSA) {
+        else if (FwIsEccSigAlg(sigAlg)) {
             if (keyObj->pub.type != TPM_ALG_ECC) {
                 rc = TPM_RC_SCHEME;
             }
@@ -23877,7 +23894,7 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
         else if (sigAlg == TPM_ALG_RSASSA || sigAlg == TPM_ALG_RSAPSS ||
-                 sigAlg == TPM_ALG_ECDSA) {
+                 FwIsEccSigAlg(sigAlg)) {
             /* Classical schemes: rewind to sigStartPos and reparse the
              * full TPMT_SIGNATURE via the standard helper. */
             cmd->pos = sigStartPos;
@@ -23908,7 +23925,7 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0 && (sigAlg == TPM_ALG_RSASSA || sigAlg == TPM_ALG_RSAPSS ||
-                    sigAlg == TPM_ALG_ECDSA)) {
+                    FwIsEccSigAlg(sigAlg))) {
         /* Part 3 Sec.20.4.1: classical signature scheme AND hash MUST
          * match the key's configured scheme. Reject mismatches with
          * TPM_RC_SCHEME. */

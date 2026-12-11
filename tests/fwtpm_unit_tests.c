@@ -5431,9 +5431,9 @@ static void test_fwtpm_mldsa_verify_only_attest_key(void)
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
 /* TPM2_SignDigest + TPM2_VerifyDigestSignature roundtrip with ECC P-256
- * (ECDSA + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
+ * (scheme + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
  * digest-sign/verify commands accept classical signing schemes. */
-static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
+static void test_fwtpm_signdigest_classical_ecc_roundtrip(UINT16 scheme)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos, pubAreaStart, pubAreaLen;
@@ -5446,7 +5446,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    /* CreatePrimary: ECC P-256 unrestricted SIGNING key, ECDSA-SHA256. */
+    /* CreatePrimary: ECC P-256 unrestricted SIGNING key with scheme. */
     pos = 0;
     PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
     PutU32BE(gCmd + pos, 0); pos += 4;
@@ -5468,7 +5468,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     PutU32BE(gCmd + pos, 0x00040072); pos += 4;
     PutU16BE(gCmd + pos, 0); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* sym */
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2; /* scheme */
+    PutU16BE(gCmd + pos, scheme); pos += 2; /* scheme */
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2; /* scheme.hashAlg */
     PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
@@ -5513,7 +5513,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     /* Response: header | paramSize | sigAlg | hashAlg | rSz | r | sSz | s */
     pos = TPM2_HEADER_SIZE + 4;
     sigAlg = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntEQ(sigAlg, TPM_ALG_ECDSA);
+    AssertIntEQ(sigAlg, scheme);
     sigHash = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ(sigHash, TPM_ALG_SHA256);
     rSz = GetU16BE(gRsp + pos); pos += 2;
@@ -5533,7 +5533,7 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     PutU16BE(gCmd + pos, sizeof(digest)); pos += 2;
     memcpy(gCmd + pos, digest, sizeof(digest)); pos += sizeof(digest);
     /* sig: TPMT_SIGNATURE = sigAlg | hashAlg | rSz | r | sSz | s */
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     PutU16BE(gCmd + pos, rSz); pos += 2;
     memcpy(gCmd + pos, rBuf, rSz); pos += rSz;
@@ -5546,13 +5546,13 @@ static void test_fwtpm_signdigest_classical_ecdsa_roundtrip(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
     FWTPM_Cleanup(&ctx);
-    fwtpm_pass("SignDigest/VerifyDigestSignature ECDSA Roundtrip:", 1);
+    fwtpm_pass("SignDigest/VerifyDigestSignature ECC Roundtrip:", 1);
 }
 
-/* TPM2_SignSequence + TPM2_VerifySequence roundtrip with ECC P-256 (ECDSA +
+/* TPM2_SignSequence + TPM2_VerifySequence roundtrip with ECC P-256 (scheme +
  * SHA-256). Verifies that classical hash-then-sign streams correctly through
  * the v1.85 sign/verify-sequence commands. */
-static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
+static void test_fwtpm_signsequence_classical_ecc_roundtrip(UINT16 scheme)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos, pubAreaStart, pubAreaLen;
@@ -5564,7 +5564,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    /* Same ECDSA P-256 sign primary as above. */
+    /* Same P-256 sign primary as above. */
     pos = 0;
     PutU16BE(gCmd + pos, TPM_ST_SESSIONS); pos += 2;
     PutU32BE(gCmd + pos, 0); pos += 4;
@@ -5585,7 +5585,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     PutU32BE(gCmd + pos, 0x00040072); pos += 4;
     PutU16BE(gCmd + pos, 0); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
@@ -5640,7 +5640,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pos = TPM2_HEADER_SIZE + 4;
     sigAlg = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntEQ(sigAlg, TPM_ALG_ECDSA);
+    AssertIntEQ(sigAlg, scheme);
     sigHash = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ(sigHash, TPM_ALG_SHA256);
     rSz = GetU16BE(gRsp + pos); pos += 2;
@@ -5691,7 +5691,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     PutU32BE(gCmd + pos, TPM_RS_PW); pos += 4;
     PutU16BE(gCmd + pos, 0); pos += 2;
     gCmd[pos++] = 0; PutU16BE(gCmd + pos, 0); pos += 2;
-    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, scheme); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     PutU16BE(gCmd + pos, rSz); pos += 2;
     memcpy(gCmd + pos, rBuf, rSz); pos += rSz;
@@ -5704,7 +5704,7 @@ static void test_fwtpm_signsequence_classical_ecdsa_roundtrip(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
     FWTPM_Cleanup(&ctx);
-    fwtpm_pass("SignSequence/VerifySequence ECDSA Roundtrip:", 1);
+    fwtpm_pass("SignSequence/VerifySequence ECC Roundtrip:", 1);
 }
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
@@ -40069,9 +40069,9 @@ static void test_fwtpm_da_recovery_zero_disables(void)
 #endif /* !FWTPM_NO_DA && HAVE_ECC */
 
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
-/* ECC P-256 signing primary; sigScheme TPM_ALG_NULL leaves the scheme open */
-static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
-    UINT16 sigScheme, UINT16 sigHashAlg)
+/* ECC signing primary; sigScheme TPM_ALG_NULL leaves the scheme open */
+static UINT32 CreateEccSignPrimaryCurve(FWTPM_CTX* ctx, UINT32 attributes,
+    UINT16 sigScheme, UINT16 sigHashAlg, UINT16 curve)
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_CreatePrimary);
     int pubStart, rspSize = 0;
@@ -40092,7 +40092,7 @@ static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
     if (sigScheme != TPM_ALG_NULL) {
         PutU16BE(gCmd + pos, sigHashAlg); pos += 2;
     }
-    PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+    PutU16BE(gCmd + pos, curve); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
     PutU16BE(gCmd + pos, 0); pos += 2; /* x */
     PutU16BE(gCmd + pos, 0); pos += 2; /* y */
@@ -40103,6 +40103,13 @@ static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
+}
+
+static UINT32 CreateEccSignPrimaryScheme(FWTPM_CTX* ctx, UINT32 attributes,
+    UINT16 sigScheme, UINT16 sigHashAlg)
+{
+    return CreateEccSignPrimaryCurve(ctx, attributes, sigScheme, sigHashAlg,
+        TPM_ECC_NIST_P256);
 }
 
 /* TPM2_Sign with an ECC key. On success r and s (32 octets each) are
@@ -40305,8 +40312,211 @@ static void test_fwtpm_x509sign_load_import(void)
 }
 #endif /* WOLFTPM_V185 */
 
+/* Results of signing and of verifying with ECSCHNORR where an ECDSA
+ * signature or key is used */
+#ifndef FWTPM_NO_ECSCHNORR
+    #define FW_ECSCHNORR_RC        TPM_RC_SUCCESS
+    #define FW_ECSCHNORR_VERIFY_RC (TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2)
+#else
+    #define FW_ECSCHNORR_RC        TPM_RC_SCHEME
+    #define FW_ECSCHNORR_VERIFY_RC (TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2)
+#endif
+
+#ifndef FWTPM_NO_ECSCHNORR
+/* TPM2_VerifySignature of an ECSCHNORR signature */
+static TPM_RC SendSchnorrVerify(FWTPM_CTX* ctx, UINT32 keyH, UINT16 hashAlg,
+    const byte* digest, int digestSz, const byte* r, const byte* s, int sz)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_VerifySignature);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, (UINT16)digestSz); pos += 2;
+    memcpy(gCmd + pos, digest, digestSz); pos += digestSz;
+    PutU16BE(gCmd + pos, TPM_ALG_ECSCHNORR); pos += 2;
+    PutU16BE(gCmd + pos, hashAlg); pos += 2;
+    PutU16BE(gCmd + pos, (UINT16)sz); pos += 2;
+    memcpy(gCmd + pos, r, sz); pos += sz;
+    PutU16BE(gCmd + pos, (UINT16)sz); pos += 2;
+    memcpy(gCmd + pos, s, sz); pos += sz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* An ECSCHNORR key signs and verifies on each curve (Part 1 Sec.44.3.4) */
+static void test_fwtpm_ecschnorr(void)
+{
+    static const UINT16 curves[] = {
+        TPM_ECC_NIST_P256, TPM_ECC_NIST_P384,
+    #ifdef FWTPM_HAVE_ECC521
+        TPM_ECC_NIST_P521,
+    #endif
+    };
+    static const int keySz[] = { 32, 48, 66 };
+    const TPM_RC bad = TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2;
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    byte r[66], s[66], other[66];
+    int i, n, pos, sz;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(curves) / sizeof(curves[0])); i++) {
+        sz = keySz[i];
+        keyH = CreateEccSignPrimaryCurve(&ctx, 0x00040472, TPM_ALG_ECSCHNORR,
+            TPM_ALG_SHA256, curves[i]);
+        /* the scheme of the key, then the same one in inScheme */
+        for (n = 0; n < 2; n++) {
+            AssertIntEQ(SendEccSign(&ctx, keyH,
+                n ? TPM_ALG_ECSCHNORR : TPM_ALG_NULL, TPM_ALG_SHA256,
+                digest, sizeof(digest), NULL, NULL), TPM_RC_SUCCESS);
+            pos = TPM2_HEADER_SIZE + 4;
+            AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_ECSCHNORR);
+            AssertIntEQ(GetU16BE(gRsp + pos + 2), TPM_ALG_SHA256);
+            AssertIntEQ(GetU16BE(gRsp + pos + 4), sz);
+            memcpy(r, gRsp + pos + 6, sz); pos += 6 + sz;
+            AssertIntEQ(GetU16BE(gRsp + pos), sz);
+            memcpy(s, gRsp + pos + 2, sz);
+            AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+                sizeof(digest), r, s, sz), TPM_RC_SUCCESS);
+        }
+
+        r[sz - 1] ^= 1;
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), bad);
+        r[sz - 1] ^= 1;
+        s[sz - 1] ^= 1;
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), bad);
+        s[sz - 1] ^= 1;
+        digest[0] ^= 1;
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), bad);
+        digest[0] ^= 1;
+        /* another signature over the digest has its own r */
+        AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL,
+            digest, sizeof(digest), NULL, NULL), TPM_RC_SUCCESS);
+        AssertIntNE(memcmp(r, gRsp + TPM2_HEADER_SIZE + 4 + 6, sz), 0);
+        /* out of range */
+        memset(other, 0, sizeof(other));
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, other, sz), bad);
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), other, s, sz), bad);
+        memset(other, 0xFF, sizeof(other));
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, other, sz), bad);
+        AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA256, digest,
+            sizeof(digest), r, s, sz), TPM_RC_SUCCESS);
+        FlushHandle(&ctx, keyH);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECSCHNORR sign and verify:", 0);
+}
+
+#ifdef WOLFSSL_SHA384
+/* A fixed P-256 signature with SHA-384: the hash is cut to the size of the
+ * curve order, and the x coordinate it covers starts with a zero octet. */
+static void test_fwtpm_ecschnorr_vector(void)
+{
+    static const byte x[32] = {
+        0xCF, 0x8F, 0xAD, 0x59, 0x9D, 0xCF, 0x92, 0xE2,
+        0xC4, 0x74, 0x39, 0x7A, 0xAF, 0xBB, 0x1A, 0x08,
+        0xE0, 0xAC, 0xE1, 0x64, 0x57, 0xBC, 0x94, 0x7D,
+        0x34, 0x15, 0x05, 0xA1, 0x9D, 0xCE, 0xE4, 0x2E
+    };
+    static const byte y[32] = {
+        0x8B, 0x40, 0x68, 0x83, 0xD9, 0x64, 0x67, 0xD1,
+        0xFC, 0x6B, 0x19, 0x2B, 0x2F, 0xD2, 0x75, 0x2B,
+        0xF5, 0x15, 0x3F, 0x6D, 0xE3, 0x6B, 0x50, 0x42,
+        0x33, 0x8E, 0x18, 0xBE, 0xEC, 0x54, 0x3D, 0x2D
+    };
+    static const byte r[32] = {
+        0x38, 0xC1, 0x61, 0x02, 0xA2, 0xE5, 0x28, 0xA7,
+        0x8C, 0x31, 0x79, 0x46, 0x63, 0x30, 0xCB, 0xE8,
+        0xB1, 0x8B, 0xC3, 0xBE, 0xCB, 0x2C, 0x04, 0xA7,
+        0x1A, 0xB1, 0x20, 0xF6, 0x22, 0xE0, 0x05, 0x7F
+    };
+    static const byte s[32] = {
+        0x89, 0xE7, 0x39, 0xFB, 0x0F, 0x69, 0x86, 0xBB,
+        0xC0, 0x21, 0x97, 0x1C, 0xB2, 0xE7, 0x61, 0x2B,
+        0x2D, 0x1F, 0x78, 0xBD, 0x42, 0x29, 0xB9, 0x8B,
+        0x9F, 0x5D, 0x23, 0x51, 0x7E, 0x53, 0xD5, 0x5C
+    };
+    static const byte order[32] = {
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84,
+        0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51
+    };
+    FWTPM_CTX ctx;
+    UINT32 keyH;
+    byte digest[TPM_SHA384_DIGEST_SIZE];
+    byte r33[33], s33[33];
+    int i, carry, pos, pubStart, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(digest, 0x5C, sizeof(digest));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, 0); pos += 2; /* inPrivate */
+    pubStart = pos;
+    pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_ECC); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, 0x00040040); pos += 4; /* userWithAuth|sign */
+    PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* symmetric */
+    PutU16BE(gCmd + pos, TPM_ALG_ECSCHNORR); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA384); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, x, 32); pos += 32;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, y, 32); pos += 32;
+    PutU16BE(gCmd + pubStart, (UINT16)(pos - pubStart - 2));
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA384, digest,
+        sizeof(digest), r, s, 32), TPM_RC_SUCCESS);
+
+    /* s = n is refused */
+    AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA384, digest,
+        sizeof(digest), r, order, 32),
+        TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+    /* r + n is the same scalar but not the same r; it fits 33 octets */
+    for (i = 31, carry = 0; i >= 0; i--) {
+        carry += r[i] + order[i];
+        r33[i + 1] = (byte)carry;
+        carry >>= 8;
+    }
+    r33[0] = (byte)carry;
+    s33[0] = 0;
+    memcpy(s33 + 1, s, 32);
+    AssertIntEQ(SendSchnorrVerify(&ctx, keyH, TPM_ALG_SHA384, digest,
+        sizeof(digest), r33, s33, 33), TPM_RC_SIGNATURE | TPM_RC_P | TPM_RC_2);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("ECSCHNORR fixed vector:", 0);
+}
+#endif /* WOLFSSL_SHA384 */
+#endif /* !FWTPM_NO_ECSCHNORR */
+
 /* TPM2_Sign takes an inScheme that agrees with the scheme of the key, and
- * an ECC key signs with ECDSA only (Part 3 Sec.20.2). */
+ * an ECC key without one takes any implemented scheme (Part 3 Sec.20.2). */
 static void test_fwtpm_ecc_sign_scheme(void)
 {
     FWTPM_CTX ctx;
@@ -40325,7 +40535,7 @@ static void test_fwtpm_ecc_sign_scheme(void)
     openH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_NULL,
         TPM_ALG_NULL);
     AssertIntEQ(SendEccSign(&ctx, openH, TPM_ALG_ECSCHNORR, TPM_ALG_SHA256,
-        digest, WC_SHA256_DIGEST_SIZE, NULL, NULL), TPM_RC_SCHEME);
+        digest, WC_SHA256_DIGEST_SIZE, NULL, NULL), FW_ECSCHNORR_RC);
     AssertIntEQ(SendEccSign(&ctx, openH, TPM_ALG_ECDSA, TPM_ALG_SHA256,
         digest, WC_SHA256_DIGEST_SIZE, NULL, NULL), TPM_RC_SUCCESS);
     FlushHandle(&ctx, openH);
@@ -40400,7 +40610,7 @@ static void test_fwtpm_ecc_verify_scheme(void)
         rspSize = 0;
         FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
         AssertIntEQ(GetRspRC(gRsp), (i == 0) ?
-            (TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2) : TPM_RC_SUCCESS);
+            FW_ECSCHNORR_VERIFY_RC : TPM_RC_SUCCESS);
     }
 
     /* A changed digest, r or s does not verify. */
@@ -45180,8 +45390,14 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
-    test_fwtpm_signdigest_classical_ecdsa_roundtrip();
-    test_fwtpm_signsequence_classical_ecdsa_roundtrip();
+    test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECDSA);
+#ifndef FWTPM_NO_ECSCHNORR
+    test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
+#endif
+    test_fwtpm_signsequence_classical_ecc_roundtrip(TPM_ALG_ECDSA);
+#ifndef FWTPM_NO_ECSCHNORR
+    test_fwtpm_signsequence_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
+#endif
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
     test_fwtpm_signdigest_null_scheme_rejected();
@@ -45666,6 +45882,12 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_x509sign_load_import();
 #endif
     test_fwtpm_ecc_sign_scheme();
+#ifndef FWTPM_NO_ECSCHNORR
+    test_fwtpm_ecschnorr();
+#ifdef WOLFSSL_SHA384
+    test_fwtpm_ecschnorr_vector();
+#endif
+#endif
     test_fwtpm_ecc_verify_scheme();
 #ifndef FWTPM_NO_POLICY
     test_fwtpm_policysigned();

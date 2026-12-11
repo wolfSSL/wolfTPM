@@ -155,6 +155,7 @@ command is rejected with `TPM_RC_COMMAND_CODE`, is absent from
 | fwtpm-no-context | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_CONTEXT` |
 | fwtpm-no-sym-encrypt | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_SYM_ENCRYPT` |
 | fwtpm-no-clock | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_CLOCK` |
+| fwtpm-no-ecschnorr | `--enable-fwtpm --enable-swtpm` | | `-DFWTPM_NO_ECSCHNORR` |
 | fwtpm-reduced-pcr | `--enable-fwtpm --enable-swtpm` | | `-DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8` |
 | fwtpm-no-rsa-no-policy | `--enable-fwtpm --enable-swtpm` | `--disable-rsa` | `-DFWTPM_NO_POLICY` |
 | fwtpm-no-ecc-no-nv | `--enable-fwtpm --enable-swtpm` | `--disable-ecc` | `-DFWTPM_NO_NV` |
@@ -306,6 +307,9 @@ EncryptDecrypt, EncryptDecrypt2
 - `FWTPM_NO_ECC_ENCRYPT`: ECC\_Encrypt, ECC\_Decrypt (2 commands, v1.84).
   Set automatically unless wolfCrypt exports its RNG-blinded ECC scalar
   multiplication, on the same terms as `FWTPM_NO_ZGEN_2PHASE`.
+- `FWTPM_NO_ECSCHNORR`: EC Schnorr signing and verification (no command). Set
+  automatically unless wolfSSL defines `WOLFSSL_PUBLIC_ECC_ADD_DBL`,
+  `WOLFSSL_PUBLIC_MP` and `ECC_SHAMIR`, and also with `WOLFSSL_SP_MATH`.
 - `FWTPM_NO_READONLY`: ReadOnlyControl (1 command, v1.84). Also removes the
   dispatcher enforcement, the conditional NV checks, the `readOnly` bit of
   `TPMA_STARTUP_CLEAR` and the `readOnly` field of `FWTPM_CTX`, and reverts

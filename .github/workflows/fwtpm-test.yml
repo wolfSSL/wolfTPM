@@ -326,6 +326,13 @@ jobs:
             build_only: true
             extra_cflags: -DFWTPM_NO_CLOCK
 
+          - name: fwtpm-no-ecschnorr
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: true
+            extra_cflags: -DFWTPM_NO_ECSCHNORR
+
           - name: fwtpm-no-pp
             os: ubuntu-latest
             wolftpm_config: --enable-fwtpm --enable-swtpm
@@ -671,6 +678,7 @@ jobs:
               -DFWTPM_NO_SYM_ENCRYPT
               -DFWTPM_NO_CLOCK
               -DFWTPM_NO_PP
+              -DFWTPM_NO_ECSCHNORR
               -DFWTPM_NO_READONLY
 
           # Same gates with ML-DSA: SequenceUpdate must survive (the ML-DSA
@@ -692,6 +700,7 @@ jobs:
               -DFWTPM_NO_SYM_ENCRYPT
               -DFWTPM_NO_CLOCK
               -DFWTPM_NO_PP
+              -DFWTPM_NO_ECSCHNORR
               -DFWTPM_NO_READONLY
 
           # Compatibility mode for pre-production TPM firmware that accepts
