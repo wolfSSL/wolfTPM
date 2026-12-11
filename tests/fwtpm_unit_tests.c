@@ -14944,6 +14944,8 @@ static void test_fwtpm_policy_cphash_enforced(void)
 }
 #endif /* !FWTPM_NO_NV */
 
+#endif /* !FWTPM_NO_POLICY */
+
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && MAX_RSA_KEY_BITS >= 4096
 /* Offset of TPMS_RSA_PARMS.keyBits in a BuildCreatePrimaryCmd RSA command */
 #define FW_TEST_RSA_KEYBITS_POS 53
@@ -15882,6 +15884,8 @@ static void test_fwtpm_legacy_endorsement_artifacts(void)
 #endif /* !FWTPM_NO_NV */
 
 #endif /* !NO_RSA && WOLFSSL_KEY_GEN */
+
+#ifndef FWTPM_NO_POLICY
 
 /* PolicyPCR selecting PCR 0 in the SHA-256 bank with an optional caller digest */
 static TPM_RC SendPolicyPcrCmd(FWTPM_CTX* ctx, UINT32 sessH,
@@ -28887,7 +28891,7 @@ typedef struct PlState {
     byte pcrBanks[3];
     TPM2B_DIGEST ownerPolicy;
     byte flags[3];
-    byte cacheHash[WC_SHA256_DIGEST_SIZE];
+    byte cacheHash[FWTPM_MAX_PRIMARY_CACHE][WC_SHA256_DIGEST_SIZE];
     byte persistentKey[32];
     byte nvData[8];
     byte keysHash[WC_SHA256_DIGEST_SIZE];
@@ -29055,7 +29059,7 @@ static int PlPersSlot(FWTPM_CTX* ctx)
 /* The persistent state of a context that was loaded from the journal */
 static void PlCapture(FWTPM_CTX* ctx, PlState* st)
 {
-    int i;
+    int i, j;
     wc_Sha256 sha;
 
     memset(st, 0, sizeof(*st));
@@ -29113,11 +29117,10 @@ static void PlCapture(FWTPM_CTX* ctx, PlState* st)
     st->flags[0] = (byte)(ctx->disableClear != 0);
     st->flags[1] = ctx->configEnable[0];
     st->flags[2] = (byte)(ctx->nvOrderly != 0);
-    for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+    for (i = 0, j = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
         if (ctx->primaryCache[i].used) {
-            memcpy(st->cacheHash, ctx->primaryCache[i].templateHash,
-                sizeof(st->cacheHash));
-            break;
+            memcpy(st->cacheHash[j++], ctx->primaryCache[i].templateHash,
+                sizeof(st->cacheHash[0]));
         }
     }
 }
@@ -31192,7 +31195,7 @@ static void test_fwtpm_nv_data_pool(void)
         AssertIntEQ(PlNvDefine(ctx, base + (UINT32)count, (UINT16)sz), 0);
         nv = PlNvFind(ctx, base + (UINT32)count);
         AssertNotNull(nv);
-        memset(nv->data, 0xD0 + count, (size_t)sz);
+        memset(nv->data, (byte)(0xD0 + count), (size_t)sz);
         avail -= sz;
         count++;
     }
@@ -31227,8 +31230,8 @@ static void test_fwtpm_nv_data_pool(void)
     for (i = 3; i < count; i++) {
         nv = PlNvFind(ctx, base + (UINT32)i);
         AssertNotNull(nv);
-        AssertIntEQ(nv->data[0], 0xD0 + i);
-        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], 0xD0 + i);
+        AssertIntEQ(nv->data[0], (byte)(0xD0 + i));
+        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], (byte)(0xD0 + i));
     }
 
     /* All of it is there after a restart */
@@ -31244,7 +31247,7 @@ static void test_fwtpm_nv_data_pool(void)
     for (i = 3; i < count; i++) {
         nv = PlNvFind(ctx, base + (UINT32)i);
         AssertNotNull(nv);
-        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], 0xD0 + i);
+        AssertIntEQ(nv->data[nv->nvPublic.dataSize - 1], (byte)(0xD0 + i));
     }
     PlDrop(ctx);
 
@@ -31445,15 +31448,18 @@ static int RnWrite(void* c, word32 off, const byte* buf, word32 sz)
 
 static int RnErase(void* c, word32 off, word32 sz)
 {
+    const FWTPM_CTX* ctx = (const FWTPM_CTX*)c;
     word32 i;
     word32 n = sz;
+    word32 end = off + sz;
     int cut;
 
-    (void)c;
     if (gRn.dead || (size_t)off + sz > RN_SIZE) {
         return TPM_RC_FAILURE;
     }
-    if ((off % RN_SECTOR) != 0) {
+    /* whole sectors, except the last of a region a test made smaller */
+    if ((off % RN_SECTOR) != 0 || sz == 0 || ((end % RN_SECTOR) != 0 &&
+            end != ctx->nvHal.maxSize && end != ctx->nvHal.maxSize / 2)) {
         gRn.badProgram++;
     }
     cut = RnStep();
@@ -31546,6 +31552,7 @@ static void RnSetHal(FWTPM_CTX* ctx)
         hal.read_counter = RnReadCounter;
         hal.advance_counter = RnAdvanceCounter;
     }
+    hal.ctx = ctx;
     hal.maxSize = RN_SIZE;
     hal.writeAlign = gRn.align;
     hal.appendOnly = (gRn.flags & RN_F_APPEND) ? 1 : 0;
@@ -32887,7 +32894,7 @@ static void test_fwtpm_privkey_pool_journal_hal(void)
     fwtpm_pass("Private key pool and a custom HAL journal:", 0);
 }
 
-#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* PlFillBase has one persistent object of its own */
 #define PR_KEYS  ((FWTPM_MAX_PERSISTENT < 9) ? FWTPM_MAX_PERSISTENT - 1 : 8)
 
@@ -33425,7 +33432,7 @@ static void test_fwtpm_persistent_rsa_alloc_failure(void)
     fwtpm_pass("Persistent RSA key allocation failure:", 0);
 }
 #endif /* WOLFTPM_SMALL_STACK && !FWTPM_NV_COMPAT_4_2 */
-#endif /* !FWTPM_NO_POLICY && !NO_RSA && WOLFSSL_KEY_GEN */
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
 
 #ifdef FWTPM_FULL_POOLS
 /* With FWTPM_FULL_POOLS a journal loads whose NV indices of the largest size
@@ -33437,10 +33444,13 @@ static void test_fwtpm_full_pools_journal(void)
     const int count = 6;
     int i;
 
-    /* a pool size given explicitly takes precedence over FWTPM_FULL_POOLS */
+    /* a pool size given explicitly takes precedence over FWTPM_FULL_POOLS.
+     * The journal is one half of the image, and keeps 4 KiB for the rest of
+     * the state. */
     if ((int)FWTPM_NV_DATA_POOL_SIZE != (int)FWTPM_NV_DATA_POOL_MAX ||
             (int)FWTPM_PRIVKEY_POOL_SIZE != (int)FWTPM_PRIVKEY_POOL_MAX ||
-            FWTPM_MAX_NV_INDICES < count) {
+            FWTPM_MAX_NV_INDICES < count ||
+            (long)count * FWTPM_MAX_NV_DATA > RN_SIZE / 2 - 4096) {
         printf("Test fwTPM: %-6s %-42s Skipped\n", "",
             "FWTPM_FULL_POOLS journal:");
         return;
@@ -46799,20 +46809,6 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 
-    /* Policy */
-#ifndef FWTPM_NO_POLICY
-    test_fwtpm_policy_password();
-    test_fwtpm_policy_auth_value();
-    test_fwtpm_policy_get_digest();
-    test_fwtpm_policy_restart();
-    test_fwtpm_policy_command_code();
-    test_fwtpm_policy_locality();
-    test_fwtpm_policy_template_create_only();
-    test_fwtpm_policy_pcr();
-    test_fwtpm_policy_pcr_digest_verified();
-#ifndef FWTPM_NO_NV
-    test_fwtpm_policy_pcr_change_invalidates();
-#endif
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 #if MAX_RSA_KEY_BITS >= 4096
     test_fwtpm_rsa_4096_create();
@@ -46827,6 +46823,21 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifndef FWTPM_NO_NV
     test_fwtpm_legacy_endorsement_artifacts();
 #endif
+#endif
+
+    /* Policy */
+#ifndef FWTPM_NO_POLICY
+    test_fwtpm_policy_password();
+    test_fwtpm_policy_auth_value();
+    test_fwtpm_policy_get_digest();
+    test_fwtpm_policy_restart();
+    test_fwtpm_policy_command_code();
+    test_fwtpm_policy_locality();
+    test_fwtpm_policy_template_create_only();
+    test_fwtpm_policy_pcr();
+    test_fwtpm_policy_pcr_digest_verified();
+#ifndef FWTPM_NO_NV
+    test_fwtpm_policy_pcr_change_invalidates();
 #endif
     test_fwtpm_policy_ticket_zero_digest_rejected();
     test_fwtpm_policyauthorize_null_ticket_rejected();
@@ -47121,7 +47132,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_format4_migration();
     test_fwtpm_nv_two_regions();
     test_fwtpm_privkey_pool_journal_hal();
-#if !defined(FWTPM_NO_POLICY) && !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     #ifdef FWTPM_NV_COMPAT_4_2
     test_fwtpm_compat42_keys();
     #else
