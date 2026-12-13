@@ -32,6 +32,16 @@ fi
 if [ -z "$WOLFCRYPT_RSA" ]; then
     WOLFCRYPT_RSA=1
 fi
+# FIPS wolfCrypt ignores the devId of a key, so the examples that sign through
+# the wolfTPM crypto callback cannot run against it.
+if [ -z "$WOLFCRYPT_FIPS" ]; then
+    WOLFCRYPT_FIPS=0
+    for bin in ./examples/wrap/.libs/wrap_test ./examples/wrap/wrap_test; do
+        if nm "$bin" 2>/dev/null | grep -q ' [A-Za-z] [A-Za-z0-9_]*_fips$'; then
+            WOLFCRYPT_FIPS=1
+        fi
+    done
+fi
 # Detect WOLFTPM_V185/WOLFTPM_PQC (post-quantum keys). Probe several known generated /
 # installed header locations: autoconf may write src/config.h or config.h
 # depending on AC_CONFIG_HEADERS, and tracked headers under wolftpm/ may
@@ -679,7 +689,7 @@ RESULT=$?
 RESULT=$?
 [ $RESULT -ne 0 ] && echo -e "keygen ecc test for csr failed! $RESULT" && exit 1
 
-if [ $WOLFCRYPT_ENABLE -eq 1 ] && [ $WOLFCRYPT_DEFAULT -eq 0 ] && [ $NO_FILESYSTEM -eq 0 ]; then
+if [ $WOLFCRYPT_ENABLE -eq 1 ] && [ $WOLFCRYPT_DEFAULT -eq 0 ] && [ $NO_FILESYSTEM -eq 0 ] && [ $WOLFCRYPT_FIPS -eq 0 ]; then
     ./examples/csr/csr -cert >> $TPMPWD/run.out 2>&1
     RESULT=$?
     [ $RESULT -ne 0 ] && echo -e "cert self-signed failed! $RESULT" && exit 1
@@ -703,7 +713,7 @@ fi
 
 # PKCS7 Tests
 echo -e "PKCS7 tests"
-if [ $WOLFCRYPT_ENABLE -eq 1 ] && [ $WOLFCRYPT_DEFAULT -eq 0 ] && [ $NO_FILESYSTEM -eq 0 ] && [ $NO_PUBASPRIV -eq 0 ]; then
+if [ $WOLFCRYPT_ENABLE -eq 1 ] && [ $WOLFCRYPT_DEFAULT -eq 0 ] && [ $NO_FILESYSTEM -eq 0 ] && [ $NO_PUBASPRIV -eq 0 ] && [ $WOLFCRYPT_FIPS -eq 0 ]; then
     ./examples/pkcs7/pkcs7 >> $TPMPWD/run.out 2>&1
     RESULT=$?
     [ $RESULT -ne 0 ] && echo -e "pkcs7 failed! $RESULT" && exit 1
@@ -840,7 +850,7 @@ run_tpm_tls_pq() { # Usage: run_tpm_tls_pq [ML-KEM group] [ML-DSA set]
 }
 
 # Both TPM TLS examples load the TPM public key as the private key
-if [ $WOLFCRYPT_ENABLE -eq 1 ] && [ $WOLFCRYPT_DEFAULT -eq 0 ] && [ $NO_FILESYSTEM -eq 0 ] && [ $NO_PUBASPRIV -eq 0 ]; then
+if [ $WOLFCRYPT_ENABLE -eq 1 ] && [ $WOLFCRYPT_DEFAULT -eq 0 ] && [ $NO_FILESYSTEM -eq 0 ] && [ $NO_PUBASPRIV -eq 0 ] && [ $WOLFCRYPT_FIPS -eq 0 ]; then
     if [ $WOLFCRYPT_RSA -eq 1 ]; then
         # TLS client/server RSA TLS v1.2 and v1.3 Crypto callbacks
         run_tpm_tls_client "rsa" "" "3"

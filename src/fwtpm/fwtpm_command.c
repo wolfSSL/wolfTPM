@@ -1516,46 +1516,46 @@ WOLFTPM_TEST_VIS int FwComputeSessionHmac(FWTPM_Session* sess,
     }
 
     if (rc == 0) {
-        rc = wc_HmacSetKey(hmac, (int)hashType,
+        rc = WOLFTPM_HMAC_SETKEY(hmac, (int)hashType,
             hmacKeySz > 0 ? hmacKey : NULL, (word32)hmacKeySz);
     }
 
     /* pHash (cpHash or rpHash) */
     if (rc == 0)
-        rc = wc_HmacUpdate(hmac, pHash, pHashSz);
+        rc = WOLFTPM_HMAC_UPDATE(hmac, pHash, pHashSz);
 
     if (isResponse) {
         /* Response: nonceTPM first, then nonceCaller */
         if (rc == 0)
-            rc = wc_HmacUpdate(hmac, sess->nonceTPM.buffer,
+            rc = WOLFTPM_HMAC_UPDATE(hmac, sess->nonceTPM.buffer,
                 sess->nonceTPM.size);
         if (rc == 0)
-            rc = wc_HmacUpdate(hmac, sess->nonceCaller.buffer,
+            rc = WOLFTPM_HMAC_UPDATE(hmac, sess->nonceCaller.buffer,
                 sess->nonceCaller.size);
     }
     else {
         /* Command: nonceCaller first, then nonceTPM */
         if (rc == 0)
-            rc = wc_HmacUpdate(hmac, sess->nonceCaller.buffer,
+            rc = WOLFTPM_HMAC_UPDATE(hmac, sess->nonceCaller.buffer,
                 sess->nonceCaller.size);
         if (rc == 0)
-            rc = wc_HmacUpdate(hmac, sess->nonceTPM.buffer,
+            rc = WOLFTPM_HMAC_UPDATE(hmac, sess->nonceTPM.buffer,
                 sess->nonceTPM.size);
         /* Binds separate decrypt/encrypt sessions to the first auth session */
         if (rc == 0 && nonceDecrypt != NULL)
-            rc = wc_HmacUpdate(hmac, nonceDecrypt->buffer,
+            rc = WOLFTPM_HMAC_UPDATE(hmac, nonceDecrypt->buffer,
                 nonceDecrypt->size);
         if (rc == 0 && nonceEncrypt != NULL)
-            rc = wc_HmacUpdate(hmac, nonceEncrypt->buffer,
+            rc = WOLFTPM_HMAC_UPDATE(hmac, nonceEncrypt->buffer,
                 nonceEncrypt->size);
     }
 
     /* sessionAttributes (1 byte) */
     if (rc == 0)
-        rc = wc_HmacUpdate(hmac, &sessionAttributes, 1);
+        rc = WOLFTPM_HMAC_UPDATE(hmac, &sessionAttributes, 1);
 
     if (rc == 0)
-        rc = wc_HmacFinal(hmac, hmacOut);
+        rc = WOLFTPM_HMAC_FINAL(hmac, hmacOut);
 
     if (rc == 0)
         *hmacOutSz = dSize;
@@ -6318,7 +6318,7 @@ static int FwCopyHashContext(wc_HashAlg* dst, wc_HashAlg* src,
 static int FwCopyHmacContext(Hmac* src, Hmac* dst)
 {
 #if LIBWOLFSSL_VERSION_HEX >= 0x05009000
-    return wc_HmacCopy(src, dst);
+    return wolfTPM_HmacRc(wc_HmacCopy(src, dst));
 #else
     int rc = 0;
 
@@ -6810,7 +6810,7 @@ static int FwParseHmacState(TPM2_Packet* packet, Hmac* hmac,
         rc = wc_HmacInit(hmac, NULL, INVALID_DEVID);
     }
     if (rc == 0) {
-        rc = wc_HmacSetKey(hmac, (int)hashType, hmacKey, hmacKeySz);
+        rc = WOLFTPM_HMAC_SETKEY(hmac, (int)hashType, hmacKey, hmacKeySz);
     }
     if (rc == 0) {
         rc = FwCopyHashToHmac(hmac, &raw, hashType);
@@ -10138,8 +10138,10 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = FwEccCheckBinding(eccKey, &ctx->rng);
             }
             if (rc == 0) {
+                PRIVATE_KEY_UNLOCK();
                 privKeyDerSz = wc_EccKeyToDer(eccKey, privKeyDer,
                     FWTPM_MAX_PRIVKEY_DER);
+                PRIVATE_KEY_LOCK();
                 if (privKeyDerSz <= 0) {
                     rc = TPM_RC_FAILURE;
                 }
@@ -10334,9 +10336,11 @@ static TPM_RC FwDupMarshalSensitive(const FWTPM_Object* obj, byte* buf,
                 rc = TPM_RC_KEY;
             }
             else {
+                PRIVATE_KEY_UNLOCK();
                 if (wc_ecc_export_private_only(eccKey, comp, &dSz) != 0) {
                     rc = TPM_RC_FAILURE;
                 }
+                PRIVATE_KEY_LOCK();
                 sensSz = (int)dSz;
                 wc_ecc_free(eccKey);
             }
@@ -12818,14 +12822,14 @@ static TPM_RC FwCmd_HMAC(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0) {
-        rc = wc_HmacSetKey(hmac, wcHashType,
+        rc = WOLFTPM_HMAC_SETKEY(hmac, wcHashType,
             obj->privKey, (word32)obj->privKeySize);
     }
     if (rc == 0) {
-        rc = wc_HmacUpdate(hmac, dataBuf, dataSize);
+        rc = WOLFTPM_HMAC_UPDATE(hmac, dataBuf, dataSize);
     }
     if (rc == 0) {
-        rc = wc_HmacFinal(hmac, digest);
+        rc = WOLFTPM_HMAC_FINAL(hmac, digest);
     }
     /* a wolfCrypt error, which is negative */
     if ((int)rc < 0) {
@@ -13025,7 +13029,7 @@ static TPM_RC FwCmd_HMAC_Start(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (rc == 0) {
             rc = wc_HmacInit(&seq->ctx.hmac, NULL, INVALID_DEVID);
             if (rc == 0) {
-                rc = wc_HmacSetKey(&seq->ctx.hmac, wcHashType,
+                rc = WOLFTPM_HMAC_SETKEY(&seq->ctx.hmac, wcHashType,
                     seq->hmacKey, seq->hmacKeySz);
             }
             if (rc != 0) {
@@ -13269,7 +13273,7 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     rc = TPM_RC_FAILURE;
                 }
                 else if (dataSize > 0) {
-                    if (wc_HmacUpdate(&signSeq->hmacCtx,
+                    if (WOLFTPM_HMAC_UPDATE(&signSeq->hmacCtx,
                             dataBuf, dataSize) != 0) {
                         rc = TPM_RC_FAILURE;
                     }
@@ -13292,7 +13296,7 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #endif
 #ifndef FWTPM_NO_HASH_CMDS
         if (seq->isHmac) {
-            rc = wc_HmacUpdate(&seq->ctx.hmac, dataBuf, dataSize);
+            rc = WOLFTPM_HMAC_UPDATE(&seq->ctx.hmac, dataBuf, dataSize);
             if (rc != 0) {
                 rc = TPM_RC_FAILURE;
             }
@@ -13457,13 +13461,13 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_FAILURE;
             }
             if (rc == 0 && dataSize > 0) {
-                rc = wc_HmacUpdate(hmacCopy, dataBuf, dataSize);
+                rc = WOLFTPM_HMAC_UPDATE(hmacCopy, dataBuf, dataSize);
                 if (rc != 0) {
                     rc = TPM_RC_FAILURE;
                 }
             }
             if (rc == 0) {
-                rc = wc_HmacFinal(hmacCopy, digest);
+                rc = WOLFTPM_HMAC_FINAL(hmacCopy, digest);
                 if (rc != 0) {
                     rc = TPM_RC_FAILURE;
                 }
@@ -13828,7 +13832,9 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Compute shared secret Z = ephPriv * pubKey */
     if (rc == 0) {
         zSz = (word32)sizeof(zBuf);
+        PRIVATE_KEY_UNLOCK();
         rc = wc_ecc_shared_secret(ephKey, pubKey, zBuf, &zSz);
+        PRIVATE_KEY_LOCK();
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -14005,7 +14011,9 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Compute shared secret */
     if (rc == 0) {
         zSz = (word32)sizeof(zBuf);
+        PRIVATE_KEY_UNLOCK();
         rc = wc_ecc_shared_secret(privKey, peerPub, zBuf, &zSz);
+        PRIVATE_KEY_LOCK();
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -22181,7 +22189,9 @@ static TPM_RC FwCmd_EC_Ephemeral(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Store private key DER for ZGen_2Phase */
     if (rc == 0) {
         derSz = (word32)sizeof(ctx->ecEphemeralKey);
+        PRIVATE_KEY_UNLOCK();
         rc = wc_EccKeyToDer(ephKey, ctx->ecEphemeralKey, derSz);
+        PRIVATE_KEY_LOCK();
         if (rc > 0) {
             ctx->ecEphemeralKeySz = rc;
             ctx->ecEphemeralCurve = curveID;
@@ -23082,7 +23092,7 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 wcRet = wc_HmacInit(&seq->hmacCtx, NULL, INVALID_DEVID);
                 if (wcRet == 0) {
                     seq->hmacCtxInit = 1;
-                    wcRet = wc_HmacSetKey(&seq->hmacCtx, (int)wcHash,
+                    wcRet = WOLFTPM_HMAC_SETKEY(&seq->hmacCtx, (int)wcHash,
                         seq->hmacKey, seq->hmacKeySz);
                 }
                 if (wcRet != 0) {
@@ -23276,7 +23286,7 @@ static TPM_RC FwCmd_VerifySequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 wcRet = wc_HmacInit(&seq->hmacCtx, NULL, INVALID_DEVID);
                 if (wcRet == 0) {
                     seq->hmacCtxInit = 1;
-                    wcRet = wc_HmacSetKey(&seq->hmacCtx, (int)wcHash,
+                    wcRet = WOLFTPM_HMAC_SETKEY(&seq->hmacCtx, (int)wcHash,
                         seq->hmacKey, seq->hmacKeySz);
                 }
                 if (wcRet != 0) {
@@ -23539,12 +23549,13 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
             else {
                 if (bufSize > 0) {
-                    if (wc_HmacUpdate(&seq->hmacCtx, msgBuf, bufSize) != 0) {
+                    if (WOLFTPM_HMAC_UPDATE(&seq->hmacCtx, msgBuf,
+                            bufSize) != 0) {
                         rc = TPM_RC_FAILURE;
                     }
                 }
                 if (rc == 0) {
-                    if (wc_HmacFinal(&seq->hmacCtx, hmacOut) != 0) {
+                    if (WOLFTPM_HMAC_FINAL(&seq->hmacCtx, hmacOut) != 0) {
                         rc = TPM_RC_FAILURE;
                     }
                 }
@@ -23891,7 +23902,7 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_FAILURE;
             }
             else {
-                if (wc_HmacFinal(&seq->hmacCtx, hmacOut) != 0) {
+                if (WOLFTPM_HMAC_FINAL(&seq->hmacCtx, hmacOut) != 0) {
                     rc = TPM_RC_FAILURE;
                 }
             }

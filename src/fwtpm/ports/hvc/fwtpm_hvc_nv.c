@@ -129,14 +129,18 @@ static int nv_kdf(const byte* root, const char* domain, const char* use,
 {
     char info[NV_INFO_MAX];
     size_t dLen = XSTRLEN(domain), uLen = XSTRLEN(use);
+    int rc;
 
     if (dLen + 1 + uLen > sizeof(info))
         return BAD_FUNC_ARG;
     XMEMCPY(info, domain, dLen);
     info[dLen] = ' ';
     XMEMCPY(info + dLen + 1, use, uLen);
-    return wc_HKDF(WC_SHA256, root, NV_KEY_SIZE, NULL, 0, (const byte*)info,
+    PRIVATE_KEY_UNLOCK();
+    rc = wc_HKDF(WC_SHA256, root, NV_KEY_SIZE, NULL, 0, (const byte*)info,
         (word32)(dLen + 1 + uLen), out, NV_KEY_SIZE);
+    PRIVATE_KEY_LOCK();
+    return rc;
 }
 
 int FWTPM_HVC_NvSetRoot(const byte* root, word32 source, const char* domain)
@@ -153,6 +157,11 @@ int FWTPM_HVC_NvSetRoot(const byte* root, word32 source, const char* domain)
     rc = nv_kdf(root, domain, "seal v1", nvSealKey);
     if (rc == 0)
         rc = nv_kdf(root, domain, "journal v1", nvJournalKey);
+#ifdef WC_RNG_SEED_CB
+    /* may run before FWTPM_Init() */
+    if (rc == 0)
+        rc = wc_SetSeed_Cb(wc_GenerateSeed);
+#endif
     if (rc == 0) {
         rc = wc_InitRng(&nvRng);
         rngInit = (rc == 0);
