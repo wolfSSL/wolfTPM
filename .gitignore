@@ -85,6 +85,8 @@ tests/fwtpm_nvd.test
 tests/fwtpm_nvd.log
 tests/fwtpm_hvc_drv.test
 tests/fwtpm_hvc_drv.log
+tests/fwtpm_hvc_client.test
+tests/fwtpm_hvc_client.log
 tests/optee/optee_core.test
 tests/swtpm_uart_unit.test
 tests/swtpm_uart_unit.log

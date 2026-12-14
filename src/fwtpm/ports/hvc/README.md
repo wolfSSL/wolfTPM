@@ -6,12 +6,14 @@ Pieces for a fwTPM hosted in a bare-metal Arm hypervisor (EL2) monitor that runs
 |---|---|
 | `wolftpm/fwtpm/fwtpm_hvc.h` | the hypervisor call interface (function IDs, status codes, NV flags) and the sealed NV API and image layout |
 | `fwtpm_hvc_nv.c` | the NV journal in monitor RAM as an `FWTPM_NV_HAL`, sealed with AES-256-GCM |
+| `fwtpm_hvc_client.c` | bare-metal client for a bootloader at EL1, as the callback of wolfTPM's application transport |
 | `linux/tpm_fwtpm_hvc.c` | Linux driver: `/dev/tpm0` and `/dev/tpmrm0`, a raw 8192-byte `/dev/fwtpm`, and `/dev/fwtpm-nv` for the sealed image |
 | `linux/fwtpm_hvc_core.h` | the driver's monitor-call logic, kept free of kernel interfaces for the host test |
 | `linux/fwtpm-nvd.c` | daemon storing the sealed image after each change, and an orderly-shutdown image when stopped |
 | `linux/fwtpm-nvd.service`, `linux/60-fwtpm.rules` | systemd unit and udev rule (group `tss` on `/dev/fwtpm`) |
 | `tests/hvc/fwtpm_hvc_nv_tests.c` | host test of the sealed image |
 | `tests/hvc/fwtpm_hvc_drv_tests.c` | host test of the driver's monitor-call logic against a simulated monitor |
+| `tests/hvc/fwtpm_hvc_client_tests.c` | host test of the bare-metal client against a simulated monitor |
 | `tests/hvc/fwtpm_nvd_tests.c` | host test of how the daemon replaces and backs up the image file (Linux) |
 
 ## Sealed NV
@@ -25,6 +27,19 @@ The monitor builds `fwtpm_hvc_nv.c` with `WOLFTPM_FWTPM` and `WOLFTPM_FWTPM_HVC`
 `FWTPM_HVC_NvGeneration` changes with every journal write and is returned with every TPM response; `FWTPM_HVC_NvExport` seals the journal for `FWTPM_HVC_NV_EXPORT`.
 
 The image protects confidentiality and integrity, not freshness: Linux can hand back an older image. Rollback protection needs a counter Linux cannot reset, such as eMMC RPMB or OTP bits.
+
+## Bootloader
+
+A bootloader the monitor starts at EL1 can use the TPM before Linux does, for example to extend PCRs. Build wolfTPM with `WOLFTPM_USER_TRANSPORT` and `WOLFTPM_FWTPM_HVC_CLIENT`, add `fwtpm_hvc_client.c`, and pass the callback and a shared buffer to `wolfTPM2_Init`:
+
+```c
+static byte hvcBuf[FWTPM_HVC_BUF_SIZE]
+    __attribute__((aligned(FWTPM_HVC_BUF_ALIGN)));
+
+rc = wolfTPM2_Init(&dev, FWTPM_HVC_ClientIoCb, hvcBuf);
+```
+
+The monitor reads the buffer through its caches, so the bootloader must have its MMU on and map the buffer as normal cacheable memory at its physical address, below 4 GB.
 
 ## Linux
 

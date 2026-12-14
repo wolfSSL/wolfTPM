@@ -73,6 +73,7 @@
 #define FWTPM_HVC_MAGIC         0x4D505457U /* "WTPM" */
 #define FWTPM_HVC_VERSION       2
 #define FWTPM_HVC_BUF_SIZE      8192
+#define FWTPM_HVC_BUF_ALIGN     4096
 
 #define FWTPM_HVC_PREEMPTED          1
 #define FWTPM_HVC_E_NOT_SUPPORTED   (-1) /* SMCCC unknown function */
@@ -126,6 +127,30 @@
 #define FWTPM_HVC_NV_E_AUTH         (-22)
 #define FWTPM_HVC_NV_E_SIZE         (-23)
 #define FWTPM_HVC_NV_E_RNG          (-24)
+
+#ifdef WOLFTPM_FWTPM_HVC_CLIENT
+
+#include <wolftpm/tpm2.h>
+
+#ifdef WOLFTPM_USER_TRANSPORT
+
+#ifdef __cplusplus
+    extern "C" {
+#endif
+
+/* Bare-metal client: the ioCb of wolfTPM2_Init or TPM2_Init in a
+ * WOLFTPM_USER_TRANSPORT build. userCtx is a buffer of FWTPM_HVC_BUF_SIZE
+ * bytes, FWTPM_HVC_BUF_ALIGN aligned, in RAM below 4 GB that the caller maps
+ * cacheable and at its physical address. */
+WOLFTPM_API int FWTPM_HVC_ClientIoCb(TPM2_CTX* ctx, const BYTE* cmd,
+    UINT32 cmdSz, BYTE* rsp, UINT32 rspMax, UINT32* rspSz, void* userCtx);
+
+#ifdef __cplusplus
+    }  /* extern "C" */
+#endif
+
+#endif /* WOLFTPM_USER_TRANSPORT */
+#endif /* WOLFTPM_FWTPM_HVC_CLIENT */
 
 #if defined(WOLFTPM_FWTPM) && defined(WOLFTPM_FWTPM_HVC)
 
