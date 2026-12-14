@@ -211,6 +211,8 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     TPM2_Packet_MarkU32(packet, &authTotalSzPos);
     /* Mark the position of the Auth Area data */
     authPos = packet->pos;
+    if (cmdSz < (UINT32)authPos || authSz > cmdSz - (UINT32)authPos)
+        return TPM_RC_SIZE;
     packet->pos += authSz;
 
     /* Mark parameter data */
