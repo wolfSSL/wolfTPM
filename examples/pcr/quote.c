@@ -365,18 +365,29 @@ int TPM2_PCR_Quote_Test(void* userCtx, int argc, char *argv[])
         }
 
         /* read in the public key and the signature r/s values */
+        XMEMSET(&r, 0, sizeof(r));
+        XMEMSET(&s, 0, sizeof(s));
+        XMEMSET(&ecKey, 0, sizeof(ecKey));
         rc = wc_ecc_init(&ecKey);
         if (rc == 0) {
             rc = wc_EccPublicKeyDecode(pubKey, &inOutIdx, &ecKey, pubKeySz);
         }
-        mp_init(&r);
-        mp_init(&s);
-        mp_read_unsigned_bin(&r,
-            cmdOut.quoteResult.signature.signature.ecdsa.signatureR.buffer,
-            cmdOut.quoteResult.signature.signature.ecdsa.signatureR.size);
-        mp_read_unsigned_bin(&s,
-            cmdOut.quoteResult.signature.signature.ecdsa.signatureS.buffer,
-            cmdOut.quoteResult.signature.signature.ecdsa.signatureS.size);
+        if (rc == 0) {
+            rc = mp_init(&r);
+        }
+        if (rc == 0) {
+            rc = mp_init(&s);
+        }
+        if (rc == 0) {
+            rc = mp_read_unsigned_bin(&r,
+                cmdOut.quoteResult.signature.signature.ecdsa.signatureR.buffer,
+                cmdOut.quoteResult.signature.signature.ecdsa.signatureR.size);
+        }
+        if (rc == 0) {
+            rc = mp_read_unsigned_bin(&s,
+                cmdOut.quoteResult.signature.signature.ecdsa.signatureS.buffer,
+                cmdOut.quoteResult.signature.signature.ecdsa.signatureS.size);
+        }
 
         /* try to confirm the signature */
         if (rc == 0) {
