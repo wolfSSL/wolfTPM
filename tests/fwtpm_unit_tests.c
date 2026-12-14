@@ -33594,7 +33594,11 @@ static int  gFlashFailRead;   /* when set, reads fail (used to fail a checkpoint
 
 static int  gFlashFailReadInCompact; /* fail reads only while compacting */
 static int  gFlashFailErase;
+static int  gFlashFailWrite;  /* when N > 0, the Nth write from now fails */
 static FWTPM_CTX* gFlashCtx;
+/* Program granules in write order, to rebuild the image of a power cut */
+static word32 gFlashLog[FNV_SIZE / FNV_PROG];
+static int  gFlashLogCnt;
 
 static int flash_read(void* c, word32 off, byte* buf, word32 sz)
 {
@@ -33633,12 +33637,20 @@ static int flash_write(void* c, word32 off, const byte* buf, word32 sz)
             (size_t)off + sz > FNV_SIZE) {
         return -1;
     }
+    if (gFlashFailWrite > 0 && --gFlashFailWrite == 0) {
+        return -1;
+    }
     for (i = 0; i < sz; i++) {
         if (gFlashNv[off + i] != 0xFF) {
             return -1; /* write-once violation */
         }
     }
     XMEMCPY(gFlashNv + off, buf, sz);
+    for (i = 0; i < sz; i += FNV_PROG) {
+        if (gFlashLogCnt < (int)(FNV_SIZE / FNV_PROG)) {
+            gFlashLog[gFlashLogCnt++] = off + i;
+        }
+    }
     gFlashProgCnt += sz / FNV_PROG;
     return 0;
 }
@@ -38862,6 +38874,460 @@ static TPM_RC SendShutdown(FWTPM_CTX* ctx, UINT16 shutdownType)
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return GetRspRC(gRsp);
+}
+
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+static TPM_RC SendStartupType(FWTPM_CTX* ctx, UINT16 startupType)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_Startup);
+    int rspSize = 0;
+
+    PutU16BE(gCmd + pos, startupType); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+#endif
+
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+static int null_cache_count(const FWTPM_CTX* ctx)
+{
+    int i, n = 0;
+    for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+        if (ctx->primaryCache[i].used &&
+                ctx->primaryCache[i].hierarchy == TPM_RH_NULL) {
+            n++;
+        }
+    }
+    return n;
+}
+#endif
+
+/* Startup(CLEAR) drops a NULL hierarchy primary from a journal that is too
+ * full to hold its deletion record even after compaction. */
+static void test_fwtpm_nv_null_primary_at_capacity(void)
+{
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    int i, slot = -1, pos, rspSize = 0;
+    word32 maxSize;
+
+    memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+    gMockNvFailHeader = 0;
+    gMockNvFailAfterCompact = 0;
+    gMockNvCompactSeen = 0;
+    gMockNvCtx = NULL;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&hal, 0, sizeof(hal));
+    hal.read = mock_nv_read;
+    hal.write = mock_nv_write;
+    hal.erase = mock_nv_erase;
+    hal.maxSize = MOCK_NV_SIZE;
+    AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_NULL);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+        if (ctx.primaryCache[i].used &&
+                ctx.primaryCache[i].hierarchy == TPM_RH_NULL) {
+            slot = i;
+        }
+    }
+    AssertIntNE(slot, -1);
+
+    AssertIntEQ(FWTPM_NV_Save(&ctx), 0);
+    maxSize = ctx.nvWritePos + WC_SHA256_DIGEST_SIZE + 4;
+    ctx.nvHal.maxSize = maxSize;
+    AssertIntEQ(FWTPM_NV_DeletePrimaryCache(&ctx, slot), 0);
+
+    /* Unclean restart on the same store: the entry is gone */
+    wc_FreeRng(&ctx.rng);
+    memset(&ctx, 0, sizeof(ctx));
+    hal.maxSize = maxSize;
+    AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+    AssertIntEQ(FWTPM_Init(&ctx), 0);
+    AssertIntEQ(null_cache_count(&ctx), 0);
+    FWTPM_Cleanup(&ctx);
+
+    fwtpm_pass("NULL primary deletion at NV capacity:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NULL primary deletion at NV capacity:");
+#endif
+}
+
+/* Append-only: an orderly Shutdown appends to the journal and erases
+ * nothing, a Shutdown(STATE) resumes with its PCR values, and only the
+ * marker of a Shutdown(STATE) authorizes a resume. */
+static void test_fwtpm_nv_append_shutdown(void)
+{
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    byte pcrDigest[sizeof(((FWTPM_CTX*)0)->pcrDigest)];
+    word32 writePos;
+    int eraseBase;
+    int pos, rspSize = 0;
+    UINT32 index = 0x01500003;
+    UINT64 unsafeClock;
+
+    XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
+    gFlashEraseCnt = 0;
+    gFlashProgCnt = 0;
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    pos = BuildNvDefineCmd(gCmd, index, 8, TPMA_NV_OWNERWRITE |
+        TPMA_NV_OWNERREAD | TPMA_NV_NO_DA | TPMA_NV_ORDERLY |
+        ((UINT32)TPM_NT_COUNTER << 4));
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+    AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+    AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+    AssertIntEQ(persistence_counter(&ctx), 3);  /* odd value only in RAM */
+    AssertIntEQ(SendPcrExtendLoc(&ctx, FW_TEST_PCR, 0), TPM_RC_SUCCESS);
+    XMEMCPY(pcrDigest, ctx.pcrDigest, sizeof(pcrDigest));
+
+    eraseBase = gFlashEraseCnt;
+    writePos = ctx.nvWritePos;
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(gFlashEraseCnt, eraseBase);
+    AssertIntGT(ctx.nvWritePos, writePos);
+    wc_FreeRng(&ctx.rng);                      /* power off, no save */
+
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(XMEMCMP(ctx.pcrDigest, pcrDigest, sizeof(pcrDigest)), 0);
+    AssertIntEQ(persistence_counter(&ctx), 3);
+    AssertIntEQ(gFlashEraseCnt, eraseBase);
+
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(gFlashEraseCnt, eraseBase);
+    wc_FreeRng(&ctx.rng);
+
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+
+    /* Power lost before the next Shutdown: not orderly */
+    AssertIntEQ(SendPcrExtendLoc(&ctx, FW_TEST_PCR, 0), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(ctx.nvOrderly, 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+
+    /* A command after Shutdown makes the stored state unorderly again */
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.nvOrderly, 1);
+    AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(ctx.nvOrderly, 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+
+#ifndef FWTPM_NO_AUDIT
+    /* A TPM Reset clears the audit digest; a later resume must not bring
+     * back the one saved before it */
+    XMEMSET(ctx.auditDigest.buffer, 0xA5, TPM_SHA256_DIGEST_SIZE);
+    ctx.auditDigest.size = TPM_SHA256_DIGEST_SIZE;
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.auditDigest.size, TPM_SHA256_DIGEST_SIZE);
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.auditDigest.size, 0);
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx.auditDigest.size, 0);
+#endif
+
+#ifdef HAVE_ECC
+    /* A NULL hierarchy primary dies with the TPM Reset; a later resume must
+     * not restore its cache entry */
+    pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_NULL);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(null_cache_count(&ctx), 1);
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(null_cache_count(&ctx), 0);
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(null_cache_count(&ctx), 0);
+#endif
+
+    /* A full journal at Shutdown compacts as the orderly save, which keeps
+     * an unsafe NV Clock */
+    ctx.clockSafe = 0;
+    ctx.clockUnsafeUntil = (UINT64)-1;
+    ctx.clockNvValue = ctx.clockOffset + 12345;
+    unsafeClock = ctx.clockNvValue;
+    ctx.nvWritePos = FNV_SIZE - FNV_PROG;
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+    AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+    AssertIntEQ(ctx.nvOrderly, 1);
+    AssertTrue(ctx.clockOffset == unsafeClock);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    FWTPM_Cleanup(&ctx);
+
+    fwtpm_pass("NV append-only Shutdown without erase:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV append-only Shutdown without erase:");
+#endif
+}
+
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+static byte gFlashBefore[FNV_SIZE];
+static byte gFlashAfter[FNV_SIZE];
+
+/* Flash as a power cut after the first cnt logged granules leaves it */
+static void flash_cut(int cnt)
+{
+    int i;
+
+    XMEMCPY(gFlashNv, gFlashBefore, sizeof(gFlashNv));
+    for (i = 0; i < cnt; i++) {
+        XMEMCPY(gFlashNv + gFlashLog[i], gFlashAfter + gFlashLog[i], FNV_PROG);
+    }
+}
+
+static int flash_boot_clock(FWTPM_CTX* ctx, FWTPM_NV_HAL* hal)
+{
+    int rc = flash_boot(ctx, hal, FNV_PROG, 1);
+#ifndef FWTPM_NO_CLOCK
+    if (rc == 0) {
+        rc = FWTPM_Clock_SetHAL(ctx, mock_clock_get_ms, NULL);
+    }
+#endif
+    return rc;
+}
+#endif
+
+/* Power cut after every program granule of Shutdown(STATE): until the marker
+ * is complete the TPM must neither resume nor skip the DA penalty. */
+static void test_fwtpm_nv_append_shutdown_power_cut(void)
+{
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    int cut, cnt, eraseBase;
+    int resumed = 0;
+#if !defined(FWTPM_NO_DA) && !defined(FWTPM_NO_CLOCK)
+    UINT32 tries;
+#endif
+
+    XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
+    AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(SendPcrExtendLoc(&ctx, FW_TEST_PCR, 0), TPM_RC_SUCCESS);
+#ifndef FWTPM_NO_DA
+    /* As the first use of a DA protected authValue does */
+    ctx.daUsed = 1;
+    ctx.orderly = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(&ctx), 0);
+#endif
+
+    XMEMCPY(gFlashBefore, gFlashNv, sizeof(gFlashBefore));
+    eraseBase = gFlashEraseCnt;
+    gFlashLogCnt = 0;
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(gFlashEraseCnt, eraseBase);
+    cnt = gFlashLogCnt;
+    AssertIntGT(cnt, 1);
+    XMEMCPY(gFlashAfter, gFlashNv, sizeof(gFlashAfter));
+    wc_FreeRng(&ctx.rng);
+
+    for (cut = 0; cut <= cnt; cut++) {
+        flash_cut(cut);
+        AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+        AssertIntEQ(ctx.shutdownStateSaved, ctx.nvOrderly);
+    #ifndef FWTPM_NO_DA
+        AssertIntEQ(ctx.orderly, ctx.nvOrderly);
+    #endif
+        /* Once complete, the marker stays in force */
+        AssertTrue(ctx.nvOrderly >= resumed);
+        resumed = ctx.nvOrderly;
+        if (resumed) {
+            AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+        #if !defined(FWTPM_NO_DA) && !defined(FWTPM_NO_CLOCK)
+            AssertIntEQ(ctx.daFailedTries, 0);
+        #endif
+        }
+        else {
+            AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE),
+                TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+        #if !defined(FWTPM_NO_DA) && !defined(FWTPM_NO_CLOCK)
+            tries = ctx.daFailedTries;
+        #endif
+            AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+        #if !defined(FWTPM_NO_DA) && !defined(FWTPM_NO_CLOCK)
+            AssertIntEQ(ctx.daFailedTries, tries + 1);
+        #endif
+        }
+        wc_FreeRng(&ctx.rng);
+    }
+    AssertIntEQ(resumed, 1);
+
+    fwtpm_pass("NV append-only Shutdown power cut:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV append-only Shutdown power cut:");
+#endif
+}
+
+/* Each journal write of a Shutdown refused in turn: the full save takes over
+ * and the result is still a complete Shutdown(STATE). */
+static void test_fwtpm_nv_append_shutdown_refused(void)
+{
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    byte pcrDigest[sizeof(((FWTPM_CTX*)0)->pcrDigest)];
+    int fail, left, eraseBase;
+
+    XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
+    AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(SendPcrExtendLoc(&ctx, FW_TEST_PCR, 0), TPM_RC_SUCCESS);
+    XMEMCPY(pcrDigest, ctx.pcrDigest, sizeof(pcrDigest));
+#ifndef FWTPM_NO_DA
+    ctx.daUsed = 1;
+    ctx.orderly = 0;
+    AssertIntEQ(FWTPM_NV_SaveFlags(&ctx), 0);
+#endif
+    wc_FreeRng(&ctx.rng);
+    XMEMCPY(gFlashBefore, gFlashNv, sizeof(gFlashBefore));
+
+    fail = 0;
+    do {
+        fail++;
+        XMEMCPY(gFlashNv, gFlashBefore, sizeof(gFlashNv));
+        AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+        ctx.wasStarted = 1;
+        XMEMCPY(ctx.pcrDigest, pcrDigest, sizeof(pcrDigest));
+        eraseBase = gFlashEraseCnt;
+        gFlashFailWrite = fail;
+        AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+        left = gFlashFailWrite;
+        gFlashFailWrite = 0;
+        if (left == 0) {
+            AssertIntGT(gFlashEraseCnt, eraseBase);
+        }
+        else {
+            AssertIntEQ(gFlashEraseCnt, eraseBase);
+        }
+        wc_FreeRng(&ctx.rng);
+
+        AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+        AssertIntEQ(ctx.nvOrderly, 1);
+    #ifndef FWTPM_NO_DA
+        AssertIntEQ(ctx.orderly, 1);
+    #endif
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+        AssertIntEQ(XMEMCMP(ctx.pcrDigest, pcrDigest, sizeof(pcrDigest)), 0);
+        wc_FreeRng(&ctx.rng);
+    } while (left == 0);
+    AssertIntGT(fail, 2);
+
+    fwtpm_pass("NV append-only Shutdown write refused:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV append-only Shutdown write refused:");
+#endif
+}
+
+/* Power cut after every program granule of a Startup(CLEAR) that follows
+ * Shutdown(STATE): while the resume is still allowed, nothing it restores may
+ * have been cleared. */
+static void test_fwtpm_nv_append_startup_power_cut(void)
+{
+#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    UINT32 index = 0x01500004;
+    int cut, cnt, eraseBase, pos, rspSize = 0;
+    int resumable = 1;
+
+    XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
+    AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    pos = BuildNvDefineCmd(gCmd, index, 8, TPMA_NV_OWNERWRITE |
+        TPMA_NV_OWNERREAD | TPMA_NV_NO_DA | TPMA_NV_READ_STCLEAR);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    ctx.nvIndices[0].nvPublic.attributes |= TPMA_NV_READLOCKED;
+    AssertIntEQ(FWTPM_NV_SaveNvIndex(&ctx, 0), 0);
+#ifdef HAVE_ECC
+    pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_NULL);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(null_cache_count(&ctx), 1);
+#endif
+    AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+    wc_FreeRng(&ctx.rng);
+
+    AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+    XMEMCPY(gFlashBefore, gFlashNv, sizeof(gFlashBefore));
+    eraseBase = gFlashEraseCnt;
+    gFlashLogCnt = 0;
+    AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+    AssertIntEQ(gFlashEraseCnt, eraseBase);
+    cnt = gFlashLogCnt;
+    AssertIntGT(cnt, 1);
+    XMEMCPY(gFlashAfter, gFlashNv, sizeof(gFlashAfter));
+    wc_FreeRng(&ctx.rng);
+
+    for (cut = 0; cut <= cnt; cut++) {
+        flash_cut(cut);
+        AssertIntEQ(flash_boot_clock(&ctx, &hal), 0);
+        AssertTrue(ctx.shutdownStateSaved <= resumable);
+        resumable = ctx.shutdownStateSaved;
+        if (resumable) {
+            AssertIntNE(ctx.nvIndices[0].nvPublic.attributes &
+                TPMA_NV_READLOCKED, 0);
+        #ifdef HAVE_ECC
+            AssertIntEQ(null_cache_count(&ctx), 1);
+        #endif
+            AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+        }
+        else {
+            AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+            AssertIntEQ(ctx.nvIndices[0].nvPublic.attributes &
+                TPMA_NV_READLOCKED, 0);
+        #ifdef HAVE_ECC
+            AssertIntEQ(null_cache_count(&ctx), 0);
+        #endif
+        }
+        wc_FreeRng(&ctx.rng);
+    }
+    AssertIntEQ(resumable, 0);
+
+    fwtpm_pass("NV append-only Startup power cut:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV append-only Startup power cut:");
+#endif
 }
 
 /* A staged PCR_Allocate only takes effect on a TPM Reset, so the state may
@@ -46392,6 +46858,11 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_gettestresult_needs_test_then_success();
     test_fwtpm_pcr_auth_startup_clear();
     test_fwtpm_shutdown_state_after_pcr_allocate();
+    test_fwtpm_nv_null_primary_at_capacity();
+    test_fwtpm_nv_append_shutdown();
+    test_fwtpm_nv_append_shutdown_power_cut();
+    test_fwtpm_nv_append_shutdown_refused();
+    test_fwtpm_nv_append_startup_power_cut();
 #ifndef NO_SHA
     test_fwtpm_pcr_extend_unallocated_bank();
 #endif

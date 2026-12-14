@@ -3202,6 +3202,12 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             else {
                 rc = TPM_RC_FAILURE;
             }
+        #ifndef FWTPM_NO_DA
+            /* The flags entry before the marker may predate the Shutdown */
+            if (rc == TPM_RC_SUCCESS && ctx->nvOrderly) {
+                ctx->orderly = 1;
+            }
+        #endif
             break;
 
         case FWTPM_NV_TAG_CLOCK: {
@@ -5095,6 +5101,26 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
 
 /* Write all current state as a clean set of TLV entries (no duplicates).
  * This is used on Shutdown, Clear, and when journal space runs out. */
+#define FWTPM_NV_MARKER_SZ 4
+
+/* The orderly-state marker, written last by an orderly shutdown */
+static UINT16 FwNvMarshalMarker(FWTPM_CTX* ctx, int clockSafe, byte* out)
+{
+    UINT16 sz = 3;
+
+    out[0] = ctx->shutdownStateSaved ? 1 : 0;
+    out[1] = 1;
+    out[2] = clockSafe ? 1 : 0;
+#ifndef FWTPM_NO_READONLY
+    /* readOnly is preserved by TPM Resume (Part 2 Table 43), so it rides
+     * the orderly marker rather than the flags byte, which is full. A
+     * build without Read-Only mode writes the shorter legacy marker. */
+    out[3] = ctx->readOnly ? 1 : 0;
+    sz = 4;
+#endif
+    return sz;
+}
+
 int FWTPM_NV_Save(FWTPM_CTX* ctx)
 {
     FWTPM_NV_HAL* hal;
@@ -5551,18 +5577,8 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
 
     /* Commit the orderly-state marker after every snapshot entry. */
     if (rc == 0 && ctx->nvOrderly) {
-        byte stateSaved[4];
-        UINT16 stateSavedSz = 3;
-        stateSaved[0] = ctx->shutdownStateSaved ? 1 : 0;
-        stateSaved[1] = 1;
-        stateSaved[2] = clockSafe ? 1 : 0;
-#ifndef FWTPM_NO_READONLY
-        /* readOnly is preserved by TPM Resume (Part 2 Table 43), so it rides
-         * the orderly marker rather than the flags byte, which is full. A
-         * build without Read-Only mode writes the shorter legacy marker. */
-        stateSaved[3] = ctx->readOnly ? 1 : 0;
-        stateSavedSz = 4;
-#endif
+        byte stateSaved[FWTPM_NV_MARKER_SZ];
+        UINT16 stateSavedSz = FwNvMarshalMarker(ctx, clockSafe, stateSaved);
         rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_SHUTDOWN_STATE,
             stateSaved, stateSavedSz);
     }
@@ -5773,17 +5789,9 @@ int FWTPM_NV_SavePcrAuth(FWTPM_CTX* ctx)
     return rc;
 }
 
-int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
+#ifndef FWTPM_NO_NV
+static int FwNvAppendFlags(FWTPM_CTX* ctx)
 {
-#ifdef FWTPM_NO_NV
-    /* No persistence without NV; nothing to save (callers treat as success) */
-    if (ctx == NULL) {
-        return BAD_FUNC_ARG;
-    }
-    return TPM_RC_SUCCESS;
-#else
-    int rc;
-    int oldOrderly;
     byte buf[1 + 12 + 4 + 4 + 1 + 4 + 1 + 8 + 1];
     word32 pos = 0;
 
@@ -5827,11 +5835,31 @@ int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
     }
 #endif
 
+    return FwNvAppendEntry(ctx, FWTPM_NV_TAG_FLAGS, buf, (UINT16)pos);
+}
+#endif /* !FWTPM_NO_NV */
+
+int FWTPM_NV_SaveFlags(FWTPM_CTX* ctx)
+{
+#ifdef FWTPM_NO_NV
+    /* No persistence without NV; nothing to save (callers treat as success) */
+    if (ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    return TPM_RC_SUCCESS;
+#else
+    int rc;
+    int oldOrderly;
+
+    if (ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+
     /* Compaction consumes current RAM state instead of appending this
      * entry. It must see the dirty state before it writes a snapshot. */
     oldOrderly = ctx->nvOrderly;
     ctx->nvOrderly = 0;
-    rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_FLAGS, buf, (UINT16)pos);
+    rc = FwNvAppendFlags(ctx);
     if (rc != TPM_RC_SUCCESS) {
         ctx->nvOrderly = oldOrderly;
     }
@@ -5931,6 +5959,116 @@ int FWTPM_NV_SaveClock(FWTPM_CTX* ctx)
         }
     }
     return rc;
+}
+
+/* A clean checkpoint: the next Startup applies no non-orderly DA penalty */
+static int FwNvSaveOrderly(FWTPM_CTX* ctx)
+{
+    int rc;
+#ifndef FWTPM_NO_DA
+    int oldOrderly = ctx->orderly;
+
+    ctx->orderly = 1;
+#endif
+    rc = FWTPM_NV_Save(ctx);
+#ifndef FWTPM_NO_DA
+    if (rc != 0) {
+        ctx->orderly = oldOrderly;
+    }
+#endif
+    return rc;
+}
+
+int FWTPM_NV_SaveShutdown(FWTPM_CTX* ctx)
+{
+#if defined(FWTPM_NO_NV) || !defined(WOLFTPM_FWTPM_NV_APPEND_ONLY)
+    if (ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    return FwNvSaveOrderly(ctx);
+#else
+    int rc;
+    int i;
+    int stateSaved;
+    int compacted = 0;
+    byte buf[8]; /* UINT64 as two U32 (lo, hi) */
+    byte marker[FWTPM_NV_MARKER_SZ];
+    word32 pos = 0;
+    UINT16 markerSz;
+    UINT64 clockValue = 0;
+
+    if (ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    if (!FW_NV_APPEND_ONLY(&ctx->nvHal)) {
+        return FwNvSaveOrderly(ctx);
+    }
+
+    /* A compaction from any append below is then the full orderly save */
+    ctx->nvOrderly = 1;
+    /* Only the final marker authorizes a resume and, on load, sets the DA
+     * orderly flag, so this entry keeps the flag from before the Shutdown */
+    stateSaved = ctx->shutdownStateSaved;
+    ctx->shutdownStateSaved = 0;
+    rc = FwNvAppendFlags(ctx);
+    ctx->shutdownStateSaved = stateSaved;
+
+    if (rc == 0) {
+        /* An unsafe Shutdown must retain NV Clock (Part 1, 33.3.3) */
+        clockValue = ctx->clockSafe ? FWTPM_Clock_GetMs(ctx) :
+            ctx->clockNvValue;
+        FwNvMarshalU32(buf, &pos, sizeof(buf),
+            (UINT32)(clockValue & 0xFFFFFFFF));
+        FwNvMarshalU32(buf, &pos, sizeof(buf),
+            (UINT32)(clockValue >> 32));
+        rc = FwNvAppendEntryEx(ctx, FWTPM_NV_TAG_CLOCK, buf, (UINT16)pos,
+            &compacted);
+        if (rc == 0 && !compacted) {
+            ctx->clockNvValue = clockValue;
+        }
+    }
+    /* An odd orderly counter value is held in RAM until Shutdown */
+    for (i = 0; rc == 0 && i < FWTPM_MAX_NV_INDICES; i++) {
+        const FWTPM_NvIndex* nv = &ctx->nvIndices[i];
+        if (nv->inUse && nv->written &&
+                (nv->nvPublic.attributes & TPMA_NV_ORDERLY) != 0 &&
+                ((nv->nvPublic.attributes & TPMA_NV_TPM_NT) >> 4) ==
+                    TPM_NT_COUNTER) {
+            rc = FWTPM_NV_SaveNvIndex(ctx, i);
+        }
+    }
+    if (rc == 0 && stateSaved) {
+        rc = FWTPM_NV_SavePcrState(ctx);
+    }
+#ifndef FWTPM_NO_AUDIT
+    if (rc == 0 && stateSaved && ctx->auditDigest.size > 0) {
+        rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_AUDIT_DIGEST,
+            ctx->auditDigest.buffer, ctx->auditDigest.size);
+    }
+    else if (rc == 0 && stateSaved) {
+        /* The audit record clears an older digest still in the journal */
+        byte audit[FWTPM_NV_AUDIT_SZ];
+        pos = FwNvMarshalAudit(ctx, audit, sizeof(audit));
+        rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_AUDIT, audit, (UINT16)pos);
+    }
+#endif
+    if (rc == 0) {
+        markerSz = FwNvMarshalMarker(ctx, ctx->clockSafe, marker);
+        rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_SHUTDOWN_STATE,
+            marker, markerSz);
+    }
+#ifndef FWTPM_NO_DA
+    if (rc == 0) {
+        ctx->orderly = 1;
+    }
+#endif
+    /* A journal that refused an append is rewritten by a full save */
+    if (rc != 0) {
+        ctx->nvOrderly = 1;
+        rc = FwNvSaveOrderly(ctx);
+    }
+    return rc;
+#endif
 }
 
 int FWTPM_NV_SaveHierarchyPolicy(FWTPM_CTX* ctx, UINT32 hierarchy)
@@ -6124,6 +6262,35 @@ int FWTPM_NV_DeletePersistent(FWTPM_CTX* ctx, UINT32 handle)
     ctx->nvDeleteHandle = handle;
     rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PERSISTENT_DEL, buf, (UINT16)pos);
     ctx->nvDeleteHandle = 0;
+    return rc;
+}
+
+int FWTPM_NV_DeletePrimaryCache(FWTPM_CTX* ctx, int slot)
+{
+    int rc;
+    byte buf[4 + WC_SHA256_DIGEST_SIZE];
+    word32 pos = 0;
+    FWTPM_PrimaryCache* cache;
+
+    if (ctx == NULL || slot < 0 || slot >= FWTPM_MAX_PRIMARY_CACHE) {
+        return BAD_FUNC_ARG;
+    }
+    cache = &ctx->primaryCache[slot];
+    if (!cache->used) {
+        return BAD_FUNC_ARG;
+    }
+
+    FwNvMarshalU32(buf, &pos, sizeof(buf), cache->hierarchy);
+    FwNvMarshalBytes(buf, &pos, sizeof(buf), cache->templateHash,
+        WC_SHA256_DIGEST_SIZE);
+    /* Hide the slot so that a compaction omits it and is then the commit. No
+     * NV index or persistent object has a hierarchy as its handle. */
+    cache->used = 0;
+    ctx->nvDeleteHandle = cache->hierarchy;
+    rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_PRIMARY_CACHE_DEL, buf,
+        (UINT16)pos);
+    ctx->nvDeleteHandle = 0;
+    cache->used = 1;
     return rc;
 }
 
