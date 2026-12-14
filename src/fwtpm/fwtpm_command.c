@@ -5307,13 +5307,16 @@ static TPM_RC FwAppendCreationData(FWTPM_CTX* ctx, TPM2_Packet* rsp,
         int bank, bankDSz;
         int j, bit;
 
-        if (creationPcrSz < 3 || creationPcr[2] > PCR_SELECT_MAX ||
-                (UINT32)creationPcr[2] > creationPcrSz - 3) {
+        if (creationPcrSz < 3) {
             rc = TPM_RC_SIZE;
             break;
         }
         hashAlg = FwLoadU16BE(creationPcr);
         sizeofSelect = creationPcr[2];
+        if (sizeofSelect > PCR_SELECT_MAX || sizeofSelect > creationPcrSz - 3) {
+            rc = TPM_RC_SIZE;
+            break;
+        }
         bank = FwGetPcrBankIndex(hashAlg);
         bankDSz = TPM2_GetHashDigestSize(hashAlg);
         creationPcr += 3;
