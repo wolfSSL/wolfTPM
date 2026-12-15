@@ -116,6 +116,12 @@ int main(void)
         0 && hal.write(NULL, 5000, pattern, 100) == 0);
     expect("write past the region", hal.write(NULL, FWTPM_NV_MAX_SIZE - 10,
         pattern, 11) != 0);
+    expect("offset at the end of the region refused",
+        hal.read(NULL, FWTPM_NV_MAX_SIZE, back, 0) != 0 &&
+        hal.write(NULL, FWTPM_NV_MAX_SIZE, pattern, 0) != 0 &&
+        hal.erase(NULL, FWTPM_NV_MAX_SIZE, 0) != 0);
+    expect("last byte of the region read",
+        hal.read(NULL, FWTPM_NV_MAX_SIZE - 1, back, 1) == 0);
     expect("export: NULL pointers refused",
         FWTPM_HVC_NvExport(NULL, sizeof(img), &sz, &gen) == BAD_FUNC_ARG &&
         FWTPM_HVC_NvExport(img, sizeof(img), NULL, &gen) == BAD_FUNC_ARG &&

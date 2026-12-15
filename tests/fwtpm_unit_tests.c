@@ -2413,6 +2413,7 @@ static void test_fwtpm_total_commands(void)
 
     count = GetAdvertisedCommands(&ctx, advertised,
         (UINT32)(sizeof(advertised) / sizeof(advertised[0])));
+    AssertTrue(count <= sizeof(advertised) / sizeof(advertised[0]));
 
     /* GetCapability(TPM_CAP_TPM_PROPERTIES, first=TPM_PT_TOTAL_COMMANDS) */
     cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_GetCapability);
@@ -2430,7 +2431,7 @@ static void test_fwtpm_total_commands(void)
 
     /* TPMS_TAGGED_PROPERTY list: count, then (property, value) pairs. */
     props = GetU32BE(gRsp + TPM2_HEADER_SIZE + 5);
-    AssertIntGT(props, 0);
+    AssertTrue(props == 1);
     for (i = 0; i < props &&
             TPM2_HEADER_SIZE + 9 + (int)((i + 1) * 8) <= rspSize; i++) {
         int off = TPM2_HEADER_SIZE + 9 + (int)(i * 8);
@@ -15040,13 +15041,13 @@ static void CreateChildBlobs(FWTPM_CTX* ctx, UINT32 parent,
     AssertIntLE(pos + 2, rspSize);                    /* size field present */
     *privSz = GetU16BE(gRsp + pos); pos += 2;
     AssertIntGT(*privSz, 0);
-    AssertIntLE(*privSz, sizeof(TPM2B_PRIVATE));      /* fits caller's buffer */
+    AssertTrue(*privSz <= sizeof(TPM2B_PRIVATE));     /* fits caller's buffer */
     AssertIntLE(pos + *privSz, rspSize);             /* payload present */
     memcpy(priv, gRsp + pos, *privSz); pos += *privSz;
     AssertIntLE(pos + 2, rspSize);                    /* size field present */
     *pubSz = GetU16BE(gRsp + pos);
     AssertIntGT(*pubSz, 0);
-    AssertIntLE(2 + *pubSz, sizeof(TPM2B_PUBLIC));    /* fits caller's buffer */
+    AssertTrue(*pubSz <= sizeof(TPM2B_PUBLIC) - 2);   /* fits caller's buffer */
     AssertIntLE(pos + 2 + *pubSz, rspSize);          /* payload present */
     memcpy(pub, gRsp + pos, 2 + *pubSz);              /* keep the size prefix */
 }
@@ -15348,7 +15349,7 @@ static void ChangeAuthBlob(FWTPM_CTX* ctx, UINT32 objectH, UINT32 parentH,
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     *privSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 4);
-    AssertIntLE(*privSz, sizeof(TPM2B_PRIVATE));
+    AssertTrue(*privSz <= sizeof(TPM2B_PRIVATE));
     memcpy(priv, gRsp + TPM2_HEADER_SIZE + 6, *privSz);
 }
 
@@ -15446,8 +15447,10 @@ static void test_fwtpm_rsa_private_prime(void)
     pos = TPM2_HEADER_SIZE + 4 + 4;
     privSz = GetU16BE(gRsp + pos); pos += 2;
     AssertRsaBlobSz(privSz);
+    AssertTrue(privSz <= sizeof(priv));
     memcpy(priv, gRsp + pos, privSz); pos += privSz;
     pubSz = GetU16BE(gRsp + pos);
+    AssertTrue(pubSz <= sizeof(pub) - 2);
     memcpy(pub, gRsp + pos, (size_t)(2 + pubSz));
     obj = TransientObj(&ctx, child);
     derSz = obj->privKeySize;
@@ -15462,6 +15465,7 @@ static void test_fwtpm_rsa_private_prime(void)
     /* a blob with the whole key: its key is the one a prime gives, and the
      * next blob keeps the prime */
     pubSz = GetU16BE(gFwRsaWholePub);
+    AssertTrue(pubSz <= sizeof(gFwRsaWholePub) - 2);
     child = LoadChild(&ctx, srk, gFwRsaWholePriv,
         (UINT16)sizeof(gFwRsaWholePriv), gFwRsaWholePub, pubSz);
     obj = TransientObj(&ctx, child);
@@ -15526,6 +15530,8 @@ static void AssertPrivKeyIs(FWTPM_CTX* ctx, UINT32 handle, const byte* der,
 static void DropIvSize(byte* priv, UINT16* privSz)
 {
     AssertIntEQ(GetU16BE(priv + 2 + WC_SHA256_DIGEST_SIZE), AES_BLOCK_SIZE);
+    AssertTrue(*privSz >= 2 + WC_SHA256_DIGEST_SIZE + 2 &&
+        *privSz <= sizeof(TPM2B_PRIVATE));
     *privSz -= 2;
     memmove(priv + 2 + WC_SHA256_DIGEST_SIZE,
         priv + 2 + WC_SHA256_DIGEST_SIZE + 2,
@@ -15547,7 +15553,7 @@ static void AliasIvSize(FWTPM_CTX* ctx, UINT32 parent, const TPM2B_NAME* name,
     Aes aes;
     Hmac hmac;
 
-    AssertIntLE(sensSz, (int)sizeof(sens));
+    AssertTrue(sensSz <= (int)sizeof(sens));
     AssertIntEQ(FwDeriveWrapKey(ctx, TransientObj(ctx, parent), name, aesKey,
         macKey), 0);
     AssertIntEQ(wc_AesInit(&aes, NULL, INVALID_DEVID), 0);
@@ -15613,8 +15619,10 @@ static void test_fwtpm_ecc_private_scalar(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pos = TPM2_HEADER_SIZE + 4;
     privSz = GetU16BE(gRsp + pos); pos += 2;
+    AssertTrue(privSz <= sizeof(priv));
     memcpy(priv, gRsp + pos, privSz); pos += privSz;
     pubSz = GetU16BE(gRsp + pos);
+    AssertTrue(pubSz <= sizeof(pub) - 2);
     memcpy(pub, gRsp + pos, (size_t)(2 + pubSz));
 #ifndef FWTPM_NV_COMPAT_4_2
     /* integrity, IV, size, then type, auth, scalar and seedValue */
@@ -15646,6 +15654,7 @@ static void test_fwtpm_ecc_private_scalar(void)
             TPM_RC_SUCCESS);
         priv[i] ^= 0x01;
     }
+    AssertTrue(privSz <= sizeof(blob.buffer));
     memcpy(blob.buffer, priv, privSz);
     blob.size = privSz;
     AliasIvSize(&ctx, srk, &name, blob.buffer, &blob.size);
@@ -15662,6 +15671,7 @@ static void test_fwtpm_ecc_private_scalar(void)
     AssertIntEQ(FwWrapPrivateStored(&ctx, TransientObj(&ctx, srk), &ctx.rng,
         &name, TPM_ALG_ECC, &auth, der, derSz, &seed, &blob), 0);
     privSz = blob.size;
+    AssertTrue(privSz <= sizeof(blob.buffer));
     memcpy(priv, blob.buffer, privSz);
 #ifndef FWTPM_NV_COMPAT_4_2
     DropIvSize(priv, &privSz);
@@ -16963,6 +16973,7 @@ static word32 NvImgFirstEntry(const byte* img)
         return (word32)sizeof(FWTPM_NV_HEADER);
     }
     align = FwLoadU16LE(img + 16);
+    AssertTrue(align > 0);
     return ((32 + align - 1) / align) * align + ((4 + align - 1) / align) *
         align;
 }
@@ -22737,6 +22748,69 @@ static void test_fwtpm_wrap_private_max_sensitive(void)
     fwtpm_pass("Private blob maximum sensitive:", 0);
 }
 
+/* A private blob whose encrypted sensitive area is larger than
+ * FWTPM_MAX_SENSITIVE_SIZE is refused before it is decrypted. */
+static void test_fwtpm_unwrap_private_oversize(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Object* parent;
+    UINT32 parentH;
+    static byte der[64];
+    static byte derOut[FWTPM_MAX_PRIVKEY_DER];
+    static TPM2B_PRIVATE priv;
+    TPM2B_NAME name;
+    TPM2B_AUTH auth, authOut;
+    TPM2B_DIGEST seed, seedOut;
+    UINT16 sensType = 0;
+    int derOutSz = 0;
+    /* integrity, then the IV (sized, except in the 4.2 format), then the
+     * sensitive size */
+#ifdef FWTPM_NV_COMPAT_4_2
+    const int sizePos = 2 + WC_SHA256_DIGEST_SIZE + AES_BLOCK_SIZE;
+#else
+    const int sizePos = 2 + WC_SHA256_DIGEST_SIZE + 2 + AES_BLOCK_SIZE;
+#endif
+    const int encSensSz = (int)FWTPM_MAX_SENSITIVE_SIZE + 1;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#ifdef HAVE_ECC
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+#else
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(parentH, 0);
+    parent = TransientObj(&ctx, parentH);
+
+    memset(&name, 0, sizeof(name));
+    name.size = 2 + WC_SHA256_DIGEST_SIZE;
+    PutU16BE(name.name, TPM_ALG_SHA256);
+    memset(der, 0x6B, sizeof(der));
+    memset(&auth, 0, sizeof(auth));
+    memset(&priv, 0, sizeof(priv));
+    memset(&authOut, 0, sizeof(authOut));
+    memset(&seed, 0, sizeof(seed));
+    memset(&seedOut, 0, sizeof(seedOut));
+
+    AssertIntEQ(FwWrapPrivate(&ctx, parent, &ctx.rng, &name,
+        TPM_ALG_KEYEDHASH, &auth, der, (int)sizeof(der), &seed, &priv),
+        TPM_RC_SUCCESS);
+#ifndef FWTPM_NV_COMPAT_4_2
+    AssertIntEQ(GetU16BE(priv.buffer + 2 + WC_SHA256_DIGEST_SIZE),
+        AES_BLOCK_SIZE);
+#endif
+    PutU16BE(priv.buffer + sizePos, (UINT16)encSensSz);
+    AssertIntEQ(sizePos + 2 + encSensSz <= (int)sizeof(priv.buffer), 1);
+    priv.size = (UINT16)(sizePos + 2 + encSensSz);
+    AssertIntEQ(FwUnwrapPrivate(&ctx, parent, &name, &priv, &sensType,
+        &authOut, derOut, &derOutSz, &seedOut), TPM_RC_FAILURE);
+    AssertIntEQ(derOutSz, 0);
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Private blob oversized sensitive:", 0);
+}
+
 /* The size of a private blob does not depend on the length of the authValue,
  * other than in one for wolfTPM 4.2.0, and unwrapping gives the authValue
  * back without the padding. */
@@ -23074,11 +23148,11 @@ static UINT32 DupCreateObjectEx(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
     }
     if (cc != TPM_CC_CreatePrimary) {
         blob->privSz = GetU16BE(gRsp + pos); pos += 2;
-        AssertIntLE(blob->privSz, sizeof(blob->priv));
+        AssertTrue(blob->privSz <= sizeof(blob->priv));
         memcpy(blob->priv, gRsp + pos, blob->privSz); pos += blob->privSz;
     }
     blob->pubSz = (UINT16)(2 + GetU16BE(gRsp + pos));
-    AssertIntLE(blob->pubSz, sizeof(blob->pub));
+    AssertTrue(blob->pubSz <= sizeof(blob->pub));
     memcpy(blob->pub, gRsp + pos, blob->pubSz);
     return (cc == TPM_CC_Create) ? 0 : GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
@@ -23129,14 +23203,14 @@ static TPM_RC DupSend(FWTPM_CTX* ctx, UINT32 objH, UINT32 newParentH,
     if (rc == TPM_RC_SUCCESS) {
         pos = TPM2_HEADER_SIZE + 4;
         blob->encKeySz = GetU16BE(gRsp + pos); pos += 2;
-        AssertIntLE(blob->encKeySz, sizeof(blob->encKey));
+        AssertTrue(blob->encKeySz <= sizeof(blob->encKey));
         memcpy(blob->encKey, gRsp + pos, blob->encKeySz);
         pos += blob->encKeySz;
         blob->dupSz = GetU16BE(gRsp + pos); pos += 2;
-        AssertIntLE(blob->dupSz, sizeof(blob->dup));
+        AssertTrue(blob->dupSz <= sizeof(blob->dup));
         memcpy(blob->dup, gRsp + pos, blob->dupSz); pos += blob->dupSz;
         blob->seedSz = GetU16BE(gRsp + pos); pos += 2;
-        AssertIntLE(blob->seedSz, sizeof(blob->seed));
+        AssertTrue(blob->seedSz <= sizeof(blob->seed));
         memcpy(blob->seed, gRsp + pos, blob->seedSz);
     }
     FlushHandle(ctx, sessH);
@@ -23157,6 +23231,9 @@ static TPM_RC DupImport(FWTPM_CTX* ctx, UINT32 parentH, const byte* key,
     if (keySz > 0) {
         memcpy(gCmd + pos, key, keySz); pos += keySz;
     }
+    AssertTrue(blob->pubSz <= sizeof(blob->pub));
+    AssertTrue(blob->dupSz <= sizeof(blob->dup));
+    AssertTrue(blob->seedSz <= sizeof(blob->seed));
     memcpy(gCmd + pos, blob->pub, blob->pubSz); pos += blob->pubSz;
     PutU16BE(gCmd + pos, blob->dupSz); pos += 2;
     memcpy(gCmd + pos, blob->dup, blob->dupSz); pos += blob->dupSz;
@@ -23173,7 +23250,7 @@ static TPM_RC DupImport(FWTPM_CTX* ctx, UINT32 parentH, const byte* key,
     if (rc == TPM_RC_SUCCESS) {
         pos = TPM2_HEADER_SIZE + 4;
         blob->privSz = GetU16BE(gRsp + pos); pos += 2;
-        AssertIntLE(blob->privSz, sizeof(blob->priv));
+        AssertTrue(blob->privSz <= sizeof(blob->priv));
         memcpy(blob->priv, gRsp + pos, blob->privSz);
     }
     return rc;
@@ -23187,8 +23264,8 @@ static UINT32 DupLoad(FWTPM_CTX* ctx, UINT32 parentH, const DupBlob* blob)
     pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Load);
     PutU32BE(gCmd + pos, parentH); pos += 4;
     pos = AppendPwAuth(gCmd, pos, NULL, 0);
-    AssertIntLE(blob->privSz, sizeof(blob->priv));
-    AssertIntLE(blob->pubSz, sizeof(blob->pub));
+    AssertTrue(blob->privSz <= sizeof(blob->priv));
+    AssertTrue(blob->pubSz <= sizeof(blob->pub));
     PutU16BE(gCmd + pos, blob->privSz); pos += 2;
     memcpy(gCmd + pos, blob->priv, blob->privSz); pos += blob->privSz;
     memcpy(gCmd + pos, blob->pub, blob->pubSz); pos += blob->pubSz;
@@ -23268,7 +23345,7 @@ static void DupCheckUse(FWTPM_CTX* ctx, TPM_ALG_ID type, UINT32 keyH,
         FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
         AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
         sigSz = GetU32BE(gRsp + TPM2_HEADER_SIZE);
-        AssertIntLE(sigSz, sizeof(sig));
+        AssertTrue(sigSz <= sizeof(sig));
         memcpy(sig, gRsp + TPM2_HEADER_SIZE + 4, sigSz);
 
         pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
@@ -23315,6 +23392,7 @@ static void DupRoundTrip(FWTPM_CTX* ctx, TPM_ALG_ID objType,
     }
     if (mode & DUP_INNER_TPM) {
         AssertIntEQ(gDup.encKeySz, keyBits / 8);
+        AssertTrue(gDup.encKeySz <= sizeof(gDup.encKey));
         importKey = gDup.encKey;
         keySz = gDup.encKeySz;
     }
@@ -23394,15 +23472,19 @@ static void DupCheckSeedValue(FWTPM_CTX* ctx, TPM_ALG_ID type, UINT32 objH,
     UINT16 sensSz;
     int pos = 0;
 
+    AssertTrue(blob->pubSz >= 2 + WC_SHA256_DIGEST_SIZE &&
+        blob->pubSz <= sizeof(blob->pub));
     AssertIntEQ(DupSend(ctx, objH, TPM_RH_NULL, NULL, 0, TPM_ALG_NULL, 0,
         blob), TPM_RC_SUCCESS);
     AssertIntEQ(blob->seedSz, 0);
     AssertIntEQ(GetU16BE(blob->dup + pos), blob->dupSz - 2); pos += 2;
     AssertIntEQ(GetU16BE(blob->dup + pos), type); pos += 2;
     pos += 2 + GetU16BE(blob->dup + pos); /* authValue */
+    AssertTrue(pos <= (int)sizeof(blob->dup) - 4 - (int)seedSz);
     AssertIntEQ(GetU16BE(blob->dup + pos), seedSz); pos += 2;
     seed = blob->dup + pos; pos += seedSz;
     sensSz = GetU16BE(blob->dup + pos); pos += 2;
+    AssertTrue(sensSz <= (int)sizeof(blob->dup) - pos);
     sens = blob->dup + pos; pos += sensSz;
     AssertIntEQ(pos, blob->dupSz);
 
@@ -23687,6 +23769,8 @@ static void test_fwtpm_duplicate_rewrap_import(void)
     PutU32BE(gCmd + pos, oldH); pos += 4;
     PutU32BE(gCmd + pos, newH); pos += 4;
     pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    AssertTrue(gDup.dupSz <= sizeof(gDup.dup));
+    AssertTrue(gDup.seedSz <= sizeof(gDup.seed));
     PutU16BE(gCmd + pos, gDup.dupSz); pos += 2;
     memcpy(gCmd + pos, gDup.dup, gDup.dupSz); pos += gDup.dupSz;
     PutU16BE(gCmd + pos, nameSz); pos += 2;
@@ -23698,10 +23782,10 @@ static void test_fwtpm_duplicate_rewrap_import(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pos = TPM2_HEADER_SIZE + 4;
     gDup.dupSz = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntLE(gDup.dupSz, sizeof(gDup.dup));
+    AssertTrue(gDup.dupSz <= sizeof(gDup.dup));
     memcpy(gDup.dup, gRsp + pos, gDup.dupSz); pos += gDup.dupSz;
     gDup.seedSz = GetU16BE(gRsp + pos); pos += 2;
-    AssertIntLE(gDup.seedSz, sizeof(gDup.seed));
+    AssertTrue(gDup.seedSz <= sizeof(gDup.seed));
     memcpy(gDup.seed, gRsp + pos, gDup.seedSz);
     FlushHandle(&ctx, oldH);
 
@@ -24168,13 +24252,13 @@ static void DupSetSeedSize(DupBlob* blob, UINT16 seedSz)
 {
     int pos = 4, oldSz, tailSz;
 
-    AssertIntLE(blob->dupSz, sizeof(blob->dup));
+    AssertTrue(blob->dupSz <= sizeof(blob->dup));
     pos += 2 + GetU16BE(blob->dup + pos); /* authValue */
-    AssertIntLE(pos + 2, (int)blob->dupSz);
+    AssertTrue(pos <= (int)blob->dupSz - 2);
     oldSz = GetU16BE(blob->dup + pos);
+    AssertTrue(oldSz < (int)blob->dupSz - (pos + 2) - 1);
     tailSz = blob->dupSz - (pos + 2 + oldSz);
-    AssertIntGT(tailSz, 1);
-    AssertIntLE(pos + 2 + seedSz + tailSz, (int)sizeof(blob->dup));
+    AssertTrue(tailSz <= (int)sizeof(blob->dup) - (pos + 2 + (int)seedSz));
     memmove(blob->dup + pos + 2 + seedSz, blob->dup + pos + 2 + oldSz,
         (size_t)tailSz);
     if (seedSz > oldSz) {
@@ -30476,19 +30560,16 @@ static void test_fwtpm_nv_file_compat(void)
     byte want[FWTPM_SEED_SIZE];
     int slot;
     int oldEnd;
-    int skip = (IMPLEMENTATION_PCR * FWTPM_PCR_BANKS * TPM_MAX_DIGEST_SIZE +
-        4 != PL_FIXTURE_PCR_SZ);
 
-#ifdef FWTPM_NO_DA
     /* The fixture is from a build with dictionary attack protection. Its
-     * flags record has the DA fields, which this build does not read. */
-    skip = 1;
+     * flags record has the DA fields, which a build without it does not
+     * read. */
+#if defined(FWTPM_NO_DA) || IMPLEMENTATION_PCR * FWTPM_PCR_BANKS * \
+        TPM_MAX_DIGEST_SIZE + 4 != PL_FIXTURE_PCR_SZ
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV file journal of earlier release:");
+    return;
 #endif
-    if (skip) {
-        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
-            "NV file journal of earlier release:");
-        return;
-    }
     cwd = PlEnterDir(dir, sizeof(dir));
 
     PlDirEmpty(d);
@@ -30799,22 +30880,19 @@ static void test_fwtpm_nv_layout_compat(void)
     int p;
     int b;
     int n;
-    int skip = (IMPLEMENTATION_PCR != 24 || FWTPM_PCR_BANKS != 3 ||
-        FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 600 ||
-        FWTPM_MAX_PERSISTENT < 2 || FWTPM_MAX_PRIMARY_CACHE < 2 ||
-        FWTPM_MAX_PRIVKEY_DER < 1217 || FWTPM_PRIVKEY_POOL_SIZE < 2482 ||
-        FWTPM_NV_DATA_POOL_SIZE < 640);
 
-#if defined(FWTPM_NO_DA) || defined(NO_RSA)
     /* The flags record of the fixture has the DA fields and one of its
      * objects is an RSA key */
-    skip = 1;
+#if defined(FWTPM_NO_DA) || defined(NO_RSA) || \
+    IMPLEMENTATION_PCR != 24 || FWTPM_PCR_BANKS != 3 || \
+    FWTPM_MAX_NV_INDICES < 3 || FWTPM_MAX_NV_DATA < 600 || \
+    FWTPM_MAX_PERSISTENT < 2 || FWTPM_MAX_PRIMARY_CACHE < 2 || \
+    FWTPM_MAX_PRIVKEY_DER < 1217 || FWTPM_PRIVKEY_POOL_SIZE < 2482 || \
+    FWTPM_NV_DATA_POOL_SIZE < 640
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV journal of earlier storage layout:");
+    return;
 #endif
-    if (skip) {
-        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
-            "NV journal of earlier storage layout:");
-        return;
-    }
     cwd = PlEnterDir(dir, sizeof(dir));
     memset(zero, 0, sizeof(zero));
 
@@ -31074,11 +31152,11 @@ static void test_fwtpm_privkey_pool_journal(void)
     int count = FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER + 1;
     int i;
 
-    if (count > FWTPM_MAX_PERSISTENT) {
-        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
-            "Private key pool smaller than a journal:");
-        return;
-    }
+#if FWTPM_PRIVKEY_POOL_SIZE / FWTPM_MAX_PRIVKEY_DER + 1 > FWTPM_MAX_PERSISTENT
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "Private key pool smaller than a journal:");
+    return;
+#endif
     cwd = PlEnterDir(dir, sizeof(dir));
     PlDirEmpty(&none);
     PlDirStore(&none);
@@ -31268,11 +31346,11 @@ static void test_fwtpm_nv_data_pool_journal(void)
     int count = FWTPM_NV_DATA_POOL_SIZE / FWTPM_MAX_NV_DATA + 1;
     int i;
 
-    if (count > FWTPM_MAX_NV_INDICES) {
-        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
-            "NV index data pool smaller than a journal:");
-        return;
-    }
+#if FWTPM_NV_DATA_POOL_SIZE / FWTPM_MAX_NV_DATA + 1 > FWTPM_MAX_NV_INDICES
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NV index data pool smaller than a journal:");
+    return;
+#endif
     cwd = PlEnterDir(dir, sizeof(dir));
     PlDirEmpty(&none);
     PlDirStore(&none);
@@ -34466,7 +34544,8 @@ static int test_io_hal_send(void* userCtx, int type, const void* buf, int sz)
 {
     FWTPM_IO_HAL_TEST_CTX* test = (FWTPM_IO_HAL_TEST_CTX*)userCtx;
 
-    if (sz < 0 || test->outputPos + sz > (int)sizeof(test->output))
+    if (sz < 0 || test->outputPos < 0 ||
+            sz > (int)sizeof(test->output) - test->outputPos)
         return TPM_RC_FAILURE;
     if (sz > 0)
         XMEMCPY(test->output + test->outputPos, buf, (size_t)sz);
@@ -34481,7 +34560,8 @@ static int test_io_hal_recv(void* userCtx, int type, void* buf, int sz)
 
     if (test->failRecv)
         return TPM_RC_FAILURE;
-    if (sz < 0 || test->inputPos + sz > (int)sizeof(test->input))
+    if (sz < 0 || test->inputPos < 0 ||
+            sz > (int)sizeof(test->input) - test->inputPos)
         return TPM_RC_FAILURE;
     if (sz > 0)
         XMEMCPY(buf, test->input + test->inputPos, (size_t)sz);
@@ -43589,8 +43669,9 @@ static UINT32 CreateLoadStorageChild(FWTPM_CTX* ctx, UINT32 parentH)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pos = TPM2_HEADER_SIZE + 4;
     blobSz = 2 + GetU16BE(gRsp + pos); /* outPrivate */
+    AssertTrue(blobSz <= (int)sizeof(blobs) - 2);
     blobSz += 2 + GetU16BE(gRsp + pos + blobSz); /* outPublic */
-    AssertIntLE(blobSz, (int)sizeof(blobs));
+    AssertTrue(blobSz <= (int)sizeof(blobs));
     memcpy(blobs, gRsp + pos, blobSz);
 
     pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Load);
@@ -43670,10 +43751,16 @@ static void test_fwtpm_qualified_name_chain(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pos = TPM2_HEADER_SIZE + 4;
     pos += 2 + GetU16BE(gRsp + pos); /* outPrivate */
+    AssertTrue(pos <= rspSize - 2 && pos <= (int)sizeof(gRsp) - 2);
     pos += 2 + GetU16BE(gRsp + pos); /* outPublic */
     pos += 2 + 4; /* creationData size, empty pcrSelect */
+    AssertTrue(pos <= rspSize - 2 && pos <= (int)sizeof(gRsp) - 2);
     pos += 2 + GetU16BE(gRsp + pos); /* pcrDigest */
     pos += 1; /* locality */
+    AssertTrue(name.size <= sizeof(name.name) &&
+        childQn.size <= sizeof(childQn.name));
+    AssertTrue(pos <= rspSize - 6 - (int)name.size - (int)childQn.size &&
+        pos <= (int)sizeof(gRsp) - 6 - (int)name.size - (int)childQn.size);
     AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_SHA256); pos += 2;
     AssertIntEQ(GetU16BE(gRsp + pos), name.size); pos += 2;
     AssertIntEQ(memcmp(gRsp + pos, name.name, name.size), 0);
@@ -43688,7 +43775,7 @@ static void test_fwtpm_qualified_name_chain(void)
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     pubSz = 2 + GetU16BE(gRsp + TPM2_HEADER_SIZE);
-    AssertIntLE(pubSz, (int)sizeof(pub));
+    AssertTrue(pubSz <= (int)sizeof(pub));
     memcpy(pub, gRsp + TPM2_HEADER_SIZE, pubSz);
     for (i = 0; i < 2; i++) {
         pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
@@ -43728,7 +43815,7 @@ static void test_fwtpm_qualified_name_chain(void)
     FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     savedSz = rspSize - TPM2_HEADER_SIZE;
-    AssertIntLE(savedSz, (int)sizeof(saved));
+    AssertTrue(savedSz > 0 && savedSz <= (int)sizeof(saved));
     memcpy(saved, gRsp + TPM2_HEADER_SIZE, savedSz);
     FlushHandle(&ctx, grandH);
     FlushHandle(&ctx, childH);
@@ -47133,6 +47220,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_loadexternal_keyedhash();
     test_fwtpm_load_private_seed_value();
     test_fwtpm_wrap_private_max_sensitive();
+    test_fwtpm_unwrap_private_oversize();
     test_fwtpm_wrap_private_auth_padding();
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
     test_fwtpm_ecc_unpadded_values();

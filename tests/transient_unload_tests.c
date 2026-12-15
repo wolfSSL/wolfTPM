@@ -497,6 +497,74 @@ static void test_caller_nonce_refresh(void)
 }
 #endif
 
+/* Send the command cmd with its authorization size set to authSz */
+static TPM_RC test_send_auth_size(TPM2_CTX* ctx, CmdInfo_t* info,
+    const byte* cmd, int cmdSz, int authPos, UINT32 authSz)
+{
+    TPM2_Packet packet;
+
+    XMEMCPY(ctx->cmdBuf, cmd, cmdSz);
+    ctx->cmdBuf[authPos - 4] = (byte)(authSz >> 24);
+    ctx->cmdBuf[authPos - 3] = (byte)(authSz >> 16);
+    ctx->cmdBuf[authPos - 2] = (byte)(authSz >> 8);
+    ctx->cmdBuf[authPos - 1] = (byte)authSz;
+    XMEMSET(&packet, 0, sizeof(packet));
+    packet.buf = ctx->cmdBuf;
+    packet.pos = cmdSz;
+    packet.size = (int)sizeof(ctx->cmdBuf);
+    script.cmdSz = 0;
+    return TPM2_SendCommandAuth(ctx, &packet, info);
+}
+
+/* An authorization area that runs past the end of the command is refused
+ * and the command is not sent */
+static void test_command_auth_size(void)
+{
+    static const byte emptyAuth[] = {
+        0, 0, 0, 0,     /* parameterSize */
+        0, 0,           /* nonceTPM */
+        0,              /* sessionAttributes */
+        0, 0            /* hmac */
+    };
+    /* TPM2_Clear: header, one handle, then the authorization size */
+    const int authPos = TPM2_HEADER_SIZE + (int)sizeof(TPM_HANDLE) +
+        (int)sizeof(UINT32);
+    WOLFTPM2_DEV dev;
+    Clear_In in;
+    CmdInfo_t info;
+    byte cmd[TEST_CANNED_MAX];
+    int cmdSz;
+
+    test_setup(&dev);
+    dev.session[0].sessionHandle = TPM_RS_PW;
+    AssertIntEQ(TPM2_SetSessionAuth(dev.session), TPM_RC_SUCCESS);
+    XMEMSET(&in, 0, sizeof(in));
+    in.authHandle = TPM_RH_LOCKOUT;
+    test_canned(TPM_ST_SESSIONS, TPM_RC_SUCCESS, emptyAuth,
+        (int)sizeof(emptyAuth));
+    AssertIntEQ(TPM2_Clear(&in), TPM_RC_SUCCESS);
+    cmdSz = script.cmdSz;
+    XMEMCPY(cmd, script.cmd, cmdSz);
+    /* TPM2_Clear has no parameters: the authorization area fills the rest */
+    AssertIntEQ(test_get_u32(cmd + authPos - 4), cmdSz - authPos);
+
+    XMEMSET(&info, 0, sizeof(info));
+    info.authCnt = 1;
+    info.inHandleCnt = 1;
+    info.flags = CMD_FLAG_AUTH_USER1;
+
+    AssertIntEQ(test_send_auth_size(&dev.ctx, &info, cmd, cmdSz, authPos,
+        (UINT32)(cmdSz - authPos)), TPM_RC_SUCCESS);
+    AssertIntEQ(script.cmdSz, cmdSz);
+    AssertIntEQ(test_send_auth_size(&dev.ctx, &info, cmd, cmdSz, authPos,
+        (UINT32)(cmdSz - authPos + 1)), TPM_RC_SIZE);
+    AssertIntEQ(script.cmdSz, 0);
+    AssertIntEQ(test_send_auth_size(&dev.ctx, &info, cmd, authPos - 1,
+        authPos, 0), TPM_RC_SIZE);
+    AssertIntEQ(script.cmdSz, 0);
+    TPM2_Cleanup(&dev.ctx);
+}
+
 #ifdef WOLFTPM2_USE_WOLF_RNG
 /* A policy session whose PolicySecret is refused is not left loaded */
 static void test_ek_policy_secret_failure(void)
@@ -527,6 +595,7 @@ int main(void)
     test_session_unload();
 #endif
     test_response_tag_downgrade();
+    test_command_auth_size();
     test_read_pcr_guards();
 #if defined(WOLFTPM2_USE_WOLF_RNG) && !defined(NO_HMAC)
     test_caller_nonce_refresh();

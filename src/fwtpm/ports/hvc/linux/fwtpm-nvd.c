@@ -106,10 +106,13 @@ static int write_temp(const char* path, const unsigned char* buf, size_t len,
     char* tmp, size_t tmpSz)
 {
     int fd, rc = -1;
+    mode_t old;
 
     if (snprintf(tmp, tmpSz, "%s.XXXXXX", path) >= (int)tmpSz)
         return -1;
+    old = umask(077);
     fd = mkstemp(tmp);
+    (void)umask(old);
     if (fd < 0)
         return -1;
     if (write_all(fd, buf, len) == 0 && fsync(fd) == 0)
@@ -332,8 +335,11 @@ int main(int argc, char** argv)
         delayMs = 0;
     buf = (unsigned char*)malloc(NV_IMAGE_MAX);
     scratch = (unsigned char*)malloc(NV_IMAGE_MAX);
-    if (buf == NULL || scratch == NULL)
+    if (buf == NULL || scratch == NULL) {
+        free(buf);
+        free(scratch);
         return 1;
+    }
 
     /* A stop while the device is still missing must not kill the daemon
      * before it can store the shutdown image. */

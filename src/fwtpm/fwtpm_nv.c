@@ -4034,6 +4034,7 @@ static int FwNv5LastUsed(FWTPM_CTX* ctx, word32 from, word32 to,
 
 static int FwNv5Damaged(void);
 
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
 /* Look for the void record that sets the tail at from aside. When there is
  * one, *next is where the journal goes on and the chain value is its MAC. */
 static int FwNv5FindVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
@@ -4084,6 +4085,7 @@ static int FwNv5FindVoid(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     }
     return TPM_RC_SUCCESS;
 }
+#endif /* WOLFTPM_FWTPM_NV_APPEND_ONLY */
 
 /* Replay the entries of one commit */
 static int FwNv5Replay(FWTPM_CTX* ctx, word32 pos, word32 end,
@@ -4246,16 +4248,18 @@ static int FwNv5Walk(FWTPM_CTX* ctx, const byte* key, word32 keySz,
         if (!found) {
             /* The tail of a commit that was cut, unless an earlier start
              * has set it aside on write-once media */
+        #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
             if (valueBufP != NULL && img->commits > 0 &&
                     FW_NV_APPEND_ONLY(hal)) {
                 rc = FwNv5FindVoid(ctx, key, keySz, img, start, &start,
                     &found);
             }
-            if (rc != TPM_RC_SUCCESS || !found) {
-                break;
+            if (rc == TPM_RC_SUCCESS && found) {
+                img->end = start;
+                continue;
             }
-            img->end = start;
-            continue;
+        #endif
+            break;
         }
         if (valueBufP != NULL) {
             rc = FwNv5Replay(ctx, start, pos, valueBufP, valueBufSzP);
