@@ -320,6 +320,23 @@ WOLFTPM_API int FWTPM_NV_SaveClock(FWTPM_CTX* ctx);
 
 /*!
     \ingroup wolfTPM_fwTPM_NV
+    \brief Record an orderly TPM2_Shutdown. An append-only journal appends
+    the flags, the Clock checkpoint, the PCR state and audit digest of a
+    Shutdown(STATE), and the orderly-state marker last, instead of the full
+    save that erases and rewrites the journal. Other backends do a full save.
+    The caller sets nvOrderly and shutdownStateSaved first. The DA orderly
+    flag is set here, once the state is committed.
+
+    \return 0 on success; a nonzero error code on I/O error
+
+    \param ctx pointer to an initialized FWTPM_CTX
+
+    \sa FWTPM_NV_Save
+*/
+WOLFTPM_API int FWTPM_NV_SaveShutdown(FWTPM_CTX* ctx);
+
+/*!
+    \ingroup wolfTPM_fwTPM_NV
     \brief Append a single hierarchy policy (digest + alg) to the NV
     journal.
 
@@ -401,6 +418,18 @@ WOLFTPM_API int FWTPM_NV_DeletePersistent(FWTPM_CTX* ctx, UINT32 handle);
     \param slot index into ctx->primaryCache
 */
 WOLFTPM_API int FWTPM_NV_SavePrimaryCache(FWTPM_CTX* ctx, int slot);
+
+/*!
+    \ingroup wolfTPM_fwTPM_NV
+    \brief Record in the NV journal that a primary-key cache entry is gone,
+    so a later journal replay does not restore it.
+
+    \return 0 on success; a nonzero error code on I/O error
+
+    \param ctx pointer to an initialized FWTPM_CTX
+    \param slot index into ctx->primaryCache of an entry still in use
+*/
+WOLFTPM_API int FWTPM_NV_DeletePrimaryCache(FWTPM_CTX* ctx, int slot);
 
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
 /* A non-zero on keeps every NV HAL on the format 4 journal, for the tests

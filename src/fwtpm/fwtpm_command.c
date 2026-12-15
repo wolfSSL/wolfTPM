@@ -1680,10 +1680,28 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         }
     #endif
 
+        /* End the resume in NV before clearing any state it would restore */
+        if (startupType == TPM_SU_CLEAR && stateShutdown) {
+            ctx->shutdownStateSaved = 0;
+            rc = FWTPM_NV_SaveFlags(ctx);
+            if (rc != TPM_RC_SUCCESS) {
+                ctx->shutdownStateSaved = stateShutdown;
+                return rc;
+            }
+        }
+
         if (startupType == TPM_SU_CLEAR) {
-            /* Flush the primary cache and reset PCRs. */
-            for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
-                FwPrimaryCacheFree(&ctx->primaryCache[i]);
+            /* Flush the primary cache and reset PCRs. A NULL hierarchy
+             * entry is dead with the old null seed, so the journal must not
+             * bring it back on a later resume. */
+            for (i = 0; rc == 0 && i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+                if (ctx->primaryCache[i].used &&
+                        ctx->primaryCache[i].hierarchy == TPM_RH_NULL) {
+                    rc = FWTPM_NV_DeletePrimaryCache(ctx, i);
+                }
+                if (rc == 0) {
+                    FwPrimaryCacheFree(&ctx->primaryCache[i]);
+                }
             }
             XMEMSET(ctx->pcrDigest, 0, sizeof(ctx->pcrDigest));
             /* A staged TPM2_PCR_Allocate takes effect here, and only here */
@@ -1842,7 +1860,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             ctx->shutdownStateSaved = 0;
             rc = FWTPM_NV_SaveFlags(ctx);
             if (rc != TPM_RC_SUCCESS) {
-                ctx->shutdownStateSaved = stateShutdown;
+                ctx->shutdownStateSaved = (startupType == TPM_SU_STATE);
                 ctx->resetCount = oldResetCount;
                 ctx->restartCount = oldRestartCount;
             }
@@ -1956,16 +1974,11 @@ static TPM_RC FwCmd_Shutdown(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
          * Startup flushes them (see FwCmd_Startup), so a session that
          * authorized this command can still authorize its response. */
 
-    #ifndef FWTPM_NO_DA
-        /* Mark a clean orderly checkpoint so the next startup applies no
-         * non-orderly DA penalty. */
-        ctx->orderly = 1;
-    #endif
         oldShutdownState = ctx->shutdownStateSaved;
         oldOrderly = ctx->nvOrderly;
         ctx->nvOrderly = 1;
         ctx->shutdownStateSaved = (shutdownType == TPM_SU_STATE);
-        rc = FWTPM_NV_Save(ctx);
+        rc = FWTPM_NV_SaveShutdown(ctx);
         if (rc != TPM_RC_SUCCESS) {
             ctx->shutdownStateSaved = oldShutdownState;
             ctx->nvOrderly = oldOrderly;

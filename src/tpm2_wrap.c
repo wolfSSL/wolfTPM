@@ -2514,11 +2514,17 @@ int wolfTPM2_Cleanup_ex(WOLFTPM2_DEV* dev, int doShutdown)
 
 int wolfTPM2_Cleanup(WOLFTPM2_DEV* dev)
 {
-#if defined(WOLFTPM_WINAPI)
-    return wolfTPM2_Cleanup_ex(dev, 0);
-#else
-    return wolfTPM2_Cleanup_ex(dev, 1);
+    int doShutdown = 1;
+
+    /* An OS TPM driver owns Startup and Shutdown, as in wolfTPM2_Init_ex */
+#if defined(WOLFTPM_WINAPI) || defined(WOLFTPM_LINUX_DEV)
+    doShutdown = 0;
+#elif defined(WOLFTPM_LINUX_DEV_AUTODETECT)
+    if (dev != NULL && dev->ctx.fd >= 0) {
+        doShutdown = 0;
+    }
 #endif
+    return wolfTPM2_Cleanup_ex(dev, doShutdown);
 }
 
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC) && \

@@ -89,7 +89,7 @@ jobs:
           - name: slb9670
             wolftpm_config: --enable-infineon=slb9670 --disable-fwtpm
             needs_swtpm: false
-            test_command: "make tests/unit.test && ./tests/unit.test --tpm12-parse && make -C examples/firmware && make -C examples/firmware check"
+            test_command: "make tests/unit.test && ./tests/unit.test --tpm12-parse && ./tests/unit.test --cleanup-shutdown && make -C examples/firmware && make -C examples/firmware check"
           # Infineon SLB9670 without the wrapper (compile-only)
           - name: slb9670-nowrapper
             wolftpm_config: --enable-infineon=slb9670 --disable-wrapper --disable-fwtpm
@@ -219,24 +219,26 @@ jobs:
             wolftpm_config: --enable-mmio --disable-fwtpm
             needs_swtpm: false
 
-          # Linux kernel TPM driver (build-only; CI runner has no /dev/tpm*).
+          # Linux kernel TPM driver. The CI runner has no /dev/tpm*, so only the
+          # Cleanup test runs.
           - name: devtpm
             wolftpm_config: --enable-devtpm
             needs_swtpm: false
-            test_command: "true"
+            test_command: "make tests/unit.test && ./tests/unit.test --cleanup-shutdown"
 
           # Kernel-device autodetect: /dev/tpmrm0 -> /dev/tpm0 -> SPI fallback.
           # The only entry defining WOLFTPM_LINUX_DEV_AUTODETECT, so it is also
           # the only one compiling that path's DEBUG_WOLFTPM code -- hence
           # --enable-debug, which keeps those printfs under a compiler.
-          # Build-only: the runner has no /dev/tpm* and this config cannot talk
-          # to swtpm, so wolfTPM2_Init has no transport and unit.test fails at
-          # its first assertion. Runtime coverage needs a self-hosted runner
-          # with a kernel-bound TPM -- see docs/DEVTPM.md.
+          # The runner has no /dev/tpm* and this config cannot talk to swtpm, so
+          # wolfTPM2_Init has no transport and the full unit.test fails at its
+          # first assertion. Only the Cleanup test runs here. Full runtime
+          # coverage needs a self-hosted runner with a kernel-bound TPM -- see
+          # docs/DEVTPM.md.
           - name: devtpm-autodetect
             wolftpm_config: --enable-autodetect --enable-debug
             needs_swtpm: false
-            test_command: "true"
+            test_command: "make tests/unit.test && ./tests/unit.test --cleanup-shutdown"
 
           # Negative tests: configure must error on conflicting flag combos,
           # and we verify the SPECIFIC error message (not just a non-zero

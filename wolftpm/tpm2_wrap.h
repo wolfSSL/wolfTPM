@@ -409,7 +409,9 @@ WOLFTPM_API int wolfTPM2_OpenExisting(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb, void*
 /*!
     \ingroup wolfTPM2_Wrappers
     \brief Easy to use TPM and wolfcrypt deinitialization
-    \note Calls wolfTPM2_Cleanup_ex with appropriate doShutdown parameter
+    \note Calls wolfTPM2_Cleanup_ex. Sends TPM2_Shutdown(CLEAR) unless an OS
+    TPM driver (Linux /dev/tpm*, Windows TBS) is in use, which owns Startup
+    and Shutdown.
 
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO communication)
