@@ -22759,8 +22759,13 @@ static void test_fwtpm_unwrap_private_oversize(void)
     TPM2B_DIGEST seed, seedOut;
     UINT16 sensType = 0;
     int derOutSz = 0;
-    /* integrity, then the IV with its size, then the sensitive size */
+    /* integrity, then the IV (sized, except in the 4.2 format), then the
+     * sensitive size */
+#ifdef FWTPM_NV_COMPAT_4_2
+    const int sizePos = 2 + WC_SHA256_DIGEST_SIZE + AES_BLOCK_SIZE;
+#else
     const int sizePos = 2 + WC_SHA256_DIGEST_SIZE + 2 + AES_BLOCK_SIZE;
+#endif
     const int encSensSz = (int)FWTPM_MAX_SENSITIVE_SIZE + 1;
 
     memset(&ctx, 0, sizeof(ctx));
@@ -22786,8 +22791,10 @@ static void test_fwtpm_unwrap_private_oversize(void)
     AssertIntEQ(FwWrapPrivate(&ctx, parent, &ctx.rng, &name,
         TPM_ALG_KEYEDHASH, &auth, der, (int)sizeof(der), &seed, &priv),
         TPM_RC_SUCCESS);
+#ifndef FWTPM_NV_COMPAT_4_2
     AssertIntEQ(GetU16BE(priv.buffer + 2 + WC_SHA256_DIGEST_SIZE),
         AES_BLOCK_SIZE);
+#endif
     PutU16BE(priv.buffer + sizePos, (UINT16)encSensSz);
     AssertIntEQ(sizePos + 2 + encSensSz <= (int)sizeof(priv.buffer), 1);
     priv.size = (UINT16)(sizePos + 2 + encSensSz);
