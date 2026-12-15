@@ -6370,6 +6370,98 @@ static void test_TPM2_KDFe_MultiHash(void)
 #endif
 }
 
+/* Keys below the FIPS HMAC minimum, including an empty one */
+static void test_TPM2_HmacCompute_ShortKey(void)
+{
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_HMAC)
+    static const byte key[] = "xxxxxxxxxxxxx";
+    static const byte msg[] = "wolfTPM";
+    static const word32 keySzs[3] = { 0, 3, 13 };
+    static const byte exp256[3][WC_SHA256_DIGEST_SIZE] = {
+        {
+            0x0a, 0x49, 0x81, 0x96, 0x36, 0x9d, 0x00, 0xc7,
+            0xf0, 0xc9, 0x89, 0xdc, 0xdc, 0xd4, 0xb0, 0x71,
+            0xe2, 0xdc, 0xf4, 0x8b, 0x43, 0xd3, 0x20, 0xb9,
+            0x89, 0xfa, 0x45, 0x1e, 0x02, 0xd4, 0x9e, 0x62
+        },
+        {
+            0x72, 0xfb, 0xa9, 0x20, 0x9b, 0xf5, 0xab, 0xca,
+            0x1c, 0x78, 0x1a, 0x19, 0xf4, 0xa9, 0xce, 0x01,
+            0x79, 0x02, 0xbf, 0x34, 0x4b, 0x1e, 0x14, 0xf3,
+            0xfa, 0xfb, 0x54, 0xff, 0xff, 0xdd, 0xf9, 0x8b
+        },
+        {
+            0x2d, 0xd7, 0x0f, 0x4b, 0x9e, 0x41, 0x65, 0x71,
+            0xcf, 0x8a, 0x90, 0x4d, 0x67, 0x28, 0xe6, 0xbe,
+            0x64, 0x85, 0xc0, 0xb2, 0x4d, 0xa7, 0x77, 0x90,
+            0xe0, 0x52, 0xa1, 0x00, 0x4a, 0xb2, 0x44, 0xa5
+        }
+    };
+#ifdef WOLFSSL_SHA384
+    static const byte exp384[3][WC_SHA384_DIGEST_SIZE] = {
+        {
+            0x9f, 0x88, 0x22, 0xd7, 0x47, 0x58, 0xa3, 0xf3,
+            0xb4, 0xac, 0x8c, 0x9a, 0xc7, 0x84, 0xf8, 0xc0,
+            0xde, 0x52, 0x81, 0x3c, 0x3a, 0x2f, 0xda, 0x09,
+            0xf8, 0xe2, 0x53, 0x3b, 0xef, 0xc9, 0xf8, 0x20,
+            0x61, 0xb3, 0xd9, 0x03, 0x3f, 0x6d, 0xd1, 0x91,
+            0x16, 0x86, 0xfc, 0x4c, 0xab, 0xd8, 0xc9, 0xd0
+        },
+        {
+            0xb2, 0x48, 0x35, 0x49, 0xc4, 0x15, 0x45, 0x19,
+            0x9a, 0x95, 0x10, 0x40, 0xb0, 0xf3, 0xf0, 0xd5,
+            0xf5, 0xb1, 0x0f, 0xbc, 0xff, 0xb9, 0xf1, 0xca,
+            0x7b, 0xb5, 0x54, 0x9b, 0xbc, 0xd6, 0x6b, 0x77,
+            0x81, 0x3d, 0xfc, 0x31, 0xe9, 0x97, 0xb3, 0x48,
+            0x0e, 0x5b, 0x1c, 0x1b, 0x78, 0xa1, 0x3f, 0xb3
+        },
+        {
+            0x3f, 0x53, 0x6f, 0xfb, 0xc3, 0xb2, 0x6a, 0x3a,
+            0xf0, 0x45, 0xba, 0x13, 0x0f, 0x7f, 0x6e, 0xd8,
+            0xd4, 0xb5, 0x11, 0x54, 0x8a, 0x11, 0x89, 0xa7,
+            0xba, 0xdc, 0xaf, 0xfd, 0x97, 0x26, 0x14, 0x92,
+            0x9f, 0x70, 0xe6, 0xba, 0xb5, 0x08, 0xaf, 0x7c,
+            0x9b, 0x01, 0x86, 0x7c, 0xa9, 0x50, 0xb8, 0xea
+        }
+    };
+#endif
+    byte mac[WC_MAX_DIGEST_SIZE];
+    word32 macSz;
+    int i;
+
+#if defined(HAVE_FIPS) && \
+    (!defined(HAVE_FIPS_VERSION) || HAVE_FIPS_VERSION < 6)
+    /* these modules have no way to allow a short key */
+    for (i = 0; i < 3; i++) {
+        macSz = (word32)sizeof(mac);
+        AssertIntEQ(TPM2_HmacCompute(TPM_ALG_SHA256, key, keySzs[i],
+            msg, (word32)sizeof(msg) - 1, NULL, 0, mac, &macSz),
+            HMAC_MIN_KEYLEN_E);
+    }
+    (void)exp256;
+#ifdef WOLFSSL_SHA384
+    (void)exp384;
+#endif
+#else
+    for (i = 0; i < 3; i++) {
+        macSz = (word32)sizeof(mac);
+        AssertIntEQ(TPM2_HmacCompute(TPM_ALG_SHA256, key, keySzs[i],
+            msg, (word32)sizeof(msg) - 1, NULL, 0, mac, &macSz), 0);
+        AssertIntEQ(macSz, WC_SHA256_DIGEST_SIZE);
+        AssertIntEQ(XMEMCMP(mac, exp256[i], WC_SHA256_DIGEST_SIZE), 0);
+    #ifdef WOLFSSL_SHA384
+        macSz = (word32)sizeof(mac);
+        AssertIntEQ(TPM2_HmacCompute(TPM_ALG_SHA384, key, keySzs[i],
+            msg, (word32)sizeof(msg) - 1, NULL, 0, mac, &macSz), 0);
+        AssertIntEQ(macSz, WC_SHA384_DIGEST_SIZE);
+        AssertIntEQ(XMEMCMP(mac, exp384[i], WC_SHA384_DIGEST_SIZE), 0);
+    #endif
+    }
+#endif
+    printf("Test TPM Wrapper:\tHmacCompute short keys:\tPassed\n");
+#endif
+}
+
 /* Exercise HmacCompute concat path (data2 != NULL) and multi-hash
  * branches. Reference result is computed by feeding the same bytes in
  * one call (data1 || data2) and comparing. */
@@ -11574,7 +11666,10 @@ static void test_wolfTPM2_CryptoDevCb_MlDsaSign(void)
 
 static void test_wolfTPM2_CryptoDevCb_KeyId(void)
 {
+/* FIPS wolfCrypt ignores the devId of a key, so a key id never reaches the
+ * TPM */
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(HAVE_FIPS) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLF_PRIVATE_KEY_ID) && \
     defined(HAVE_ECC) && defined(HAVE_ECC_KEY_IMPORT) && \
     defined(HAVE_ECC_KEY_EXPORT) && !defined(WC_NO_RNG) && \
@@ -11779,6 +11874,7 @@ static void test_wolfTPM2_CryptoDevCb_KeyId(void)
 static void test_wolfTPM2_CryptoDevCb_TransientKeyId(void)
 {
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(HAVE_FIPS) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLF_PRIVATE_KEY_ID) && \
     defined(HAVE_ECC) && defined(HAVE_ECC_KEY_IMPORT) && \
     defined(HAVE_ECC_KEY_EXPORT) && !defined(WC_NO_RNG)
@@ -12055,6 +12151,7 @@ static void test_wolfTPM2_CryptoDevCb_TransientKeyId(void)
 }
 
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(HAVE_FIPS) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLF_PRIVATE_KEY_ID) && \
     !defined(NO_RSA) && defined(HAVE_ECC) && !defined(WC_NO_RNG)
 /* Creates a transient key from publicTemplate and writes its handle to id */
@@ -12074,6 +12171,7 @@ static void test_KeyIdLoad(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* srk,
 static void test_wolfTPM2_CryptoDevCb_KeyIdRefused(void)
 {
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(HAVE_FIPS) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLF_PRIVATE_KEY_ID) && \
     !defined(NO_RSA) && defined(HAVE_ECC) && !defined(WC_NO_RNG)
     int rc;
@@ -12295,6 +12393,7 @@ static void test_wolfTPM2_CryptoDevCb_KeyIdRefused(void)
 static void test_wolfTPM2_CryptoDevCb_MlDsaKeyId(void)
 {
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
+    !defined(HAVE_FIPS) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLF_PRIVATE_KEY_ID) && \
     defined(WOLFTPM_MLDSA_SIGN) && !defined(WC_NO_RNG) && \
     !defined(WOLFSSL_MLDSA_VERIFY_ONLY) && !defined(WOLFSSL_MLDSA_NO_SIGN) && \
@@ -14367,7 +14466,9 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
     /* P-256 -> AES-128 */
     AssertIntEQ(wc_ecc_init(&eccKey), 0);
     AssertIntEQ(wc_ecc_make_key_ex(&rng, 32, &eccKey, ECC_SECP256R1), 0);
+    PRIVATE_KEY_UNLOCK();
     derSz = wc_EccKeyToDer(&eccKey, derBuf, (word32)sizeof(derBuf));
+    PRIVATE_KEY_LOCK();
     AssertIntGT(derSz, 0);
     XMEMSET(&pub, 0, sizeof(pub));
     rc = wolfTPM2_DecodeEccDer(derBuf, (word32)derSz, &pub, NULL,
@@ -14382,7 +14483,9 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
     /* P-384 -> AES-256 */
     AssertIntEQ(wc_ecc_init(&eccKey), 0);
     AssertIntEQ(wc_ecc_make_key_ex(&rng, 48, &eccKey, ECC_SECP384R1), 0);
+    PRIVATE_KEY_UNLOCK();
     derSz = wc_EccKeyToDer(&eccKey, derBuf, (word32)sizeof(derBuf));
+    PRIVATE_KEY_LOCK();
     AssertIntGT(derSz, 0);
     XMEMSET(&pub, 0, sizeof(pub));
     rc = wolfTPM2_DecodeEccDer(derBuf, (word32)derSz, &pub, NULL,
@@ -14534,8 +14637,10 @@ static void test_wolfTPM2_RsaMaxKeyBits(void)
         &rng), 0);
     eSz = (word32)sizeof(e);
     nSz = dSz = pSz = qSz = (word32)sizeof(n);
+    PRIVATE_KEY_UNLOCK();
     AssertIntEQ(wc_RsaExportKey(&wolfKey, e, &eSz, n, &nSz, d, &dSz, p, &pSz,
         q, &qSz), 0);
+    PRIVATE_KEY_LOCK();
     rc = wolfTPM2_LoadRsaPrivateKey(&dev, &srk, &imported, n, nSz,
         WC_RSA_EXPONENT, q, qSz);
     AssertIntEQ(rc, 0);
@@ -16315,6 +16420,7 @@ int unit_tests(int argc, char *argv[])
     test_TPM2_AesCfbRoundtrip();
     test_TPM2_KDFa_MultiHash();
     test_TPM2_KDFe_MultiHash();
+    test_TPM2_HmacCompute_ShortKey();
     test_TPM2_HmacCompute_MultiHash();
     test_TPM2_HashCompute_MultiHash();
     test_TPM2_KDF_Errors();

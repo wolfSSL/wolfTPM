@@ -99,38 +99,38 @@ int TPM2_KDFa_ex(
 
         /* HMAC key */
         if (keyIn != NULL && keyInSz > 0) {
-            ret = wc_HmacSetKey(&hmac_ctx, hashType, keyIn, keyInSz);
+            ret = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, keyIn, keyInSz);
         }
         else {
-            ret = wc_HmacSetKey(&hmac_ctx, hashType, NULL, 0);
+            ret = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, NULL, 0);
         }
         /* counter (big-endian) */
         if (ret == 0) {
             TPM2_Packet_U32ToByteArray(counter, uint32Buf);
-            ret = wc_HmacUpdate(&hmac_ctx, uint32Buf,
+            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, uint32Buf,
                 (word32)sizeof(uint32Buf));
         }
         /* label (including null terminator) */
         if (ret == 0 && label != NULL) {
-            ret = wc_HmacUpdate(&hmac_ctx, (const byte*)label, lLen);
+            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, (const byte*)label, lLen);
         }
         /* contextU */
         if (ret == 0 && contextU != NULL && contextUSz > 0) {
-            ret = wc_HmacUpdate(&hmac_ctx, contextU, contextUSz);
+            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, contextU, contextUSz);
         }
         /* contextV */
         if (ret == 0 && contextV != NULL && contextVSz > 0) {
-            ret = wc_HmacUpdate(&hmac_ctx, contextV, contextVSz);
+            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, contextV, contextVSz);
         }
         /* sizeInBits (big-endian) */
         if (ret == 0) {
             TPM2_Packet_U32ToByteArray(sizeInBits, uint32Buf);
-            ret = wc_HmacUpdate(&hmac_ctx, uint32Buf,
+            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, uint32Buf,
                 (word32)sizeof(uint32Buf));
         }
         /* finalize */
         if (ret == 0) {
-            ret = wc_HmacFinal(&hmac_ctx, hash);
+            ret = WOLFTPM_HMAC_FINAL(&hmac_ctx, hash);
         }
         if (ret != 0) {
             break;
@@ -439,15 +439,15 @@ int TPM2_HmacCompute(
 
     rc = wc_HmacInit(&hmac, NULL, INVALID_DEVID);
     if (rc == 0) {
-        rc = wc_HmacSetKey(&hmac, hashType, key, keySz);
+        rc = WOLFTPM_HMAC_SETKEY(&hmac, hashType, key, keySz);
         if (rc == 0) {
-            rc = wc_HmacUpdate(&hmac, data, dataSz);
+            rc = WOLFTPM_HMAC_UPDATE(&hmac, data, dataSz);
         }
         if (rc == 0 && data2 != NULL && data2Sz > 0) {
-            rc = wc_HmacUpdate(&hmac, data2, data2Sz);
+            rc = WOLFTPM_HMAC_UPDATE(&hmac, data2, data2Sz);
         }
         if (rc == 0) {
-            rc = wc_HmacFinal(&hmac, digest);
+            rc = WOLFTPM_HMAC_FINAL(&hmac, digest);
         }
         wc_HmacFree(&hmac);
         /* Wipe residual key material from the stack Hmac object. */

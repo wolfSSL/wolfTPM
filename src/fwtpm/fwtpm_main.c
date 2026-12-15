@@ -202,7 +202,9 @@ static int fwtpmSpdmGenIdentityKey(byte* privOut, word32 privCap,
     }
     if (rc == 0) {
         privSz = sizeof(tmpX);
+        PRIVATE_KEY_UNLOCK();
         rc = wc_ecc_export_private_only(&key, tmpX, &privSz);
+        PRIVATE_KEY_LOCK();
         if (rc == 0) {
             if (privSz > 48) {
                 /* Fail loudly - silently leaving privOut zeroed would

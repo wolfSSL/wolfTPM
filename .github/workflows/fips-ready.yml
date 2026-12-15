@@ -1,0 +1,109 @@
+name: FIPS Ready Test
+# Builds the fwTPM and the wolfTPM client against public wolfSSL FIPS Ready
+# bundles, so the FIPS-only wolfCrypt code paths get tested.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '**' ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fips_ready:
+    name: FIPS Ready ${{ matrix.bundle }} ${{ matrix.name }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fwTPM needs wc_RsaSetRNG in FIPS mode, so 5.9.2 is the oldest
+        # bundle; latest follows new releases.
+        bundle: [ '5.9.2', 'latest' ]
+        name: [ 'fwtpm', 'fwtpm-v185' ]
+        include:
+          - name: fwtpm
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+          - name: fwtpm-v185
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185
+    steps:
+      - name: Checkout wolfTPM
+        uses: actions/checkout@v4
+        with:
+          path: wolftpm
+          persist-credentials: false
+
+      - name: Checkout the FIPS Ready fetch script
+        uses: actions/checkout@v4
+        with:
+          repository: wolfSSL/wolfProvider
+          # Pinned so only a reviewed fetch script runs here; bump to update it.
+          ref: ba69be5b7b7ff2cb60f63cfa291be9cef4dbfc4b
+          path: wolfprovider
+          persist-credentials: false
+          sparse-checkout: scripts/fetch-fips-ready.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Fetch the FIPS Ready bundle
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          VER="$BUNDLE"
+          if [ "$VER" = "latest" ]; then
+            VER=$(./wolfprovider/scripts/fetch-fips-ready.sh --latest)
+          fi
+          ./wolfprovider/scripts/fetch-fips-ready.sh "$VER" --dest "$GITHUB_WORKSPACE"
+          echo "FIPS_READY_DIR=$GITHUB_WORKSPACE/wolfssl-$VER-gplv3-fips-ready" >> "$GITHUB_ENV"
+
+      - name: Build wolfSSL FIPS Ready
+        run: |
+          cd "$FIPS_READY_DIR"
+          python3 "$GITHUB_WORKSPACE/wolftpm/.github/scripts/fips-ready-test-fix.py" \
+            wolfcrypt/test/test.c
+          ./configure --enable-fips=ready --enable-wolftpm --enable-pkcallbacks \
+            --enable-keygen --enable-experimental --enable-mldsa --enable-mlkem \
+            --enable-sha3 \
+            CFLAGS="-DWC_RSA_NO_PADDING -DWOLFSSL_PUBLIC_MP -DWOLFSSL_PUBLIC_ECC_ADD_DBL"
+          # Only what wolfTPM uses: wolfSSL's own unit test does not link
+          # with crypto callbacks in the 5.9.4 bundle.
+          TARGETS="src/libwolfssl.la wolfcrypt/test/testwolfcrypt \
+            examples/server/server examples/client/client"
+          make -j$(nproc) $TARGETS
+          ./fips-hash.sh
+          make -j$(nproc) $TARGETS
+          ./wolfcrypt/test/testwolfcrypt
+          sudo make install-exec-am install-data-am
+          sudo ldconfig
+
+      - name: Build wolfTPM
+        working-directory: ./wolftpm
+        run: |
+          ./autogen.sh
+          ./configure ${{ matrix.wolftpm_config }}
+          make -j$(nproc)
+          grep -qw HAVE_FIPS /usr/local/include/wolfssl/options.h
+
+      - name: Run tests (make check)
+        working-directory: ./wolftpm
+        run: |
+          WOLFSSL_PATH="$FIPS_READY_DIR" FWTPM_USE_FIXED_PORT=1 \
+          sudo -E unshare --net /bin/bash -c '
+            set -e
+            ip link set lo up
+            make check
+          '
+
+      - name: Print test logs on failure
+        if: failure()
+        working-directory: ./wolftpm
+        run: |
+          tail -n 100 tests/*.log run.out 2>/dev/null || true
