@@ -22744,6 +22744,62 @@ static void test_fwtpm_wrap_private_max_sensitive(void)
     fwtpm_pass("Private blob maximum sensitive:", 0);
 }
 
+/* A private blob whose encrypted sensitive area is larger than
+ * FWTPM_MAX_SENSITIVE_SIZE is refused before it is decrypted. */
+static void test_fwtpm_unwrap_private_oversize(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_Object* parent;
+    UINT32 parentH;
+    static byte der[64];
+    static byte derOut[FWTPM_MAX_PRIVKEY_DER];
+    static TPM2B_PRIVATE priv;
+    TPM2B_NAME name;
+    TPM2B_AUTH auth, authOut;
+    TPM2B_DIGEST seed, seedOut;
+    UINT16 sensType = 0;
+    int derOutSz = 0;
+    /* integrity, then the IV with its size, then the sensitive size */
+    const int sizePos = 2 + WC_SHA256_DIGEST_SIZE + 2 + AES_BLOCK_SIZE;
+    const int encSensSz = (int)FWTPM_MAX_SENSITIVE_SIZE + 1;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+#ifdef HAVE_ECC
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+#else
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+#endif
+    AssertIntNE(parentH, 0);
+    parent = TransientObj(&ctx, parentH);
+
+    memset(&name, 0, sizeof(name));
+    name.size = 2 + WC_SHA256_DIGEST_SIZE;
+    PutU16BE(name.name, TPM_ALG_SHA256);
+    memset(der, 0x6B, sizeof(der));
+    memset(&auth, 0, sizeof(auth));
+    memset(&priv, 0, sizeof(priv));
+    memset(&authOut, 0, sizeof(authOut));
+    memset(&seed, 0, sizeof(seed));
+    memset(&seedOut, 0, sizeof(seedOut));
+
+    AssertIntEQ(FwWrapPrivate(&ctx, parent, &ctx.rng, &name,
+        TPM_ALG_KEYEDHASH, &auth, der, (int)sizeof(der), &seed, &priv),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(priv.buffer + 2 + WC_SHA256_DIGEST_SIZE),
+        AES_BLOCK_SIZE);
+    PutU16BE(priv.buffer + sizePos, (UINT16)encSensSz);
+    AssertIntEQ(sizePos + 2 + encSensSz <= (int)sizeof(priv.buffer), 1);
+    priv.size = (UINT16)(sizePos + 2 + encSensSz);
+    AssertIntEQ(FwUnwrapPrivate(&ctx, parent, &name, &priv, &sensType,
+        &authOut, derOut, &derOutSz, &seedOut), TPM_RC_FAILURE);
+    AssertIntEQ(derOutSz, 0);
+
+    FlushHandle(&ctx, parentH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Private blob oversized sensitive:", 0);
+}
+
 /* The size of a private blob does not depend on the length of the authValue,
  * other than in one for wolfTPM 4.2.0, and unwrapping gives the authValue
  * back without the padding. */
@@ -46153,6 +46209,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_loadexternal_keyedhash();
     test_fwtpm_load_private_seed_value();
     test_fwtpm_wrap_private_max_sensitive();
+    test_fwtpm_unwrap_private_oversize();
     test_fwtpm_wrap_private_auth_padding();
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
     test_fwtpm_ecc_unpadded_values();
