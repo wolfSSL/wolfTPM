@@ -37441,8 +37441,22 @@ static int fwtpm_get_config(FWTPM_CTX* ctx, UINT32 configuration,
 static void test_fwtpm_set_capability(void)
 {
     FWTPM_CTX ctx;
-    int rc, rspSize, cmdSz;
+    int rc, rspSize, cmdSz, i;
+    UINT32 cap;
     byte enable = 0xFF, lock = 0xFF;
+    /* In TPMI_RH_HIERARCHY_AUTH+ but not the Platform authorization that
+     * TPM_CAP_CONFIGS (0x81C90001) requires */
+    static const TPM_HANDLE wrongAuth[] = {
+        TPM_RH_OWNER, TPM_RH_ENDORSEMENT, TPM_RH_LOCKOUT, TPM_RH_NULL
+    };
+    /* Outside TPMI_RH_HIERARCHY_AUTH+ */
+    static const TPM_HANDLE wrongType[] = {
+        TPM_RH_AUTH_00, TPM_RH_PLATFORM_NV, TRANSIENT_FIRST, NV_INDEX_FIRST
+    };
+    /* Not settable, a reserved bit, a reserved authorization field */
+    static const UINT32 badCap[] = {
+        TPM_CAP_TPM_PROPERTIES, 0x91C90001UL, 0x86000001UL
+    };
 
     memset(&ctx, 0, sizeof(ctx));
     rc = fwtpm_test_startup(&ctx);
@@ -37455,20 +37469,55 @@ static void test_fwtpm_set_capability(void)
     AssertIntEQ(lock, 0);
 
     /* Only platformAuth may write */
-    cmdSz = fwtpm_build_set_capability(TPM_RH_OWNER, TPM_CAP_CONFIGS,
-        TPM_PT_CONFIG_SPDM_PSK, 1, 0);
+    for (i = 0; i < (int)(sizeof(wrongAuth) / sizeof(wrongAuth[0])); i++) {
+        cmdSz = fwtpm_build_set_capability(wrongAuth[i], TPM_CAP_CONFIGS,
+            TPM_PT_CONFIG_SPDM_PSK, 1, 0);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_AUTH_TYPE);
+    }
+
+    /* A handle outside TPMI_RH_HIERARCHY_AUTH+ fails ahead of its
+     * authorization */
+    for (i = 0; i < (int)(sizeof(wrongType) / sizeof(wrongType[0])); i++) {
+        cmdSz = fwtpm_build_set_capability(wrongType[i], TPM_CAP_CONFIGS,
+            TPM_PT_CONFIG_SPDM_PSK, 1, 0);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+    }
+
+    /* A setCapabilityData size other than one TPMS_TAGGED_CONFIG */
+    cmdSz = fwtpm_build_set_capability(TPM_RH_PLATFORM, TPM_CAP_CONFIGS,
+        TPM_PT_CONFIG_ENCRYPTDECRYPT2, 1, 0);
+    PutU16BE(gCmd + cmdSz - 12, 11);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_AUTH_TYPE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
 
     /* A capability other than TPM_CAP_CONFIGS is refused */
-    cmdSz = fwtpm_build_set_capability(TPM_RH_PLATFORM,
-        TPM_CAP_TPM_PROPERTIES, 0, 1, 0);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    for (i = 0; i < (int)(sizeof(badCap) / sizeof(badCap[0])); i++) {
+        cmdSz = fwtpm_build_set_capability(TPM_RH_PLATFORM, badCap[i], 0,
+            1, 0);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    }
+
+    /* The authorization field of every settable capability */
+    for (i = 0; i < 16; i++) {
+        cap = 0x80000000UL | ((UINT32)i << 24);
+        AssertIntEQ(FwSetCapAuthMatches(cap, TPM_RH_NULL), i == 0);
+        AssertIntEQ(FwSetCapAuthMatches(cap, TPM_RH_PLATFORM),
+            i == 1 || i == 3);
+        AssertIntEQ(FwSetCapAuthMatches(cap, TPM_RH_OWNER), i == 2 || i == 3);
+        AssertIntEQ(FwSetCapAuthMatches(cap, TPM_RH_ENDORSEMENT), i == 4);
+        AssertIntEQ(FwSetCapAuthMatches(cap, TPM_RH_LOCKOUT), i == 5);
+    }
 
     /* An unknown configuration identifier is refused */
     cmdSz = fwtpm_build_set_capability(TPM_RH_PLATFORM, TPM_CAP_CONFIGS,
@@ -37476,7 +37525,7 @@ static void test_fwtpm_set_capability(void)
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
 
     /* Enable without locking, then read it back */
     cmdSz = fwtpm_build_set_capability(TPM_RH_PLATFORM, TPM_CAP_CONFIGS,
@@ -37516,7 +37565,7 @@ static void test_fwtpm_set_capability(void)
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
     AssertIntEQ(fwtpm_get_config(&ctx, TPM_PT_CONFIG_SPDM_PSK,
         &enable, &lock), 0);
     AssertIntEQ(enable, 1);
@@ -37589,7 +37638,7 @@ static void test_fwtpm_set_capability_persists(void)
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
 
     /* And both survive TPM2_Clear */
     pos = 0;

@@ -369,7 +369,7 @@ Annex C は `TPM_ALG_KDF2` のみをサポートすると述べているため�
 
 ## 設定可能な機能構成 (Version 184)
 
-`TPM2_SetCapability` は、プラットフォーム認可の下で 1 回の呼び出しごとに 1 個の `TPMS_TAGGED_CONFIG` を書き込みます。Part 2 Table 137 が `TPMU_SET_CAPABILITIES` の定義を TCG のレジストリに委ねているため、規範的なメンバー一覧が存在しません。そのため受け付けるケイパビリティは `TPM_CAP_CONFIGS` (`0x81C90001`) のみで、これは wolfTPM のクライアント側が既に送信している構造と一致します。それ以外のケイパビリティ、認識できない `TPM_PT_CONFIG_*`、および `lock` が既に SET されている構成への書き込みは `TPM_RC_VALUE` を返します。最後のケースを区別できる `TPM_RC_LOCKED` は存在しません。
+`TPM2_SetCapability` は、1 回の呼び出しごとに 1 個の `TPMS_TAGGED_CONFIG` を書き込みます。必要な認可はケイパビリティのビット 27:24 で決まり (Part 2 Section 6.12.1, v1.85 では Table 26, v1.84 では Table 28)、`TPM_CAP_CONFIGS` ではプラットフォーム認可です。Part 2 Table 137 が `TPMU_SET_CAPABILITIES` の定義を TCG のレジストリに委ねているため、規範的なメンバー一覧が存在しません。そのため受け付けるケイパビリティは `TPM_CAP_CONFIGS` (`0x81C90001`) のみで、これは wolfTPM のクライアント側が既に送信している構造と一致します。`TPMI_RH_HIERARCHY_AUTH+` に含まれない `authHandle` は認可処理より前にハンドル 1 の `TPM_RC_VALUE` を返し、それ以外の階層は `TPM_RC_AUTH_TYPE` を返します。それ以外のケイパビリティ、認識できない `TPM_PT_CONFIG_*`、および `lock` が既に SET されている構成への書き込みはパラメータ 1 の `TPM_RC_VALUE` を返します。最後のケースを区別できる `TPM_RC_LOCKED` は存在しません。物理的プレゼンスのコマンド一覧は実装していないため、本コマンドのプラットフォーム認可で物理的プレゼンスが求められることはありません。ただし認可ポリシーでは `TPM2_PolicyPhysicalPresence` を引き続き使用できます。
 
 本コマンドには `{NV}` が付いており、ライフタイムロックはそれを設定したコンテキストより長く保持されなければなりません。そのため `FWTPM_NO_NV` が定義されている場合は、保存できないロックを受け付けるのではなく、コマンド自体をコンパイル対象から除外します。このとき `TPM_CC_SetCapability` は `TPM_CAP_COMMANDS` に現れず、ディスパッチャは `TPM_RC_COMMAND_CODE` を返します。
 

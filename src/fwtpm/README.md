@@ -430,13 +430,21 @@ downgrade consideration as the earlier two extensions to it.
 
 ### Settable Feature Configuration (v1.84)
 
-`TPM2_SetCapability` writes one `TPMS_TAGGED_CONFIG` at a time under Platform
-authorization. `TPMU_SET_CAPABILITIES` has no normative member list -- Part 2
+`TPM2_SetCapability` writes one `TPMS_TAGGED_CONFIG` at a time. Bits 27:24
+of the capability select the authorization it needs (Part 2 Section 6.12.1,
+Table 26 in v1.85 or Table 28 in v1.84), which for `TPM_CAP_CONFIGS` is
+Platform. `TPMU_SET_CAPABILITIES` has no normative member list -- Part 2
 Table 137 defers it to a TCG Registry -- so the only capability accepted is
-`TPM_CAP_CONFIGS` (`0x81C90001`), matching the structure wolfTPM's client side
-already sends. Any other capability, an unknown `TPM_PT_CONFIG_*`, or a write
-to a configuration whose `lock` is already SET returns `TPM_RC_VALUE`; there
-is no `TPM_RC_LOCKED` to report the last case more precisely.
+`TPM_CAP_CONFIGS` (`0x81C90001`), matching the structure wolfTPM's client
+side already sends. An `authHandle`
+outside `TPMI_RH_HIERARCHY_AUTH+` returns `TPM_RC_VALUE` for handle 1 ahead
+of authorization, and another hierarchy returns `TPM_RC_AUTH_TYPE`. Any other
+capability, an unknown `TPM_PT_CONFIG_*`, or a write to a configuration whose
+`lock` is already SET returns `TPM_RC_VALUE` for parameter 1; there is no
+`TPM_RC_LOCKED` to report the last case more precisely. No physical presence
+command list is implemented, so Platform authorization for this command does
+not require physical presence; an authorization policy can still use
+`TPM2_PolicyPhysicalPresence`.
 
 The command is marked `{NV}`, and a lifetime lock has to outlive the
 context that set it, so it is compiled out when `FWTPM_NO_NV` is defined
