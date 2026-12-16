@@ -98,11 +98,15 @@ WOLFTPM_API void FWTPM_FlushCommandClient(FWTPM_CTX* ctx, UINT32 clientId);
 #define FW_HK_ENDORSEMENT 10 /* TPMI_RH_ENDORSEMENT */
 #define FW_HK_PCR_NULL    11 /* TPMI_DH_PCR+ */
 #define FW_HK_HMAC_SESSION 12 /* TPMI_SH_HMAC */
+#define FW_HK_HIERARCHY_AUTH_NULL 13 /* TPMI_RH_HIERARCHY_AUTH+ */
 
 /* Internal helpers exposed only to the fwTPM unit-test build. */
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
     #define WOLFTPM_TEST_VIS
     int FwCmdHandleKind(TPM_CC cc, int idx);
+    #ifndef FWTPM_NO_NV
+    int FwSetCapAuthMatches(UINT32 capability, TPM_HANDLE authHandle);
+    #endif
     int FwHashOneShot(TPMI_ALG_HASH hashAlg,
         const byte* d1, word32 d1Sz, const byte* d2, word32 d2Sz,
         byte* digestOut);

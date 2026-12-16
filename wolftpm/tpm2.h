@@ -882,6 +882,8 @@ typedef UINT32 TPM_RH;
 #define HR_PERSISTENT        ((UINT32)TPM_HT_PERSISTENT << HR_SHIFT)
 #define HR_NV_INDEX          ((UINT32)TPM_HT_NV_INDEX << HR_SHIFT)
 #define HR_PERMANENT         ((UINT32)TPM_HT_PERMANENT << HR_SHIFT)
+#define HR_EXTERNAL_NV       ((UINT32)TPM_HT_EXTERNAL_NV << HR_SHIFT)
+#define HR_PERMANENT_NV      ((UINT32)TPM_HT_PERMANENT_NV << HR_SHIFT)
 #define PCR_FIRST            (HR_PCR + 0)
 #define PCR_LAST             (PCR_FIRST + IMPLEMENTATION_PCR-1)
 #define HMAC_SESSION_FIRST   (HR_HMAC_SESSION + 0)
@@ -899,6 +901,10 @@ typedef UINT32 TPM_RH;
 #define PLATFORM_PERSISTENT  (PERSISTENT_FIRST + 0x00800000UL)
 #define NV_INDEX_FIRST       (HR_NV_INDEX + 0)
 #define NV_INDEX_LAST        (NV_INDEX_FIRST + 0x00FFFFFFUL)
+#define EXTERNAL_NV_FIRST    (HR_EXTERNAL_NV + 0)
+#define EXTERNAL_NV_LAST     (EXTERNAL_NV_FIRST + 0x00FFFFFFUL)
+#define PERMANENT_NV_FIRST   (HR_PERMANENT_NV + 0)
+#define PERMANENT_NV_LAST    (PERMANENT_NV_FIRST + 0x00FFFFFFUL)
 #define PERMANENT_FIRST      TPM_RH_FIRST
 #define PERMANENT_LAST       TPM_RH_LAST
 typedef UINT32 TPM_HC;
@@ -2464,9 +2470,10 @@ WOLFTPM_API TPM_RC TPM2_GetCapability(GetCapability_In* in,
     GetCapability_Out* out);
 
 /* TPM2_SetCapability (TPM 2.0 Library v1.85). Sets one settable feature
- * configuration at a time. Requires Platform authorization. */
+ * configuration at a time. Bits 27:24 of the capability select the
+ * authorization: TPM_CAP_CONFIGS requires Platform. */
 typedef struct {
-    TPMI_RH_HIERARCHY authHandle; /* TPM_RH_PLATFORM */
+    TPMI_RH_HIERARCHY_AUTH authHandle; /* TPM_RH_PLATFORM */
     TPM_CAP capability;           /* TPM_CAP_CONFIGS */
     TPMS_TAGGED_CONFIG config;    /* the feature to enable/lock */
 } SetCapability_In;

@@ -8511,6 +8511,40 @@ static TPM_RC FwCmd_ReadOnlyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
  * The command is {NV}, and a lifetime lock that cannot be stored would be a
  * lock in name only, so it is not offered without an NV backend. */
 #ifndef FWTPM_NO_NV
+/* Return 1 if authHandle gives the authorization that bits 27:24 of a
+ * settable capability require (Part 2 Section 6.12.1, Tables 26 and 27 in
+ * v1.85, Tables 28 and 29 in v1.84). */
+WOLFTPM_TEST_VIS int FwSetCapAuthMatches(UINT32 capability,
+    TPM_HANDLE authHandle)
+{
+    int match = 0;
+
+    switch ((capability >> 24) & 0xF) {
+        case 0x0:
+            match = (authHandle == TPM_RH_NULL);
+            break;
+        case 0x1:
+            match = (authHandle == TPM_RH_PLATFORM);
+            break;
+        case 0x2:
+            match = (authHandle == TPM_RH_OWNER);
+            break;
+        case 0x3:
+            match = (authHandle == TPM_RH_PLATFORM ||
+                authHandle == TPM_RH_OWNER);
+            break;
+        case 0x4:
+            match = (authHandle == TPM_RH_ENDORSEMENT);
+            break;
+        case 0x5:
+            match = (authHandle == TPM_RH_LOCKOUT);
+            break;
+        default:
+            break;
+    }
+    return match;
+}
+
 static TPM_RC FwCmd_SetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
 {
@@ -8540,7 +8574,7 @@ static TPM_RC FwCmd_SetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_COMMAND_SIZE;
         }
         else if (dataSz != 4 + 4 + 1 + 1) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -8552,20 +8586,27 @@ static TPM_RC FwCmd_SetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 #endif
 
-    /* Part 3: authorization depends on the capability. For TPM_CAP_CONFIGS
-     * wolfTPM requires Platform authorization. */
-    if (rc == 0 && authHandle != TPM_RH_PLATFORM) {
-        rc = TPM_RC_AUTH_TYPE;
+    /* A settable capability with a defined authorization field, then one
+     * this TPM can set, then the authorization that field requires. A
+     * physical presence command list is not implemented, so Platform
+     * authorization here does not need PP. */
+    if (rc == 0 && ((capability & 0x80000000UL) == 0 ||
+            (capability & 0x70000000UL) != 0 ||
+            ((capability >> 24) & 0xF) > 5)) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && capability != TPM_CAP_CONFIGS) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+    }
+    if (rc == 0 && !FwSetCapAuthMatches(capability, authHandle)) {
+        rc = TPM_RC_AUTH_TYPE;
     }
     if (rc == 0 && (configuration >= (UINT32)FWTPM_CONFIG_COUNT ||
             enable > 1 || lock > 1)) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && ctx->configLock[configuration] != 0) {
-        rc = TPM_RC_VALUE;
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
     }
 
     /* Commit to NV first; on failure restore so no state change is reported
@@ -24925,6 +24966,8 @@ WOLFTPM_TEST_VIS int FwCmdHandleKind(TPM_CC cc, int idx)
             return (idx == 1) ? FW_HK_OBJECT_NULL : FW_HK_ENDORSEMENT;
         case TPM_CC_SetCommandCodeAuditStatus:
             return FW_HK_PROVISION;
+        case TPM_CC_SetCapability:
+            return FW_HK_HIERARCHY_AUTH_NULL;
         case TPM_CC_EvictControl:
             return (idx == 1) ? FW_HK_OBJECT : FW_HK_PROVISION;
         case TPM_CC_EventSequenceComplete:
@@ -25026,6 +25069,10 @@ static int FwHandleKindValid(int kind, TPM_HANDLE handle)
             return handle == TPM_RH_OWNER || handle == TPM_RH_PLATFORM;
         case FW_HK_ENDORSEMENT:
             return handle == TPM_RH_ENDORSEMENT;
+        case FW_HK_HIERARCHY_AUTH_NULL:
+            return handle == TPM_RH_OWNER || handle == TPM_RH_PLATFORM ||
+                handle == TPM_RH_ENDORSEMENT || handle == TPM_RH_LOCKOUT ||
+                handle == TPM_RH_NULL;
         case FW_HK_PCR_NULL:
             return handle <= PCR_LAST || handle == TPM_RH_NULL;
         case FW_HK_HMAC_SESSION:
