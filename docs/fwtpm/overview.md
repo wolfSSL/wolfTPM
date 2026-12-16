@@ -322,7 +322,7 @@ Hard (complex crypto or new subsystems):
 
 Version 184 marks `CreateLoaded`, `AC_GetCapability`, `AC_Send`, `Policy_AC_SendSelect`, and `CertifyX509` as deprecated. `CreateLoaded` is still implemented here.
 
-All nine additions are implemented. `TPM2_ECC_Encrypt` and `TPM2_ECC_Decrypt` need a wolfSSL that exports its RNG-blinded ECC point multiplication, and `TPM2_NV_DefineSpace2` accepts only the `TPM_HT_NV_INDEX` handle type; see ECC Encryption below.
+All nine additions are implemented. `TPM2_ECC_Encrypt` and `TPM2_ECC_Decrypt` need a wolfSSL that exports its RNG-blinded ECC point multiplication, and `TPM2_NV_DefineSpace2` accepts ordinary and external indexes; see ECC Encryption and External NV Indexes below.
 
 #### Conditionally implemented
 
@@ -376,6 +376,16 @@ The command is marked `{NV}`, and a lifetime lock has to outlive the context tha
 The four configurations (`ENCRYPTDECRYPT2`, `CHANGEEPS`, `TPMID_NV`, `SPDM_PSK`) are stored with their `enable` and `lock` flags, persisted under their own NV journal tag, and reported by `TPM2_GetCapability(TPM_CAP_CONFIGS)` as a `TPML_TAGGED_CONFIG`. A `lock` lasts for the lifetime of the part and survives `TPM2_Clear`. That persistence is the NV journal's, which is why the command is not offered at all in an `FWTPM_NO_NV` build.
 
 The configurations are recorded and reported but do not gate command availability: this implementation selects its feature set at build time through the `FWTPM_NO_*` macros. Treat the configuration state as provisioning metadata rather than a runtime switch.
+
+## External NV Indexes (Version 184)
+
+`TPM2_NV_DefineSpace2` defines ordinary (`TPM_HT_NV_INDEX`) and external (`TPM_HT_EXTERNAL_NV`, `0x11xxxxxx`) indexes. The fwTPM has no memory outside the TPM, so an external index is kept in the NV journal and protected the same way as an ordinary one. Its public area is a `TPMS_NV_PUBLIC_EXP_ATTR`, whose 64-bit `TPMA_NV_EXP` carries the `TPMA_NV` bits in 31:0. The expanded bits (`ENCRYPTION`, `INTEGRITY`, `ANTIROLLBACK`) have no behavior defined, so any bit set in 63:32 returns `TPM_RC_ATTRIBUTES` for parameter 2, as the reference code does. The `TPM_HT_PERMANENT_NV` selector returns `TPM_RC_HANDLE`, and an index outside the range its selector names returns `TPM_RC_VALUE`.
+
+`TPM2_NV_ReadPublic2` returns the `TPMS_NV_PUBLIC_EXP_ATTR`, and the Name is `nameAlg || H(TPMS_NV_PUBLIC_EXP_ATTR)` with the 64-bit attributes. `TPM2_NV_ReadPublic` has no form for an external index and returns `TPM_RC_HANDLE`. The NV read, write, lock and undefine commands, `TPM2_NV_Certify`, `TPM2_PolicyNV` and `TPM2_PolicyAuthorizeNV` accept an external index. Authorization follows Part 2 Table 69: `TPMI_RH_NV_AUTH` holds `TPM_RH_OWNER`, `TPM_RH_PLATFORM` and the ordinary range only, so an external index is used with Owner or Platform authorization, and the index as its own `authHandle` returns `TPM_RC_VALUE` for handle 1. An external index defined with only `TPMA_NV_AUTHREAD`, `AUTHWRITE`, `POLICYREAD` or `POLICYWRITE` access therefore cannot be read or written.
+
+No permanent index (`TPM_HT_PERMANENT_NV`, `0x12xxxxxx`) is defined, since only a platform specification assigns them. A permanent handle has the right type for the NV commands and returns `TPM_RC_HANDLE`, except that the two undefine commands take a `TPMI_RH_NV_DEFINED_INDEX` and return `TPM_RC_VALUE`. `TPM2_GetCapability(TPM_CAP_HANDLES)` lists external indexes from `0x11000000` and returns an empty list from `0x12000000`.
+
+External index records use their own NV journal tag. A build without external index support skips that tag when it loads the journal, so it does not see the index, and its next full save drops the record.
 
 ## Startup and Shutdown Lifecycle
 

@@ -1072,8 +1072,8 @@ static int FwNvUnmarshalNvPublic(const byte* buf, word32* pos, word32 maxSz,
     if (rc == 0) {
         /* These checks are semantic, so perform them only after the complete
          * structure was consumed and structural truncation was ruled out. */
-        if (nvPub->nvIndex < NV_INDEX_FIRST ||
-                nvPub->nvIndex > NV_INDEX_LAST ||
+        if (((nvPub->nvIndex & HR_RANGE_MASK) != HR_NV_INDEX &&
+                 (nvPub->nvIndex & HR_RANGE_MASK) != HR_EXTERNAL_NV) ||
                 (nvType != TPM_NT_ORDINARY &&
                  nvType != TPM_NT_COUNTER &&
                  nvType != TPM_NT_BITS &&
@@ -1810,6 +1810,27 @@ static int FwNvHalHasCommit(const FWTPM_NV_HAL* hal)
     return !FW_NV_APPEND_ONLY(hal) && hal->begin != NULL &&
         hal->commit != NULL;
 }
+
+#ifndef FWTPM_NO_NV
+/* Journal tag of an NV index record, chosen by the index handle range */
+static UINT16 FwNvIndexTag(TPMI_RH_NV_INDEX nvIndex)
+{
+    UINT16 tag = FWTPM_NV_TAG_NV_INDEX;
+    if ((nvIndex & HR_RANGE_MASK) == HR_EXTERNAL_NV) {
+        tag = FWTPM_NV_TAG_NV_INDEX_EXT;
+    }
+    return tag;
+}
+
+static UINT32 FwNvIndexRangeForTag(UINT16 tag)
+{
+    UINT32 range = HR_NV_INDEX;
+    if (tag == FWTPM_NV_TAG_NV_INDEX_EXT) {
+        range = HR_EXTERNAL_NV;
+    }
+    return range;
+}
+#endif /* !FWTPM_NO_NV */
 
 /* A deletion cannot be captured by compaction of the live context (which
  * still holds the item), so these tombstone tags must not be treated as
@@ -3280,7 +3301,8 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
         }
 
     #ifndef FWTPM_NO_NV
-        case FWTPM_NV_TAG_NV_INDEX: {
+        case FWTPM_NV_TAG_NV_INDEX:
+        case FWTPM_NV_TAG_NV_INDEX_EXT: {
             FWTPM_DECLARE_VAR(nv, FWTPM_NvIndex);
             const byte* data;
             UINT16 dataSz;
@@ -3297,19 +3319,19 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                     vPos != vMax) {
                 rc = TPM_RC_FAILURE;
             }
+            /* The handle range must be the one the tag names */
+            if ((rc == TPM_RC_SUCCESS || rc == FWTPM_NV_SKIP_ENTRY) &&
+                    (nv->nvPublic.nvIndex & HR_RANGE_MASK) !=
+                    FwNvIndexRangeForTag(tag)) {
+                rc = TPM_RC_FAILURE;
+            }
             if (rc == FWTPM_NV_SKIP_ENTRY) {
-                if (nv->nvPublic.nvIndex < NV_INDEX_FIRST ||
-                        nv->nvPublic.nvIndex > NV_INDEX_LAST) {
-                    rc = TPM_RC_FAILURE;
-                }
-                else {
-                    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
-                        if (ctx->nvIndices[i].inUse &&
-                            ctx->nvIndices[i].nvPublic.nvIndex ==
-                                nv->nvPublic.nvIndex) {
-                            FwNvIndexFree(&ctx->nvIndices[i]);
-                            break;
-                        }
+                for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+                    if (ctx->nvIndices[i].inUse &&
+                        ctx->nvIndices[i].nvPublic.nvIndex ==
+                            nv->nvPublic.nvIndex) {
+                        FwNvIndexFree(&ctx->nvIndices[i]);
+                        break;
                     }
                 }
             }
@@ -5508,7 +5530,8 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
             }
             rc = FwNvMarshalNvIndex(buf, &pos, bufSz, &ctx->nvIndices[i]);
             if (rc == 0) {
-                rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_NV_INDEX,
+                rc = FwNvAppendEntry(ctx,
+                    FwNvIndexTag(ctx->nvIndices[i].nvPublic.nvIndex),
                     buf, (UINT16)pos);
             }
         }
@@ -6147,7 +6170,7 @@ int FWTPM_NV_SaveNvIndex(FWTPM_CTX* ctx, int slot)
 
     rc = FwNvMarshalNvIndex(buf, &pos, bufSz, nv);
     if (rc == 0) {
-        rc = FwNvAppendEntry(ctx, FWTPM_NV_TAG_NV_INDEX,
+        rc = FwNvAppendEntry(ctx, FwNvIndexTag(nv->nvPublic.nvIndex),
             buf, (UINT16)pos);
     }
 

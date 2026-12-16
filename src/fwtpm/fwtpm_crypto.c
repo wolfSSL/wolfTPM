@@ -5766,11 +5766,12 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
 /* ================================================================== */
 
 #ifndef FWTPM_NO_NV
-/* Compute NV name = nameAlg(BE) || Hash(marshaledNvPublic)
+/* Compute NV name = nameAlg(BE) || Hash(marshaledNvPublic). An external
+ * index hashes its TPMS_NV_PUBLIC_EXP_ATTR, with 64-bit attributes.
  * buf must hold at least 2 + TPM_MAX_DIGEST_SIZE bytes */
 int FwComputeNvName(FWTPM_NvIndex* nv, byte* buf, UINT16* sz)
 {
-    byte marshaled[sizeof(TPMS_NV_PUBLIC)];
+    byte marshaled[sizeof(TPMS_NV_PUBLIC) + sizeof(UINT32)];
     TPM2_Packet pkt;
     FWTPM_DECLARE_VAR(hash, wc_HashAlg);
     enum wc_HashType hashType = FwGetWcHashType(nv->nvPublic.nameAlg);
@@ -5795,6 +5796,9 @@ int FwComputeNvName(FWTPM_NvIndex* nv, byte* buf, UINT16* sz)
     pkt.size = sizeof(marshaled);
     TPM2_Packet_AppendU32(&pkt, nv->nvPublic.nvIndex);
     TPM2_Packet_AppendU16(&pkt, nv->nvPublic.nameAlg);
+    if ((nv->nvPublic.nvIndex & HR_RANGE_MASK) == HR_EXTERNAL_NV) {
+        TPM2_Packet_AppendU32(&pkt, 0);
+    }
     TPM2_Packet_AppendU32(&pkt, nv->nvPublic.attributes);
     TPM2_Packet_AppendU16(&pkt, nv->nvPublic.authPolicy.size);
     TPM2_Packet_AppendBytes(&pkt, nv->nvPublic.authPolicy.buffer,

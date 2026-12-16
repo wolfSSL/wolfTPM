@@ -7095,7 +7095,10 @@ int TPM2_GetName(TPM2_CTX* ctx, UINT32 handleValue, int handleCnt, int idx, TPM2
     session = &ctx->session[idx];
 
     if ((handleValue >= TRANSIENT_FIRST) ||
-        (handleValue >= NV_INDEX_FIRST && handleValue <= NV_INDEX_LAST)) {
+        (handleValue >= NV_INDEX_FIRST && handleValue <= NV_INDEX_LAST) ||
+        (handleValue >= EXTERNAL_NV_FIRST && handleValue <= EXTERNAL_NV_LAST) ||
+        (handleValue >= PERMANENT_NV_FIRST &&
+         handleValue <= PERMANENT_NV_LAST)) {
         if (session->name.size > sizeof(name->name)) {
             return BUFFER_E;
         }
@@ -7772,16 +7775,61 @@ UINT16 TPM2_GetVendorID(void)
     return vid;
 }
 
-/* Stores nameAlg + the digest of nvPublic in buffer, total size in size */
-int TPM2_HashNvPublic(TPMS_NV_PUBLIC* nvPublic, byte* buffer, UINT16* size)
-{
 #ifndef WOLFTPM2_NO_WOLFCRYPT
+/* Stores nameAlg + the digest of the marshaled public area in buffer */
+static int TPM2_HashNvMarshaled(TPMI_ALG_HASH nameAlg, TPM2_Packet* packet,
+    byte* buffer, UINT16* size)
+{
     int rc;
     int hashSize, nameAlgSize;
     int hashInitialized = 0;
     UINT16 nameAlgValue;
     wc_HashAlg hash;
     enum wc_HashType hashType;
+
+    /* Hashing nvPublic */
+    rc = TPM2_GetHashType(nameAlg);
+    hashType = (enum wc_HashType)rc;
+    rc = wc_HashGetDigestSize(hashType);
+    if (rc < 0) {
+        goto exit;
+    }
+    hashSize = rc;
+
+    rc = wc_HashInit(&hash, hashType);
+    if (rc == 0) {
+        hashInitialized = 1;
+        rc = wc_HashUpdate(&hash, hashType, packet->buf, packet->pos);
+    }
+    if (rc == 0) {
+        rc = wc_HashFinal(&hash, hashType, &buffer[2]);
+    }
+
+    if (rc == 0) {
+        /* Concatenate the nvPublic digest with nameAlg at the front */
+        nameAlgValue = TPM2_Packet_SwapU16(nameAlg);
+        nameAlgSize = sizeof(nameAlg);
+        XMEMCPY(buffer, (byte*)&nameAlgValue, nameAlgSize);
+        /* account for nameAlg concatenation */
+        *size = hashSize + nameAlgSize;
+        rc = TPM_RC_SUCCESS;
+    }
+
+exit:
+    if (hashInitialized) {
+        wc_HashFree(&hash, hashType);
+    }
+    TPM2_ForceZero(&hash, sizeof(hash));
+
+    return rc;
+}
+#endif /* !WOLFTPM2_NO_WOLFCRYPT */
+
+/* Stores nameAlg + the digest of nvPublic in buffer, total size in size */
+int TPM2_HashNvPublic(TPMS_NV_PUBLIC* nvPublic, byte* buffer, UINT16* size)
+{
+#ifndef WOLFTPM2_NO_WOLFCRYPT
+    int rc;
     byte appending[sizeof(TPMS_NV_PUBLIC)];
     TPM2_Packet packet;
 
@@ -7803,39 +7851,7 @@ int TPM2_HashNvPublic(TPMS_NV_PUBLIC* nvPublic, byte* buffer, UINT16* size)
         nvPublic->authPolicy.size);
     TPM2_Packet_AppendU16(&packet, nvPublic->dataSize);
 
-    /* Hashing nvPublic */
-    rc = TPM2_GetHashType(nvPublic->nameAlg);
-    hashType = (enum wc_HashType)rc;
-    rc = wc_HashGetDigestSize(hashType);
-    if (rc < 0) {
-        goto exit;
-    }
-    hashSize = rc;
-
-    rc = wc_HashInit(&hash, hashType);
-    if (rc == 0) {
-        hashInitialized = 1;
-        rc = wc_HashUpdate(&hash, hashType, packet.buf, packet.pos);
-    }
-    if (rc == 0) {
-        rc = wc_HashFinal(&hash, hashType, &buffer[2]);
-    }
-
-    if (rc == 0) {
-        /* Concatenate the nvPublic digest with nameAlg at the front */
-        nameAlgValue = TPM2_Packet_SwapU16(nvPublic->nameAlg);
-        nameAlgSize = sizeof(nvPublic->nameAlg);
-        XMEMCPY(buffer, (byte*)&nameAlgValue, nameAlgSize);
-        /* account for nameAlg concatenation */
-        *size = hashSize + nameAlgSize;
-        rc = TPM_RC_SUCCESS;
-    }
-
-exit:
-    if (hashInitialized) {
-        wc_HashFree(&hash, hashType);
-    }
-    TPM2_ForceZero(&hash, sizeof(hash));
+    rc = TPM2_HashNvMarshaled(nvPublic->nameAlg, &packet, buffer, size);
     TPM2_ForceZero(appending, sizeof(appending));
 
     return rc;
@@ -7846,6 +7862,60 @@ exit:
     return NOT_COMPILED_IN;
 #endif
 }
+
+#ifdef WOLFTPM_NV_PUBLIC_2
+/* The Name hashes the TPMU_NV_PUBLIC_2 arm without the handleType, so an
+ * external index hashes its 64-bit attributes (Part 3 Section 31.18) */
+int TPM2_HashNvPublic2(TPMT_NV_PUBLIC_2* nvPublic, byte* buffer, UINT16* size)
+{
+#ifndef WOLFTPM2_NO_WOLFCRYPT
+    int rc;
+    byte appending[sizeof(TPMS_NV_PUBLIC_EXP_ATTR)];
+    TPM2_Packet packet;
+    TPMS_NV_PUBLIC_EXP_ATTR* ext;
+
+    if (nvPublic == NULL || buffer == NULL || size == NULL) {
+        return BAD_FUNC_ARG;
+    }
+    if (nvPublic->handleType == TPM_HT_NV_INDEX) {
+        return TPM2_HashNvPublic(&nvPublic->publicArea.nvIndex, buffer, size);
+    }
+    if (nvPublic->handleType == TPM_HT_PERMANENT_NV) {
+        return TPM2_HashNvPublic(&nvPublic->publicArea.permanentNV, buffer,
+            size);
+    }
+    if (nvPublic->handleType != TPM_HT_EXTERNAL_NV) {
+        return BAD_FUNC_ARG;
+    }
+
+    ext = &nvPublic->publicArea.externalNV;
+    if (ext->authPolicy.size > sizeof(ext->authPolicy.buffer)) {
+        return BAD_FUNC_ARG;
+    }
+    packet.buf = appending;
+    packet.pos = 0;
+    packet.size = sizeof(appending);
+
+    TPM2_Packet_AppendU32(&packet, ext->nvIndex);
+    TPM2_Packet_AppendU16(&packet, ext->nameAlg);
+    TPM2_Packet_AppendU64(&packet, ext->attributes);
+    TPM2_Packet_AppendU16(&packet, ext->authPolicy.size);
+    TPM2_Packet_AppendBytes(&packet, ext->authPolicy.buffer,
+        ext->authPolicy.size);
+    TPM2_Packet_AppendU16(&packet, ext->dataSize);
+
+    rc = TPM2_HashNvMarshaled(ext->nameAlg, &packet, buffer, size);
+    TPM2_ForceZero(appending, sizeof(appending));
+
+    return rc;
+#else
+    (void)nvPublic;
+    (void)buffer;
+    (void)size;
+    return NOT_COMPILED_IN;
+#endif
+}
+#endif /* WOLFTPM_NV_PUBLIC_2 */
 
 int TPM2_AppendPublic(byte* buf, word32 size, int* sizeUsed, TPM2B_PUBLIC* pub)
 {
