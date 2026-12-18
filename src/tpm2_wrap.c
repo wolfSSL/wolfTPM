@@ -1432,14 +1432,14 @@ int wolfTPM2_GetHandles(TPM_HANDLE handle, TPML_HANDLE* handles)
         /* optionally return handles count/list */
         XMEMCPY(handles, &out.capabilityData.data.handles, sizeof(TPML_HANDLE));
     }
-    handles = &out.capabilityData.data.handles;
 #ifdef DEBUG_WOLFTPM
-    printf("Handles Cap: Start 0x%x, Count %d\n", handle, handles->count);
-    for (i=0; i<handles->count; i++) {
-        printf("\tHandle 0x%x\n", handles->handle[i]);
+    printf("Handles Cap: Start 0x%x, Count %d\n", handle,
+        out.capabilityData.data.handles.count);
+    for (i=0; i<out.capabilityData.data.handles.count; i++) {
+        printf("\tHandle 0x%x\n", out.capabilityData.data.handles.handle[i]);
     }
 #endif
-    return handles->count;
+    return (int)out.capabilityData.data.handles.count;
 }
 
 #ifdef WOLFTPM_SPDM
