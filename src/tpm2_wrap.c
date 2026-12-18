@@ -1176,7 +1176,7 @@ int wolfTPM2_ParseCapabilities(WOLFTPM2_CAPS* caps,
                 if (len + sizeof(UINT32) < sizeof(caps->vendorStr)) {
                     XMEMCPY(&caps->vendorStr[len], &val, sizeof(UINT32));
                 }
-                if (val == 0x46495053) { /* FIPS */
+                if (XMEMCMP(&val, "FIPS", 4) == 0) {
                     caps->fips140_2 = 1;
                 }
                 break;
@@ -1197,6 +1197,8 @@ int wolfTPM2_ParseCapabilities(WOLFTPM2_CAPS* caps,
                 }
                 break;
             case TPM_PT_MODES:
+                /* Authoritative where reported (spec 1.38+): overrides a
+                 * "FIPS" vendor string chunk, which only older parts need */
                 caps->fips140_2 = (val & TPMA_MODES_FIPS_140_2) ? 1 : 0;
                 caps->fips140_3 = (val & TPMA_MODES_FIPS_140_3) ? 1 : 0;
                 break;
