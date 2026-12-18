@@ -177,8 +177,8 @@ WOLFTPM_TEST_API int TPM2_ParsePcrProperties(TPM2_Packet* packet,
     \param buf output buffer for the parsed bytes
     \param maxBufSz maximum number of bytes to copy into buf
 */
-WOLFTPM_LOCAL void TPM2_Packet_ParseU16Buf(TPM2_Packet* packet, UINT16* size,
-    byte* buf, UINT16 maxBufSz);
+WOLFTPM_TEST_API void TPM2_Packet_ParseU16Buf(TPM2_Packet* packet,
+    UINT16* size, byte* buf, UINT16 maxBufSz);
 WOLFTPM_TEST_API int TPM2_Packet_ParseU16BufStrict(TPM2_Packet* packet,
     UINT16* size, byte* buf, UINT16 maxBufSz);
 WOLFTPM_LOCAL void TPM2_Packet_MarkU16(TPM2_Packet* packet, int* markSz);

@@ -7528,6 +7528,50 @@ static void test_TPM2_Packet_ParseU16BufStrict(void)
     printf("Test TPM Wrapper:\tParseU16BufStrict:\t\tPassed\n");
 }
 
+/* TPM2_Packet_ParseU16Buf clamps a size field to the bytes left in the
+ * packet. The clamp once compared against the remaining count cast to UINT16,
+ * which truncates above 65535: with 65536 bytes left it read 0, flagged an
+ * overflow and dropped the field. */
+static void test_TPM2_Packet_ParseU16Buf_Clamp(void)
+{
+    byte field[] = { 0x00, 0x08, 0x11, 0x22, 0x33, 0x44 };
+    byte out[16];
+    byte* big;
+    const int bigSz = 2 + 65536;
+    TPM2_Packet packet;
+    UINT16 size;
+
+    /* Size field larger than the bytes left: clamped, overflow set */
+    XMEMSET(&packet, 0, sizeof(packet));
+    XMEMSET(out, 0, sizeof(out));
+    packet.buf = field;
+    packet.size = (int)sizeof(field);
+    TPM2_Packet_ParseU16Buf(&packet, &size, out, sizeof(out));
+    AssertIntEQ(size, 4);
+    AssertIntEQ(out[3], 0x44);
+    AssertIntEQ(packet.overflow, 1);
+    AssertIntEQ(packet.pos, packet.size);
+
+    /* More than 65535 bytes left: a 16-byte field is read in full */
+    big = (byte*)XMALLOC(bigSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    AssertNotNull(big);
+    XMEMSET(big, 0xA5, bigSz);
+    big[0] = 0x00;
+    big[1] = 0x10;
+    XMEMSET(&packet, 0, sizeof(packet));
+    XMEMSET(out, 0, sizeof(out));
+    packet.buf = big;
+    packet.size = bigSz;
+    TPM2_Packet_ParseU16Buf(&packet, &size, out, sizeof(out));
+    AssertIntEQ(size, 16);
+    AssertIntEQ(out[15], 0xA5);
+    AssertIntEQ(packet.overflow, 0);
+    AssertIntEQ(packet.pos, 2 + 16);
+    XFREE(big, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+
+    printf("Test TPM Wrapper:\tParseU16Buf clamp:\t\tPassed\n");
+}
+
 static void test_TPM2_ParsePcrProperties_Count(void)
 {
     static const byte twoProps[] = {
@@ -16251,6 +16295,7 @@ int unit_tests(int argc, char *argv[])
     test_TPM2_ParseSpdmSessionInfo_Truncated();
 #endif
     test_TPM2_Packet_ParseU16BufStrict();
+    test_TPM2_Packet_ParseU16Buf_Clamp();
     test_TPM2_ParsePcrProperties_Count();
 #if defined(WOLFTPM_SPDM) && defined(WOLFSPDM_INFINEON)
     test_wolfTPM2_SpdmConnectInfineonTcg();

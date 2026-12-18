@@ -3280,7 +3280,7 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
             XMEMCPY(createPriAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
                 XMEMSET(createPriAuth->buffer + authSz, 0,
-                    nameAlgDigestSz - authSz);
+                    (size_t)nameAlgDigestSz - (size_t)authSz);
                 authSz = nameAlgDigestSz;
             }
         }
@@ -3502,7 +3502,7 @@ int wolfTPM2_CreateKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
             XMEMCPY(pAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
                 XMEMSET(pAuth->buffer + authSz, 0,
-                    nameAlgDigestSz - authSz);
+                    (size_t)nameAlgDigestSz - (size_t)authSz);
                 authSz = nameAlgDigestSz;
             }
         }
@@ -3683,7 +3683,7 @@ int wolfTPM2_CreateLoadedKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
             XMEMCPY(pAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
                 XMEMSET(pAuth->buffer + authSz, 0,
-                    nameAlgDigestSz - authSz);
+                    (size_t)nameAlgDigestSz - (size_t)authSz);
                 authSz = nameAlgDigestSz;
             }
         }
