@@ -4036,7 +4036,7 @@ WOLFTPM_API int TPM2_ST33_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t
 
     rc = TPM2_Init(&tpm2Ctx, TPM2_IoCb, userCtx);
     if (rc != TPM_RC_SUCCESS) {
-        // TPM2_Init failed
+        return rc;
     }
     \endcode
 
@@ -4104,7 +4104,7 @@ WOLFTPM_API TPM_RC TPM2_Init_minimal(TPM2_CTX* ctx);
 
     rc = TPM2_Cleanup(&tpm2Ctx->dev);
     if (rc != TPM_RC_SUCCESS) {
-        // TPM2_Cleanup failed
+        return rc;
     }
     \endcode
 
@@ -4225,7 +4225,7 @@ WOLFTPM_API int TPM2_GetCommandRetries(TPM2_CTX* ctx);
 
     rc = TPM2_SetSessionAuth(session);
     if (rc != TPM_RC_SUCCESS) {
-        // TPM2_SetSessionAuth failed
+        return rc;
     }
     \endcode
 
@@ -4251,7 +4251,7 @@ WOLFTPM_API TPM_RC TPM2_SetSessionAuth(TPM2_AUTH_SESSION *session);
 
     authCount = TPM2_GetSessionAuthCount(&tpm2Ctx);
     if (authCount == BAD_FUNC_ARG) {
-        // TPM2_GetSessionAuthCount failed
+        return authCount;
     }
     \endcode
 
@@ -4311,8 +4311,8 @@ WOLFTPM_API TPM2_CTX* TPM2_GetActiveCtx(void);
     TPMI_ALG_HASH hashAlg = TPM_ALG_SHA256;
 
     digestSize = TPM2_GetHashDigestSize(hashAlg);
-    if (digestSize > 0) {
-        //digestSize contains a valid value
+    if (digestSize == 0) {
+        return BAD_FUNC_ARG;
     }
     \endcode
 */
@@ -4332,9 +4332,9 @@ WOLFTPM_API int TPM2_GetHashDigestSize(TPMI_ALG_HASH hashAlg);
     int wc_hashType;
     TPMI_ALG_HASH hashAlg = TPM_ALG_SHA256;
 
-    wc_hashType = TPM2_GetHashDigestSize(hashAlg);
-    if (wc_hashType > 0) {
-        //wc_hashType contains a valid wolfcrypt hash type
+    wc_hashType = TPM2_GetHashType(hashAlg);
+    if (wc_hashType == 0) {
+        return BAD_FUNC_ARG;
     }
     \endcode
 */
@@ -4354,9 +4354,9 @@ WOLFTPM_API int TPM2_GetHashType(TPMI_ALG_HASH hashAlg);
     int wc_hashType = WC_HASH_TYPE_SHA256;
     TPMI_ALG_HASH hashAlg;
 
-    hashAlg = TPM2_GetHashDigestSize(wc_hashType);
-    if (hashAlg != TPM_ALG_ERROR) {
-        //hashAlg contains a valid TPM2 hash type
+    hashAlg = TPM2_GetTpmHashType(wc_hashType);
+    if (hashAlg == TPM_ALG_ERROR) {
+        return BAD_FUNC_ARG;
     }
     \endcode
 */
@@ -4386,7 +4386,7 @@ WOLFTPM_API TPMI_ALG_HASH TPM2_GetTpmHashType(int hashType);
 
     rc = TPM2_GetNonce(freshNonce, nonceSize);
     if (rc != TPM_RC_SUCCESS) {
-        //TPM2_GetNonce failed
+        return rc;
     }
     \endcode
 */
@@ -4412,8 +4412,9 @@ WOLFTPM_LOCAL TPM_RC TPM2_SendCommand(TPM2_CTX* ctx,
     \param pcrIndex value between 0 and 23 specifying the PCR register for use
 
     _Example_
+    PCR 16 is the debug PCR, resettable, so the example uses it for testing.
     \code
-    int pcrIndex = 16; // This is a PCR register for DEBUG & testing purposes
+    int pcrIndex = 16;
     PCR_Read_In pcrRead;
     XMEMSET(&pcrRead, 0, sizeof(pcrRead));
     TPM2_SetupPCRSel(&pcrRead.pcrSelectionIn, TPM_ALG_SHA256, pcrIndex);
@@ -4438,6 +4439,7 @@ WOLFTPM_API void TPM2_SetupPCRSel(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg,
     \param pcrArraySz length of the pcrArray
 
     _Example_
+    PCR 16 is the debug PCR, resettable, so the example uses it for testing.
     \code
     PCR_Read_In pcrRead;
     byte   pcrArray[PCR_SELECT_MAX];
@@ -4445,7 +4447,7 @@ WOLFTPM_API void TPM2_SetupPCRSel(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg,
 
     XMEMSET(&pcrRead, 0, sizeof(pcrRead));
     XMEMSET(pcrArray, 0, sizeof(pcrArray));
-    pcrArray[pcrArraySz++] = 16; // This is a PCR register for DEBUG & testing purposes
+    pcrArray[pcrArraySz++] = 16;
 
     TPM2_SetupPCRSelArray(&pcrRead.pcrSelectionIn, TPM_ALG_SHA256, pcrArray, pcrArraySz);
     \endcode
@@ -4550,7 +4552,7 @@ WOLFTPM_API const char* TPM2_GetAlgName(TPM_ALG_ID alg);
     \code
     TPM_ALG_ID alg = TPM2_GetAlgId("SHA256");
     if (alg == TPM_ALG_ERROR) {
-        //TPM2_GetAlgId failed
+        return BAD_FUNC_ARG;
     }
     \endcode
 */
@@ -4592,7 +4594,7 @@ WOLFTPM_API const char* TPM2_GetHierarchyDesc(TPMI_RH_HIERARCHY_AUTH authHandle)
 
     bytes = TPM2_GetCurveSize(curve);
     if (bytes == 0) {
-        //TPM2_GetCurveSize failed
+        return BAD_FUNC_ARG;
     }
     \endcode
 */
@@ -4627,8 +4629,8 @@ WOLFTPM_API TPM_ALG_ID TPM2_GetCurveHashAlg(TPM_ECC_CURVE curveID);
 
     tpmCurve = TPM2_GetTpmCurve(curve);
     \\in this case tpmCurve will be TPM_ECC_NIST_P256
-    if (tpmCurve = ECC_CURVE_OID_E) {
-        //TPM2_GetTpmCurve failed
+    if (tpmCurve == ECC_CURVE_OID_E) {
+        return BAD_FUNC_ARG;
     }
     \endcode
 
@@ -4652,8 +4654,8 @@ WOLFTPM_API int TPM2_GetTpmCurve(int curveID);
 
     wc_curve = TPM2_GetWolfCurve(tpmCurve);
     \\in this case tpmCurve will be ECC_SECP256R1
-    if (wc_curve = ECC_CURVE_OID_E || wc_curve == -1) {
-        //TPM2_GetWolfCurve failed
+    if (wc_curve == ECC_CURVE_OID_E || wc_curve == -1) {
+        return BAD_FUNC_ARG;
     }
     \endcode
 
@@ -4676,12 +4678,12 @@ WOLFTPM_API int TPM2_GetWolfCurve(int curve_id);
 
     _Example_
     \code
-    TPM2B_ATTEST in; //for example, as part of a TPM2_Quote
-    TPMS_ATTEST out
+    TPM2B_ATTEST in;
+    TPMS_ATTEST out;
 
-    rc = TPM2_GetNonce(&in, &out);
+    rc = TPM2_ParseAttest(&in, &out);
     if (rc != TPM_RC_SUCCESS) {
-        //TPM2_ParseAttest failed
+        return rc;
     }
     \endcode
 */
@@ -4708,7 +4710,7 @@ WOLFTPM_API int TPM2_ParseAttest(const TPM2B_ATTEST* in, TPMS_ATTEST* out);
 
     rc = TPM2_HashNvPublic(&nvPublic, &buffer, &size);
     if (rc != TPM_RC_SUCCESS) {
-        //TPM2_HashNvPublic failed
+        return rc;
     }
     \endcode
 */
@@ -4730,14 +4732,14 @@ WOLFTPM_API int TPM2_HashNvPublic(TPMS_NV_PUBLIC* nvPublic, byte* buffer, UINT16
 
     _Example_
     \code
-    TPM2B_PUBLIC pub; //empty
+    TPM2B_PUBLIC pub;
     int sizeUsed, rc;
     BYTE buffer[sizeof(TPM2B_PUBLIC)];
     word32 size = sizeof(buffer);
 
     rc = TPM2_AppendPublic(&buffer, size, &sizeUsed, &pub);
     if (rc != TPM_RC_SUCCESS) {
-        //TPM2_AppendPublic failed
+        return rc;
     }
     \endcode
 
@@ -4761,14 +4763,14 @@ WOLFTPM_API int TPM2_AppendPublic(byte* buf, word32 size, int* sizeUsed, TPM2B_P
 
     _Example_
     \code
-    TPM2B_PUBLIC pub; //populated
+    TPM2B_PUBLIC pub;
     int sizeUsed, rc;
     BYTE buffer[sizeof(TPM2B_PUBLIC)];
     word32 size = sizeof(buffer);
 
     rc = TPM2_ParsePublic(&pub, buffer, size, &sizeUsed);
     if (rc != TPM_RC_SUCCESS) {
-        //TPM2_ParsePublic failed
+        return rc;
     }
     \endcode
 
@@ -4800,7 +4802,7 @@ WOLFTPM_API int TPM2_ParsePublic(TPM2B_PUBLIC* pub, byte* buf, word32 size, int*
 
     rc = TPM2_GetName(ctx, handleValue, handleCount, sessionIdx, &name);
     if (rc != TPM_RC_SUCCESS) {
-        //TPM2_GetName failed
+        return rc;
     }
     \endcode
 */
@@ -4916,7 +4918,7 @@ WOLFTPM_API void TPM2_PrintBin(const byte* buffer, word32 length);
 
     _Example_
     \code
-    TPMS_AUTH_COMMAND authCmd; //for example, part of a TPM Authorization session
+    TPMS_AUTH_COMMAND authCmd;
 
     TPM2_PrintAuth(&authCmd);
     \endcode
@@ -4935,7 +4937,7 @@ WOLFTPM_API void TPM2_PrintAuth(const TPMS_AUTH_COMMAND* authCmd);
 
     _Example_
     \code
-    TPM2B_PUBLIC pub; //for example, part of the output of a successful TPM2_Create
+    TPM2B_PUBLIC pub;
 
     TPM2_PrintPublicArea(&pub);
     \endcode

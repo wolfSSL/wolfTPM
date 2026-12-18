@@ -1432,14 +1432,16 @@ int wolfTPM2_GetHandles(TPM_HANDLE handle, TPML_HANDLE* handles)
         /* optionally return handles count/list */
         XMEMCPY(handles, &out.capabilityData.data.handles, sizeof(TPML_HANDLE));
     }
-    handles = &out.capabilityData.data.handles;
 #ifdef DEBUG_WOLFTPM
-    printf("Handles Cap: Start 0x%x, Count %d\n", handle, handles->count);
-    for (i=0; i<handles->count; i++) {
-        printf("\tHandle 0x%x\n", handles->handle[i]);
+    {
+        const TPML_HANDLE* capHandles = &out.capabilityData.data.handles;
+        printf("Handles Cap: Start 0x%x, Count %d\n", handle, capHandles->count);
+        for (i=0; i<capHandles->count; i++) {
+            printf("\tHandle 0x%x\n", capHandles->handle[i]);
+        }
     }
 #endif
-    return handles->count;
+    return (int)out.capabilityData.data.handles.count;
 }
 
 #ifdef WOLFTPM_SPDM
@@ -3280,7 +3282,7 @@ int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* pkey,
             XMEMCPY(createPriAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
                 XMEMSET(createPriAuth->buffer + authSz, 0,
-                    nameAlgDigestSz - authSz);
+                    (size_t)nameAlgDigestSz - (size_t)authSz);
                 authSz = nameAlgDigestSz;
             }
         }
@@ -3502,7 +3504,7 @@ int wolfTPM2_CreateKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
             XMEMCPY(pAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
                 XMEMSET(pAuth->buffer + authSz, 0,
-                    nameAlgDigestSz - authSz);
+                    (size_t)nameAlgDigestSz - (size_t)authSz);
                 authSz = nameAlgDigestSz;
             }
         }
@@ -3683,7 +3685,7 @@ int wolfTPM2_CreateLoadedKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEYBLOB* keyBlob,
             XMEMCPY(pAuth->buffer, auth, authSz);
             if (authSz < nameAlgDigestSz) {
                 XMEMSET(pAuth->buffer + authSz, 0,
-                    nameAlgDigestSz - authSz);
+                    (size_t)nameAlgDigestSz - (size_t)authSz);
                 authSz = nameAlgDigestSz;
             }
         }

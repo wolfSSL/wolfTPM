@@ -322,17 +322,23 @@ void TPM2_Packet_ParseU16Buf(TPM2_Packet* packet, UINT16* size, byte* buf,
     /* Init to 0 so a NULL packet (TPM2_Packet_ParseU16 is a no-op in that
      * case) leaves wireSize well-defined for the arithmetic below. */
     int startPos = packet != NULL ? packet->pos : 0;
+    int remaining = 0; /* bytes left in the packet after the size field */
     UINT16 wireSize = 0;
     UINT16 copySz;
 
     TPM2_Packet_ParseU16(packet, &wireSize);
-    /* Clamp to remaining packet bytes to prevent pos from going past size */
+    if (packet != NULL) {
+        remaining = packet->size - packet->pos;
+    }
+    /* Clamp to remaining packet bytes to prevent pos from going past size.
+     * Compare in int: a cast of the difference to UINT16 would truncate a
+     * count above 65535 and clamp to the wrong size. */
     if (packet && packet->pos == startPos) {
         wireSize = 0;
     }
-    else if (packet && wireSize > (UINT16)(packet->size - packet->pos)) {
+    else if (packet && (int)wireSize > remaining) {
         packet->overflow = 1;
-        wireSize = (UINT16)(packet->size - packet->pos);
+        wireSize = (remaining > 0) ? (UINT16)remaining : 0;
     }
     copySz = wireSize;
     if (copySz > maxBufSz) {
@@ -344,7 +350,7 @@ void TPM2_Packet_ParseU16Buf(TPM2_Packet* packet, UINT16* size, byte* buf,
     TPM2_Packet_ParseBytes(packet, buf, copySz);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > copySz) {
-        TPM2_Packet_ParseBytes(packet, NULL, wireSize - copySz);
+        TPM2_Packet_ParseBytes(packet, NULL, (int)wireSize - (int)copySz);
     }
 }
 
@@ -643,7 +649,8 @@ void TPM2_Packet_ParseAuth(TPM2_Packet* packet, TPMS_AUTH_RESPONSE* authRsp)
     TPM2_Packet_ParseBytes(packet, authRsp->nonce.buffer, authRsp->nonce.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > authRsp->nonce.size) {
-        TPM2_Packet_ParseBytes(packet, NULL, wireSize - authRsp->nonce.size);
+        TPM2_Packet_ParseBytes(packet, NULL,
+            (int)wireSize - (int)authRsp->nonce.size);
     }
     TPM2_Packet_ParseU8(packet, &authRsp->sessionAttributes);
     TPM2_Packet_ParseU16(packet, &wireSize);
@@ -654,7 +661,8 @@ void TPM2_Packet_ParseAuth(TPM2_Packet* packet, TPMS_AUTH_RESPONSE* authRsp)
     TPM2_Packet_ParseBytes(packet, authRsp->hmac.buffer, authRsp->hmac.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > authRsp->hmac.size) {
-        TPM2_Packet_ParseBytes(packet, NULL, wireSize - authRsp->hmac.size);
+        TPM2_Packet_ParseBytes(packet, NULL,
+            (int)wireSize - (int)authRsp->hmac.size);
     }
 }
 
@@ -696,8 +704,8 @@ void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
     if (loopCount > (UINT32)HASH_COUNT)
         loopCount = (UINT32)HASH_COUNT;
     if (packet != NULL && packet->pos < packet->size) {
-        UINT32 remaining = (UINT32)(packet->size - packet->pos);
-        UINT32 maxByRemaining = remaining / 3;
+        int remaining = packet->size - packet->pos;
+        UINT32 maxByRemaining = (UINT32)remaining / 3;
         if (loopCount > maxByRemaining)
             loopCount = maxByRemaining;
     }
@@ -723,7 +731,8 @@ void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
             /* Skip excess select bytes */
             if (wireSizeofSelect > pcr->pcrSelections[i].sizeofSelect) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    wireSizeofSelect - pcr->pcrSelections[i].sizeofSelect);
+                    (int)wireSizeofSelect -
+                    (int)pcr->pcrSelections[i].sizeofSelect);
             }
         }
         else {
@@ -921,7 +930,8 @@ void TPM2_Packet_ParseEccPoint(TPM2_Packet* packet, TPMS_ECC_POINT* point)
     TPM2_Packet_ParseBytes(packet, point->x.buffer, point->x.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > point->x.size) {
-        TPM2_Packet_ParseBytes(packet, NULL, wireSize - point->x.size);
+        TPM2_Packet_ParseBytes(packet, NULL,
+            (int)wireSize - (int)point->x.size);
     }
     TPM2_Packet_ParseU16(packet, &wireSize);
     point->y.size = wireSize;
@@ -931,7 +941,8 @@ void TPM2_Packet_ParseEccPoint(TPM2_Packet* packet, TPMS_ECC_POINT* point)
     TPM2_Packet_ParseBytes(packet, point->y.buffer, point->y.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > point->y.size) {
-        TPM2_Packet_ParseBytes(packet, NULL, wireSize - point->y.size);
+        TPM2_Packet_ParseBytes(packet, NULL,
+            (int)wireSize - (int)point->y.size);
     }
 }
 
@@ -1570,7 +1581,7 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
             /* Skip remaining bytes to keep packet position synchronized */
             if (wireSize > pub->publicArea.unique.mldsa.size) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    wireSize - pub->publicArea.unique.mldsa.size);
+                    (int)wireSize - (int)pub->publicArea.unique.mldsa.size);
             }
             break;
         }
@@ -1589,7 +1600,7 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
             /* Skip remaining bytes to keep packet position synchronized */
             if (wireSize > pub->publicArea.unique.mlkem.size) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    wireSize - pub->publicArea.unique.mlkem.size);
+                    (int)wireSize - (int)pub->publicArea.unique.mlkem.size);
             }
             break;
         }
@@ -1704,7 +1715,7 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         /* Skip any remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.ecdsa.signatureR.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                wireSize - sig->signature.ecdsa.signatureR.size);
+                (int)wireSize - (int)sig->signature.ecdsa.signatureR.size);
         }
 
         TPM2_Packet_ParseU16(packet, &wireSize);
@@ -1719,7 +1730,7 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         /* Skip any remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.ecdsa.signatureS.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                wireSize - sig->signature.ecdsa.signatureS.size);
+                (int)wireSize - (int)sig->signature.ecdsa.signatureS.size);
         }
         break;
     case TPM_ALG_RSASSA:
@@ -1738,7 +1749,7 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         /* Skip any remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.rsassa.sig.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                wireSize - sig->signature.rsassa.sig.size);
+                (int)wireSize - (int)sig->signature.rsassa.sig.size);
         }
         break;
     case TPM_ALG_HMAC:
@@ -1764,7 +1775,7 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         /* Skip remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.mldsa.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                wireSize - sig->signature.mldsa.size);
+                (int)wireSize - (int)sig->signature.mldsa.size);
         }
         break;
     case TPM_ALG_HASH_MLDSA:
@@ -1782,7 +1793,7 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
             sig->signature.hash_mldsa.signature.size);
         if (wireSize > sig->signature.hash_mldsa.signature.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                wireSize - sig->signature.hash_mldsa.signature.size);
+                (int)wireSize - (int)sig->signature.hash_mldsa.signature.size);
         }
         break;
 #endif /* WOLFTPM_MLDSA */
