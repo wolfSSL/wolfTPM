@@ -55,7 +55,7 @@ TPM またはシミュレータに対してサンプルプログラムを実行�
 | `cmake-build.yml` | WolfTPM CMake Build Tests |
 | `codeql.yml` | CodeQL |
 | `codespell.yml` | Codespell |
-| `coverity-scan-fixes.yml` | Coverity Scan master branch |
+| `coverity-scan-fixes.yml` | Coverity Scan |
 | `docs-site.yml` | Build manual with documentation tooling |
 | `freestanding-build.yml` | Freestanding Build (WOLFTPM_NO_STD_HEADERS) |
 | `fuzz.yml` | Fuzz Testing |
