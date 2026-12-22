@@ -2876,6 +2876,7 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     if (rc == 0) {
         XMEMCPY(aesIV, inPriv->buffer + ivPos, AES_BLOCK_SIZE);
     }
+    /* FwCheckPrivate enforces this too; repeated where decBuf is filled */
     if (rc == 0 && encSensSize > FWTPM_MAX_SENSITIVE_SIZE) {
         rc = TPM_RC_FAILURE;
     }
