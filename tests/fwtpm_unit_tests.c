@@ -12430,15 +12430,15 @@ static void ComputeAuthHmac(const byte* key, UINT16 keySz,
 {
     Hmac hmac;
     AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
-    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, key, keySz), 0);
-    AssertIntEQ(wc_HmacUpdate(&hmac, pHash, WC_SHA256_DIGEST_SIZE), 0);
-    AssertIntEQ(wc_HmacUpdate(&hmac, nonceFirst, nonceFirstSz), 0);
-    AssertIntEQ(wc_HmacUpdate(&hmac, nonceSecond, nonceSecondSz), 0);
+    AssertIntEQ(WOLFTPM_HMAC_SETKEY(&hmac, WC_SHA256, key, keySz), 0);
+    AssertIntEQ(WOLFTPM_HMAC_UPDATE(&hmac, pHash, WC_SHA256_DIGEST_SIZE), 0);
+    AssertIntEQ(WOLFTPM_HMAC_UPDATE(&hmac, nonceFirst, nonceFirstSz), 0);
+    AssertIntEQ(WOLFTPM_HMAC_UPDATE(&hmac, nonceSecond, nonceSecondSz), 0);
     if (nonceExtraSz > 0) {
-        AssertIntEQ(wc_HmacUpdate(&hmac, nonceExtra, nonceExtraSz), 0);
+        AssertIntEQ(WOLFTPM_HMAC_UPDATE(&hmac, nonceExtra, nonceExtraSz), 0);
     }
-    AssertIntEQ(wc_HmacUpdate(&hmac, &attribs, 1), 0);
-    AssertIntEQ(wc_HmacFinal(&hmac, out), 0);
+    AssertIntEQ(WOLFTPM_HMAC_UPDATE(&hmac, &attribs, 1), 0);
+    AssertIntEQ(WOLFTPM_HMAC_FINAL(&hmac, out), 0);
     wc_HmacFree(&hmac);
 }
 
@@ -22237,8 +22237,10 @@ static void MakeEccKeyLeadingZero(WC_RNG* rng, ecc_key* key, int wantX,
         AssertIntEQ(wc_ecc_init(key), 0);
         AssertIntEQ(wc_ecc_make_key_ex(rng, 32, key, ECC_SECP256R1), 0);
         xSz = ySz = dSz = 32;
+        PRIVATE_KEY_UNLOCK();
         AssertIntEQ(wc_ecc_export_private_raw(key, x, &xSz, y, &ySz, d,
             &dSz), 0);
+        PRIVATE_KEY_LOCK();
         AssertIntEQ(xSz, 32);
         AssertIntEQ(ySz, 32);
         AssertIntEQ(dSz, 32);
@@ -22324,8 +22326,10 @@ static void test_fwtpm_loadexternal_sensitive_type(void)
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
     AssertIntEQ(wc_ecc_init(&key), 0);
     AssertIntEQ(wc_ecc_make_key_ex(&ctx.rng, 32, &key, ECC_SECP256R1), 0);
+    PRIVATE_KEY_UNLOCK();
     AssertIntEQ(wc_ecc_export_private_raw(&key, x, &xSz, y, &ySz, d, &dSz),
         0);
+    PRIVATE_KEY_LOCK();
     wc_ecc_free(&key);
 
     /* userWithAuth | sign */
@@ -22386,7 +22390,9 @@ static void test_fwtpm_ecc_unpadded_values(void)
     px[0] = 0;
     MakeEccKeyLeadingZero(&ctx.rng, &peer, 1, px + 1, py, pd);
     AssertIntEQ(wc_ecc_set_rng(&ours, &ctx.rng), 0);
+    PRIVATE_KEY_UNLOCK();
     AssertIntEQ(wc_ecc_shared_secret(&ours, &peer, z, &zSz), 0);
+    PRIVATE_KEY_LOCK();
     AssertIntEQ(zSz, 32);
 
     /* userWithAuth | decrypt, private scalar without its leading zero */
@@ -22394,7 +22400,9 @@ static void test_fwtpm_ecc_unpadded_values(void)
         d + 1, 31, &keyH), TPM_RC_SUCCESS);
     obj = TransientObj(&ctx, keyH);
     AssertIntEQ(FwImportEccKeyFromDer(obj, &loaded), 0);
+    PRIVATE_KEY_UNLOCK();
     AssertIntEQ(wc_ecc_export_private_only(&loaded, gotD, &gotSz), 0);
+    PRIVATE_KEY_LOCK();
     AssertIntEQ(gotSz, 32);
     AssertIntEQ(memcmp(gotD, d, 32), 0);
     wc_ecc_free(&loaded);
@@ -25018,10 +25026,10 @@ static void test_fwtpm_param_enc_entity_auth(void)
     XMEMSET(nonceCaller, 0x5C, sizeof(nonceCaller));
     XMEMSET(cipher, 0x31, sizeof(cipher));
     AssertIntEQ(wc_HmacInit(&hmac, NULL, INVALID_DEVID), 0);
-    AssertIntEQ(wc_HmacSetKey(&hmac, WC_SHA256, obj->privKey,
+    AssertIntEQ(WOLFTPM_HMAC_SETKEY(&hmac, WC_SHA256, obj->privKey,
         obj->privKeySize), 0);
-    AssertIntEQ(wc_HmacUpdate(&hmac, cipher, sizeof(cipher)), 0);
-    AssertIntEQ(wc_HmacFinal(&hmac, expected), 0);
+    AssertIntEQ(WOLFTPM_HMAC_UPDATE(&hmac, cipher, sizeof(cipher)), 0);
+    AssertIntEQ(WOLFTPM_HMAC_FINAL(&hmac, expected), 0);
     wc_HmacFree(&hmac);
 
     for (mode = 0; mode < 2; mode++) {
@@ -26572,8 +26580,10 @@ static void test_fwtpm_import_ecc_binding_alloc_failure(void)
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
     AssertIntEQ(wc_ecc_init(&key), 0);
     AssertIntEQ(wc_ecc_make_key_ex(&ctx.rng, 32, &key, ECC_SECP256R1), 0);
+    PRIVATE_KEY_UNLOCK();
     AssertIntEQ(wc_ecc_export_private_raw(&key, x, &xSz, y, &ySz, d, &dSz),
         0);
+    PRIVATE_KEY_LOCK();
     wc_ecc_free(&key);
 
     memset(&pub, 0, sizeof(pub));
@@ -36252,10 +36262,10 @@ static void test_fwtpm_rsa_compute_crt(void)
     AssertIntEQ(FwRsaComputeCRT(&key, &rng), 0);
     test_fwtpm_rsa_check_crt(&key);
 
-    /* A composite e. */
+    /* A composite e, above the FIPS 186-5 minimum of 65537. */
     wc_FreeRsaKey(&gen);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 3 * 5 * 17 * 257, &rng), 0);
+    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 257L * 65537, &rng), 0);
     AssertIntEQ(mp_copy(&gen.p, &key.p), 0);
     AssertIntEQ(mp_copy(&gen.q, &key.q), 0);
     AssertIntEQ(mp_copy(&gen.e, &key.e), 0);

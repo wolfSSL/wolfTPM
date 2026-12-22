@@ -1625,7 +1625,9 @@ static int wolfTPM2_SpdmGenerateRequesterKey(WOLFTPM2_DEV* dev)
     rc = wc_ecc_make_key_ex(&rng, WOLFSPDM_ECC_KEY_SIZE, &key,
         ECC_SECP384R1);
     if (rc != TPM_RC_SUCCESS) goto exit;
+    PRIVATE_KEY_UNLOCK();
     rc = wc_ecc_export_private_only(&key, privKey, &privKeySz);
+    PRIVATE_KEY_LOCK();
     if (rc != TPM_RC_SUCCESS) goto exit;
     rc = wc_ecc_export_public_raw(&key, rawPubKey, &xSz,
         rawPubKey + WOLFSPDM_ECC_KEY_SIZE, &ySz);
@@ -2604,8 +2606,10 @@ static int wolfTPM2_EncryptSecret_ECC(WOLFTPM2_DEV* dev, const WOLFTPM2_KEY* tpm
         secret->size = packet.pos;
     }
     if (rc == 0) {
+        PRIVATE_KEY_UNLOCK();
         rc = wc_ecc_shared_secret(eccKeyPriv, eccKeyPub,
             secretPoint.point.x.buffer, &xSz);
+        PRIVATE_KEY_LOCK();
     }
     if (rc == 0) {
         if (xSz == keySz) {

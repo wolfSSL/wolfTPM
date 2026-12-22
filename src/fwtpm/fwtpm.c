@@ -528,6 +528,11 @@ int FWTPM_Init(FWTPM_CTX* ctx)
     rc = wolfCrypt_Init();
     if (rc == 0) {
         wcInit = 1;
+    #ifdef WC_RNG_SEED_CB
+        rc = wc_SetSeed_Cb(wc_GenerateSeed);
+    }
+    if (rc == 0) {
+    #endif
         rc = wc_InitRng(&ctx->rng);
         if (rc == 0) {
             rngInit = 1;

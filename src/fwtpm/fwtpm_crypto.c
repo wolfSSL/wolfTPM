@@ -651,7 +651,9 @@ TPM_RC FwGenerateEccKey(WC_RNG* rng,
 
     /* Export private key to DER */
     if (rc == 0) {
+        PRIVATE_KEY_UNLOCK();
         *privKeyDerSz = wc_EccKeyToDer(eccKey, privKeyDer, privKeyDerBufSz);
+        PRIVATE_KEY_LOCK();
         if (*privKeyDerSz < 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -828,7 +830,9 @@ TPM_RC FwDeriveEccPrimaryKey(TPMI_ALG_HASH nameAlg,
 
     /* Export private key to DER */
     if (rc == 0) {
+        PRIVATE_KEY_UNLOCK();
         *privKeyDerSz = wc_EccKeyToDer(eccKey, privKeyDer, privKeyDerBufSz);
+        PRIVATE_KEY_LOCK();
         if (*privKeyDerSz < 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -1207,8 +1211,10 @@ TPM_RC FwDecapsulateMlkem(TPMI_MLKEM_PARAMETER_SET parameterSet,
     }
 #endif
     if (rc == 0) {
+        PRIVATE_KEY_UNLOCK();
         wcRet = wc_MlKemKey_Decapsulate(mlkemKey,
             sharedSecretOut->buffer, ctBuf, ctSize);
+        PRIVATE_KEY_LOCK();
         if (wcRet != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -1264,6 +1270,7 @@ static TPM_RC FwDhkemLabeledExtract(enum wc_HashType hashType, UINT16 kemId,
     const char* label, const byte* ikm, word32 ikmSz,
     byte* scratch, word32 scratchSz, byte* prkOut)
 {
+    int ret;
     word32 pos = 0;
     word32 labelLen = (word32)XSTRLEN(label);
 
@@ -1279,9 +1286,10 @@ static TPM_RC FwDhkemLabeledExtract(enum wc_HashType hashType, UINT16 kemId,
     if (ikmSz > 0) {
         XMEMCPY(scratch + pos, ikm, ikmSz); pos += ikmSz;
     }
-    if (wc_HKDF_Extract((int)hashType, salt, saltSz, scratch, pos, prkOut) != 0)
-        return TPM_RC_FAILURE;
-    return TPM_RC_SUCCESS;
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_HKDF_Extract((int)hashType, salt, saltSz, scratch, pos, prkOut);
+    PRIVATE_KEY_LOCK();
+    return (ret == 0) ? TPM_RC_SUCCESS : TPM_RC_FAILURE;
 }
 
 /* RFC 9180 Sec.4 LabeledExpand: out = HKDF-Expand(prk,
@@ -1291,6 +1299,7 @@ static TPM_RC FwDhkemLabeledExpand(enum wc_HashType hashType, UINT16 kemId,
     const char* label, const byte* info, word32 infoSz,
     byte* scratch, word32 scratchSz, byte* out, word32 L)
 {
+    int ret;
     word32 pos = 0;
     word32 labelLen = (word32)XSTRLEN(label);
 
@@ -1308,9 +1317,10 @@ static TPM_RC FwDhkemLabeledExpand(enum wc_HashType hashType, UINT16 kemId,
     if (infoSz > 0) {
         XMEMCPY(scratch + pos, info, infoSz); pos += infoSz;
     }
-    if (wc_HKDF_Expand((int)hashType, prk, prkSz, scratch, pos, out, L) != 0)
-        return TPM_RC_FAILURE;
-    return TPM_RC_SUCCESS;
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_HKDF_Expand((int)hashType, prk, prkSz, scratch, pos, out, L);
+    PRIVATE_KEY_LOCK();
+    return (ret == 0) ? TPM_RC_SUCCESS : TPM_RC_FAILURE;
 }
 
 /* RFC 9180 Sec.4.1.4 ExtractAndExpand. Output: shared_secret of Nsecret bytes. */
@@ -1388,8 +1398,10 @@ TPM_RC FwEncapsulateEcdhDhkem(WC_RNG* rng,
         }
     }
     if (rc == 0) {
+        PRIVATE_KEY_UNLOCK();
         if (wc_ecc_shared_secret(ephKey, recipKey, dh, &dhSz) != 0)
             rc = TPM_RC_FAILURE;
+        PRIVATE_KEY_LOCK();
     }
     /* RFC 9180 Sec.7: left-pad X to Nsk for HPKE peer interop. The
      * dhSz <= nSk guard prevents a defensive truncation if
@@ -1498,8 +1510,10 @@ TPM_RC FwDecapsulateEcdhDhkem(WC_RNG* rng, const FWTPM_Object* recipObj,
         }
     }
     if (rc == 0) {
+        PRIVATE_KEY_UNLOCK();
         if (wc_ecc_shared_secret(recipKey, ephKey, dh, &dhSz) != 0)
             rc = TPM_RC_FAILURE;
+        PRIVATE_KEY_LOCK();
     }
     /* Left-pad X to Nsk per RFC 9180 Sec.7 (mirrors Encap). The
      * dhSz <= nSk guard prevents a defensive truncation if
@@ -2547,6 +2561,7 @@ int FwEccDerToScalar(const byte* der, int derSz, byte* scalar, int* scalarSz)
             wcRc = wc_EccPrivateKeyDecode(der, &idx, key, (word32)derSz);
         }
         if (wcRc == 0) {
+            PRIVATE_KEY_UNLOCK();
             chkSz = wc_EccKeyToDer(key, chk, (word32)FWTPM_MAX_PRIVKEY_DER);
             if (chkSz == derSz && XMEMCMP(chk, der, (size_t)derSz) == 0) {
                 wcRc = wc_ecc_export_private_only(key, scalar, &sz);
@@ -2554,6 +2569,7 @@ int FwEccDerToScalar(const byte* der, int derSz, byte* scalar, int* scalarSz)
                     *scalarSz = (int)sz;
                 }
             }
+            PRIVATE_KEY_LOCK();
         }
         if (wcRc == MEMORY_E) {
             rc = TPM_RC_MEMORY;
@@ -3253,8 +3269,10 @@ TPM_RC FwDecryptSeed(FWTPM_CTX* ctx,
             }
         }
         if (rc == 0) {
+            PRIVATE_KEY_UNLOCK();
             rc = wc_ecc_shared_secret(privKey, ephemPub,
                 sharedZ, &sharedZSz);
+            PRIVATE_KEY_LOCK();
             if (rc != 0) {
                 rc = TPM_RC_FAILURE;
             }
@@ -3460,8 +3478,10 @@ TPM_RC FwEncryptSeed(FWTPM_CTX* ctx,
 
         /* ECDH shared secret */
         if (rc == 0) {
+            PRIVATE_KEY_UNLOCK();
             rc = wc_ecc_shared_secret(ephemKey, parentPub,
                 sharedZ, &sharedZSz);
+            PRIVATE_KEY_LOCK();
             if (rc != 0) {
                 rc = TPM_RC_FAILURE;
             }
@@ -3904,8 +3924,10 @@ TPM_RC FwEccKeyFromScalar(const TPMT_PUBLIC* pub,
             rc = FwEccCheckBinding(eccKey, rng);
         }
         if (rc == 0) {
+            PRIVATE_KEY_UNLOCK();
             *privKeyDerSzOut = wc_EccKeyToDer(eccKey, privKeyDer,
                 privKeyDerBufSz);
+            PRIVATE_KEY_LOCK();
             if (*privKeyDerSzOut <= 0) {
                 rc = TPM_RC_FAILURE;
             }
@@ -5323,14 +5345,14 @@ static TPM_RC FwHmacSignDigest(FWTPM_Object* obj, UINT16 hashAlg,
             hmacInit = 1;
         }
     }
-    if (rc == 0 && wc_HmacSetKey(hmac, (int)wcHash, obj->privKey,
+    if (rc == 0 && WOLFTPM_HMAC_SETKEY(hmac, (int)wcHash, obj->privKey,
             (word32)obj->privKeySize) != 0) {
         rc = TPM_RC_FAILURE;
     }
-    if (rc == 0 && wc_HmacUpdate(hmac, digest, (word32)digestSz) != 0) {
+    if (rc == 0 && WOLFTPM_HMAC_UPDATE(hmac, digest, (word32)digestSz) != 0) {
         rc = TPM_RC_FAILURE;
     }
-    if (rc == 0 && wc_HmacFinal(hmac, mac) != 0) {
+    if (rc == 0 && WOLFTPM_HMAC_FINAL(hmac, mac) != 0) {
         rc = TPM_RC_FAILURE;
     }
     if (hmacInit) {

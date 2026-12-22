@@ -492,28 +492,29 @@ int TPM2_CalcHmac_ex(TPMI_ALG_HASH authHash, TPM2B_AUTH* auth,
             TPM2_PrintBin(auth->buffer, auth->size);
         #endif
     #endif
-        rc = wc_HmacSetKey(&hmac_ctx, hashType, auth->buffer, auth->size);
+        rc = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, auth->buffer,
+            auth->size);
     }
     else {
-        rc = wc_HmacSetKey(&hmac_ctx, hashType, NULL, 0);
+        rc = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, NULL, 0);
     }
 
     if (rc == 0)
-        rc = wc_HmacUpdate(&hmac_ctx, hash->buffer, hash->size);
+        rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, hash->buffer, hash->size);
     if (rc == 0)
-        rc = wc_HmacUpdate(&hmac_ctx, nonceNew->buffer, nonceNew->size);
+        rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceNew->buffer, nonceNew->size);
     if (rc == 0)
-        rc = wc_HmacUpdate(&hmac_ctx, nonceOld->buffer, nonceOld->size);
+        rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceOld->buffer, nonceOld->size);
     if (rc == 0 && nonceDecrypt != NULL)
-        rc = wc_HmacUpdate(&hmac_ctx, nonceDecrypt->buffer,
+        rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceDecrypt->buffer,
             nonceDecrypt->size);
     if (rc == 0 && nonceEncrypt != NULL)
-        rc = wc_HmacUpdate(&hmac_ctx, nonceEncrypt->buffer,
+        rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceEncrypt->buffer,
             nonceEncrypt->size);
     if (rc == 0)
-        rc = wc_HmacUpdate(&hmac_ctx, &sessionAttributes, 1);
+        rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, &sessionAttributes, 1);
     if (rc == 0)
-        rc = wc_HmacFinal(&hmac_ctx, hmac->buffer);
+        rc = WOLFTPM_HMAC_FINAL(&hmac_ctx, hmac->buffer);
     wc_HmacFree(&hmac_ctx);
     TPM2_ForceZero(&hmac_ctx, sizeof(hmac_ctx));
 

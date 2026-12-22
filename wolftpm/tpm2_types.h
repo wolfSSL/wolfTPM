@@ -283,6 +283,33 @@ typedef int64_t  INT64;
     #ifndef PRIVATE_KEY_UNLOCK
     #define PRIVATE_KEY_UNLOCK() do {} while (0)
     #endif
+
+    /* FIPS v7 and later return WC_FIPS_NOT_APPROVED from a service that
+     * completed but is not approved, such as an HMAC with a short key. */
+    #ifdef WC_HAVE_FIPS_INDICATOR
+        static WC_INLINE int wolfTPM_HmacRc(int rc)
+        {
+            return (rc == WC_FIPS_NOT_APPROVED) ? 0 : rc;
+        }
+    #else
+        #define wolfTPM_HmacRc(rc) (rc)
+    #endif
+
+    /* HMAC calls for a key that can be shorter than the 112-bit FIPS minimum,
+     * such as a TPM authValue. FIPS v6 and later accept it when allowed
+     * explicitly; older modules return HMAC_MIN_KEYLEN_E. */
+    #if defined(HAVE_FIPS) && defined(HAVE_FIPS_VERSION) && \
+        HAVE_FIPS_VERSION >= 6
+        #define WOLFTPM_HMAC_SETKEY(hmac, type, key, keySz) \
+            wolfTPM_HmacRc(wc_HmacSetKey_ex(hmac, type, key, keySz, 1))
+    #else
+        #define WOLFTPM_HMAC_SETKEY(hmac, type, key, keySz) \
+            wc_HmacSetKey(hmac, type, key, keySz)
+    #endif
+    #define WOLFTPM_HMAC_UPDATE(hmac, in, sz) \
+        wolfTPM_HmacRc(wc_HmacUpdate(hmac, in, sz))
+    #define WOLFTPM_HMAC_FINAL(hmac, out) \
+        wolfTPM_HmacRc(wc_HmacFinal(hmac, out))
 #else
 
     #ifndef WOLFTPM_NO_STD_HEADERS
