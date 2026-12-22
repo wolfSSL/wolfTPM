@@ -1,4 +1,4 @@
-name: Coverity Scan master branch
+name: Coverity Scan
 
 on:
   workflow_dispatch:
@@ -14,12 +14,11 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@v4
       with:
         submodules: true
-        ref: master
 
     # Cache the built wolfSSL tree keyed on the resolved upstream commit so it
     # is rebuilt only when wolfSSL master moves, not on every run.
