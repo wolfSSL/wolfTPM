@@ -88,7 +88,7 @@ static word32 get_le32(const byte* p)
 static int nv_hal_read(void* ctx, word32 off, byte* buf, word32 size)
 {
     (void)ctx;
-    if (off > NV_REGION_SIZE || size > NV_REGION_SIZE - off)
+    if (off >= NV_REGION_SIZE || size > NV_REGION_SIZE - off)
         return -1;
     XMEMCPY(buf, nvRam + off, size);
     return 0;
@@ -97,7 +97,7 @@ static int nv_hal_read(void* ctx, word32 off, byte* buf, word32 size)
 static int nv_hal_write(void* ctx, word32 off, const byte* buf, word32 size)
 {
     (void)ctx;
-    if (off > NV_REGION_SIZE || size > NV_REGION_SIZE - off)
+    if (off >= NV_REGION_SIZE || size > NV_REGION_SIZE - off)
         return -1;
     XMEMCPY(nvRam + off, buf, size);
     NV_GEN_INC(nvGeneration);
@@ -107,7 +107,7 @@ static int nv_hal_write(void* ctx, word32 off, const byte* buf, word32 size)
 static int nv_hal_erase(void* ctx, word32 off, word32 size)
 {
     (void)ctx;
-    if (off > NV_REGION_SIZE || size > NV_REGION_SIZE - off)
+    if (off >= NV_REGION_SIZE || size > NV_REGION_SIZE - off)
         return -1;
     XMEMSET(nvRam + off, 0xFF, size);
     NV_GEN_INC(nvGeneration);

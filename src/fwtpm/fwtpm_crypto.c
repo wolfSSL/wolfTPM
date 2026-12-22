@@ -2376,6 +2376,7 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
     int pos = 0;
     UINT16 sz;
 
+    auth->size = 0;
     if (pos + 2 > bufSz)
         return -1;
     *sensitiveType = FwLoadU16BE(buf + pos);
@@ -2383,20 +2384,21 @@ int FwUnmarshalSensitive(const byte* buf, int bufSz,
 
     if (pos + 2 > bufSz)
         return -1;
-    auth->size = FwLoadU16BE(buf + pos);
+    sz = FwLoadU16BE(buf + pos);
     pos += 2;
-    if (auth->size > sizeof(auth->buffer))
+    if (sz > sizeof(auth->buffer))
         return -1;
-    if (pos + auth->size > bufSz)
+    if (pos + sz > bufSz)
         return -1;
-    if (auth->size > 0) {
-        XMEMCPY(auth->buffer, buf + pos, auth->size);
-        pos += auth->size;
+    if (sz > 0) {
+        XMEMCPY(auth->buffer, buf + pos, sz);
+        pos += sz;
     }
     /* drop the padding */
-    while (auth->size > 0 && auth->buffer[auth->size - 1] == 0) {
-        auth->size--;
+    while (sz > 0 && auth->buffer[sz - 1] == 0) {
+        sz--;
     }
+    auth->size = sz;
 
     if (pos + 2 > bufSz)
         return -1;
@@ -2873,6 +2875,10 @@ int FwUnwrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent,
     }
     if (rc == 0) {
         XMEMCPY(aesIV, inPriv->buffer + ivPos, AES_BLOCK_SIZE);
+    }
+    /* FwCheckPrivate enforces this too; repeated where decBuf is filled */
+    if (rc == 0 && encSensSize > FWTPM_MAX_SENSITIVE_SIZE) {
+        rc = TPM_RC_FAILURE;
     }
 
     /* AES-CFB decrypt (CFB mode uses encryption direction for both) */
