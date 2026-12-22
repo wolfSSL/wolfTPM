@@ -6,7 +6,7 @@ a hardware TPM on embedded platforms without a discrete TPM chip, or serve as a
 drop-in development and CI/CD replacement for external simulators. Supports TCP
 socket transport (Microsoft TPM simulator protocol, compatible with wolfTPM
 examples and tpm2-tools) and TIS register-level transport over shared memory or
-SPI/I2C for bare-metal integration. Implements 108 of 113 TPM 2.0 v1.38 commands
+SPI/I2C for bare-metal integration. Implements 107 of 112 TPM 2.0 v1.38 commands
 (96% coverage) with HAL abstractions for IO and NV storage portability.
 
 Post-quantum cryptography support is available with `--enable-pqc` (alias for
@@ -234,11 +234,12 @@ CI exercises 7 build-only configure permutations + the two e2e modes on
 
 ### Currently Implemented
 
-Two different totals are in play and are easy to conflate. Against the **v1.38
-baseline** the fwTPM implements 105 of 113 commands (93%). Counting the later
-additions it also implements, the dispatch table reaches **113 of the 129
-commands defined through v1.84** (88%), and 121 of 137 through v1.85 with
-`--enable-pqc`. The per-group lists below are the v1.38 baseline plus the
+Counts are of command codes, not command names, and leave out the vendor test
+command. Against the **v1.38 baseline** the fwTPM implements 107 of 112 commands
+(96%). Counting the later additions it also implements, the dispatch table
+reaches **115 of the 126 commands defined through v1.84** (91%), and 123 of 134
+through v1.85 with `--enable-pqc`. See "Coverage Summary" below for the build
+these counts assume. The per-group lists below are the v1.38 baseline plus the
 v1.84 additions noted against their gates.
 
 **Core set -- never gated (36 commands):**
@@ -278,7 +279,10 @@ EncryptDecrypt, EncryptDecrypt2
   NV\_ReadPublic2, NV\_DefineSpace2 and SetCapability (v1.84) (16 commands).
   Also gates PolicyNV and PolicyAuthorizeNV when policy is enabled and removes
   the `FWTPM_CTX` in-memory NV index slots.
-- `FWTPM_NO_ATTESTATION`: Quote, Certify, CertifyCreation, GetTime, NV\_Certify
+- `FWTPM_NO_ATTESTATION`: Quote, Certify, CertifyCreation, GetTime, NV\_Certify.
+  Also sets `FWTPM_NO_AUDIT`.
+- `FWTPM_NO_AUDIT`: SetCommandCodeAuditStatus, GetCommandAuditDigest,
+  GetSessionAuditDigest (3 commands)
 - `FWTPM_NO_CREDENTIAL`: MakeCredential, ActivateCredential
 - `FWTPM_NO_DA`: DictionaryAttackLockReset, DictionaryAttackParameters (2 commands)
 - `FWTPM_NO_PARAM_ENC`: Disables parameter encryption/decryption for command and
@@ -344,7 +348,10 @@ in wolftpm-examples for a worked selection.
 | `TPM2_FieldUpgradeData` | 27.3 | Hard | Firmware upgrade data blocks. Vendor-specific |
 | `TPM2_FirmwareRead` | 27.4 | Hard | Read firmware for backup. Vendor-specific |
 
-#### v1.59 Additions (7 commands)
+#### v1.59 Additions (5 new command codes)
+
+`TPM2_MAC` and `TPM2_MAC_Start` share the command codes of `TPM2_HMAC` and
+`TPM2_HMAC_Start`, so they add no new codes. Only the HMAC form is implemented.
 
 | Command | Spec Section | Difficulty | Notes |
 |---------|-------------|------------|-------|
@@ -375,15 +382,18 @@ documented PQC-only restriction.
 
 | Spec Version | Total Commands | Implemented | Missing | Coverage |
 |-------------|---------------|-------------|---------|----------|
-| v1.38 | 113 | 108 | 5  | 96% |
-| v1.59 | 120 | 108 | 12 | 90% |
-| v1.84 | 129 | 116 | 13 | 90% |
-| v1.85 | 137 | 124 | 13 | 91% |
+| v1.38 | 112 | 107 | 5  | 96% |
+| v1.59 | 117 | 107 | 10 | 91% |
+| v1.84 | 126 | 115 | 11 | 91% |
+| v1.85 | 134 | 123 | 11 | 92% |
 
 Counts are for a default build, which has neither SPDM nor the vendor test
-command. `TPM2_PolicyTransportSPDM` is implemented whenever `WOLFTPM_SPDM` is
-enabled, so that build has one more implemented command than the v1.84 row
-shows; it is not an unimplemented gap.
+command, with a wolfSSL that defines `WOLFSSL_PUBLIC_ECC_ADD_DBL`,
+`WOLFSSL_PUBLIC_MP` and `HAVE_X963_KDF`. Without `WOLFSSL_PUBLIC_ECC_ADD_DBL`,
+Commit, EC\_Ephemeral, ZGen\_2Phase, ECC\_Encrypt and ECC\_Decrypt are left
+out. The v1.85 row adds the eight PQC commands. `TPM2_PolicyTransportSPDM` is
+implemented whenever `WOLFTPM_SPDM` is enabled, so that build has one more
+implemented command than the v1.84 row shows; it is not an unimplemented gap.
 
 ### Read-Only Mode (v1.84)
 

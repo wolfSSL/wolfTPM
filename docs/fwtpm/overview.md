@@ -1,6 +1,6 @@
 # fwTPM Overview
 
-The wolfTPM fwTPM (also called fTPM) is a firmware TPM 2.0 built on wolfCrypt cryptographic primitives. It is not only an emulator for tests. It is a portable TPM 2.0 command processor that runs as a standalone server process (`fwtpm_server`) or is linked into an embedded firmware image. A default build with RSA, ECC, AES, and every feature group enabled has 107 of the 112 TPM 2.0 Revision 1.38 command codes in its dispatch table, plus eight Version 184 additions, for 114. The eight Version 185 post-quantum commands raise that to 122. See Command Coverage below for the counting convention and the documented limitations, such as the minimal self-test and the missing `SU_STATE` resume support.
+The wolfTPM fwTPM (also called fTPM) is a firmware TPM 2.0 built on wolfCrypt cryptographic primitives. It is not only an emulator for tests. It is a portable TPM 2.0 command processor that runs as a standalone server process (`fwtpm_server`) or is linked into an embedded firmware image. A default build with RSA, ECC, AES, and every feature group enabled has 107 of the 112 TPM 2.0 Revision 1.38 command codes in its dispatch table, plus eight Version 184 additions, for 115. The eight Version 185 post-quantum commands raise that to 123. See Command Coverage below for the counting convention and the documented limitations, such as the minimal self-test.
 
 The fwTPM can be used for testing, and it can also be used in production, security-critical, and isolated deployments where a discrete TPM chip is not available or not wanted. In those deployments the security of the TPM depends on the platform that hosts it. A firmware TPM does not provide the physical isolation of a discrete TPM chip on its own, so the integrator must supply the isolation (a separate core, a TrustZone secure world, or similar) and must protect the NV storage. The default file-based NV store keeps hierarchy seeds, authorization values, and private keys in plaintext, and `fwtpm_server` itself is a development and test tool. The fwTPM also brings post-quantum cryptography and SPDM to platforms without TPM silicon.
 
@@ -341,9 +341,9 @@ The eight Version 185 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`, `TPM
 | Version 184 | 126 | 115 | 11 | 91% |
 | Version 185 | 134 | 123 | 11 | 92% |
 
-Implemented counts assume RSA, ECC, AES, and all feature groups (with the wolfSSL options that `FWTPM_NO_ECDAA` lists), with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
+Implemented counts assume RSA, ECC, AES, and all feature groups (with the wolfSSL options that `FWTPM_NO_ECDAA` lists and `HAVE_X963_KDF`), with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. A wolfSSL without `WOLFSSL_PUBLIC_ECC_ADD_DBL` removes five commands: `Commit`, `EC_Ephemeral`, `ZGen_2Phase`, `ECC_Encrypt` and `ECC_Decrypt`. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
 
-Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_IncrementalSelfTest` is a stub, as noted above, `SU_STATE` resume is not supported (see the lifecycle section), and `TPM2_PolicySecret` rejects nonzero expiration because expiring policy tickets are not supported. The command coverage above should not be read as full conformance with the TCG specification.
+Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_IncrementalSelfTest` is a stub, as noted above, and saved contexts do not survive a restart of the fwTPM (see the lifecycle section). The command coverage above should not be read as full conformance with the TCG specification.
 
 ## Read-Only Mode (Version 184)
 
@@ -387,7 +387,9 @@ The configurations are recorded and reported but do not gate command availabilit
 
 Calling `TPM2_Startup` on an already-started TPM returns `TPM_RC_INITIALIZE`.
 
-Known limitation: `Startup(SU_STATE)` is accepted without checking that a matching `Shutdown(SU_STATE)` came before it, and a process restart zeroes `FWTPM_CTX` and reloads only NV-backed state. Transient objects and sessions are therefore not preserved across a restart, which a conforming TPM Resume requires. This stays a limitation until volatile state serialization and the shutdown and startup sequence checks are implemented.
+`Startup(SU_STATE)` resumes the state that `Shutdown(SU_STATE)` saved to NV, including the PCRs. Without a matching `Shutdown(SU_STATE)` it returns `TPM_RC_VALUE` for parameter 1, and `Startup(SU_CLEAR)` is needed instead. Every `TPM2_Startup` flushes loaded transient objects, sessions and sequences.
+
+Known limitation: the key that protects `TPM2_ContextSave` blobs is held only in memory and is generated again when the fwTPM process starts. An object or session context saved before a restart therefore does not load after it, even when the restart is followed by `Startup(SU_STATE)`.
 
 ## Primary Key Derivation
 
