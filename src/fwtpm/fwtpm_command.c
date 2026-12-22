@@ -2201,11 +2201,18 @@ static TPM_RC FwCmd_StirRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     #endif
 
         /* Reseed the Hash DRBG with the caller-provided additional input.
+         * wc_RNG_DRBG_Reseed() takes the bytes as the seed itself, which FIPS
+         * builds of wolfSSL 5.9.6 and later refuse.
          * When the port uses CUSTOM_RAND_GENERATE_BLOCK (HW RNG) or the
          * Hash DRBG is not compiled in, there is nothing to reseed -
          * treat as a no-op, which is TCG-compliant for HW-RNG-backed TPMs. */
     #if defined(HAVE_HASHDRBG) && !defined(CUSTOM_RAND_GENERATE_BLOCK)
+    #ifdef WC_RNG_HAVE_RESEED_NOW
+        rc = wc_RNG_DRBG_Reseed_Now(&ctx->rng, cmd->buf + cmd->pos,
+            inDataSize);
+    #else
         rc = wc_RNG_DRBG_Reseed(&ctx->rng, cmd->buf + cmd->pos, inDataSize);
+    #endif
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
