@@ -2355,6 +2355,8 @@ WOLFTPM_API int wolfTPM2_DecodeEccDer(const byte* der, word32 derSz,
 /*!
     \ingroup wolfTPM2_Wrappers
     \brief Helper function to sign arbitrary data using a TPM key
+    \note An RSA key without a scheme is used as RSASSA with SHA-256, so the
+    digest must be 32 bytes.
 
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO and TPM return code)
@@ -2404,6 +2406,8 @@ WOLFTPM_API int wolfTPM2_SignHashScheme(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 /*!
     \ingroup wolfTPM2_Wrappers
     \brief Helper function to verify a TPM generated signature
+    \note An RSA key without a scheme is used as RSASSA with SHA-256, so the
+    digest must be 32 bytes.
 
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO and TPM return code)
@@ -2427,6 +2431,7 @@ WOLFTPM_API int wolfTPM2_VerifyHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 /*!
     \ingroup wolfTPM2_Wrappers
     \brief Helper function to verify a TPM generated signature
+    \note An RSA key without a scheme is verified as RSASSA with hashAlg.
 
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO and TPM return code)

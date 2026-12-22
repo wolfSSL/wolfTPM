@@ -14598,6 +14598,77 @@ static void test_wolfTPM2_RsaMaxKeyBits(void)
 #endif
 }
 
+/* A key without a scheme of its own signs and verifies as RSASSA SHA-256 */
+static void test_wolfTPM2_RsaNullScheme(void)
+{
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_RSA)
+    int rc;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY srk;
+    WOLFTPM2_KEY key;
+    TPMT_PUBLIC publicTemplate;
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte sig[MAX_RSA_KEY_BYTES];
+    int sigSz = (int)sizeof(sig);
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&srk, 0, sizeof(srk));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(digest, 0x5A, sizeof(digest));
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "RSA NULL scheme:");
+        return;
+    }
+    rc = wolfTPM2_CreateSRK(&dev, &srk, TPM_ALG_RSA, NULL, 0);
+    if (rc != 0) {
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM Wrapper: %-40s Skipped\n", "RSA NULL scheme:");
+        return;
+    }
+    rc = wolfTPM2_GetKeyTemplate_RSA(&publicTemplate,
+        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_sign | TPMA_OBJECT_decrypt | TPMA_OBJECT_noDA);
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(publicTemplate.parameters.rsaDetail.scheme.scheme,
+        TPM_ALG_NULL);
+    rc = wolfTPM2_CreateAndLoadKey(&dev, &key, &srk.handle, &publicTemplate,
+        NULL, 0);
+    AssertIntEQ(rc, 0);
+
+    rc = wolfTPM2_SignHash(&dev, &key, digest, (int)sizeof(digest), sig,
+        &sigSz);
+    AssertIntEQ(rc, 0);
+    rc = wolfTPM2_VerifyHashScheme(&dev, &key, sig, sigSz, digest,
+        (int)sizeof(digest), TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    AssertIntEQ(rc, 0);
+    rc = wolfTPM2_VerifyHash(&dev, &key, sig, sigSz, digest,
+        (int)sizeof(digest));
+    AssertIntEQ(rc, 0);
+    digest[0] ^= 1;
+    rc = wolfTPM2_VerifyHash(&dev, &key, sig, sigSz, digest,
+        (int)sizeof(digest));
+    AssertIntNE(rc, 0);
+
+    /* a hash left over from an earlier key in the struct is not used */
+    key.pub.publicArea.parameters.rsaDetail.scheme.details.anySig.hashAlg =
+        TPM_ALG_SHA384;
+    sigSz = (int)sizeof(sig);
+    rc = wolfTPM2_SignHash(&dev, &key, digest, (int)sizeof(digest), sig,
+        &sigSz);
+    AssertIntEQ(rc, 0);
+    rc = wolfTPM2_VerifyHash(&dev, &key, sig, sigSz, digest,
+        (int)sizeof(digest));
+    AssertIntEQ(rc, 0);
+
+    wolfTPM2_UnloadHandle(&dev, &key.handle);
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "RSA NULL scheme:");
+#endif
+}
+
 /* Test NULL parentKey handling in LoadRsaPrivateKey_ex and LoadEccPrivateKey */
 static void test_wolfTPM2_LoadPrivateKey_NullParent(void)
 {
@@ -16454,6 +16525,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_DecodeDer_WrapKeyScaling();
     #endif
     test_wolfTPM2_RsaMaxKeyBits();
+    test_wolfTPM2_RsaNullScheme();
     test_wolfTPM2_LoadPrivateKey_NullParent();
     test_wolfTPM2_EncryptDecryptBlock();
     #ifdef HAVE_ECC

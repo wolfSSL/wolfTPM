@@ -268,8 +268,10 @@ int TPM2_NVRAM_SealNV_Example(void* userCtx, int argc, char *argv[])
         /* Step 2: Create NV index with PCR policy for read and write */
         rc = wolfTPM2_GetNvAttributesTemplate(parent.hndl, &nvAttributes);
         if (rc != 0) goto exit;
-        /* Clear auth read/write, set policy read/write */
-        nvAttributes &= ~(TPMA_NV_AUTHREAD | TPMA_NV_AUTHWRITE);
+        /* Allow only policy read/write. Index or owner auth would bypass the
+         * PCR policy. */
+        nvAttributes &= ~(TPMA_NV_AUTHREAD | TPMA_NV_AUTHWRITE |
+            TPMA_NV_OWNERREAD | TPMA_NV_OWNERWRITE);
         nvAttributes |= (TPMA_NV_POLICYREAD | TPMA_NV_POLICYWRITE);
 
         rc = wolfTPM2_NVCreateAuthPolicy(&dev, &parent, &nv, nvIndex,

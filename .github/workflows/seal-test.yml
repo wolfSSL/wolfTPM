@@ -5,6 +5,7 @@ on:
     branches: [ 'master', 'main', 'release/**' ]
     paths:
       - 'examples/seal/**'
+      - 'examples/nvram/read.c'
       - 'examples/nvram/seal_nv.c'
       - 'examples/nvram/nvram.h'
       - 'src/tpm2_wrap.c'
@@ -17,6 +18,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'examples/seal/**'
+      - 'examples/nvram/read.c'
       - 'examples/nvram/seal_nv.c'
       - 'examples/nvram/nvram.h'
       - 'src/tpm2_wrap.c'

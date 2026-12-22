@@ -226,7 +226,11 @@ else
         ./examples/nvram/seal_nv -store -pcr=16 -secretstr="$S"
     run_test "3.1b seal_nv -read (verify)" expect_pass "$S" -- \
         ./examples/nvram/seal_nv -read -pcr=16
-    run_test "3.1c seal_nv -delete" expect_pass -- \
+    # Policy read/write, NO_DA and WRITTEN only: no index or owner auth access
+    run_test "3.1c seal_nv attributes allow only policy access" expect_pass \
+        "Attributes 0x22080008" -- \
+        sh -c './examples/nvram/read -nvindex=0x01800203 || true'
+    run_test "3.1d seal_nv -delete" expect_pass -- \
         ./examples/nvram/seal_nv -delete
 
     # 3.2: PCR mismatch (negative)

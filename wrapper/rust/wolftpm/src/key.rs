@@ -172,8 +172,8 @@ impl Template {
                     sys::TPM_ECC_CURVE_T_TPM_ECC_NIST_P256 as sys::TPM_ECC_CURVE,
                     sys::TPM_ALG_ID_T_TPM_ALG_ECDSA as sys::TPM_ALG_ID,
                 ),
-                // Set an explicit RSASSA-SHA256 scheme; the plain template
-                // leaves the scheme NULL, which sign_hash cannot use for RSA.
+                // Set an explicit RSASSA-SHA256 scheme to bind the key to it;
+                // the plain template leaves the scheme NULL.
                 KeyAlg::Rsa => sys::wolfTPM2_GetKeyTemplate_RSA_ex(
                     &mut t,
                     sys::TPM_ALG_ID_T_TPM_ALG_SHA256 as sys::TPM_ALG_ID,

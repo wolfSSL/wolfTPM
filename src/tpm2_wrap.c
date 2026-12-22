@@ -6133,6 +6133,14 @@ int wolfTPM2_SignHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     else if (pub->type == TPM_ALG_RSA) {
         sigAlg = pub->parameters.rsaDetail.scheme.scheme;
         hashAlg = pub->parameters.rsaDetail.scheme.details.anySig.hashAlg;
+        if (sigAlg == 0 || sigAlg == TPM_ALG_NULL) {
+            /* hashAlg is not defined for a NULL scheme and can be stale */
+            sigAlg = TPM_ALG_RSASSA;
+            hashAlg = TPM_ALG_SHA256;
+        }
+        else if (hashAlg == 0 || hashAlg == TPM_ALG_NULL) {
+            hashAlg = TPM_ALG_SHA256;
+        }
     }
 
     return wolfTPM2_SignHashScheme(dev, key, digest, digestSz, sig, sigSz,
@@ -6315,6 +6323,8 @@ int wolfTPM2_VerifyHashTicket(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     else if (key->pub.publicArea.type == TPM_ALG_RSA) {
         if (sigAlg == TPM_ALG_NULL)
             sigAlg = key->pub.publicArea.parameters.rsaDetail.scheme.scheme;
+        if (sigAlg == 0 || sigAlg == TPM_ALG_NULL)
+            sigAlg = TPM_ALG_RSASSA;
         if (sigSz > (int)sizeof(signature->rsassa.sig.buffer)){
             return BAD_FUNC_ARG;
         }
@@ -6424,9 +6434,13 @@ int wolfTPM2_VerifyHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
                 hashAlg = TPM_ALG_SHA256;
         }
         else if (pub->type == TPM_ALG_RSA) {
+            TPMI_ALG_RSA_SCHEME scheme =
+                pub->parameters.rsaDetail.scheme.scheme;
             hashAlg = pub->parameters.rsaDetail.scheme.details.anySig.hashAlg;
-            if (hashAlg == TPM_ALG_NULL || hashAlg == TPM_ALG_ERROR)
+            if (scheme == 0 || scheme == TPM_ALG_NULL ||
+                    hashAlg == TPM_ALG_NULL || hashAlg == TPM_ALG_ERROR) {
                 hashAlg = TPM_ALG_SHA256;
+            }
         }
     }
 
