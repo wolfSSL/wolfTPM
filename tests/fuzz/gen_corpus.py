@@ -209,4 +209,32 @@ write_seed("pqc_createprimary_mldsa",
         struct.pack(">I", 0),
         TPM_ST_SESSIONS))
 
+# --- External (0x11) and permanent (0x12) NV indexes ---
+nv_pw_auth = (struct.pack(">I", 9) + struct.pack(">I", 0x40000009) +
+    struct.pack(">HBH", 0, 0, 0))
+nv_owner_attrs = 0x00020000 | 0x00000002 | 0x02000000  # OWNERREAD|OWNERWRITE|NO_DA
+for ht, idx, name in ((0x11, 0x11000001, "external"),
+                      (0x12, 0x12000001, "permanent")):
+    pub = struct.pack(">BIH", ht, idx, 0x000B)
+    if ht == 0x11:
+        pub += struct.pack(">Q", nv_owner_attrs)  # TPMA_NV_EXP
+    else:
+        pub += struct.pack(">I", nv_owner_attrs)
+    pub += struct.pack(">HH", 0, 8)  # authPolicy, dataSize
+    write_seed("nv_definespace2_" + name, tpm_cmd(0x019D,
+        struct.pack(">I", 0x40000001) + nv_pw_auth + struct.pack(">H", 0) +
+        struct.pack(">H", len(pub)) + pub, TPM_ST_SESSIONS))
+    write_seed("nv_readpublic2_" + name,
+        tpm_cmd(0x019E, struct.pack(">I", idx)))
+    write_seed("nv_read_" + name, tpm_cmd(0x014E,
+        struct.pack(">II", 0x40000001, idx) + nv_pw_auth +
+        struct.pack(">HH", 8, 0), TPM_ST_SESSIONS))
+    write_seed("getcap_handles_" + name,
+        tpm_cmd(0x017A, struct.pack(">III", 1, idx & 0xFF000000, 16)))
+write_seed("nv_undefinespacespecial_external", tpm_cmd(0x011F,
+    struct.pack(">II", 0x11000001, 0x4000000C) + struct.pack(">I", 18) +
+    struct.pack(">I", 0x40000009) + struct.pack(">HBH", 0, 0, 0) +
+    struct.pack(">I", 0x40000009) + struct.pack(">HBH", 0, 0, 0),
+    TPM_ST_SESSIONS))
+
 print(f"Generated {len(os.listdir(CORPUS_DIR))} seed corpus files in {CORPUS_DIR}")

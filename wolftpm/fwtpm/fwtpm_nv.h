@@ -153,6 +153,10 @@ typedef struct FWTPM_NV_HEADER {
  * TPMA_NV_GLOBALLOCK index replayed before it. One record, so the lock is
  * committed for all of them or for none. */
 #define FWTPM_NV_TAG_NV_GLOBAL_LOCK    0x0042
+/* An external NV index (TPM_HT_EXTERNAL_NV), same value as NV_INDEX. A
+ * separate tag so a build without external index support skips the record
+ * rather than failing the load on an out-of-range handle. */
+#define FWTPM_NV_TAG_NV_INDEX_EXT      0x0043
 
 /* Persistent objects (value starts with UINT32 handle) */
 #define FWTPM_NV_TAG_PERSISTENT        0x0050

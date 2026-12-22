@@ -322,7 +322,7 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 
 Version 184 では、`CreateLoaded`、`AC_GetCapability`、`AC_Send`、`Policy_AC_SendSelect`、`CertifyX509` が非推奨とされています。`CreateLoaded` はここでは引き続き実装されています。
 
-9 個の追加はすべて実装済みです。`TPM2_ECC_Encrypt` と `TPM2_ECC_Decrypt` は、RNG でブラインドされた ECC 点スカラー倍算をエクスポートする wolfSSL を必要とし、`TPM2_NV_DefineSpace2` は `TPM_HT_NV_INDEX` ハンドルタイプのみを受け付けます。後述の「ECC 暗号化」を参照してください。
+9 個の追加はすべて実装済みです。`TPM2_ECC_Encrypt` と `TPM2_ECC_Decrypt` は、RNG でブラインドされた ECC 点スカラー倍算をエクスポートする wolfSSL を必要とし、`TPM2_NV_DefineSpace2` は通常と外部のインデックスを受け付けます。後述の「ECC 暗号化」および「外部 NV インデックス」を参照してください。
 
 #### 条件付きで実装
 
@@ -376,6 +376,16 @@ Annex C は `TPM_ALG_KDF2` のみをサポートすると述べているため�
 4 個の構成 (`ENCRYPTDECRYPT2`、`CHANGEEPS`、`TPMID_NV`、`SPDM_PSK`) は `enable` と `lock` のフラグとともに保存され、専用の NV ジャーナルタグで永続化され、`TPM2_GetCapability(TPM_CAP_CONFIGS)` によって `TPML_TAGGED_CONFIG` として報告されます。`lock` は部品の寿命にわたって有効で、`TPM2_Clear` を越えて保持されます。この永続性は NV ジャーナルによるものです。`FWTPM_NO_NV` ビルドでは構成はコンテキスト内にのみ存在するため、`lock` はコンテキストを越えて保持されません。
 
 これらの構成は記録および報告されますが、コマンドの利用可否をゲートするものではありません。本実装は機能セットをビルド時に `FWTPM_NO_*` マクロで選択します。構成の状態は、実行時のスイッチではなくプロビジョニングのメタデータとして扱ってください。
+
+## 外部 NV インデックス (Version 184)
+
+`TPM2_NV_DefineSpace2` は通常 (`TPM_HT_NV_INDEX`) と外部 (`TPM_HT_EXTERNAL_NV`、`0x11xxxxxx`) のインデックスを定義します。fwTPM には TPM の外部のメモリがないため、外部インデックスも NV ジャーナルに保存され、通常のインデックスと同じ方法で保護されます。公開領域は `TPMS_NV_PUBLIC_EXP_ATTR` で、その 64 ビットの `TPMA_NV_EXP` はビット 31:0 に `TPMA_NV` のビットを持ちます。拡張ビット (`ENCRYPTION`、`INTEGRITY`、`ANTIROLLBACK`) には動作が定義されていないため、ビット 63:32 のいずれかが設定されているとリファレンスコードと同様にパラメータ 2 の `TPM_RC_ATTRIBUTES` を返します。`TPM_HT_PERMANENT_NV` セレクタは `TPM_RC_HANDLE` を返し、セレクタが示す範囲外のインデックスは `TPM_RC_VALUE` を返します。
+
+`TPM2_NV_ReadPublic2` は `TPMS_NV_PUBLIC_EXP_ATTR` を返し、Name は 64 ビットの属性を含む `nameAlg || H(TPMS_NV_PUBLIC_EXP_ATTR)` です。`TPM2_NV_ReadPublic` には外部インデックス用の形式がないため、`TPM_RC_HANDLE` を返します。NV の読み取り、書き込み、ロック、定義解除の各コマンド、`TPM2_NV_Certify`、`TPM2_PolicyNV`、`TPM2_PolicyAuthorizeNV` は外部インデックスを受け付けます。認可は Part 2 Table 69 に従います。`TPMI_RH_NV_AUTH` には `TPM_RH_OWNER`、`TPM_RH_PLATFORM` と通常の範囲しか含まれないため、外部インデックスはオーナーまたはプラットフォーム認可で使用し、インデックス自身を `authHandle` にするとハンドル 1 の `TPM_RC_VALUE` を返します。したがって `TPMA_NV_AUTHREAD`、`AUTHWRITE`、`POLICYREAD`、`POLICYWRITE` のアクセスのみで定義した外部インデックスは読み書きできません。
+
+永続インデックス (`TPM_HT_PERMANENT_NV`、`0x12xxxxxx`) はプラットフォーム仕様のみが割り当てるため、定義されるものはありません。永続ハンドルは NV コマンドのハンドルタイプとしては正しく、`TPM_RC_HANDLE` を返します。ただし 2 つの undefine コマンドは `TPMI_RH_NV_DEFINED_INDEX` を受け取るため、`TPM_RC_VALUE` を返します。`TPM2_GetCapability(TPM_CAP_HANDLES)` は `0x11000000` から外部インデックスを列挙し、`0x12000000` からは空のリストを返します。
+
+外部インデックスのレコードは専用の NV ジャーナルタグを使用します。外部インデックスに対応していないビルドはジャーナルの読み込み時にこのタグをスキップするため、そのインデックスは見えず、次の完全な保存でレコードは削除されます。
 
 ## 起動とシャットダウンのライフサイクル
 

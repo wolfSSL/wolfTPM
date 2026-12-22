@@ -84,6 +84,11 @@ static TPM_RC FwParseAttestParams(TPM2_Packet* cmd, int cmdSize,
     UINT16* sigScheme, UINT16* sigHashAlg, UINT16* count);
 #endif /* !FWTPM_NO_ATTESTATION */
 
+/* An NV index handle this TPM can hold: ordinary or external (Part 2
+ * Table 35). No permanent NV index (TPM_HT_PERMANENT_NV) is ever defined. */
+#define FW_IS_NV_HANDLE(h) (((h) & HR_RANGE_MASK) == HR_NV_INDEX || \
+    ((h) & HR_RANGE_MASK) == HR_EXTERNAL_NV)
+
 #ifndef FWTPM_NO_NV
 static FWTPM_NvIndex* FwFindNvIndex(FWTPM_CTX* ctx, TPMI_RH_NV_INDEX nvIndex);
 static TPM_RC FwNvCheckAccess(TPM_HANDLE authHandle,
@@ -944,7 +949,7 @@ static int FwGetEntityName(FWTPM_CTX* ctx, TPM_HANDLE handle,
         return 4;
     }
 #ifndef FWTPM_NO_NV
-    else if (hType == (NV_INDEX_FIRST & 0xFF000000)) {
+    else if (FW_IS_NV_HANDLE(handle)) {
         FWTPM_NvIndex* nv = FwFindNvIndex(ctx, handle);
         if (nv != NULL) {
             UINT16 nvNameSz = 0;
@@ -1041,7 +1046,7 @@ static void FwLookupEntityAuth(FWTPM_CTX* ctx, TPM_HANDLE handle,
         *authValSz = ctx->lockoutAuth.size;
     }
 #ifndef FWTPM_NO_NV
-    else if ((handle & 0xFF000000) == (NV_INDEX_FIRST & 0xFF000000)) {
+    else if (FW_IS_NV_HANDLE(handle)) {
         FWTPM_NvIndex* nvEnt = FwFindNvIndex(ctx, handle);
         if (nvEnt != NULL) {
             *authVal = nvEnt->authValue.buffer;
@@ -2356,7 +2361,7 @@ static int FwSelectCapabilityHandle(const FWTPM_CTX* ctx, UINT32 handleClass,
         slotCount = IMPLEMENTATION_PCR;
     }
     #ifndef FWTPM_NO_NV
-    else if (handleClass == HR_NV_INDEX) {
+    else if (handleClass == HR_NV_INDEX || handleClass == HR_EXTERNAL_NV) {
         slotCount = FWTPM_MAX_NV_INDICES;
     }
     #endif
@@ -2407,7 +2412,8 @@ static int FwSelectCapabilityHandle(const FWTPM_CTX* ctx, UINT32 handleClass,
             candidate = (UINT32)(HR_PCR + (UINT32)idx);
         }
     #ifndef FWTPM_NO_NV
-        else if (handleClass == HR_NV_INDEX) {
+        else if (handleClass == HR_NV_INDEX ||
+                handleClass == HR_EXTERNAL_NV) {
             used = ctx->nvIndices[idx].inUse;
             candidate = ctx->nvIndices[idx].nvPublic.nvIndex;
         }
@@ -8660,7 +8666,7 @@ static int FwHandleHierarchyDisabled(FWTPM_CTX* ctx, TPM_HANDLE handle)
         return ctx->phNvDisabled;
     }
 #ifndef FWTPM_NO_NV
-    if (hType == (NV_INDEX_FIRST & 0xFF000000)) {
+    if (FW_IS_NV_HANDLE(handle)) {
         FWTPM_NvIndex* nv = FwFindNvIndex(ctx, handle);
         if (nv != NULL) {
             if (nv->nvPublic.attributes & TPMA_NV_PLATFORMCREATE) {
@@ -15816,7 +15822,7 @@ static UINT32 FwGetEntityHierarchy(FWTPM_CTX* ctx, TPM_HANDLE handle)
         return handle;
     }
 #ifndef FWTPM_NO_NV
-    if (hType == (NV_INDEX_FIRST & 0xFF000000)) {
+    if (FW_IS_NV_HANDLE(handle)) {
         FWTPM_NvIndex* nv = FwFindNvIndex(ctx, handle);
         if (nv != NULL &&
                 (nv->nvPublic.attributes & TPMA_NV_PLATFORMCREATE)) {
@@ -17876,6 +17882,8 @@ static TPM_RC FwPolicyCapPropertyCheck(UINT32 capability, UINT32 property)
                 handleClass != HR_POLICY_SESSION
             #ifndef FWTPM_NO_NV
                 && handleClass != HR_NV_INDEX
+                && handleClass != HR_EXTERNAL_NV
+                && handleClass != HR_PERMANENT_NV
             #endif
                 ) {
             rc = TPM_RC_HANDLE;
@@ -18686,7 +18694,8 @@ static TPM_RC FwNvCheckHandleTypes(FWTPM_CTX* ctx, TPM_HANDLE authHandle,
             (authHandle & HR_RANGE_MASK) != HR_NV_INDEX) {
         return TPM_RC_VALUE | TPM_RC_H | authPos;
     }
-    if ((nvHandle & HR_RANGE_MASK) != HR_NV_INDEX) {
+    if (!FW_IS_NV_HANDLE(nvHandle) &&
+            (nvHandle & HR_RANGE_MASK) != HR_PERMANENT_NV) {
         return TPM_RC_VALUE | TPM_RC_H | (authPos + TPM_RC_1);
     }
     if ((authHandle & HR_RANGE_MASK) == HR_NV_INDEX &&
@@ -18771,7 +18780,8 @@ static TPM_RC FwPreserveNvCounterMax(FWTPM_CTX* ctx,
 /* --- TPM2_NV_DefineSpace (CC 0x012A) --- */
 /* Shared by TPM2_NV_DefineSpace and TPM2_NV_DefineSpace2. The two differ
  * only in the public area: TPM2B_NV_PUBLIC_2 inserts a TPM_HT handleType
- * selector ahead of the TPMS_NV_PUBLIC body (Part 2 Tables 238-240). */
+ * selector ahead of the body, a TPMS_NV_PUBLIC for an ordinary index or a
+ * TPMS_NV_PUBLIC_EXP_ATTR for an external one (Part 2 Tables 238-240). */
 static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag, int isV2)
 {
@@ -18783,6 +18793,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int i;
     int pubStart = 0;
     UINT8 handleType = (UINT8)TPM_HT_NV_INDEX;
+    UINT32 attrHigh = 0;
 
     (void)cmdSize;
     XMEMSET(&auth, 0, sizeof(auth));
@@ -18819,11 +18830,12 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         pubStart = cmd->pos;
         if (isV2) {
             handleType = FwGetU8(cmd);
-            /* Part 3 Sec.31.17 also lists TPM_HT_EXTERNAL_NV, which needs
-             * the TPMA_NV_EXP attribute word and external index storage.
-             * Neither exists here, so that selector is refused rather than
-             * silently treated as an ordinary index. */
-            if (handleType != (UINT8)TPM_HT_NV_INDEX) {
+            if (cmd->overflow) {
+                rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_2;
+            }
+            else if (handleType != (UINT8)TPM_HT_NV_INDEX &&
+                    handleType != (UINT8)TPM_HT_EXTERNAL_NV &&
+                    handleType != (UINT8)TPM_HT_PERMANENT_NV) {
                 rc = TPM_RC_SELECTOR;
             }
         }
@@ -18831,6 +18843,10 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         publicInfo.nvPublic.nvIndex = FwGetU32(cmd);
         publicInfo.nvPublic.nameAlg = FwGetU16(cmd);
+        /* TPMA_NV_EXP of an external index: TPMA_NV in bits 31:0 */
+        if (handleType == (UINT8)TPM_HT_EXTERNAL_NV) {
+            attrHigh = FwGetU32(cmd);
+        }
         publicInfo.nvPublic.attributes = FwGetU32(cmd);
         publicInfo.nvPublic.authPolicy.size = FwGetU16(cmd);
         if (publicInfo.nvPublic.authPolicy.size >
@@ -18843,7 +18859,7 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * of every check on what was unmarshaled */
     if (rc == 0) {
         UINT32 nvIdx = publicInfo.nvPublic.nvIndex;
-        if (nvIdx < NV_INDEX_FIRST || nvIdx > NV_INDEX_LAST) {
+        if ((nvIdx & HR_RANGE_MASK) != ((UINT32)handleType << HR_SHIFT)) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
         }
         /* nameAlg is a TPMI_ALG_HASH, so TPM_ALG_NULL is not allowed */
@@ -18852,14 +18868,6 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    /* A platform NV index cannot be created while phEnableNV is clear, even
-     * though the new index handle is not yet in the handle area for the
-     * generic disabled-hierarchy gate (TPM 2.0 Part 3 Sec.31.3). */
-    if (rc == 0 &&
-        (publicInfo.nvPublic.attributes & TPMA_NV_PLATFORMCREATE) &&
-        ctx->phNvDisabled) {
-        rc = TPM_RC_HIERARCHY;
-    }
     if (rc == 0 && (publicInfo.nvPublic.attributes &
             FWTPM_NV_RESERVED_ATTR_MASK) != 0) {
         rc = TPM_RC_RESERVED_BITS;
@@ -18875,15 +18883,34 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (cmd->overflow) {
             rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_2;
         }
-        else if (publicInfo.nvPublic.dataSize > FWTPM_MAX_NV_DATA) {
-            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
-        }
     }
 
     /* The outer TPM2B must account for exactly the structure it wraps, so a
      * declared size that does not cannot be describing this public area. */
     if (rc == 0 && publicInfo.size != (UINT16)(cmd->pos - pubStart)) {
         rc = TPM_RC_SIZE;
+    }
+
+    /* Part 3 Sec.31.17: no permanent index can be defined, and the expanded
+     * attributes of an external index have no behavior defined, so both are
+     * refused as the reference refuses them */
+    if (rc == 0 && handleType == (UINT8)TPM_HT_PERMANENT_NV) {
+        rc = TPM_RC_HANDLE | TPM_RC_P | TPM_RC_2;
+    }
+    if (rc == 0 && attrHigh != 0) {
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (rc == 0 && publicInfo.nvPublic.dataSize > FWTPM_MAX_NV_DATA) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
+    }
+
+    /* A platform NV index cannot be created while phEnableNV is clear, even
+     * though the new index handle is not yet in the handle area for the
+     * generic disabled-hierarchy gate (TPM 2.0 Part 3 Sec.31.3). */
+    if (rc == 0 &&
+        (publicInfo.nvPublic.attributes & TPMA_NV_PLATFORMCREATE) &&
+        ctx->phNvDisabled) {
+        rc = TPM_RC_HIERARCHY;
     }
 
     /* authPolicy, when present, must match the nameAlg digest size */
@@ -19146,7 +19173,12 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     nvHandle = FwGetU32(cmd);
     rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
-    nv = FwFindNvIndex(ctx, nvHandle);
+    /* TPMS_NV_PUBLIC describes an ordinary index only (Part 3 Section 31.1,
+     * Table 244); the other types are read with NV_ReadPublic2 */
+    nv = NULL;
+    if ((nvHandle & HR_RANGE_MASK) == HR_NV_INDEX) {
+        nv = FwFindNvIndex(ctx, nvHandle);
+    }
     if (nv == NULL) {
         rc = FW_NV_HANDLE_ERR_1;
     }
@@ -19181,8 +19213,9 @@ static TPM_RC FwCmd_NV_ReadPublic(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 /* --- TPM2_NV_ReadPublic2 (CC 0x019E) --- */
 /* Identical to TPM2_NV_ReadPublic except the public area is a
  * TPM2B_NV_PUBLIC_2: a TPM_HT handleType tag then the TPMU_NV_PUBLIC_2 arm it
- * selects (Part 2 Tables 238-240), here always the same TPMS_NV_PUBLIC. The
- * tag is not hashed, so the Name is unchanged (Part 3 Sec.31.18). */
+ * selects (Part 2 Tables 238-240). An ordinary index has a TPMS_NV_PUBLIC
+ * and an external index a TPMS_NV_PUBLIC_EXP_ATTR, whose 64-bit attributes
+ * keep the TPMA_NV bits in 31:0. The tag is not hashed (Part 3 Sec.31.18). */
 static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
 {
@@ -19212,10 +19245,16 @@ static TPM_RC FwCmd_NV_ReadPublic2(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         /* TPM2B_NV_PUBLIC_2: size + TPMT_NV_PUBLIC_2 */
         TPM2_Packet_MarkU16(rsp, &markPos);
-        TPM2_Packet_AppendU8(rsp, (UINT8)TPM_HT_NV_INDEX);
+        TPM2_Packet_AppendU8(rsp,
+            (UINT8)(nv->nvPublic.nvIndex >> HR_SHIFT));
         TPM2_Packet_AppendU32(rsp, nv->nvPublic.nvIndex);
         TPM2_Packet_AppendU16(rsp, nv->nvPublic.nameAlg);
-        TPM2_Packet_AppendU32(rsp, nv->nvPublic.attributes);
+        if ((nv->nvPublic.nvIndex & HR_RANGE_MASK) == HR_EXTERNAL_NV) {
+            TPM2_Packet_AppendU64(rsp, (UINT64)nv->nvPublic.attributes);
+        }
+        else {
+            TPM2_Packet_AppendU32(rsp, nv->nvPublic.attributes);
+        }
         TPM2_Packet_AppendU16(rsp, nv->nvPublic.authPolicy.size);
         TPM2_Packet_AppendBytes(rsp, nv->nvPublic.authPolicy.buffer,
             nv->nvPublic.authPolicy.size);
@@ -21220,10 +21259,6 @@ static TPM_RC FwCmd_NV_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_DECLARE_BUF(attestBuf, FWTPM_MAX_ATTEST_BUF);
     TPM2_Packet attestPkt;
     TPM2B_NAME nvName;
-    byte nvPubBuf[128];
-    TPM2_Packet tmpPkt;
-    enum wc_HashType wcH;
-    int dSz;
 
     FWTPM_ALLOC_BUF(attestBuf, FWTPM_MAX_ATTEST_BUF);
 
@@ -21302,30 +21337,7 @@ static TPM_RC FwCmd_NV_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Build NV index name: nameAlg(2) || Hash(nvPublic) */
     if (rc == 0) {
         XMEMSET(&nvName, 0, sizeof(nvName));
-        tmpPkt.buf = nvPubBuf;
-        tmpPkt.pos = 0;
-        tmpPkt.size = (int)sizeof(nvPubBuf);
-        /* nvPublic wire: nvIndex(4) + nameAlg(2) + attributes(4) +
-         * authPolicy(2+N) + dataSize(2) */
-        TPM2_Packet_AppendU32(&tmpPkt, nv->nvPublic.nvIndex);
-        TPM2_Packet_AppendU16(&tmpPkt, nv->nvPublic.nameAlg);
-        TPM2_Packet_AppendU32(&tmpPkt, nv->nvPublic.attributes);
-        TPM2_Packet_AppendU16(&tmpPkt, nv->nvPublic.authPolicy.size);
-        TPM2_Packet_AppendBytes(&tmpPkt, nv->nvPublic.authPolicy.buffer,
-            nv->nvPublic.authPolicy.size);
-        TPM2_Packet_AppendU16(&tmpPkt, nv->nvPublic.dataSize);
-        wcH = FwGetWcHashType(nv->nvPublic.nameAlg);
-        dSz = TPM2_GetHashDigestSize(nv->nvPublic.nameAlg);
-        if (wcH != WC_HASH_TYPE_NONE && dSz > 0) {
-            FwStoreU16BE(nvName.name, nv->nvPublic.nameAlg);
-            if (wc_Hash(wcH, nvPubBuf, tmpPkt.pos,
-                    nvName.name + 2, dSz) == 0) {
-                nvName.size = (UINT16)(2 + dSz);
-            }
-            else {
-                rc = TPM_RC_FAILURE;
-            }
-        }
+        rc = FwNvIndexName(nv, nvName.name, &nvName.size);
     }
 
     /* Build TPMS_ATTEST for NV */
@@ -25026,10 +25038,13 @@ WOLFTPM_TEST_VIS int FwCmdHandleKind(TPM_CC cc, int idx)
         case TPM_CC_PolicyRestart:
             return FW_HK_POLICY;
         case TPM_CC_NV_ReadPublic:
+        case TPM_CC_NV_ReadPublic2:
         case TPM_CC_NV_ChangeAuth:
             return FW_HK_NV_INDEX;
         case TPM_CC_NV_UndefineSpace:
-            return (idx == 1) ? FW_HK_NV_INDEX : FW_HK_PROVISION;
+            return (idx == 1) ? FW_HK_NV_DEFINED : FW_HK_PROVISION;
+        case TPM_CC_NV_UndefineSpaceSpecial:
+            return (idx == 0) ? FW_HK_NV_DEFINED : FW_HK_ANY;
         case TPM_CC_NV_Certify:
             if (idx == 0) {
                 return FW_HK_OBJECT_NULL;
@@ -25055,7 +25070,7 @@ static int FwHandleKindValid(int kind, TPM_HANDLE handle)
 {
     UINT32 range = handle & HR_RANGE_MASK;
     UINT32 slotCount = FWTPM_MAX_OBJECTS + FWTPM_MAX_HASH_SEQ;
-    int isTransient, isObject, isNv;
+    int isTransient, isObject, isNv, isNvDefined;
 
 #ifdef WOLFTPM_MLDSA
     slotCount += FWTPM_MAX_SIGN_SEQ;
@@ -25064,6 +25079,7 @@ static int FwHandleKindValid(int kind, TPM_HANDLE handle)
         handle - TRANSIENT_FIRST < slotCount);
     isObject = isTransient || range == HR_PERSISTENT;
     isNv = (range == HR_NV_INDEX);
+    isNvDefined = isNv || range == HR_EXTERNAL_NV;
 
     switch (kind) {
         case FW_HK_OBJECT:
@@ -25085,7 +25101,9 @@ static int FwHandleKindValid(int kind, TPM_HANDLE handle)
             return isNv || handle == TPM_RH_OWNER ||
                 handle == TPM_RH_PLATFORM;
         case FW_HK_NV_INDEX:
-            return isNv;
+            return isNvDefined || range == HR_PERMANENT_NV;
+        case FW_HK_NV_DEFINED:
+            return isNvDefined;
         case FW_HK_PROVISION:
             return handle == TPM_RH_OWNER || handle == TPM_RH_PLATFORM;
         case FW_HK_ENDORSEMENT:
@@ -25122,7 +25140,8 @@ static TPM_RC FwHandleKindMissing(FWTPM_CTX* ctx, int kind, TPM_HANDLE handle)
         return TPM_RC_HANDLE;
     }
 #ifndef FWTPM_NO_NV
-    if (range == HR_NV_INDEX && FwFindNvIndex(ctx, handle) == NULL) {
+    if ((FW_IS_NV_HANDLE(handle) && FwFindNvIndex(ctx, handle) == NULL) ||
+            range == HR_PERMANENT_NV) {
         return TPM_RC_HANDLE;
     }
 #endif
@@ -25164,7 +25183,7 @@ static int FwHandleIsNoDA(FWTPM_CTX* ctx, TPM_HANDLE handle)
         }
     }
 #ifndef FWTPM_NO_NV
-    if ((handle & 0xFF000000) == (NV_INDEX_FIRST & 0xFF000000)) {
+    if (FW_IS_NV_HANDLE(handle)) {
         FWTPM_NvIndex* nv = FwFindNvIndex(ctx, handle);
         if (nv != NULL && (nv->nvPublic.attributes & TPMA_NV_NO_DA)) {
             return 1;
@@ -25488,7 +25507,7 @@ static TPM_RC FwCheckPolicyAssertions(FWTPM_CTX* ctx,
     if (rc == 0 && sess->checkNvWritten) {
     #ifndef FWTPM_NO_NV
         FWTPM_NvIndex* nv = NULL;
-        if ((entityH & 0xFF000000) == (NV_INDEX_FIRST & 0xFF000000)) {
+        if (FW_IS_NV_HANDLE(entityH)) {
             nv = FwFindNvIndex(ctx, entityH);
         }
         if (nv == NULL ||
@@ -26177,7 +26196,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
 
             /* Find entity's authPolicy by handle type */
 #ifndef FWTPM_NO_NV
-            if ((entityH & 0xFF000000) == (NV_INDEX_FIRST & 0xFF000000)) {
+            if (FW_IS_NV_HANDLE(entityH)) {
                 FWTPM_NvIndex* nvEnt = FwFindNvIndex(ctx, entityH);
                 if (nvEnt != NULL) {
                     authPolicy = &nvEnt->nvPublic.authPolicy;
@@ -26476,15 +26495,13 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     (TRANSIENT_FIRST & 0xFF000000) ||
                 (entityH & 0xFF000000) ==
                     (PERSISTENT_FIRST & 0xFF000000) ||
-                (entityH & 0xFF000000) ==
-                    (NV_INDEX_FIRST & 0xFF000000);
+                FW_IS_NV_HANDLE(entityH);
             int bindIsObj =
                 (bindH & 0xFF000000) ==
                     (TRANSIENT_FIRST & 0xFF000000) ||
                 (bindH & 0xFF000000) ==
                     (PERSISTENT_FIRST & 0xFF000000) ||
-                (bindH & 0xFF000000) ==
-                    (NV_INDEX_FIRST & 0xFF000000);
+                FW_IS_NV_HANDLE(bindH);
 
             daUse = FwAuthSlotDAUse(ctx, entityH,
                     cmdAuths[pj].handle == TPM_RS_PW,
@@ -26560,8 +26577,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             }
         }
 #ifndef FWTPM_NO_NV
-        else if ((entityH & 0xFF000000) ==
-                 (NV_INDEX_FIRST & 0xFF000000)) {
+        else if (FW_IS_NV_HANDLE(entityH)) {
             requirePolicy = 1;
         }
 #endif

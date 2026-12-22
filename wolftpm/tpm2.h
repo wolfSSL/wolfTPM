@@ -4721,6 +4721,28 @@ WOLFTPM_API int TPM2_ParseAttest(const TPM2B_ATTEST* in, TPMS_ATTEST* out);
 */
 WOLFTPM_API int TPM2_HashNvPublic(TPMS_NV_PUBLIC* nvPublic, byte* buffer, UINT16* size);
 
+#ifdef WOLFTPM_NV_PUBLIC_2
+/*!
+    \ingroup TPM2_Proprietary
+    \brief Computes the Name of an NV Index from a TPMT_NV_PUBLIC_2, as
+    TPM2_NV_ReadPublic2 returns it. An external index (TPM_HT_EXTERNAL_NV)
+    hashes its TPMS_NV_PUBLIC_EXP_ATTR with the 64-bit attributes; the other
+    types hash a TPMS_NV_PUBLIC, the same as TPM2_HashNvPublic.
+
+    \return TPM_RC_SUCCESS: successful
+    \return BAD_FUNC_ARG: check the provided arguments
+    \return NOT_COMPILED_IN: check if wolfcrypt is enabled
+
+    \param nvPublic pointer to the TPMT_NV_PUBLIC_2 public area
+    \param buffer receives nameAlg followed by the digest
+    \param size receives the size of the Name
+
+    \sa TPM2_HashNvPublic
+*/
+WOLFTPM_API int TPM2_HashNvPublic2(TPMT_NV_PUBLIC_2* nvPublic, byte* buffer,
+    UINT16* size);
+#endif
+
 /*!
     \ingroup TPM2_Proprietary
     \brief Populates TPM2B_PUBLIC structure based on a user provided buffer

@@ -8316,17 +8316,50 @@ static int wolfTPM2_NVComputeName(WOLFTPM2_DEV* dev, word32 nvIndex,
 {
     int rc;
     TPMS_NV_PUBLIC nvPublic;
+#ifdef WOLFTPM_NV_PUBLIC_2
+    NV_ReadPublic2_In in2;
+    NV_ReadPublic2_Out out2;
 
-    rc = wolfTPM2_NVReadPublic(dev, nvIndex, &nvPublic);
-    if (rc == TPM_RC_SUCCESS) {
-        if (attributes != NULL) {
-            *attributes = nvPublic.attributes;
+    /* Only an ordinary index has a TPMS_NV_PUBLIC (NV_ReadPublic) */
+    if ((nvIndex & HR_RANGE_MASK) == HR_EXTERNAL_NV ||
+            (nvIndex & HR_RANGE_MASK) == HR_PERMANENT_NV) {
+        XMEMSET(&in2, 0, sizeof(in2));
+        in2.nvIndex = nvIndex;
+        rc = TPM2_NV_ReadPublic2(&in2, &out2);
+        if (rc == TPM_RC_SUCCESS) {
+            if (attributes != NULL) {
+                if (out2.nvPublic.nvPublic.handleType == TPM_HT_EXTERNAL_NV) {
+                    *attributes = (TPMA_NV)(out2.nvPublic.nvPublic.publicArea.
+                        externalNV.attributes & 0xFFFFFFFFUL);
+                }
+                else {
+                    *attributes = out2.nvPublic.nvPublic.publicArea.nvIndex.
+                        attributes;
+                }
+            }
+        #ifndef WOLFTPM2_NO_WOLFCRYPT
+            rc = TPM2_HashNvPublic2(&out2.nvPublic.nvPublic,
+                (byte*)&name->name, &name->size);
+        #else
+            (void)name;
+        #endif
         }
-    #ifndef WOLFTPM2_NO_WOLFCRYPT
-        rc = TPM2_HashNvPublic(&nvPublic, (byte*)&name->name, &name->size);
-    #else
-        (void)name;
-    #endif
+    }
+    else
+#endif
+    {
+        rc = wolfTPM2_NVReadPublic(dev, nvIndex, &nvPublic);
+        if (rc == TPM_RC_SUCCESS) {
+            if (attributes != NULL) {
+                *attributes = nvPublic.attributes;
+            }
+        #ifndef WOLFTPM2_NO_WOLFCRYPT
+            rc = TPM2_HashNvPublic(&nvPublic, (byte*)&name->name,
+                &name->size);
+        #else
+            (void)name;
+        #endif
+        }
     }
     return rc;
 }

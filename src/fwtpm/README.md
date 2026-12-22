@@ -367,9 +367,9 @@ in wolftpm-examples for a worked selection.
 
 None outstanding. All nine v1.84 command additions are implemented, though
 `TPM2_ECC_Encrypt`/`TPM2_ECC_Decrypt` require a wolfSSL that exports its
-RNG-blinded ECC point multiplication and `TPM2_NV_DefineSpace2` accepts only
-the `TPM_HT_NV_INDEX` handle type. See "ECC Encryption (v1.84)" and
-"Settable Feature Configuration (v1.84)" below.
+RNG-blinded ECC point multiplication. See "ECC Encryption (v1.84)",
+"Settable Feature Configuration (v1.84)" and "External NV Indexes (v1.84)"
+below.
 
 ### Coverage Summary
 
@@ -472,6 +472,28 @@ The configurations are recorded and reported but do not gate command
 availability: the fwTPM's feature set is selected at build time by the
 `FWTPM_NO_*` macros. Treat the configuration state as provisioning metadata,
 not as a runtime switch.
+
+### External NV Indexes (v1.84)
+
+`TPM2_NV_DefineSpace2` defines ordinary (`TPM_HT_NV_INDEX`) and external
+(`TPM_HT_EXTERNAL_NV`, `0x11xxxxxx`) indexes. The fwTPM has no memory outside
+the TPM, so an external index is kept in the NV journal like an ordinary one.
+Its `TPMS_NV_PUBLIC_EXP_ATTR` carries the `TPMA_NV` bits in 31:0 of a 64-bit
+`TPMA_NV_EXP`; a set expanded bit (63:32) returns `TPM_RC_ATTRIBUTES`, as the
+reference code does. `TPM2_NV_ReadPublic2` returns that public area and a Name
+hashed over the 64-bit form; `TPM2_NV_ReadPublic` returns `TPM_RC_HANDLE`.
+
+Authorization follows Part 2 Table 69: `TPMI_RH_NV_AUTH` has no external
+range, so an external index is used with Owner or Platform authorization, and
+the index as its own `authHandle` returns `TPM_RC_VALUE`. No permanent index
+(`TPM_HT_PERMANENT_NV`, `0x12xxxxxx`) is defined: a permanent handle returns
+`TPM_RC_HANDLE` (`TPM_RC_VALUE` from the two undefine commands, which take a
+`TPMI_RH_NV_DEFINED_INDEX`), and `TPM2_GetCapability(TPM_CAP_HANDLES)` lists
+none.
+
+External index records use their own NV journal tag. A build without external
+index support skips that tag on load and drops the record on its next full
+save.
 
 ### ECC Encryption (v1.84)
 

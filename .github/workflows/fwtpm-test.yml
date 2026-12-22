@@ -85,7 +85,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-x963kdf
             build_only: false
             extra_cflags: -DWOLFTPM_READONLY -DWOLFTPM_ECC_ENCRYPT -DWOLFTPM_POLICY_CAP_PARAMS -DWOLFTPM_NV_PUBLIC_2 -DWOLFSSL_PUBLIC_ECC_ADD_DBL
-            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:;NV external index (client):'
             expect_undefined: WOLFTPM_V185
 
           # v1.85 PQC: full make check + pqc_mssim_e2e.sh + tpm2-tools
@@ -99,7 +99,7 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-v185
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-dilithium --enable-mlkem --enable-experimental --enable-harden
             build_only: false
-            expect_passed: 'ReadOnlyControl:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:;NV external index (client):'
 
           # v1.85 with ECC_Encrypt/ECC_Decrypt in the fwTPM, which needs the
           # X9.63 KDF and the public ECC point functions of wolfCrypt. The
@@ -111,7 +111,7 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-dilithium --enable-mlkem --enable-experimental --enable-harden --enable-x963kdf
             build_only: false
             extra_cflags: -DWOLFSSL_PUBLIC_ECC_ADD_DBL
-            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:'
+            expect_passed: 'ReadOnlyControl:;ECC_Encrypt/ECC_Decrypt:;ECSCHNORR sign and verify:;ECDAA sign:;Commit:;PolicyCapability:;PolicyParameters:;NV public 2 marshal:;NV_DefineSpace2/NV_ReadPublic2:;NV external index (client):'
 
           # v1.85 PQC: build-only safety net with DEBUG_WOLFTPM so any
           # printf-format-string drift in v1.85-guarded debug paths breaks
