@@ -12057,6 +12057,36 @@ static void test_wolfTPM2_CryptoDevCb_TransientKeyId(void)
 #if !defined(WOLFTPM2_NO_WRAPPER) && defined(WOLFTPM_CRYPTOCB) && \
     !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLF_PRIVATE_KEY_ID) && \
     !defined(NO_RSA) && defined(HAVE_ECC) && !defined(WC_NO_RNG)
+/* Returns 1 if the TPM lists property under TPM_CAP_ALGS or
+ * TPM_CAP_ECC_CURVES, else prints the skip and returns 0 */
+static int test_KeyIdSupported(TPM_CAP cap, UINT32 property, const char* name)
+{
+    GetCapability_In in;
+    GetCapability_Out out;
+    TPMU_CAPABILITIES* data = &out.capabilityData.data;
+    int found;
+
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(&out, 0, sizeof(out));
+    in.capability = cap;
+    in.property = property;
+    in.propertyCount = 1;
+    AssertIntEQ(TPM2_GetCapability(&in, &out), 0);
+    if (cap == TPM_CAP_ECC_CURVES) {
+        found = data->eccCurves.count > 0 &&
+            data->eccCurves.eccCurves[0] == property;
+    }
+    else {
+        found = data->algorithms.count > 0 &&
+            data->algorithms.algProperties[0].alg == property;
+    }
+    if (!found) {
+        printf("Test TPM Wrapper: %-40s Skipped (%s not supported)\n",
+            "CryptoDevCb key id refused:", name);
+    }
+    return found;
+}
+
 /* Creates a transient key from publicTemplate and writes its handle to id */
 static void test_KeyIdLoad(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* srk,
     TPMT_PUBLIC* publicTemplate, WOLFTPM2_KEY* key, byte* id)
@@ -12218,15 +12248,17 @@ static void test_wolfTPM2_CryptoDevCb_KeyIdRefused(void)
         attribs | TPMA_OBJECT_sign, TPM_ECC_NIST_P256, TPM_ALG_ECDSA,
         TPM_ALG_SHA384);
     AssertIntEQ(rc, 0);
-    test_KeyIdLoad(&dev, &srk, &publicTemplate, &tpmKey, id);
-    rc = wc_ecc_init_id(&eccId, id, (int)sizeof(id), NULL, tpmDevId);
-    AssertIntEQ(rc, 0);
-    outSz = (word32)sizeof(out);
-    rc = wc_ecc_sign_hash(hash, TPM_SHA256_DIGEST_SIZE, out, &outSz, &rng,
-        &eccId);
-    AssertIntEQ(rc, WC_HW_E);
-    wc_ecc_free(&eccId);
-    AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &tpmKey.handle), 0);
+    if (test_KeyIdSupported(TPM_CAP_ALGS, TPM_ALG_SHA384, "SHA-384")) {
+        test_KeyIdLoad(&dev, &srk, &publicTemplate, &tpmKey, id);
+        rc = wc_ecc_init_id(&eccId, id, (int)sizeof(id), NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        outSz = (word32)sizeof(out);
+        rc = wc_ecc_sign_hash(hash, TPM_SHA256_DIGEST_SIZE, out, &outSz, &rng,
+            &eccId);
+        AssertIntEQ(rc, WC_HW_E);
+        wc_ecc_free(&eccId);
+        AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &tpmKey.handle), 0);
+    }
 
 #if (defined(HAVE_ECC384) || defined(HAVE_ALL_CURVES)) && \
     ECC_MIN_KEY_SZ <= 384 && defined(HAVE_ECC_KEY_IMPORT)
@@ -12235,28 +12267,30 @@ static void test_wolfTPM2_CryptoDevCb_KeyIdRefused(void)
         attribs | TPMA_OBJECT_sign, TPM_ECC_NIST_P384, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
     AssertIntEQ(rc, 0);
-    test_KeyIdLoad(&dev, &srk, &publicTemplate, &tpmKey, id);
-    rc = wc_ecc_init_id(&eccId, id, (int)sizeof(id), NULL, tpmDevId);
-    AssertIntEQ(rc, 0);
-    outSz = (word32)sizeof(out);
-    rc = wc_ecc_sign_hash(hash, TPM_SHA384_DIGEST_SIZE, out, &outSz, &rng,
-        &eccId);
-    AssertIntEQ(rc, WC_HW_E);
-    outSz = (word32)sizeof(out);
-    rc = wc_ecc_sign_hash(hash, TPM_SHA256_DIGEST_SIZE, out, &outSz, &rng,
-        &eccId);
-    AssertIntEQ(rc, 0);
-    wc_ecc_free(&eccId);
-    rc = wc_ecc_init_ex(&swKey, NULL, INVALID_DEVID);
-    AssertIntEQ(rc, 0);
-    rc = wolfTPM2_EccKey_TpmToWolf(&dev, &tpmKey, &swKey);
-    AssertIntEQ(rc, 0);
-    rc = wc_ecc_verify_hash(out, outSz, hash, TPM_SHA256_DIGEST_SIZE,
-        &verified, &swKey);
-    AssertIntEQ(rc, 0);
-    AssertIntEQ(verified, 1);
-    wc_ecc_free(&swKey);
-    AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &tpmKey.handle), 0);
+    if (test_KeyIdSupported(TPM_CAP_ECC_CURVES, TPM_ECC_NIST_P384, "P-384")) {
+        test_KeyIdLoad(&dev, &srk, &publicTemplate, &tpmKey, id);
+        rc = wc_ecc_init_id(&eccId, id, (int)sizeof(id), NULL, tpmDevId);
+        AssertIntEQ(rc, 0);
+        outSz = (word32)sizeof(out);
+        rc = wc_ecc_sign_hash(hash, TPM_SHA384_DIGEST_SIZE, out, &outSz, &rng,
+            &eccId);
+        AssertIntEQ(rc, WC_HW_E);
+        outSz = (word32)sizeof(out);
+        rc = wc_ecc_sign_hash(hash, TPM_SHA256_DIGEST_SIZE, out, &outSz, &rng,
+            &eccId);
+        AssertIntEQ(rc, 0);
+        wc_ecc_free(&eccId);
+        rc = wc_ecc_init_ex(&swKey, NULL, INVALID_DEVID);
+        AssertIntEQ(rc, 0);
+        rc = wolfTPM2_EccKey_TpmToWolf(&dev, &tpmKey, &swKey);
+        AssertIntEQ(rc, 0);
+        rc = wc_ecc_verify_hash(out, outSz, hash, TPM_SHA256_DIGEST_SIZE,
+            &verified, &swKey);
+        AssertIntEQ(rc, 0);
+        AssertIntEQ(verified, 1);
+        wc_ecc_free(&swKey);
+        AssertIntEQ(wolfTPM2_UnloadHandle(&dev, &tpmKey.handle), 0);
+    }
 #endif
 
     id[0] = 0x80;
@@ -13643,39 +13677,16 @@ static void test_wolfTPM2_PCRGetDigest_Order(void)
 
 #if defined(HAVE_THREAD_LS) && defined(HAVE_PTHREAD)
 #include <pthread.h>
-pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-int secondRunner = 0;
+
+/* Matches src/tpm2.c: with a lock the active context is shared by threads */
+#if !defined(WOLFTPM_NO_ACTIVE_THREAD_LS) && (defined(WOLFTPM_NO_LOCK) || \
+    defined(WOLFTPM2_NO_WOLFCRYPT) || defined(SINGLE_THREADED))
+#define TEST_ACTIVE_CTX_THREAD_LS
+#endif
 
 static void* test_wolfTPM2_thread_local_storage_work_thread(void* args)
 {
-    TPM2_CTX tpm2Ctx;
-
-    TPM2_Init(&tpm2Ctx, NULL, NULL);
-
-    /* lock so that the other thread must wait while we set the ctx */
-    pthread_mutex_lock(&mutex);
-
-    /* ctx should be what was set in init, not set by other thread */
-    if (secondRunner == 1) {
-        if (TPM2_GetActiveCtx() != &tpm2Ctx)
-            printf("Test TPM Wrapper: %-40s Failed\n", "Thread Local Storage:");
-        else
-            printf("Test TPM Wrapper: %-40s Passed\n", "Thread Local Storage:");
-    }
-
-    /* set the active ctx, should not impact the other thread */
-    TPM2_SetActiveCtx(&tpm2Ctx);
-
-    secondRunner = 1;
-
-    /* let the other thread run */
-    pthread_mutex_unlock(&mutex);
-
-    /* On autodetect builds TPM2_Init acquires a /dev/tpmX descriptor, so this
-     * must be released or every thread leaks one. */
-    TPM2_Cleanup(&tpm2Ctx);
-
-    (void)args;
+    TPM2_SetActiveCtx((TPM2_CTX*)args);
     return NULL;
 }
 #endif /* HAVE_THREAD_LS && HAVE_PTHREAD */
@@ -13812,17 +13823,26 @@ static void test_wolfTPM2_Cleanup_shutdown(void)
 static void test_wolfTPM2_thread_local_storage(void)
 {
 #if defined(HAVE_THREAD_LS) && defined(HAVE_PTHREAD)
-    pthread_t thread_1;
-    pthread_t thread_2;
+    pthread_t thread;
+    TPM2_CTX ctx;
+    TPM2_CTX threadCtx;
+    TPM2_CTX* prevCtx = TPM2_GetActiveCtx();
 
-    pthread_create(&thread_1, NULL,
-        test_wolfTPM2_thread_local_storage_work_thread, NULL);
-    pthread_create(&thread_2, NULL,
-        test_wolfTPM2_thread_local_storage_work_thread, NULL);
+    TPM2_SetActiveCtx(&ctx);
+    AssertIntEQ(pthread_create(&thread, NULL,
+        test_wolfTPM2_thread_local_storage_work_thread, &threadCtx), 0);
+    AssertIntEQ(pthread_join(thread, NULL), 0);
+#ifdef TEST_ACTIVE_CTX_THREAD_LS
+    AssertTrue(TPM2_GetActiveCtx() == &ctx);
+#else
+    AssertTrue(TPM2_GetActiveCtx() == &threadCtx);
+#endif
+    TPM2_SetActiveCtx(prevCtx);
 
-    pthread_join(thread_1, NULL);
-    pthread_join(thread_2, NULL);
-#endif /* HAVE_THREAD_LS && HAVE_PTHREAD */
+    printf("Test TPM Wrapper: %-40s Passed\n", "Thread Local Storage:");
+#else
+    printf("Test TPM Wrapper: %-40s Skipped\n", "Thread Local Storage:");
+#endif
 }
 
 #ifdef WOLFTPM_SPDM
