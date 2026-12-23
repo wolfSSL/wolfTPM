@@ -97,7 +97,7 @@ This section lists representative commands and is not exhaustive. It omits suppo
 |---------|-------------|
 | `TPM2_CreatePrimary` | Create primary key under a hierarchy |
 | `TPM2_Create` | Create child key under a parent |
-| `TPM2_CreateLoaded` | Create and load key in one command |
+| `TPM2_CreateLoaded` | Create and load a child key under a parent in one command |
 | `TPM2_Load` | Load key from private and public parts |
 | `TPM2_LoadExternal` | Load external (software) key |
 | `TPM2_Import` | Import externally wrapped key |
@@ -332,7 +332,7 @@ All nine additions are implemented. `TPM2_ECC_Encrypt` and `TPM2_ECC_Decrypt` ne
 
 ### Coverage Summary
 
-The eight Version 185 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`, `TPM2_SignDigest`, `TPM2_VerifyDigestSignature`, `TPM2_SignSequenceStart`, `TPM2_SignSequenceComplete`, `TPM2_VerifySequenceStart`, `TPM2_VerifySequenceComplete`) are implemented under `--enable-pqc`. See [Post-Quantum Support](post-quantum.md) for the PQC-only restriction on these commands.
+The eight Version 185 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`, `TPM2_SignDigest`, `TPM2_VerifyDigestSignature`, `TPM2_SignSequenceStart`, `TPM2_SignSequenceComplete`, `TPM2_VerifySequenceStart`, `TPM2_VerifySequenceComplete`) are implemented under `--enable-pqc`. See [Post-Quantum Support](post-quantum.md) for the key types that each one takes.
 
 | Spec Version | Total Command Codes | Implemented (default build) | Missing | Coverage |
 |-------------|---------------------|-----------------------------|---------|----------|
@@ -344,6 +344,15 @@ The eight Version 185 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`, `TPM
 Implemented counts assume RSA, ECC, AES, and all feature groups (with the wolfSSL options that `FWTPM_NO_ECDAA` lists and `HAVE_X963_KDF`), with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. A wolfSSL without `WOLFSSL_PUBLIC_ECC_ADD_DBL` removes five commands: `Commit`, `EC_Ephemeral`, `ZGen_2Phase`, `ECC_Encrypt` and `ECC_Decrypt`. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
 
 Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_IncrementalSelfTest` is a stub, as noted above, and saved contexts do not survive a restart of the fwTPM (see the lifecycle section). The command coverage above should not be read as full conformance with the TCG specification.
+
+### Restrictions
+
+The fwTPM refuses these requests that the specification allows:
+
+- **Salt keys are restricted.** `TPM2_StartAuthSession` takes only a `tpmKey` with both `restricted` and `decrypt` set, and returns `TPM_RC_ATTRIBUTES` for any other. Version 185 deprecates unrestricted salt keys but still allows them. A storage key such as the SRK or the EK meets the rule.
+- **`TPM2_Rewrap` needs a new parent.** A `newParent` of `TPM_RH_NULL` would return the private area without protection, so it returns `TPM_RC_HANDLE` for handle 2.
+- **`TPM2_CreateLoaded` needs a storage parent.** A request with a hierarchy or a derivation parent fails.
+- **RSAES and OAEP messages are not empty.** `TPM2_RSA_Encrypt` returns `TPM_RC_VALUE` for an empty message with these schemes, and so does `TPM2_RSA_Decrypt` for a ciphertext that holds one, because wolfCrypt does not tell it from a padding error.
 
 ## Read-Only Mode (Version 184)
 

@@ -1,6 +1,6 @@
 # fwTPM Post-Quantum Support (TPM 2.0 v1.85)
 
-The fwTPM implements the post-quantum additions from TCG TPM 2.0 Library Specification v1.85, using wolfCrypt's FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA) modules. This brings post-quantum keys, signing, and key encapsulation to platforms that have no TPM silicon. These v1.85 commands raise the implemented count from 103 to 111 commands. For the library-wide post-quantum view, see [Post-Quantum](../post-quantum.md).
+The fwTPM implements the post-quantum additions from TCG TPM 2.0 Library Specification v1.85, using wolfCrypt's FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA) modules. This brings post-quantum keys, signing, and key encapsulation to platforms that have no TPM silicon. The v1.85 support adds eight commands (see [Command Coverage](overview.md#command-coverage)). For the library-wide post-quantum view, see [Post-Quantum](../post-quantum.md).
 
 Enable it with `--enable-pqc`, which the fwTPM build promotes to the full `--enable-v185`, at configure time. It is also auto-detected when `--enable-fwtpm` is built against a wolfCrypt that has both ML-DSA and ML-KEM available. Both flags set the internal `WOLFTPM_V185` macro that gates the implementation. Pass `--disable-pqc` to opt out when auto-detect would otherwise enable it.
 
@@ -20,11 +20,11 @@ The eight v1.85 PQC commands live in `src/fwtpm/fwtpm_command.c`:
 |---|---|---|
 | `TPM2_Encapsulate` | `0x000001A7` | ML-KEM encapsulation, returns sharedSecret and ciphertext |
 | `TPM2_Decapsulate` | `0x000001A8` | ML-KEM decapsulation from ciphertext (requires USER auth) |
-| `TPM2_SignSequenceStart` | `0x000001AA` | Begin ML-DSA sign sequence |
+| `TPM2_SignSequenceStart` | `0x000001AA` | Begin a sign sequence |
 | `TPM2_SignSequenceComplete` | `0x000001A4` | Finalize sign sequence with message buffer |
-| `TPM2_VerifySequenceStart` | `0x000001A9` | Begin ML-DSA verify sequence |
+| `TPM2_VerifySequenceStart` | `0x000001A9` | Begin a verify sequence |
 | `TPM2_VerifySequenceComplete` | `0x000001A3` | Finalize verify sequence, returns TPMT_TK_VERIFIED |
-| `TPM2_SignDigest` | `0x000001A6` | One-shot digest sign (HashML-DSA or ext-mu ML-DSA) |
+| `TPM2_SignDigest` | `0x000001A6` | One-shot digest sign (HashML-DSA, RSA or ECC) |
 | `TPM2_VerifyDigestSignature` | `0x000001A5` | Verify digest signature |
 
 ## Primary Key Derivation
@@ -64,21 +64,26 @@ Under `WOLFTPM_V185`, buffers are lifted to fit ML-DSA-87 signatures (4627 bytes
 
 These are the worst-case values. The defaults shrink at compile time to match the parameter sets wolfCrypt was built with. See "v1.85 Embedded RAM Impact" in [Building](building.md) for the per-parameter-set table.
 
+## Classical Keys in the v1.85 Commands
+
+The v1.85 commands also take classical keys. The sign commands take the scheme from the key and return `TPM_RC_SCHEME` when it is NULL.
+
+| Command | Classical keys |
+|---|---|
+| `TPM2_SignSequenceStart`, `TPM2_SignSequenceComplete`, `TPM2_VerifySequenceStart`, `TPM2_VerifySequenceComplete` | RSA and ECC signing keys, and HMAC keys |
+| `TPM2_SignDigest`, `TPM2_VerifyDigestSignature` | RSA and ECC signing keys. The digest has the size of the hash of the scheme. |
+| `TPM2_Encapsulate`, `TPM2_Decapsulate` | ECC keys with an HKDF `kdf` (DHKEM, RFC 9180), when wolfCrypt is built with `HAVE_HKDF` |
+
+## ML-KEM Salted Sessions
+
+`TPM2_StartAuthSession` takes an ML-KEM `tpmKey`. The caller encapsulates to the key and sends the ciphertext as `encryptedSalt`, and both sides derive the salt from the shared secret with the label `SECRET`. ML-KEM parents protect the seed of `TPM2_Duplicate`, `TPM2_Import`, `TPM2_Rewrap` and `TPM2_MakeCredential` in the same way.
+
+The key has to be a restricted decryption key, as for RSA and ECC. See [Restrictions](overview.md#restrictions).
+
 ## Limitations and Scope
 
-The v1.85 commands are implemented for post-quantum keys only. Non-PQC key types are rejected with `TPM_RC_KEY` or `TPM_RC_SCHEME`, even when the v1.85 spec defines the commands generically:
-
-- `TPM2_Encapsulate` and `TPM2_Decapsulate`: ML-KEM only. ECC DHKEM (the Table 100 `ecdh` arm with a non-NULL KDF) is not implemented.
-- `TPM2_SignSequenceStart`, `TPM2_VerifySequenceStart`, `TPM2_SignSequenceComplete`, and `TPM2_VerifySequenceComplete`: ML-DSA and HashML-DSA only. Classical schemes (RSASSA, RSAPSS, ECDSA, SM2, ECSCHNORR, HMAC) that the spec also permits through these commands are not supported.
-- `TPM2_SignDigest` and `TPM2_VerifyDigestSignature`: ML-DSA and HashML-DSA only. Classical digest signing (RSASSA, RSAPSS, ECDSA) over these new commands is not supported. Use the existing `TPM2_Sign` and `TPM2_VerifySignature` commands for those schemes.
-
-## Deferred and Out of Scope
-
-Three v1.85 features are deferred, each for a documented reason:
-
-1. **ML-KEM-salted sessions.** Part 3 Sec.11.1 (`TPM2_StartAuthSession`) does not describe an ML-KEM bullet alongside the RSA-OAEP and ECDH paths, even though Part 2 Sec.11.4.2 Table 222 defines the `mlkem` arm of `TPMU_ENCRYPTED_SECRET`. Part 4 v185, which would specify this normatively, is not yet published. Current behavior: `TPM2_StartAuthSession` returns `TPM_RC_KEY` for an ML-KEM tpmKey. Revisit when Part 4 v185 is published.
-2. **External-mu ML-DSA signing.** wolfCrypt has no mu-direct sign API. Part 2 Sec.12.2.3.7 says "512-byte external Mu", but FIPS 204 Algorithm 7 Line 6 produces 64 bytes (SHAKE256 output). This is pending a wolfCrypt API addition and TCG errata confirmation. Current behavior: `TPM_RC_SCHEME` for ext-mu paths, and `TPM_RC_EXT_MU` for Pure ML-DSA keys without `allowExternalMu`.
-3. **ECC KEM arm of Encapsulate and Decapsulate.** Part 2 Sec.10.3.13 Table 100 has both `mlkem` and `ecdh` arms, but the table note allows implementations to modify the union based on the algorithms they support. The fwTPM supports the `mlkem` arm only.
+- **External mu for ML-DSA.** wolfCrypt has no API to sign or verify a mu computed by the caller, so creating or loading an ML-DSA key with `allowExternalMu` set returns `TPM_RC_EXT_MU`. `TPM2_SignDigest` with a pure ML-DSA key returns `TPM_RC_ATTRIBUTES`; use the sign sequence, or a HashML-DSA key.
+- **Private keys in `TPM2_LoadExternal`.** The command takes only the public part of an ML-DSA, HashML-DSA or ML-KEM key.
 
 ## Test Coverage
 
