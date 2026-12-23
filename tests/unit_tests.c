@@ -7759,10 +7759,9 @@ static void test_TPM2_Packet_ParseU16BufStrict(void)
     printf("Test TPM Wrapper:\tParseU16BufStrict:\t\tPassed\n");
 }
 
-/* TPM2_Packet_ParseU16Buf clamps a size field to the bytes left in the
- * packet. The clamp once compared against the remaining count cast to UINT16,
- * which truncates above 65535: with 65536 bytes left it read 0, flagged an
- * overflow and dropped the field. */
+/* TPM2_Packet_ParseU16Buf clamps a size field to the bytes left in the packet
+ * and sets overflow. A field that fits is read in full, including when more
+ * than 65535 bytes are left. */
 static void test_TPM2_Packet_ParseU16Buf_Clamp(void)
 {
     byte field[] = { 0x00, 0x08, 0x11, 0x22, 0x33, 0x44 };

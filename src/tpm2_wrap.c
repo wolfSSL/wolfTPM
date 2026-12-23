@@ -1735,7 +1735,7 @@ static int wolfTPM2_SpdmConnectIdentityMode(WOLFTPM2_DEV* dev,
             pub.authPolicy.size);
         if (wireSize > pub.authPolicy.size)
             TPM2_Packet_ParseBytes(&pktPub, NULL,
-                wireSize - pub.authPolicy.size);
+                (int)wireSize - (int)pub.authPolicy.size);
         TPM2_Packet_ParsePublicParms(&pktPub, pub.type, &pub.parameters);
         TPM2_Packet_ParseEccPoint(&pktPub, &pub.unique.ecc);
 
@@ -7501,8 +7501,8 @@ int wolfTPM2_EccZToBuffer_ex(byte* out, int* outSz,
             curveSize > *outSz) {
         return BUFFER_E;
     }
-    XMEMSET(out, 0, curveSize - z->size);
-    XMEMCPY(&out[curveSize - z->size], z->buffer, z->size);
+    XMEMSET(out, 0, (size_t)curveSize - (size_t)z->size);
+    XMEMCPY(&out[curveSize - (int)z->size], z->buffer, z->size);
     *outSz = curveSize;
     return TPM_RC_SUCCESS;
 }

@@ -1582,7 +1582,7 @@ TPM_RC TPM2_GetTestResult(GetTestResult_Out* out)
                 out->outData.size);
             if (wireSize > out->outData.size)
                 TPM2_Packet_ParseBytes(&packet, NULL,
-                    wireSize - out->outData.size);
+                    (int)wireSize - (int)out->outData.size);
             TPM2_Packet_ParseU32(&packet, &out->testResult);
         }
 
