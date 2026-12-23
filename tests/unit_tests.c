@@ -8735,7 +8735,31 @@ static void test_wolfTPM2_ParseCapabilities_vendorStr(void)
         }
         /* still terminated, so printing the field stays safe */
         AssertIntEQ((int)caps.vendorStr[16], 0);
+        /* none of these chunks is "FIPS" */
+        AssertIntEQ(caps.fips140_2, 0);
     }
+
+    /* A chunk reading "FIPS" marks the part FIPS 140-2. The value arrives in
+     * host order, so the test has to hold on any host byte order. */
+    XMEMSET(&caps, 0, sizeof(caps));
+    XMEMSET(&props, 0, sizeof(props));
+    props.count = 2;
+    props.tpmProperty[0].property = TPM_PT_VENDOR_STRING_1;
+    props.tpmProperty[0].value = 0x534C4239; /* "SLB9" */
+    props.tpmProperty[1].property = TPM_PT_VENDOR_STRING_2;
+    props.tpmProperty[1].value = 0x46495053; /* "FIPS" */
+    AssertIntEQ(wolfTPM2_ParseCapabilities(&caps, &props), TPM_RC_SUCCESS);
+    AssertIntEQ(XMEMCMP(caps.vendorStr, "SLB9FIPS", 8), 0);
+    AssertIntEQ(caps.fips140_2, 1);
+
+    /* TPM_PT_MODES, where the part reports it, is authoritative and
+     * overrides the vendor string */
+    XMEMSET(&props, 0, sizeof(props));
+    props.count = 1;
+    props.tpmProperty[0].property = TPM_PT_MODES;
+    props.tpmProperty[0].value = 0;
+    AssertIntEQ(wolfTPM2_ParseCapabilities(&caps, &props), TPM_RC_SUCCESS);
+    AssertIntEQ(caps.fips140_2, 0);
 
     printf("Test TPM Wrapper:\tVendor string placement:\tPassed\n");
 }
