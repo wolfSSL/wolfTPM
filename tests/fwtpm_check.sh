@@ -121,6 +121,12 @@ pick_available_port() {
 #                   server fails unless each size check made one query
 #   sig-cap-short   GetCapability returns one property a query, and the server
 #                   fails unless each size check made two
+#   sig-cap-other-mfg    An input buffer smaller than an ML-DSA signature, on
+#                        a part that is not from Infineon
+#   sig-cap-infineon     The same limits on an Infineon part
+#   sig-cap-mfg-fail     The same limits, and the manufacturer query fails
+#   sig-cap-mfg-bad      The same limits, and that query gets another property
+#   sig-cap-mfg-short    The same limits, and that reply ends before the value
 run_mock_tpm_test() {
     local mode="$1"
     local port server_pid rc
@@ -137,7 +143,18 @@ mode = sys.argv[2]
 
 # TPM_PT_INPUT_BUFFER, TPM_PT_HR_TRANSIENT_MIN, TPM_PT_MAX_COMMAND_SIZE
 SIG_PROPS = [(0x10D, 2048), (0x10E, 3), (0x11E, 1500)]
-SIG_QUERIES = {"sig-cap-full": 2, "sig-cap-short": 4}
+SIG_QUERIES = {"sig-cap-full": 2, "sig-cap-short": 4, "sig-cap-other-mfg": 3,
+    "sig-cap-infineon": 3, "sig-cap-mfg-fail": 3, "sig-cap-mfg-bad": 3,
+    "sig-cap-mfg-short": 3}
+# TPM_PT_MANUFACTURER, or the property sent in its place
+SIG_MFGS = {"sig-cap-other-mfg": (0x105, b"SEAL"),
+    "sig-cap-infineon": (0x105, b"IFX\0"),
+    "sig-cap-mfg-fail": (0x105, b"SEAL"), "sig-cap-mfg-bad": (0x106, b"SEAL"),
+    "sig-cap-mfg-short": (0x105, b"IFX\0")}
+if mode in SIG_MFGS:
+    prop, name = SIG_MFGS[mode]
+    SIG_PROPS = [(prop, struct.unpack(">I", name)[0]), (0x10D, 1024),
+        (0x11E, 6144)]
 sig_queries = 0
 
 def recv_exact(conn, size):
@@ -169,14 +186,18 @@ def respond(command):
     cc = struct.unpack(">I", command[6:10])[0]
     if mode in SIG_QUERIES and cc == 0x17A:  # GetCapability
         cap, prop, count = struct.unpack(">III", command[10:22])
-        if cap == 6 and prop in (0x10D, 0x11E):  # TPM_CAP_TPM_PROPERTIES
+        if cap == 6 and prop in (0x105, 0x10D, 0x11E):  # TPM_CAP_TPM_PROPERTIES
             sig_queries += 1
+            if mode == "sig-cap-mfg-fail" and prop == 0x105:
+                return 0x101, b""  # TPM_RC_FAILURE
             if mode == "sig-cap-short":
                 count = 1
             props = [p for p in SIG_PROPS if p[0] >= prop][:count]
             body = struct.pack(">BII", 0, cap, len(props))
             for p in props:
                 body += struct.pack(">II", *p)
+            if mode == "sig-cap-mfg-short" and prop == 0x105:
+                body = body[:-4]
             return 0, body
     if mode == "nonce-fail" and cc == 0x17B:  # GetRandom
         return 0x101, b""  # TPM_RC_FAILURE
@@ -347,6 +368,7 @@ trap cleanup EXIT
 IS_SWTPM_MODE=0
 IS_FWTPM_MODE=0
 HAS_GETENV=1
+HAS_AUTODETECT=0
 WOLFTPM_OPTIONS="$BUILD_DIR/wolftpm/options.h"
 if [ -f "$WOLFTPM_OPTIONS" ]; then
     if grep -q "^#define WOLFTPM_SWTPM" "$WOLFTPM_OPTIONS"; then
@@ -357,6 +379,9 @@ if [ -f "$WOLFTPM_OPTIONS" ]; then
     fi
     if grep -q "^#define NO_GETENV" "$WOLFTPM_OPTIONS"; then
         HAS_GETENV=0
+    fi
+    if grep -q "^#define WOLFTPM_AUTODETECT" "$WOLFTPM_OPTIONS"; then
+        HAS_AUTODETECT=1
     fi
 fi
 
@@ -548,8 +573,14 @@ if [ $IS_SWTPM_MODE -eq 1 ] && [ $HAS_GETENV -eq 1 ] && \
         [ -x "$UNIT_TEST" ]; then
     echo ""
     echo "=== Running mock TPM regressions ==="
-    for mode in init-upgrade session-handle cap-selector nonce-fail \
-            open-existing-fail sig-cap-full sig-cap-short; do
+    MOCK_MODES="init-upgrade session-handle cap-selector nonce-fail"
+    MOCK_MODES="$MOCK_MODES open-existing-fail sig-cap-full sig-cap-short"
+    if [ $HAS_AUTODETECT -eq 1 ]; then
+        MOCK_MODES="$MOCK_MODES sig-cap-other-mfg sig-cap-infineon"
+        MOCK_MODES="$MOCK_MODES sig-cap-mfg-fail sig-cap-mfg-bad"
+        MOCK_MODES="$MOCK_MODES sig-cap-mfg-short"
+    fi
+    for mode in $MOCK_MODES; do
         run_mock_tpm_test "$mode"
         rc=$?
         if [ $rc -eq 0 ]; then

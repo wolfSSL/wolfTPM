@@ -6155,11 +6155,11 @@ int wolfTPM2_SignHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 /* Reject a signature the TPM cannot accept as a parameter. Some parts stop
  * responding until a hardware reset rather than erroring, so this must not be
  * left to the TPM. Two limits apply: TPM_PT_INPUT_BUFFER bounds the parameter
- * and TPM_PT_MAX_COMMAND_SIZE bounds the whole command, so the capability read
- * is skipped only when the signature plus overhead fits inside
- * TPM_MIN_INPUT_BUFFER, the floor every conformant TPM meets. That still
- * covers every ECC signature and RSA up to 4096. Above it the limit must be
- * established, so this fails closed. Returns TPM_RC_SUCCESS if it fits,
+ * on an Infineon part and TPM_PT_MAX_COMMAND_SIZE bounds the whole command, so
+ * the capability read is skipped only when the signature plus overhead fits
+ * inside TPM_MIN_INPUT_BUFFER, the floor every conformant TPM meets. That
+ * still covers every ECC signature and RSA up to 4096. Above it the limit must
+ * be established, so this fails closed. Returns TPM_RC_SUCCESS if it fits,
  * BUFFER_E if it provably does not, and the query error otherwise so callers
  * can tell the two apart. */
 
@@ -6171,6 +6171,48 @@ int wolfTPM2_SignHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
  * reject a signature that would just fit; override if that ever bites. */
 #ifndef TPM_SIG_CMD_OVERHEAD
 #define TPM_SIG_CMD_OVERHEAD 176
+#endif
+
+/* TPM_PT_INPUT_BUFFER is the limit of a TPM2B_MAX_BUFFER, not of a signature:
+ * the TCG reference TPM and the SealSQ QVault report 1024 and verify every
+ * ML-DSA signature. The Infineon SLB9678 also reports 1024 but stops answering
+ * on a larger signature, so the limit is kept for Infineon parts. */
+#if defined(WOLFTPM_AUTODETECT) || defined(WOLFTPM_SLB9670) || \
+    defined(WOLFTPM_SLB9672) || defined(WOLFTPM_SLB9673) || \
+    defined(WOLFTPM_SLB9678)
+    #define WOLFTPM_SIG_INPUT_BUFFER_LIMIT
+#endif
+
+#ifdef WOLFTPM_AUTODETECT
+#define TPM_IFX_MANUFACTURER 0x49465800UL /* "IFX" */
+
+/* Returns TPM_RC_SUCCESS if the TPM is not an Infineon part, BUFFER_E if it
+ * is, and the query or response error otherwise. */
+static int wolfTPM2_CheckSigManufacturer(GetCapability_Out* out)
+{
+    int rc;
+    GetCapability_In in;
+    TPML_TAGGED_TPM_PROPERTY* props = &out->capabilityData.data.tpmProperties;
+
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(out, 0, sizeof(*out));
+    in.capability = TPM_CAP_TPM_PROPERTIES;
+    in.property = TPM_PT_MANUFACTURER;
+    in.propertyCount = 1;
+    rc = TPM2_GetCapability(&in, out);
+    if (rc == TPM_RC_SUCCESS) {
+        if (out->capabilityData.capability != TPM_CAP_TPM_PROPERTIES ||
+                props->count == 0 ||
+                props->tpmProperty[0].property != TPM_PT_MANUFACTURER ||
+                props->tpmProperty[0].value == 0) { /* or cut short */
+            rc = TPM_RC_VALUE;
+        }
+        else if (props->tpmProperty[0].value == TPM_IFX_MANUFACTURER) {
+            rc = BUFFER_E;
+        }
+    }
+    return rc;
+}
 #endif
 
 /* extraSz is the caller's other variable-length parameters (digest, context),
@@ -6225,13 +6267,6 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     if (inputBuffer == 0) {
         return TPM_RC_VALUE; /* nonsensical limit, treat as unreadable */
     }
-    if ((UINT32)sigSz > inputBuffer) {
-    #ifdef DEBUG_WOLFTPM
-        printf("Signature size check: signature %d bytes exceeds the TPM's "
-            "%u byte input buffer\n", sigSz, (unsigned int)inputBuffer);
-    #endif
-        return BUFFER_E;
-    }
 
     /* The whole command has to fit too, and that is the limit this guard
      * exists to respect, so an unreadable or malformed answer fails closed
@@ -6277,6 +6312,24 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     #endif
         return BUFFER_E;
     }
+
+#ifdef WOLFTPM_SIG_INPUT_BUFFER_LIMIT
+    if ((UINT32)sigSz > inputBuffer) {
+    #ifdef WOLFTPM_AUTODETECT
+        rc = wolfTPM2_CheckSigManufacturer(&out);
+    #else
+        rc = BUFFER_E;
+    #endif
+    #ifdef DEBUG_WOLFTPM
+        if (rc != TPM_RC_SUCCESS) {
+            printf("Signature size check: signature %d bytes exceeds the "
+                "TPM's %u byte input buffer (0x%x)\n", sigSz,
+                (unsigned int)inputBuffer, rc);
+        }
+    #endif
+        return rc;
+    }
+#endif
 
     return TPM_RC_SUCCESS;
 }
