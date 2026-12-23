@@ -11065,6 +11065,7 @@ static void test_fwtpm_signseq_longmsg_streaming(void)
  * FWTPM_NV_Save / Load path end-to-end for a PQC object; verifies the
  * FWTPM_NV_PUBAREA_EST lift (2720 bytes) is large enough for the MLDSA
  * public area. */
+#ifndef FWTPM_NO_NV
 static void test_fwtpm_pqc_nv_persistence(void)
 {
     FWTPM_CTX ctx1, ctx2;
@@ -11155,6 +11156,7 @@ static void test_fwtpm_pqc_nv_persistence(void)
 
     fwtpm_pass("MLDSA NV persistence round-trip:", 1);
 }
+#endif /* !FWTPM_NO_NV */
 
 /* ---- Determinism tests (Gap 7 / DEC-0001) ---------------------------- */
 /* Same hierarchy seed + same template -> same PQC primary key.
@@ -16768,6 +16770,7 @@ static void test_fwtpm_nv_policy_auth_proof_required(void)
     fwtpm_pass("NV policy authValue proof required:", 0);
 }
 #endif /* !FWTPM_NO_POLICY */
+#endif /* !FWTPM_NO_NV */
 
 #ifdef WOLFTPM_V185
 /* TPM2_CreateLoaded must validate ML templates (parameter set, allowExternalMu,
@@ -16879,6 +16882,7 @@ static void test_fwtpm_createloaded_ml_validation(void)
 }
 #endif /* WOLFTPM_V185 */
 
+#ifndef FWTPM_NO_NV
 static void test_fwtpm_nv_read_public(void)
 {
     FWTPM_CTX ctx;
@@ -40474,6 +40478,20 @@ static void test_fwtpm_nv_partial_first_write(void)
 }
 #endif /* !FWTPM_NO_NV */
 
+#if defined(HAVE_ECC) && (!defined(FWTPM_NO_NV) || \
+    (!defined(FWTPM_NO_ATTESTATION) && defined(WOLFTPM_V185)))
+static TPM_RC SendReadPublic(FWTPM_CTX* ctx, UINT32 handle)
+{
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ReadPublic);
+    int rspSize = 0;
+
+    PutU32BE(gCmd + pos, handle); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+#endif
+
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
 static UINT32 CreatePrimaryInHierarchy(FWTPM_CTX* ctx, UINT32 hierarchy)
 {
@@ -40496,17 +40514,6 @@ static TPM_RC SendEvictControl(FWTPM_CTX* ctx, UINT32 authHandle,
     PutU32BE(gCmd + pos, objectHandle); pos += 4;
     pos = AppendPwAuth(gCmd, pos, NULL, 0);
     PutU32BE(gCmd + pos, persistentHandle); pos += 4;
-    PutU32BE(gCmd + 2, (UINT32)pos);
-    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
-    return GetRspRC(gRsp);
-}
-
-static TPM_RC SendReadPublic(FWTPM_CTX* ctx, UINT32 handle)
-{
-    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ReadPublic);
-    int rspSize = 0;
-
-    PutU32BE(gCmd + pos, handle); pos += 4;
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return GetRspRC(gRsp);
@@ -47714,7 +47721,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_signseqcomplete_wrong_key_frees_slot();
 #endif /* WOLFTPM_MLDSA_SIGN */
 #endif /* WOLFTPM_HASH_MLDSA */
+#ifndef FWTPM_NO_NV
     test_fwtpm_pqc_nv_persistence();
+#endif
 #ifdef WOLFTPM_MLDSA_SIGN
     test_fwtpm_signseq_slot_exhaustion();
 #endif /* WOLFTPM_MLDSA_SIGN */

@@ -737,6 +737,12 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             extra_cflags: -DFWTPM_NO_NV
 
+          # The v1.85 PQC tests without NV.
+          - name: no-nv-v185
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem
+            extra_cflags: -DFWTPM_NO_NV
+
           # The append-only NV journal is compiled in by its own option only,
           # and with it the power-cut tests of a write-once NV HAL.
           - name: nv-append-only
