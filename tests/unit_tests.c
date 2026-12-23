@@ -769,6 +769,63 @@ static void test_wolfTPM2_SigInputBuffer_Queries(void)
 
     printf("Test TPM Wrapper: %-40s Passed\n", "SigInputBuffer queries:");
 }
+
+/* The test server reports an input buffer of 1024 bytes and a command size of
+ * 6144. A signature between the two needs an ML-DSA key type that the TPM
+ * lists, and a build without ML-DSA refuses the signature unasked. */
+static void test_wolfTPM2_SigInputBuffer_Mldsa(int expMldsa, int expHashMldsa)
+{
+    int i;
+    int expected;
+    int fitSz;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    byte digest[32];
+    byte sig[64];
+
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(digest, 0, sizeof(digest));
+    XMEMSET(sig, 0, sizeof(sig));
+#ifndef WOLFTPM_PQC
+    expMldsa = BUFFER_E;
+    expHashMldsa = BUFFER_E;
+#endif
+
+    AssertIntEQ(wolfTPM2_Init(&dev, NULL, NULL), 0);
+
+    /* this call takes no ML-DSA key, so it refuses one once past the size
+     * check */
+    fitSz = 6144 - 176 - (int)sizeof(digest);
+    for (i = 0; i < 2; i++) {
+        expected = (i == 0) ? expMldsa : expHashMldsa;
+    #ifdef WOLFTPM_PQC
+        key.pub.publicArea.type = (i == 0) ? TPM_ALG_MLDSA :
+            TPM_ALG_HASH_MLDSA;
+    #endif
+        AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, 1024, digest,
+            (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
+            BAD_FUNC_ARG);
+        AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz, digest,
+            (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
+            expected);
+        AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, fitSz + 1,
+            digest, (int)sizeof(digest), TPM_ALG_NULL, TPM_ALG_SHA256, NULL),
+            (expected == BAD_FUNC_ARG) ? BUFFER_E : expected);
+    }
+
+    /* other keys stay within the input buffer */
+    key.pub.publicArea.type = TPM_ALG_ECC;
+    key.pub.publicArea.parameters.eccDetail.curveID = TPM_ECC_NIST_P256;
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, 1025, digest,
+        (int)sizeof(digest), TPM_ALG_ECDSA, TPM_ALG_SHA256, NULL), BUFFER_E);
+    key.pub.publicArea.type = TPM_ALG_RSA;
+    AssertIntEQ(wolfTPM2_VerifyHashTicket(&dev, &key, sig, 1025, digest,
+        (int)sizeof(digest), TPM_ALG_RSASSA, TPM_ALG_SHA256, NULL), BUFFER_E);
+
+    AssertIntEQ(wolfTPM2_Cleanup(&dev), TPM_RC_SUCCESS);
+
+    printf("Test TPM Wrapper: %-40s Passed\n", "SigInputBuffer ML-DSA:");
+}
 #endif
 
 /* When the SPDM integration harness supplies a trusted pin, route the
@@ -16533,6 +16590,22 @@ int unit_tests(int argc, char *argv[])
     if (argc == 2 && (XSTRCMP(argv[1], "--sig-cap-full") == 0 ||
             XSTRCMP(argv[1], "--sig-cap-short") == 0)) {
         test_wolfTPM2_SigInputBuffer_Queries();
+        return 0;
+    }
+    if (argc == 2 && XSTRCMP(argv[1], "--sig-cap-mldsa") == 0) {
+        test_wolfTPM2_SigInputBuffer_Mldsa(BAD_FUNC_ARG, BUFFER_E);
+        return 0;
+    }
+    if (argc == 2 && XSTRCMP(argv[1], "--sig-cap-hash-mldsa") == 0) {
+        test_wolfTPM2_SigInputBuffer_Mldsa(BUFFER_E, BAD_FUNC_ARG);
+        return 0;
+    }
+    if (argc == 2 && XSTRCMP(argv[1], "--sig-cap-no-mldsa") == 0) {
+        test_wolfTPM2_SigInputBuffer_Mldsa(BUFFER_E, BUFFER_E);
+        return 0;
+    }
+    if (argc == 2 && XSTRCMP(argv[1], "--sig-cap-alg-fail") == 0) {
+        test_wolfTPM2_SigInputBuffer_Mldsa(TPM_RC_FAILURE, TPM_RC_FAILURE);
         return 0;
     }
 #endif
