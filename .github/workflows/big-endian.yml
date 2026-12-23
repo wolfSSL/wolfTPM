@@ -1,0 +1,83 @@
+name: Big-Endian Test (PowerPC)
+
+# Cross-build for 32-bit big-endian PowerPC and run the client under qemu
+# against the IBM TPM simulator on the host. Every other job is little-endian,
+# so only this one runs the BIG_ENDIAN_ORDER paths.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '**' ]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  powerpc:
+    name: PowerPC (${{ matrix.name }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: wolfcrypt
+            wolfcrypt: true
+          - name: no-wolfcrypt
+            wolfcrypt: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PowerPC toolchain and qemu
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-powerpc-linux-gnu \
+            libc6-dev-powerpc-cross qemu-user-static
+
+      - name: Setup wolfSSL
+        if: matrix.wolfcrypt
+        uses: ./.github/actions/setup-wolfssl
+        with:
+          ref: master
+          cc: powerpc-linux-gnu-gcc
+          prefix: ${{ github.workspace }}/wolfssl-ppc
+          configure-flags: >-
+            --host=powerpc-linux-gnu --enable-wolftpm --enable-pkcallbacks
+            --disable-shared --enable-static --disable-examples
+            --disable-crypttests
+
+      - name: Setup ibmswtpm2
+        uses: ./.github/actions/setup-ibmswtpm
+
+      - name: Build wolfTPM
+        run: |
+          if [ "${{ matrix.wolfcrypt }}" = "true" ]; then
+            WOLFCRYPT="--with-wolfcrypt=$GITHUB_WORKSPACE/wolfssl-ppc"
+          else
+            WOLFCRYPT="--disable-wolfcrypt"
+          fi
+          ./autogen.sh
+          ./configure --host=powerpc-linux-gnu --enable-swtpm --disable-fwtpm \
+            --disable-shared --enable-static "$WOLFCRYPT" CFLAGS="-Werror"
+          make -j"$(nproc)"
+          file tests/unit.test | grep "MSB.*PowerPC"
+
+      - name: Run caps and unit.test under qemu
+        env:
+          QEMU_LD_PREFIX: /usr/powerpc-linux-gnu
+        run: |
+          ./ibmswtpm2/src/tpm_server -rm > /tmp/tpm_server.log 2>&1 &
+          sleep 2
+          timeout 60 qemu-ppc-static ./examples/wrap/caps
+          timeout 300 qemu-ppc-static ./tests/unit.test
+
+      - name: Show simulator log on failure
+        if: failure()
+        run: cat /tmp/tpm_server.log || true
