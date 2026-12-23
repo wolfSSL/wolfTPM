@@ -1666,7 +1666,7 @@ int TPM2_ParsePcrProperties(TPM2_Packet* packet,
                 sel->sizeofSelect);
             if (wireSizeofSelect > sel->sizeofSelect) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    wireSizeofSelect - sel->sizeofSelect);
+                    (int)wireSizeofSelect - (int)sel->sizeofSelect);
             }
         }
         else {

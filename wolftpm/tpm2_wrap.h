@@ -240,7 +240,6 @@ WOLFTPM_API int wolfTPM2_Test(TPM2HalIoCb ioCb, void* userCtx, WOLFTPM2_CAPS* ca
 
     rc = wolfTPM2_Init(&dev, TPM2_IoCb, userCtx);
     if (rc != TPM_RC_SUCCESS) {
-        //wolfTPM2_Init failed
         goto exit;
     }
     \endcode
@@ -425,7 +424,6 @@ WOLFTPM_API int wolfTPM2_OpenExisting(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb, void*
 
     rc = wolfTPM2_Cleanup(&dev);
     if (rc != TPM_RC_SUCCESS) {
-        //wolfTPM2_Cleanup failed
         goto exit;
     }
     \endcode
@@ -451,10 +449,8 @@ WOLFTPM_API int wolfTPM2_Cleanup(WOLFTPM2_DEV* dev);
     \code
     int rc;
 
-    //perform TPM2_Shutdown after deinitialization
     rc = wolfTPM2_Cleanup_ex(&dev, 1);
     if (rc != TPM_RC_SUCCESS) {
-        //wolfTPM2_Cleanup_ex failed
         goto exit;
     }
     \endcode
@@ -479,8 +475,7 @@ WOLFTPM_API int wolfTPM2_Cleanup_ex(WOLFTPM2_DEV* dev, int doShutdown);
     int tpmDevId;
 
     tpmDevId = wolfTPM2_GetTpmDevId(&dev);
-    if (tpmDevId != INVALID_DEVID) {
-        //wolfTPM2_Cleanup_ex failed
+    if (tpmDevId == INVALID_DEVID) {
         goto exit;
     }
     \endcode
@@ -504,10 +499,8 @@ WOLFTPM_API int wolfTPM2_GetTpmDevId(WOLFTPM2_DEV* dev);
     \code
     int rc;
 
-    //perform TPM2_Shutdown after deinitialization
     rc = wolfTPM2_SelfTest(&dev);
     if (rc != TPM_RC_SUCCESS) {
-        //wolfTPM2_SelfTest failed
         goto exit;
     }
     \endcode
@@ -534,10 +527,8 @@ WOLFTPM_API int wolfTPM2_SelfTest(WOLFTPM2_DEV* dev);
     int rc;
     WOLFTPM2_CAPS caps;
 
-    //perform TPM2_Shutdown after deinitialization
     rc = wolfTPM2_GetCapabilities(&dev, &caps);
     if (rc != TPM_RC_SUCCESS) {
-        //wolfTPM2_GetCapabilities failed
         goto exit;
     }
     \endcode
@@ -612,7 +603,6 @@ WOLFTPM_API int wolfTPM2_IsAlgSupported(WOLFTPM2_DEV* dev, TPM_ALG_ID alg,
     \code
     int persistent_handle_count;
 
-    // get count of persistent handles
     persistent_handle_count = wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL);
     \endcode
 
@@ -2524,7 +2514,6 @@ WOLFTPM_API int wolfTPM2_VerifyHashTicket(WOLFTPM2_DEV* dev,
     byte context[1024];
     int contextSz = sizeof(context);
 
-    // Initialize and set up key...
     rc = wolfTPM2_SignSequenceStart(&dev, &key, context, contextSz, &sequenceHandle);
     \endcode
 
