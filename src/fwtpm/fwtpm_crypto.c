@@ -437,7 +437,7 @@ int FwAppendCreationHashAndTicket(FWTPM_CTX* ctx, TPM2_Packet* rsp,
         hashRc = wc_Hash(FwGetWcHashType(nameAlg),
             rsp->buf + cdStart, cdSize, creationHash, chSz);
         if (hashRc != 0) {
-            chSz = 0;
+            return TPM_RC_FAILURE;
         }
     }
     TPM2_Packet_AppendU16(rsp, (UINT16)chSz);
