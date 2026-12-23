@@ -77,7 +77,7 @@ write_seed("testparms_ecc", tpm_cmd(0x018A, struct.pack(">HH", 0x0023, 0x0003) +
 
 # --- Hash ---
 write_seed("hash", tpm_cmd(0x017D, struct.pack(">H", 5) + b"hello" +
-    struct.pack(">H", 0x000B) + struct.pack(">I", 0x40000007)))  # SHA-256, owner hierarchy
+    struct.pack(">H", 0x000B) + struct.pack(">I", 0x40000007)))  # SHA-256, null hierarchy
 
 # --- Malformed packets for edge case testing ---
 write_seed("truncated_header", b"\x80\x01\x00\x00\x00")
@@ -163,7 +163,7 @@ write_seed("pqc_signdigest_mldsa",
         struct.pack(">H", 0) +                     # ctx = empty
         struct.pack(">H", 32) + b"\x00" * 32 +     # 32-byte digest
         struct.pack(">H", 0x8001) +                # TPM_ST_HASHCHECK
-        struct.pack(">I", 0x40000007) +            # hierarchy = owner
+        struct.pack(">I", 0x40000007) +            # hierarchy = null
         struct.pack(">H", 0),                      # digest = empty
         TPM_ST_SESSIONS))
 
