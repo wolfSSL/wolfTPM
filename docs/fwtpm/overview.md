@@ -97,7 +97,7 @@ This section lists representative commands and is not exhaustive. It omits suppo
 |---------|-------------|
 | `TPM2_CreatePrimary` | Create primary key under a hierarchy |
 | `TPM2_Create` | Create child key under a parent |
-| `TPM2_CreateLoaded` | Create and load a child key under a parent in one command |
+| `TPM2_CreateLoaded` | Create and load a primary key under a hierarchy, or a child key under a parent, in one command |
 | `TPM2_Load` | Load key from private and public parts |
 | `TPM2_LoadExternal` | Load external (software) key |
 | `TPM2_Import` | Import externally wrapped key |
@@ -351,7 +351,7 @@ The fwTPM refuses these requests that the specification allows:
 
 - **Salt keys are restricted.** `TPM2_StartAuthSession` takes only a `tpmKey` with both `restricted` and `decrypt` set, and returns `TPM_RC_ATTRIBUTES` for any other. Version 185 deprecates unrestricted salt keys but still allows them. A storage key such as the SRK or the EK meets the rule.
 - **`TPM2_Rewrap` needs a new parent.** A `newParent` of `TPM_RH_NULL` would return the private area without protection, so it returns `TPM_RC_HANDLE` for handle 2.
-- **`TPM2_CreateLoaded` needs a storage parent.** A request with a hierarchy or a derivation parent fails.
+- **`TPM2_CreateLoaded` does not derive objects.** A request with a derivation parent fails. Primary and ordinary objects are supported.
 - **RSAES and OAEP messages are not empty.** `TPM2_RSA_Encrypt` returns `TPM_RC_VALUE` for an empty message with these schemes, and so does `TPM2_RSA_Decrypt` for a ciphertext that holds one, because wolfCrypt does not tell it from a padding error.
 
 ## Read-Only Mode (Version 184)

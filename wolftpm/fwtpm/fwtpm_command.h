@@ -100,6 +100,7 @@ WOLFTPM_API void FWTPM_FlushCommandClient(FWTPM_CTX* ctx, UINT32 clientId);
 #define FW_HK_HMAC_SESSION 12 /* TPMI_SH_HMAC */
 #define FW_HK_HIERARCHY_AUTH_NULL 13 /* TPMI_RH_HIERARCHY_AUTH+ */
 #define FW_HK_NV_DEFINED  14 /* TPMI_RH_NV_DEFINED_INDEX */
+#define FW_HK_PARENT_NULL 15 /* TPMI_DH_PARENT+ */
 
 /* Internal helpers exposed only to the fwTPM unit-test build. */
 #ifdef WOLFTPM_FWTPM_UNIT_TEST

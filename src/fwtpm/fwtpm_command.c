@@ -4483,7 +4483,8 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     if (rc == 0) {
         pcrHandle = FwGetU32(cmd);
-        if (pcrHandle > PCR_LAST) {
+        /* TPM_RH_NULL is processed without an action on any PCR */
+        if (pcrHandle > PCR_LAST && pcrHandle != TPM_RH_NULL) {
             rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
@@ -4492,7 +4493,8 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
      * extended from locality 0). Same source-of-truth table as PCR_Reset. */
     if (rc == 0) {
         pcrIndex = pcrHandle - PCR_FIRST;
-        if (!FwPcrLocalityAllowed(pcrIndex, ctx->activeLocality, 0)) {
+        if (pcrHandle != TPM_RH_NULL &&
+                !FwPcrLocalityAllowed(pcrIndex, ctx->activeLocality, 0)) {
             rc = TPM_RC_LOCALITY;
         }
     }
@@ -4519,7 +4521,7 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     if (rc == 0) {
         FWTPM_ALLOC_BUF(pcrDigest, FWTPM_PCR_SIZE);
     }
-    if (rc == 0) {
+    if (rc == 0 && pcrHandle != TPM_RH_NULL) {
         XMEMCPY(pcrDigest, ctx->pcrDigest[pcrIndex], FWTPM_PCR_SIZE);
     }
 
@@ -4535,9 +4537,9 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         bank = FwGetPcrBankIndex(hashAlg);
         dSize = TPM2_GetHashDigestSize(hashAlg);
 
-        if (dSize == 0) {
-            /* Unknown hash algorithm — cannot determine digest size to skip,
-             * so reject rather than desync the command buffer parser. */
+        if (dSize == 0 || FwTestHashAlg(hashAlg) != 0) {
+            /* A digest is only skipped when this TPM has the algorithm but
+             * no bank for it */
             rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_1;
             break;
         }
@@ -4545,8 +4547,10 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             rc = TPM_RC_COMMAND_SIZE;
             break;
         }
-        if (!FwPcrAllocated(ctx, bank, pcrIndex)) {
-            /* Known algorithm but unsupported bank — skip the digest bytes */
+        if (pcrHandle == TPM_RH_NULL ||
+                !FwPcrAllocated(ctx, bank, pcrIndex)) {
+            /* No PCR or no bank for this algorithm - skip the digest
+             * bytes */
             cmd->pos += dSize;
             continue;
         }
@@ -4569,7 +4573,9 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     if (rc == 0) {
-        XMEMCPY(ctx->pcrDigest[pcrIndex], pcrDigest, FWTPM_PCR_SIZE);
+        if (pcrHandle != TPM_RH_NULL) {
+            XMEMCPY(ctx->pcrDigest[pcrIndex], pcrDigest, FWTPM_PCR_SIZE);
+        }
         /* The counter advances once per bank extended, as each one changes
          * a PCR */
         ctx->pcrUpdateCounter += extended;
@@ -4655,7 +4661,8 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         pcrHandle = FwGetU32(cmd);
-        if (pcrHandle > PCR_LAST) {
+        /* TPM_RH_NULL is processed without an action on any PCR */
+        if (pcrHandle > PCR_LAST && pcrHandle != TPM_RH_NULL) {
             rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
         }
     }
@@ -4664,7 +4671,8 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * the source-of-truth table (DRTM PCRs 17-22 are restricted). */
     if (rc == 0) {
         pcrIndex = pcrHandle - PCR_FIRST;
-        if (!FwPcrLocalityAllowed(pcrIndex, ctx->activeLocality, 0)) {
+        if (pcrHandle != TPM_RH_NULL &&
+                !FwPcrLocalityAllowed(pcrIndex, ctx->activeLocality, 0)) {
             rc = TPM_RC_LOCALITY;
         }
     }
@@ -4702,7 +4710,9 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         enum wc_HashType wcHash;
         byte* eventDigest;
 
-        if ((ctx->pcrAllocatedBanks & (1u << b)) == 0) {
+        /* TPM_RH_NULL returns a digest for each bank (Part 3 Sec.22.3) */
+        if (pcrHandle != TPM_RH_NULL &&
+                (ctx->pcrAllocatedBanks & (1u << b)) == 0) {
             continue;
         }
         hashAlg = FwGetPcrBankAlg(b);
@@ -4717,7 +4727,8 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         rc = wc_Hash(wcHash, eventData, eventSize, eventDigest,
             digestSz[bankCount]);
-        if (rc == 0 && FwPcrAllocated(ctx, b, pcrIndex)) {
+        if (rc == 0 && pcrHandle != TPM_RH_NULL &&
+                FwPcrAllocated(ctx, b, pcrIndex)) {
             XMEMCPY(concat, FWTPM_PCR_DIGEST(ctx, pcrIndex, b),
                 digestSz[bankCount]);
             XMEMCPY(concat + digestSz[bankCount], eventDigest,
@@ -5261,14 +5272,14 @@ static int FwObjectStClear(const FWTPM_Object* obj)
 }
 
 /* An object that can have children: a restricted decryption key that has its
- * sensitive area. A KEYEDHASH one is a derivation parent, which only
- * TPM2_CreateLoaded takes (Part 3 Sec.12.1 and 12.9). */
-static int FwObjectIsParent(const FWTPM_Object* obj, int derivation)
+ * sensitive area. A KEYEDHASH one is a derivation parent, which has no
+ * ordinary children (Part 3 Sec.12.1), and derivation is not supported. */
+static int FwObjectIsParent(const FWTPM_Object* obj)
 {
     return (obj->pub.objectAttributes & TPMA_OBJECT_restricted) != 0 &&
         (obj->pub.objectAttributes & TPMA_OBJECT_decrypt) != 0 &&
         obj->privKeySize > 0 &&
-        (derivation || obj->pub.type != TPM_ALG_KEYEDHASH);
+        obj->pub.type != TPM_ALG_KEYEDHASH;
 }
 
 /** \brief Find a loaded object by handle (transient or persistent). */
@@ -5741,145 +5752,22 @@ static TPM_RC FwPrimarySeedValue(const byte* seed, const byte* hashUnique,
     return rc;
 }
 
-/* --- TPM2_CreatePrimary (CC 0x0131) --- */
-static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
-    int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
+/* Create a primary object from the seed of a hierarchy and the template, for
+ * TPM2_CreatePrimary and TPM2_CreateLoaded. The template was validated by the
+ * caller. */
+static TPM_RC FwCreatePrimaryObject(FWTPM_CTX* ctx, UINT32 primaryHandle,
+    const byte* seed, const TPM2B_PUBLIC* inPublic,
+    const TPM2B_AUTH* userAuth, const byte* sensData, UINT16 sensDataSize,
+    FWTPM_Object** objOut, TPM_HANDLE* objHandleOut)
 {
     TPM_RC rc = TPM_RC_SUCCESS;
-    UINT32 primaryHandle = 0;
-    TPM2B_AUTH userAuth;
-    FWTPM_DECLARE_VAR(inPublic, TPM2B_PUBLIC);
-    UINT16 outsideInfoSize = 0;
-    UINT32 creationPcrCount = 0;
     FWTPM_Object* obj = NULL;
     TPM_HANDLE objHandle = 0;
-    byte* seed;
-    int paramSzPos = 0;
     byte templateHash[WC_SHA256_DIGEST_SIZE];
     FWTPM_PrimaryCache* cached = NULL;
     int cacheIdx;
-    int cdStart;
-    int outsideInfoPos = 0, creationPcrPos = 0;
-    FWTPM_DECLARE_BUF(sensData, FWTPM_MAX_DATA_BUF);
-    UINT16 sensDataSize = 0;
     byte hashUnique[TPM_MAX_DIGEST_SIZE];
     int hashUniqueSz = 0;
-
-    FWTPM_CALLOC_VAR(inPublic, TPM2B_PUBLIC);
-    FWTPM_CALLOC_BUF(sensData, FWTPM_MAX_DATA_BUF);
-
-    if (cmdSize < TPM2_HEADER_SIZE + 4) {
-        rc = TPM_RC_COMMAND_SIZE;
-    }
-
-    /* Parse primary handle (hierarchy) */
-    if (rc == 0) {
-        primaryHandle = FwGetU32(cmd);
-        seed = FwGetHierarchySeed(ctx, primaryHandle);
-        if (seed == NULL) {
-            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
-        }
-    }
-
-    /* Skip auth area if sessions tag */
-    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
-
-    /* Parse inSensitive (TPM2B_SENSITIVE_CREATE) — capture data for
-     * symmetric primary key derivation and hashUnique computation */
-    if (rc == 0) {
-        rc = TPM2_Packet_ParseSensitiveCreate(cmd, cmdSize, &userAuth,
-            sensData, (int)FWTPM_SIZEOF_BUF(sensData, FWTPM_MAX_DATA_BUF), &sensDataSize);
-    }
-    /* A TPM2B_SENSITIVE_DATA holds at most MAX_SYM_DATA octets */
-    if (rc == 0 && sensDataSize > MAX_SYM_DATA) {
-        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
-    }
-
-    /* Parse inPublic (TPM2B_PUBLIC) */
-    if (rc == 0) {
-        rc = FwParsePublic(cmd, inPublic, TPM_RC_2);
-    }
-
-    if (rc == 0) {
-        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic->publicArea,
-            0), TPM_RC_P | TPM_RC_2);
-    }
-    if (rc == 0) {
-        rc = FwRcAddIndex(FwTestCreateParms(&inPublic->publicArea),
-            TPM_RC_P | TPM_RC_2);
-    }
-    if (rc == 0) {
-        rc = FwValidateCreateAttributes(&inPublic->publicArea, NULL,
-            sensDataSize);
-    }
-#ifdef WOLFTPM_V185
-    if (rc == 0) {
-        rc = FwValidateLimitedAttributes(&inPublic->publicArea);
-    }
-#endif /* WOLFTPM_V185 */
-    if (rc == 0) {
-        rc = FwCheckCreateAuthSize(&userAuth, inPublic->publicArea.nameAlg);
-    }
-    /* Parse outsideInfo (TPM2B_DATA) */
-    if (rc == 0) {
-        if (cmd->pos + 2 > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-    }
-    if (rc == 0) {
-        outsideInfoSize = FwGetU16(cmd);
-        if (cmd->pos + outsideInfoSize > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-        else if (outsideInfoSize > sizeof(((TPM2B_DATA*)0)->buffer)) {
-            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
-        }
-    }
-    if (rc == 0) {
-        outsideInfoPos = cmd->pos;
-        cmd->pos += outsideInfoSize;
-    }
-
-    /* Parse creationPCR (TPML_PCR_SELECTION) */
-    if (rc == 0) {
-        if (cmd->pos + 4 > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-    }
-    if (rc == 0) {
-        UINT32 s;
-        creationPcrPos = cmd->pos;
-        creationPcrCount = FwGetU32(cmd);
-        if (creationPcrCount > HASH_COUNT) {
-            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_4;
-        }
-        for (s = 0; s < creationPcrCount && rc == 0; s++) {
-            UINT16 pcrHashAlg;
-            UINT8 selectSize;
-            if (cmd->pos + 3 > cmdSize) {
-                rc = TPM_RC_COMMAND_SIZE;
-                break;
-            }
-            pcrHashAlg = FwGetU16(cmd);
-            selectSize = FwGetU8(cmd);
-            if (FwGetWcHashType(pcrHashAlg) == WC_HASH_TYPE_NONE) {
-                rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_4;
-                break;
-            }
-            if (selectSize < PCR_SELECT_MIN || selectSize > PCR_SELECT_MAX) {
-                rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_4;
-                break;
-            }
-            if (cmd->pos + selectSize > cmdSize) {
-                rc = TPM_RC_COMMAND_SIZE;
-                break;
-            }
-            cmd->pos += selectSize;
-        }
-    }
-    if (rc == 0) {
-        rc = FwCmdEnd(cmd);
-    }
 
     /* Compute hashUnique = H(sensData || unique) for seed-based derivation.
      * Per TPM 2.0 Part 1 Section 26.1. */
@@ -5993,7 +5881,7 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         /* Copy template to object's public area */
         XMEMCPY(&obj->pub, &inPublic->publicArea, sizeof(TPMT_PUBLIC));
-        XMEMCPY(&obj->authValue, &userAuth, sizeof(TPM2B_AUTH));
+        XMEMCPY(&obj->authValue, userAuth, sizeof(TPM2B_AUTH));
         obj->hierarchy = primaryHandle;
 
     #ifdef DEBUG_WOLFTPM
@@ -6250,6 +6138,159 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             &obj->qualifiedName);
     }
 
+    if (rc == 0) {
+        *objOut = obj;
+        *objHandleOut = objHandle;
+    }
+    else if (obj != NULL) {
+        FwFreeObject(obj);
+    }
+    TPM2_ForceZero(templateHash, sizeof(templateHash));
+    TPM2_ForceZero(hashUnique, sizeof(hashUnique));
+    return rc;
+}
+
+/* --- TPM2_CreatePrimary (CC 0x0131) --- */
+static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
+    int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    UINT32 primaryHandle = 0;
+    TPM2B_AUTH userAuth;
+    FWTPM_DECLARE_VAR(inPublic, TPM2B_PUBLIC);
+    UINT16 outsideInfoSize = 0;
+    UINT32 creationPcrCount = 0;
+    FWTPM_Object* obj = NULL;
+    TPM_HANDLE objHandle = 0;
+    byte* seed;
+    int paramSzPos = 0;
+    int cdStart;
+    int outsideInfoPos = 0, creationPcrPos = 0;
+    FWTPM_DECLARE_BUF(sensData, FWTPM_MAX_DATA_BUF);
+    UINT16 sensDataSize = 0;
+
+    FWTPM_CALLOC_VAR(inPublic, TPM2B_PUBLIC);
+    FWTPM_CALLOC_BUF(sensData, FWTPM_MAX_DATA_BUF);
+
+    if (cmdSize < TPM2_HEADER_SIZE + 4) {
+        rc = TPM_RC_COMMAND_SIZE;
+    }
+
+    /* Parse primary handle (hierarchy) */
+    if (rc == 0) {
+        primaryHandle = FwGetU32(cmd);
+        seed = FwGetHierarchySeed(ctx, primaryHandle);
+        if (seed == NULL) {
+            rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
+        }
+    }
+
+    /* Skip auth area if sessions tag */
+    if (rc == 0) rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+
+    /* Parse inSensitive (TPM2B_SENSITIVE_CREATE) - capture data for
+     * symmetric primary key derivation and hashUnique computation */
+    if (rc == 0) {
+        rc = TPM2_Packet_ParseSensitiveCreate(cmd, cmdSize, &userAuth,
+            sensData, (int)FWTPM_SIZEOF_BUF(sensData, FWTPM_MAX_DATA_BUF),
+            &sensDataSize);
+    }
+    /* A TPM2B_SENSITIVE_DATA holds at most MAX_SYM_DATA octets */
+    if (rc == 0 && sensDataSize > MAX_SYM_DATA) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+    }
+
+    /* Parse inPublic (TPM2B_PUBLIC) */
+    if (rc == 0) {
+        rc = FwParsePublic(cmd, inPublic, TPM_RC_2);
+    }
+
+    if (rc == 0) {
+        rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic->publicArea,
+            0), TPM_RC_P | TPM_RC_2);
+    }
+    if (rc == 0) {
+        rc = FwRcAddIndex(FwTestCreateParms(&inPublic->publicArea),
+            TPM_RC_P | TPM_RC_2);
+    }
+    if (rc == 0) {
+        rc = FwValidateCreateAttributes(&inPublic->publicArea, NULL,
+            sensDataSize);
+    }
+#ifdef WOLFTPM_V185
+    if (rc == 0) {
+        rc = FwValidateLimitedAttributes(&inPublic->publicArea);
+    }
+#endif /* WOLFTPM_V185 */
+    if (rc == 0) {
+        rc = FwCheckCreateAuthSize(&userAuth, inPublic->publicArea.nameAlg);
+    }
+    /* Parse outsideInfo (TPM2B_DATA) */
+    if (rc == 0) {
+        if (cmd->pos + 2 > cmdSize) {
+            rc = TPM_RC_COMMAND_SIZE;
+        }
+    }
+    if (rc == 0) {
+        outsideInfoSize = FwGetU16(cmd);
+        if (cmd->pos + outsideInfoSize > cmdSize) {
+            rc = TPM_RC_COMMAND_SIZE;
+        }
+        else if (outsideInfoSize > sizeof(((TPM2B_DATA*)0)->buffer)) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
+        }
+    }
+    if (rc == 0) {
+        outsideInfoPos = cmd->pos;
+        cmd->pos += outsideInfoSize;
+    }
+
+    /* Parse creationPCR (TPML_PCR_SELECTION) */
+    if (rc == 0) {
+        if (cmd->pos + 4 > cmdSize) {
+            rc = TPM_RC_COMMAND_SIZE;
+        }
+    }
+    if (rc == 0) {
+        UINT32 s;
+        creationPcrPos = cmd->pos;
+        creationPcrCount = FwGetU32(cmd);
+        if (creationPcrCount > HASH_COUNT) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_4;
+        }
+        for (s = 0; s < creationPcrCount && rc == 0; s++) {
+            UINT16 pcrHashAlg;
+            UINT8 selectSize;
+            if (cmd->pos + 3 > cmdSize) {
+                rc = TPM_RC_COMMAND_SIZE;
+                break;
+            }
+            pcrHashAlg = FwGetU16(cmd);
+            selectSize = FwGetU8(cmd);
+            if (FwGetWcHashType(pcrHashAlg) == WC_HASH_TYPE_NONE) {
+                rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_4;
+                break;
+            }
+            if (selectSize < PCR_SELECT_MIN || selectSize > PCR_SELECT_MAX) {
+                rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_4;
+                break;
+            }
+            if (cmd->pos + selectSize > cmdSize) {
+                rc = TPM_RC_COMMAND_SIZE;
+                break;
+            }
+            cmd->pos += selectSize;
+        }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+
+    if (rc == 0) {
+        rc = FwCreatePrimaryObject(ctx, primaryHandle, seed, inPublic,
+            &userAuth, sensData, sensDataSize, &obj, &objHandle);
+    }
+
     /* --- Build response --- */
     if (rc == 0) {
         int cdMarkPos;
@@ -6290,8 +6331,6 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     TPM2_ForceZero(&userAuth, sizeof(userAuth));
-    TPM2_ForceZero(templateHash, sizeof(templateHash));
-    TPM2_ForceZero(hashUnique, sizeof(hashUnique));
     TPM2_ForceZero(sensData, FWTPM_SIZEOF_BUF(sensData, FWTPM_MAX_DATA_BUF));
     FWTPM_FREE_BUF(sensData);
     FWTPM_FREE_VAR(inPublic);
@@ -9329,7 +9368,7 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (parent == NULL) {
             rc = TPM_RC_HANDLE;
         }
-        else if (!FwObjectIsParent(parent, 0)) {
+        else if (!FwObjectIsParent(parent)) {
             rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
         }
     }
@@ -9855,7 +9894,7 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (parent == NULL) {
             rc = TPM_RC_HANDLE;
         }
-        else if (!FwObjectIsParent(parent, 0)) {
+        else if (!FwObjectIsParent(parent)) {
             rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
         }
     }
@@ -10080,6 +10119,64 @@ static TPM_RC FwCheckExternalKeyedHash(const TPMT_PUBLIC* pub,
     }
     return rc;
 }
+
+#ifdef WOLFTPM_V185
+/* The private part of an ML-DSA or ML-KEM key is the seed of its key
+ * generation, which has to give the public key (Part 2 Sec.12.3.2). */
+static TPM_RC FwCheckExternalMlSeed(const TPMT_PUBLIC* pub, const byte* seed,
+    UINT16 seedSz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    FWTPM_DECLARE_VAR(gen, TPMU_PUBLIC_ID);
+
+    FWTPM_CALLOC_VAR(gen, TPMU_PUBLIC_ID);
+
+#ifdef WOLFTPM_MLDSA
+    if (pub->type == TPM_ALG_MLDSA || pub->type == TPM_ALG_HASH_MLDSA) {
+        if (rc == 0 && seedSz != MAX_MLDSA_PRIV_SEED_SIZE) {
+            rc = TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_1;
+        }
+        if (rc == 0) {
+            rc = FwGenerateMldsaKey((pub->type == TPM_ALG_MLDSA) ?
+                pub->parameters.mldsaDetail.parameterSet :
+                pub->parameters.hash_mldsaDetail.parameterSet,
+                seed, &gen->mldsa);
+        }
+        if (rc == 0 && (gen->mldsa.size != pub->unique.mldsa.size ||
+                XMEMCMP(gen->mldsa.buffer, pub->unique.mldsa.buffer,
+                    gen->mldsa.size) != 0)) {
+            rc = TPM_RC_BINDING;
+        }
+    }
+    else
+#endif /* WOLFTPM_MLDSA */
+#ifdef WOLFTPM_MLKEM
+    if (pub->type == TPM_ALG_MLKEM) {
+        if (rc == 0 && seedSz != MAX_MLKEM_PRIV_SEED_SIZE) {
+            rc = TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_1;
+        }
+        if (rc == 0) {
+            rc = FwGenerateMlkemKey(pub->parameters.mlkemDetail.parameterSet,
+                seed, &gen->mlkem);
+        }
+        if (rc == 0 && (gen->mlkem.size != pub->unique.mlkem.size ||
+                XMEMCMP(gen->mlkem.buffer, pub->unique.mlkem.buffer,
+                    gen->mlkem.size) != 0)) {
+            rc = TPM_RC_BINDING;
+        }
+    }
+    else
+#endif /* WOLFTPM_MLKEM */
+    if (rc == 0) {
+        rc = TPM_RC_TYPE;
+    }
+
+    (void)seed;
+    (void)seedSz;
+    FWTPM_FREE_VAR(gen);
+    return rc;
+}
+#endif /* WOLFTPM_V185 */
 
 /* --- TPM2_LoadExternal (CC 0x167) ---
  * Load an external key (public-only or public+private) without a parent.
@@ -10448,9 +10545,21 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 #endif /* !NO_RSA */
 
-    /* A supplied private area whose sensitiveType matched no branch above (for
-     * example PQC types not yet supported by LoadExternal) must be rejected,
-     * not silently discarded, mirroring FwImportReconstructKey. */
+#ifdef WOLFTPM_V185
+    else if (rc == 0 && inPrivSize > 0 && (sensitiveType == TPM_ALG_MLDSA ||
+            sensitiveType == TPM_ALG_HASH_MLDSA ||
+            sensitiveType == TPM_ALG_MLKEM)) {
+        rc = FwCheckExternalMlSeed(&inPublic->publicArea, qBuf, qSz);
+        if (rc == 0) {
+            XMEMCPY(privKeyDer, qBuf, qSz);
+            privKeyDerSz = (int)qSz;
+        }
+    }
+#endif /* WOLFTPM_V185 */
+
+    /* A supplied private area whose sensitiveType matched no branch above
+     * must be rejected, not silently discarded, mirroring
+     * FwImportReconstructKey. */
     if (rc == 0 && inPrivSize > 0 && privKeyDerSz == 0) {
         rc = TPM_RC_TYPE;
     }
@@ -10948,7 +11057,7 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             (TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent)) != 0) {
         rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
-    if (rc == 0 && !FwObjectIsParent(parent, 0)) {
+    if (rc == 0 && !FwObjectIsParent(parent)) {
         rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
 #ifdef WOLFTPM_V185
@@ -11749,6 +11858,7 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM_RC rc = TPM_RC_SUCCESS;
     int ret;
     UINT32 parentHandle;
+    byte* seed = NULL;
     TPM2B_AUTH userAuth;
     FWTPM_DECLARE_BUF(sensData, FWTPM_MAX_DATA_BUF);
     UINT16 sensDataSize = 0;
@@ -11781,13 +11891,17 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         parentHandle = FwGetU32(cmd);
 
-        /* Find parent object */
-        parent = FwFindObject(ctx, parentHandle);
-        if (parent == NULL) {
-            rc = TPM_RC_HANDLE;
-        }
-        else if (!FwObjectIsParent(parent, 1)) {
-            rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
+        /* A hierarchy creates a primary object, a loaded parent an ordinary
+         * one */
+        seed = FwGetHierarchySeed(ctx, parentHandle);
+        if (seed == NULL) {
+            parent = FwFindObject(ctx, parentHandle);
+            if (parent == NULL) {
+                rc = TPM_RC_HANDLE;
+            }
+            else if (!FwObjectIsParent(parent)) {
+                rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
+            }
         }
     }
 
@@ -11852,8 +11966,13 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM_RC_P | TPM_RC_2);
     }
 
+    if (rc == 0 && seed != NULL) {
+        rc = FwCreatePrimaryObject(ctx, parentHandle, seed, inPublic,
+            &userAuth, sensData, sensDataSize, &obj, &objHandle);
+    }
+
     /* Generate key -- same logic as Create */
-    if (rc == 0) {
+    if (rc == 0 && seed == NULL) {
         switch (inPublic->publicArea.type) {
 #ifndef NO_RSA
             case TPM_ALG_RSA: {
@@ -12019,13 +12138,13 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    if (rc == 0) {
+    if (rc == 0 && seed == NULL) {
         rc = FwCreateSeedValue(ctx, &inPublic->publicArea, privKeyDer,
             privKeyDerSz, &seedValue);
     }
 
     /* Wrap private key, bound to the child's Name */
-    if (rc == 0) {
+    if (rc == 0 && seed == NULL) {
         TPM2B_NAME childName;
         rc = FwComputePublicName(&inPublic->publicArea, &childName);
         if (rc == 0) {
@@ -12036,14 +12155,14 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Load into transient slot */
-    if (rc == 0) {
+    if (rc == 0 && seed == NULL) {
         obj = FwAllocObject(ctx, &objHandle);
         if (obj == NULL) {
             rc = TPM_RC_OBJECT_MEMORY;
         }
     }
 
-    if (rc == 0) {
+    if (rc == 0 && seed == NULL) {
         XMEMCPY(&obj->pub, &inPublic->publicArea, sizeof(TPMT_PUBLIC));
         XMEMCPY(obj->privKey, privKeyDer, (size_t)privKeyDerSz);
         obj->privKeySize = privKeyDerSz;
@@ -12054,7 +12173,7 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         rc = FwComputeObjectName(obj);
     }
-    if (rc == 0) {
+    if (rc == 0 && seed == NULL) {
         rc = FwComputeQualifiedName(obj, parent, 0, 0,
             &obj->qualifiedName);
     }
@@ -12066,13 +12185,13 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
-            /* outPrivate */
+            /* outPrivate, the Empty Buffer for a primary object */
             TPM2_Packet_AppendU16(rsp, outPrivate->size);
             TPM2_Packet_AppendBytes(rsp, outPrivate->buffer, outPrivate->size);
 
             /* outPublic */
             outPub->size = 0;
-            XMEMCPY(&outPub->publicArea, &inPublic->publicArea,
+            XMEMCPY(&outPub->publicArea, &obj->pub,
                 sizeof(TPMT_PUBLIC));
             TPM2_Packet_AppendPublic(rsp, outPub);
 
@@ -25347,6 +25466,11 @@ WOLFTPM_TEST_VIS int FwCmdHandleKind(TPM_CC cc, int idx)
             return (idx == 1) ? FW_HK_OBJECT : FW_HK_PROVISION;
         case TPM_CC_EventSequenceComplete:
             return (idx == 1) ? FW_HK_OBJECT : FW_HK_PCR_NULL;
+        case TPM_CC_PCR_Extend:
+        case TPM_CC_PCR_Event:
+            return FW_HK_PCR_NULL;
+        case TPM_CC_CreateLoaded:
+            return FW_HK_PARENT_NULL;
         case TPM_CC_StartAuthSession:
             return (idx == 0) ? FW_HK_OBJECT_NULL : FW_HK_ENTITY_NULL;
         case TPM_CC_ContextSave:
@@ -25456,6 +25580,10 @@ static int FwHandleKindValid(int kind, TPM_HANDLE handle)
                 handle == TPM_RH_NULL;
         case FW_HK_PCR_NULL:
             return handle <= PCR_LAST || handle == TPM_RH_NULL;
+        case FW_HK_PARENT_NULL:
+            return isObject || handle == TPM_RH_OWNER ||
+                handle == TPM_RH_PLATFORM || handle == TPM_RH_ENDORSEMENT ||
+                handle == TPM_RH_NULL;
         case FW_HK_HMAC_SESSION:
             return range == HR_HMAC_SESSION;
         default:

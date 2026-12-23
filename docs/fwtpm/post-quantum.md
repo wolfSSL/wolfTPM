@@ -83,7 +83,7 @@ The key has to be a restricted decryption key, as for RSA and ECC. See [Restrict
 ## Limitations and Scope
 
 - **External mu for ML-DSA.** wolfCrypt has no API to sign or verify a mu computed by the caller, so creating or loading an ML-DSA key with `allowExternalMu` set returns `TPM_RC_EXT_MU`. `TPM2_SignDigest` with a pure ML-DSA key returns `TPM_RC_ATTRIBUTES`; use the sign sequence, or a HashML-DSA key.
-- **Private keys in `TPM2_LoadExternal`.** The command takes only the public part of an ML-DSA, HashML-DSA or ML-KEM key.
+- **Private keys in `TPM2_LoadExternal`.** The private part of an ML-DSA, HashML-DSA or ML-KEM key is its seed. The fwTPM generates the key from the seed and returns `TPM_RC_BINDING` when the result is not the public key in `inPublic`.
 
 ## Test Coverage
 
