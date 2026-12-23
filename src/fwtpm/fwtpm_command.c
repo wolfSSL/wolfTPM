@@ -3583,7 +3583,10 @@ static TPM_RC FwTestCreateParms(const TPMT_PUBLIC* pub)
     TPM_RC rc = TPM_RC_SUCCESS;
 
     /* The symmetric definition unmarshals before the key size or curve */
-    if (pub->type == TPM_ALG_RSA) {
+    if (pub->nameAlg == TPM_ALG_NULL) {
+        rc = TPM_RC_HASH;
+    }
+    else if (pub->type == TPM_ALG_RSA) {
         rc = FwTestSymDef(&pub->parameters.rsaDetail.symmetric);
     }
     else if (pub->type == TPM_ALG_ECC) {
@@ -12435,6 +12438,127 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 }
 
 #ifndef NO_RSA
+/* Read the inScheme and label of TPM2_RSA_Encrypt or TPM2_RSA_Decrypt and pick
+ * the padding (Part 3 Table 42). label holds sizeof(TPMT_HA) bytes. */
+static TPM_RC FwParseRsaPadding(TPM2_Packet* cmd, const TPMT_PUBLIC* pub,
+    UINT16* scheme, UINT16* hashAlg, byte* label, word32* labelSz)
+{
+    const TPMT_RSA_SCHEME* keyScheme = &pub->parameters.rsaDetail.scheme;
+    TPM_RC rc;
+
+    *hashAlg = TPM_ALG_NULL;
+    *labelSz = 0;
+    *scheme = FwGetU16(cmd);
+    if (*scheme == TPM_ALG_OAEP) {
+        *hashAlg = FwGetU16(cmd);
+    }
+    rc = FwParamRead(cmd, TPM_RC_2);
+    if (rc == 0 && *scheme == TPM_ALG_OAEP) {
+        rc = FwRcAddIndex(FwTestHashAlg(*hashAlg), TPM_RC_P | TPM_RC_2);
+    }
+    else if (rc == 0 && *scheme != TPM_ALG_NULL && *scheme != TPM_ALG_RSAES) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
+    }
+    if (rc == 0) {
+        *labelSz = FwGetU16(cmd);
+        rc = FwParamRead(cmd, TPM_RC_3);
+    }
+    if (rc == 0 && *labelSz > sizeof(TPMT_HA)) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
+    }
+    if (rc == 0) {
+        TPM2_Packet_ParseBytes(cmd, label, (int)*labelSz);
+        rc = FwParamLast(cmd, TPM_RC_3);
+    }
+    if (rc == 0 && *labelSz > 0 && label[*labelSz - 1] != 0) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
+    }
+
+    /* A key with a scheme takes no other scheme or hash */
+    if (rc == 0 && keyScheme->scheme != TPM_ALG_NULL) {
+        if (*scheme == TPM_ALG_NULL) {
+            *scheme = keyScheme->scheme;
+            if (*scheme == TPM_ALG_OAEP) {
+                *hashAlg = keyScheme->details.anySig.hashAlg;
+            }
+        }
+        else if (*scheme != keyScheme->scheme || (*scheme == TPM_ALG_OAEP &&
+                *hashAlg != keyScheme->details.anySig.hashAlg)) {
+            rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+        }
+    }
+    if (rc == 0 && ((*scheme != TPM_ALG_NULL && *scheme != TPM_ALG_RSAES &&
+            *scheme != TPM_ALG_OAEP) || (*scheme == TPM_ALG_OAEP &&
+            FwGetMgfType(*hashAlg) == WC_MGF1NONE))) {
+        rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+    }
+#ifndef WC_RSA_NO_PADDING
+    if (rc == 0 && *scheme == TPM_ALG_NULL) {
+        rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+    }
+#endif
+    return rc;
+}
+
+/* TPM_RC_SIZE unless value is as long as the modulus and less than it */
+static TPM_RC FwCheckRsaRange(const TPM2B_PUBLIC_KEY_RSA* value,
+    const TPM2B_PUBLIC_KEY_RSA* modulus)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    if (value->size != modulus->size ||
+            XMEMCMP(value->buffer, modulus->buffer, modulus->size) >= 0) {
+        rc = TPM_RC_SIZE;
+    }
+    return rc;
+}
+
+/* The message size limits of Part 3 Table 43. A message without padding is an
+ * integer, so it is extended to the size of the modulus. */
+static TPM_RC FwPrepareRsaMessage(TPM2B_PUBLIC_KEY_RSA* message,
+    const TPM2B_PUBLIC_KEY_RSA* modulus, UINT16 scheme, UINT16 hashAlg)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int maxSz = (int)modulus->size - 11;
+    int padSz = (int)modulus->size - (int)message->size;
+
+    if (scheme == TPM_ALG_NULL) {
+        if (padSz > 0) {
+            XMEMMOVE(message->buffer + padSz, message->buffer, message->size);
+            XMEMSET(message->buffer, 0, padSz);
+            message->size = modulus->size;
+        }
+        rc = FwCheckRsaRange(message, modulus);
+    }
+    else {
+        if (scheme == TPM_ALG_OAEP) {
+            maxSz = (int)modulus->size -
+                2 * TPM2_GetHashDigestSize(hashAlg) - 2;
+        }
+        /* wolfCrypt has no padding of an empty message */
+        if (message->size == 0 || (int)message->size > maxSz) {
+            rc = TPM_RC_VALUE;
+        }
+    }
+    return rc;
+}
+
+/* The response code for a wolfCrypt RSA result. The padding errors are not
+ * told apart. */
+static TPM_RC FwRsaResultRc(int ret)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    if (ret == RSA_PAD_E || ret == BAD_PADDING_E || ret == RSA_BUFFER_E ||
+            ret == RSA_OUT_OF_RANGE_E) {
+        rc = TPM_RC_VALUE;
+    }
+    else if (ret < 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    return rc;
+}
+
 /* --- TPM2_RSA_Encrypt (CC 0x0174) --- */
 static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
@@ -12443,8 +12567,7 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 keyHandle;
     FWTPM_DECLARE_VAR(message, TPM2B_PUBLIC_KEY_RSA);
     UINT16 encScheme, encHashAlg;
-    UINT16 labelSize;
-    byte label[sizeof(TPMT_HA) + 1];
+    byte label[sizeof(TPMT_HA)];
     word32 oaepLabelSz = 0;
     FWTPM_Object* obj = NULL;
     FWTPM_DECLARE_VAR(rsaKey, RsaKey);
@@ -12499,55 +12622,18 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, message->buffer, message->size);
 
-        /* Parse inScheme */
-        encScheme = FwGetU16(cmd);
-        encHashAlg = TPM_ALG_NULL;
-        if (encScheme != TPM_ALG_NULL && encScheme != TPM_ALG_RSAES) {
-            encHashAlg = FwGetU16(cmd);
-        }
-
-        /* Parse label */
-        labelSize = FwGetU16(cmd);
-        if (labelSize > sizeof(label) - 1) {
-            rc = TPM_RC_SIZE;
-        }
-        else if (cmd->pos + labelSize > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-        else {
-            TPM2_Packet_ParseBytes(cmd, label, labelSize);
-            oaepLabelSz = labelSize;
-            if (oaepLabelSz > 0 && label[oaepLabelSz - 1] != 0) {
-                rc = TPM_RC_VALUE;
-            }
-        }
-
-        if (rc == 0 && encScheme == TPM_ALG_NULL) {
-            /* Use the key's scheme if set, otherwise keep NULL */
-            if (obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-                encScheme = obj->pub.parameters.rsaDetail.scheme.scheme;
-                encHashAlg = obj->pub.parameters.rsaDetail.scheme.details
-                    .anySig.hashAlg;
-            }
-        }
-        /* A key with a fixed scheme must not be used with a different wire
-         * scheme or hash (Part 3 Sec.17.2) */
-        else if (rc == 0 &&
-                obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-            if (encScheme != obj->pub.parameters.rsaDetail.scheme.scheme) {
-                rc = TPM_RC_SCHEME;
-            }
-            else if (encHashAlg != TPM_ALG_NULL &&
-                    encHashAlg != obj->pub.parameters.rsaDetail.scheme.details
-                        .anySig.hashAlg) {
-                rc = TPM_RC_SCHEME;
-            }
-        }
+        rc = FwParseRsaPadding(cmd, &obj->pub, &encScheme, &encHashAlg,
+            label, &oaepLabelSz);
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: RSA_Encrypt(handle=0x%x, scheme=0x%x, msgSz=%d)\n",
             keyHandle, encScheme, message->size);
     #endif
+    }
+
+    if (rc == 0) {
+        rc = FwPrepareRsaMessage(message, &obj->pub.unique.rsa, encScheme,
+            encHashAlg);
     }
 
     /* Import key (can use private or public) */
@@ -12563,19 +12649,12 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         if (encScheme == TPM_ALG_OAEP) {
-            TPMI_ALG_HASH oaepHash = (encHashAlg != TPM_ALG_NULL) ?
-                encHashAlg : (TPMI_ALG_HASH)TPM_ALG_SHA256;
-            int wcHashType = FwGetRsaHashOid(oaepHash);
-            int mgf = FwGetMgfType(oaepHash);
-            if (mgf == WC_MGF1NONE) {
-                rc = TPM_RC_SCHEME;
-            }
-            else {
-                outSz = wc_RsaPublicEncrypt_ex(message->buffer, message->size,
-                    outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng,
-                    WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType, mgf,
-                    label, oaepLabelSz);
-            }
+            int wcHashType = FwGetRsaHashOid(encHashAlg);
+
+            outSz = wc_RsaPublicEncrypt_ex(message->buffer, message->size,
+                outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng,
+                WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType,
+                FwGetMgfType(encHashAlg), label, oaepLabelSz);
         }
         else if (encScheme == TPM_ALG_NULL) {
             /* Raw RSA (no padding) */
@@ -12583,8 +12662,6 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPublicEncrypt_ex(message->buffer, message->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng,
                 WC_RSA_NO_PAD, WC_HASH_TYPE_NONE, 0, NULL, 0);
-        #else
-            rc = TPM_RC_SCHEME;
         #endif
         }
         else {
@@ -12592,9 +12669,7 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPublicEncrypt(message->buffer, message->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng);
         }
-        if (outSz < 0) {
-            rc = TPM_RC_FAILURE;
-        }
+        rc = FwRsaResultRc(outSz);
     }
 
     if (rc == 0) {
@@ -12625,8 +12700,7 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 keyHandle;
     FWTPM_DECLARE_VAR(cipherText, TPM2B_PUBLIC_KEY_RSA);
     UINT16 decScheme, decHashAlg;
-    UINT16 labelSize;
-    byte label[sizeof(TPMT_HA) + 1];
+    byte label[sizeof(TPMT_HA)];
     word32 oaepLabelSz = 0;
     FWTPM_Object* obj = NULL;
     FWTPM_DECLARE_VAR(rsaKey, RsaKey);
@@ -12688,49 +12762,8 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, cipherText->buffer, cipherText->size);
 
-        /* Parse inScheme */
-        decScheme = FwGetU16(cmd);
-        decHashAlg = TPM_ALG_NULL;
-        if (decScheme != TPM_ALG_NULL && decScheme != TPM_ALG_RSAES) {
-            decHashAlg = FwGetU16(cmd);
-        }
-
-        /* Parse label */
-        labelSize = FwGetU16(cmd);
-        if (labelSize > sizeof(label) - 1) {
-            rc = TPM_RC_SIZE;
-        }
-        else if (cmd->pos + labelSize > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-        else {
-            TPM2_Packet_ParseBytes(cmd, label, labelSize);
-            oaepLabelSz = labelSize;
-            if (oaepLabelSz > 0 && label[oaepLabelSz - 1] != 0) {
-                rc = TPM_RC_VALUE;
-            }
-        }
-
-        if (rc == 0 && decScheme == TPM_ALG_NULL) {
-            if (obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-                decScheme = obj->pub.parameters.rsaDetail.scheme.scheme;
-                decHashAlg = obj->pub.parameters.rsaDetail.scheme.details
-                    .anySig.hashAlg;
-            }
-        }
-        /* A key with a fixed scheme must not be used with a different wire
-         * scheme or hash (Part 3 Sec.17.2) */
-        else if (rc == 0 &&
-                obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-            if (decScheme != obj->pub.parameters.rsaDetail.scheme.scheme) {
-                rc = TPM_RC_SCHEME;
-            }
-            else if (decHashAlg != TPM_ALG_NULL &&
-                    decHashAlg != obj->pub.parameters.rsaDetail.scheme.details
-                        .anySig.hashAlg) {
-                rc = TPM_RC_SCHEME;
-            }
-        }
+        rc = FwParseRsaPadding(cmd, &obj->pub, &decScheme, &decHashAlg,
+            label, &oaepLabelSz);
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: RSA_Decrypt(handle=0x%x, scheme=0x%x, ctSz=%d)\n",
@@ -12738,6 +12771,9 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
     }
 
+    if (rc == 0) {
+        rc = FwCheckRsaRange(cipherText, &obj->pub.unique.rsa);
+    }
     if (rc == 0) {
         rc = FwImportRsaKeyFromDer(obj, rsaKey);
         if (rc != 0) {
@@ -12751,19 +12787,12 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         if (decScheme == TPM_ALG_OAEP) {
-            TPMI_ALG_HASH oaepHash = (decHashAlg != TPM_ALG_NULL) ?
-                decHashAlg : (TPMI_ALG_HASH)TPM_ALG_SHA256;
-            int wcHashType = FwGetRsaHashOid(oaepHash);
-            int mgf = FwGetMgfType(oaepHash);
-            if (mgf == WC_MGF1NONE) {
-                rc = TPM_RC_SCHEME;
-            }
-            else {
-                outSz = wc_RsaPrivateDecrypt_ex(cipherText->buffer,
-                    cipherText->size, outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey,
-                    WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType, mgf,
-                    label, oaepLabelSz);
-            }
+            int wcHashType = FwGetRsaHashOid(decHashAlg);
+
+            outSz = wc_RsaPrivateDecrypt_ex(cipherText->buffer,
+                cipherText->size, outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey,
+                WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType,
+                FwGetMgfType(decHashAlg), label, oaepLabelSz);
         }
         else if (decScheme == TPM_ALG_NULL) {
             /* Raw RSA (no padding) */
@@ -12771,8 +12800,6 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPrivateDecrypt_ex(cipherText->buffer, cipherText->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey,
                 WC_RSA_NO_PAD, WC_HASH_TYPE_NONE, 0, NULL, 0);
-        #else
-            rc = TPM_RC_SCHEME;
         #endif
         }
         else {
@@ -12780,9 +12807,7 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPrivateDecrypt(cipherText->buffer, cipherText->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey);
         }
-        if (outSz < 0) {
-            rc = TPM_RC_FAILURE;
-        }
+        rc = FwRsaResultRc(outSz);
     }
 
     if (rc == 0) {

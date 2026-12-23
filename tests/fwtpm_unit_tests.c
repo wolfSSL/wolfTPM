@@ -47031,6 +47031,201 @@ static void test_fwtpm_asym_template_rules(void)
     fwtpm_pass("RSA and ECC template rules:", 0);
 }
 
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+/* RSA_Encrypt or RSA_Decrypt with an empty password for the latter. The
+ * result is left in out when it succeeds. */
+static TPM_RC SendRsaCrypt(FWTPM_CTX* ctx, UINT32 cc, UINT32 keyH,
+    const byte* in, int inSz, UINT16 scheme, UINT16 hashAlg,
+    const byte* label, int labelSz, byte* out, int* outSz)
+{
+    byte params[2 + 512 + 6 + 16];
+    int pos = 0, rspPos = TPM2_HEADER_SIZE;
+    int nAuth = (cc == TPM_CC_RSA_Decrypt) ? 1 : 0;
+    TPM_RC rc;
+
+    AssertTrue(inSz <= 512 && labelSz <= 16);
+    PutU16BE(params + pos, (UINT16)inSz); pos += 2;
+    if (inSz > 0) {
+        memcpy(params + pos, in, inSz); pos += inSz;
+    }
+    PutU16BE(params + pos, scheme); pos += 2;
+    if (scheme != TPM_ALG_NULL && scheme != TPM_ALG_RSAES) {
+        PutU16BE(params + pos, hashAlg); pos += 2;
+    }
+    PutU16BE(params + pos, (UINT16)labelSz); pos += 2;
+    if (labelSz > 0) {
+        memcpy(params + pos, label, labelSz); pos += labelSz;
+    }
+    rc = SendHandleParams(ctx, cc, &keyH, 1, nAuth, NULL, 0, params, pos);
+    if (rc == TPM_RC_SUCCESS) {
+        rspPos += nAuth * 4;
+        *outSz = GetU16BE(gRsp + rspPos);
+        AssertTrue(*outSz <= 256);
+        memcpy(out, gRsp + rspPos + 2, *outSz);
+    }
+    return rc;
+}
+
+/* The padding schemes, message limits and response codes of RSA_Encrypt and
+ * RSA_Decrypt (Part 3 Sec.14.2 and 14.3) */
+static void test_fwtpm_rsa_crypt_limits(void)
+{
+    static const struct {
+        UINT16 scheme;
+        int maxSz;
+    } limits[] = {
+        { TPM_ALG_RSAES, 256 - 11 },
+        { TPM_ALG_OAEP, 256 - 2 * 32 - 2 }
+    };
+    static const byte label[] = { 'L', 0 };
+    static const int rawSz[] = { 1, 2, 190, 255 };
+    FWTPM_CTX ctx;
+    FWTPM_Object* obj;
+    byte msg[257], cipher[256], plain[256];
+    int i, k, cipherSz, plainSz, rspSize = 0;
+    UINT32 keyH;
+    UINT16 scheme;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    k = BuildCreatePrimaryCmdEx(gCmd, TPM_ALG_RSA, 0x00020472);
+    FWTPM_ProcessCommand(&ctx, gCmd, k, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    obj = &ctx.objects[0];
+    AssertIntEQ(obj->handle, keyH);
+    memset(msg, 0x6D, sizeof(msg));
+
+    for (i = 0; i < 2; i++) {
+        scheme = limits[i].scheme;
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg,
+            limits[i].maxSz, scheme, TPM_ALG_SHA256, label, 2, cipher,
+            &cipherSz), TPM_RC_SUCCESS);
+        AssertIntEQ(cipherSz, 256);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+            scheme, TPM_ALG_SHA256, label, 2, plain, &plainSz),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(plainSz, limits[i].maxSz);
+        AssertIntEQ(memcmp(plain, msg, plainSz), 0);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg,
+            limits[i].maxSz + 1, scheme, TPM_ALG_SHA256, NULL, 0, cipher,
+            &cipherSz), TPM_RC_VALUE);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 0,
+            scheme, TPM_ALG_SHA256, NULL, 0, cipher, &cipherSz),
+            TPM_RC_VALUE);
+
+        /* Ciphertext of the wrong size, above the modulus and corrupted */
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 255,
+            scheme, TPM_ALG_SHA256, NULL, 0, plain, &plainSz), TPM_RC_SIZE);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, NULL, 0,
+            scheme, TPM_ALG_SHA256, NULL, 0, plain, &plainSz), TPM_RC_SIZE);
+        memset(plain, 0xFF, sizeof(plain));
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, plain, 256,
+            scheme, TPM_ALG_SHA256, NULL, 0, plain, &plainSz), TPM_RC_SIZE);
+        cipher[255] ^= 1;
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+            scheme, TPM_ALG_SHA256, label, 2, plain, &plainSz),
+            TPM_RC_VALUE);
+    }
+
+    /* The modulus itself is out of range */
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH,
+        obj->pub.unique.rsa.buffer, 256, TPM_ALG_RSAES, 0, NULL, 0, plain,
+        &plainSz), TPM_RC_SIZE);
+
+#ifdef WC_RSA_NO_PADDING
+    /* Without padding the message is an integer below the modulus */
+    for (i = 0; i < (int)(sizeof(rawSz) / sizeof(rawSz[0])); i++) {
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg,
+            rawSz[i], TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(cipherSz, 256);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+            TPM_ALG_NULL, 0, NULL, 0, plain, &plainSz), TPM_RC_SUCCESS);
+        AssertIntEQ(plainSz, 256);
+        for (k = 0; k < 256; k++) {
+            AssertIntEQ(plain[k], (k < 256 - rawSz[i]) ? 0 : 0x6D);
+        }
+    }
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH,
+        obj->pub.unique.rsa.buffer, 256, TPM_ALG_NULL, 0, NULL, 0, cipher,
+        &cipherSz), TPM_RC_SIZE);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 257,
+        TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz), TPM_RC_SIZE);
+#else
+    (void)rawSz;
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+#endif
+
+    /* A signing scheme, a NULL hash and a label without its terminator */
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_RSASSA, TPM_ALG_SHA256, NULL, 0, cipher, &cipherSz),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, msg, 256,
+        TPM_ALG_RSASSA, TPM_ALG_SHA256, NULL, 0, plain, &plainSz),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_OAEP, TPM_ALG_NULL, NULL, 0, cipher, &cipherSz),
+        TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_RSAES, 0, label, 1, cipher, &cipherSz),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_3);
+
+    /* The scheme of the key takes no other scheme or hash */
+    obj->pub.parameters.rsaDetail.scheme.scheme = TPM_ALG_OAEP;
+    obj->pub.parameters.rsaDetail.scheme.details.anySig.hashAlg =
+        TPM_ALG_SHA256;
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_RSAES, 0, NULL, 0, cipher, &cipherSz),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+#ifdef WOLFSSL_SHA384
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_OAEP, TPM_ALG_SHA384, NULL, 0, cipher, &cipherSz),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+#endif
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz), TPM_RC_SUCCESS);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+        TPM_ALG_OAEP, TPM_ALG_SHA256, NULL, 0, plain, &plainSz),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(plainSz, 2);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA_Encrypt/Decrypt limits and codes:", 0);
+}
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
+
+/* A created object needs a Name, so nameAlg cannot be NULL */
+static void test_fwtpm_create_name_alg_null(void)
+{
+    static const UINT16 types[] = {
+    #ifndef NO_RSA
+        TPM_ALG_RSA,
+    #endif
+    #ifdef HAVE_ECC
+        TPM_ALG_ECC,
+    #endif
+        TPM_ALG_NULL
+    };
+    FWTPM_CTX ctx;
+    int i, pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    for (i = 0; types[i] != TPM_ALG_NULL; i++) {
+        pos = BuildCreatePrimaryCmdEx(gCmd, types[i], 0x00040472);
+        PutU16BE(gCmd + 37, TPM_ALG_NULL);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    }
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("CreatePrimary nameAlg NULL:", 0);
+}
+
 #ifdef HAVE_ECC
 /* CreatePrimary of an ECC P-256 key in the owner hierarchy. Returns the
  * response code, and the handle in gRsp. */
@@ -48481,6 +48676,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_audit_session_without_params();
 #endif
     test_fwtpm_asym_template_rules();
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    test_fwtpm_rsa_crypt_limits();
+#endif
+    test_fwtpm_create_name_alg_null();
     test_fwtpm_xor_scheme_kdf();
 #ifdef HAVE_ECC
     test_fwtpm_sign_ticket_codes();
