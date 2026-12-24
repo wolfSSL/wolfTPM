@@ -693,6 +693,11 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     TPM2B_AUTH keyAuth;
                     TPMI_ALG_HASH hashAlg;
 
+                    if (tlsCtx->storageKey == NULL) {
+                        /* no parent, fallback to software crypto */
+                        return exit_rc;
+                    }
+
                     hashAlg = TPM2_GetCurveHashAlg(curve_id);
 
                     XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
@@ -791,7 +796,8 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 return WC_HW_E;
         #endif
 
-            if (key == NULL) {
+            if (key == NULL || key->handle.hndl == 0 ||
+                    key->handle.hndl == TPM_RH_NULL) {
                 /* TPM key not setup, fallback to software */
                 return exit_rc;
             }
