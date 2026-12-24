@@ -49,6 +49,13 @@
     #endif
 #endif
 
+#if defined(WOLFTPM_CRYPTOCB) && defined(HAVE_ECC) && \
+    defined(HAVE_ECC_SIGN) && defined(HAVE_ECC_VERIFY) && \
+    !defined(NO_ECC256) && (ECC_MIN_KEY_SZ <= 256) && \
+    !defined(WC_NO_RNG) && !defined(WOLFTPM2_NO_WRAPPER)
+    #define TEST_ECC_KEYGEN
+#endif
+
 enum {
     RSP_OK,
     RSP_SHORT,
@@ -337,6 +344,75 @@ static void test_wrapper_init(void)
     CHECK(wolfTPM2_New() == NULL);
 #endif
     printf("Test user transport: wrapper init done\n");
+}
+#endif
+
+#ifdef TEST_ECC_KEYGEN
+/* ECC key generation with no storage key set is left to software, and so is
+ * signing with the key it makes */
+static void test_ecc_keygen_no_parent(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_KEYBLOB keyBlob;
+    TpmCryptoDevCtx tpmCtx;
+    wc_CryptoInfo info;
+    ecc_key ecc;
+    WC_RNG rng;
+    byte hash[32];
+    byte sig[ECC_MAX_SIG_SIZE];
+    word32 sigSz = (word32)sizeof(sig);
+    int sends;
+    int devId = INVALID_DEVID;
+    int verified = 0;
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&keyBlob, 0, sizeof(keyBlob));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    XMEMSET(&info, 0, sizeof(info));
+    CHECK(wolfTPM2_Init(&dev, stubSend, &gUser) == TPM_RC_SUCCESS);
+    CHECK(wc_ecc_init(&ecc) == 0);
+    key.handle.auth.size = 4;
+    tpmCtx.dev = &dev;
+    info.algo_type = WC_ALGO_TYPE_PK;
+    info.pk.type = WC_PK_TYPE_EC_KEYGEN;
+    info.pk.eckg.size = 32;
+    info.pk.eckg.key = &ecc;
+    info.pk.eckg.curveId = ECC_SECP256R1;
+    sends = stub.sends;
+
+    tpmCtx.eccKey = &key;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == CRYPTOCB_UNAVAILABLE);
+    CHECK(key.handle.auth.size == 4);
+    tpmCtx.useFIPSMode = 1;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == FIPS_NOT_ALLOWED_E);
+    tpmCtx.useFIPSMode = 0;
+    tpmCtx.ecdsaKey = &keyBlob;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == CRYPTOCB_UNAVAILABLE);
+    CHECK(stub.sends == sends);
+    wc_ecc_free(&ecc);
+
+    tpmCtx.ecdsaKey = NULL;
+    XMEMSET(hash, 0x5A, sizeof(hash));
+    CHECK(wc_InitRng(&rng) == 0);
+    CHECK(wolfTPM2_SetCryptoDevCb(&dev, wolfTPM2_CryptoDevCb, &tpmCtx,
+        &devId) == 0);
+    CHECK(wc_ecc_init_ex(&ecc, NULL, devId) == 0);
+    sends = stub.sends;
+    CHECK(wc_ecc_make_key_ex(&rng, 32, &ecc, ECC_SECP256R1) == 0);
+    CHECK(wc_ecc_sign_hash(hash, (word32)sizeof(hash), sig, &sigSz, &rng,
+        &ecc) == 0);
+    CHECK(stub.sends == sends);
+    CHECK(wolfTPM2_ClearCryptoDevCb(&dev, devId) == 0);
+    CHECK(wc_ecc_verify_hash(sig, sigSz, hash, (word32)sizeof(hash),
+        &verified, &ecc) == 0);
+    CHECK(verified == 1);
+
+    wc_ecc_free(&ecc);
+    wc_FreeRng(&rng);
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: ECC key generation without a parent done\n");
 }
 #endif
 
@@ -1303,6 +1379,9 @@ int main(void)
     test_per_context();
 #ifndef WOLFTPM2_NO_WRAPPER
     test_wrapper_init();
+#endif
+#ifdef TEST_ECC_KEYGEN
+    test_ecc_keygen_no_parent();
 #endif
 #ifdef TEST_IFX12_FW_UPGRADE
     for (ifx12VendorId = 0; ifx12VendorId <= 1; ifx12VendorId++) {
