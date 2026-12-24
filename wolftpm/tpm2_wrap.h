@@ -806,6 +806,8 @@ WOLFTPM_API int wolfTPM2_SpdmDisable(WOLFTPM2_DEV* dev);
     \return TPM_RC_SUCCESS: session established
     \return TPM_RC_FAILURE: handshake failed
     \return WOLFSPDM_E_BAD_STATE: trusted responder key is not pinned
+    \return WOLFSPDM_E_NOT_AVAILABLE: host key supplied but wolfSSL lacks
+        ECC_TIMING_RESISTANT
 
     \param dev pointer to a WOLFTPM2_DEV structure
     \param reqPubKey host's ECDSA P-384 public key (TPMT_PUBLIC format)
@@ -866,10 +868,13 @@ WOLFTPM_API int wolfTPM2_SpdmSetNationsMode(WOLFTPM2_DEV* dev);
     Uses TCG flow: GET_VERSION -> GET_PUB_KEY -> KEY_EXCHANGE ->
     GIVE_PUB_KEY -> FINISH.
     Requires a responder key pinned with wolfTPM2_SpdmSetResponderPubKey.
+    No host key is generated when wolfSSL lacks ECC_TIMING_RESISTANT.
 
     \return TPM_RC_SUCCESS: session established
     \return TPM_RC_FAILURE: handshake failed
     \return WOLFSPDM_E_BAD_STATE: trusted responder key is not pinned
+    \return WOLFSPDM_E_NOT_AVAILABLE: host key supplied but wolfSSL lacks
+        ECC_TIMING_RESISTANT
 
     \param dev pointer to a WOLFTPM2_DEV structure
     \param reqPubKey host's ECDSA P-384 public key (TPMT_PUBLIC format, or NULL for auto-gen)
@@ -946,11 +951,14 @@ WOLFTPM_API int wolfTPM2_SpdmSetInfineonMode(WOLFTPM2_DEV* dev);
     \brief Establish an SLB9678 asymmetric session using the shared TCG flow.
     Requires firmware advertising asymmetric SPDM and a responder key pinned
     with wolfTPM2_SpdmSetResponderPubKey. No PSK fallback is attempted.
+    No requester key is generated when wolfSSL lacks ECC_TIMING_RESISTANT.
 
     \return TPM_RC_SUCCESS: session established
     \return BAD_FUNC_ARG: invalid context or requester key arguments
     \return WOLFSPDM_E_BAD_STATE: trusted responder key is not configured
     \return WOLFSPDM_E_PEER_ERROR: unsupported capabilities or peer failure
+    \return WOLFSPDM_E_NOT_AVAILABLE: requester key supplied but wolfSSL lacks
+        ECC_TIMING_RESISTANT
 
     \param dev initialized device with an SPDM context
     \param reqPubKey requester TPMT_PUBLIC, or NULL to generate a key pair

@@ -543,6 +543,7 @@ static int test_mitm_signature_rejected(void)
     TEST_PASS();
 }
 
+#ifdef ECC_TIMING_RESISTANT
 /* Drive wolfSPDM_ParseKeyExchangeRsp past the signature check and exercise
  * the ResponderVerifyData HMAC compare. The fixture reuses a single P-384
  * key pair as both requester and responder identity so the test can
@@ -714,6 +715,7 @@ static int test_key_exchange_rsp_hmac_check(void)
     TEST_CTX_FREE();
     TEST_PASS();
 }
+#endif /* ECC_TIMING_RESISTANT */
 
 /* Test Fix 4: Invalid curve point must be rejected by ComputeSharedSecret */
 static int test_invalid_curve_point(void)
@@ -1293,11 +1295,16 @@ static int test_set_requester_key_pair(void)
     TEST_ASSERT(wolfSPDM_SetRequesterKeyPair(ctx, privKey, 48, NULL, 96)
         != WOLFSPDM_SUCCESS, "NULL pubKey should fail");
 
+#ifdef ECC_TIMING_RESISTANT
     /* Valid call */
     ASSERT_SUCCESS(wolfSPDM_SetRequesterKeyPair(ctx, privKey, 48, pubKey, 96));
     ASSERT_EQ(ctx->flags.hasReqKeyPair, 1, "hasReqKeyPair not set");
     ASSERT_EQ(ctx->reqPrivKeyLen, 48, "privKey len wrong");
     TEST_ASSERT(memcmp(ctx->reqPrivKey, privKey, 48) == 0, "privKey mismatch");
+#else
+    ASSERT_EQ(wolfSPDM_SetRequesterKeyPair(ctx, privKey, 48, pubKey, 96),
+        WOLFSPDM_E_NOT_AVAILABLE, "key pair must be refused");
+#endif
 
     TEST_CTX_FREE();
     TEST_PASS();
@@ -1991,6 +1998,7 @@ static int test_verify_signature_null_args(void)
     TEST_PASS();
 }
 
+#ifdef ECC_TIMING_RESISTANT
 static int test_sign_verify_roundtrip(void)
 {
     byte hash[48], sig[128];
@@ -2034,6 +2042,7 @@ static int test_sign_verify_roundtrip(void)
     TEST_CTX_FREE();
     TEST_PASS();
 }
+#endif
 
 /* ----- Group G: Internal KDF ----- */
 
@@ -2804,7 +2813,9 @@ int main(void)
 
     /* Security tests */
     test_mitm_signature_rejected();
+#ifdef ECC_TIMING_RESISTANT
     test_key_exchange_rsp_hmac_check();
+#endif
     test_invalid_curve_point();
     test_extract_ecc_point();
 #ifdef WOLFTPM_SPDM_TCG
@@ -2872,7 +2883,9 @@ int main(void)
     test_export_ephemeral_pub_key();
     test_sign_hash_null_args();
     test_verify_signature_null_args();
+#ifdef ECC_TIMING_RESISTANT
     test_sign_verify_roundtrip();
+#endif
 
     /* Internal KDF */
     test_derive_handshake_keys();

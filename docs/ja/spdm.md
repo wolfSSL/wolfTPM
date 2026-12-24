@@ -165,6 +165,8 @@ sudo make install && sudo ldconfig
 cd -   # back to the wolfTPM checkout
 ```
 
+wolfSSL のデフォルトである `--enable-harden` を維持してください。ホストの ID 鍵による署名には、ECC のタイミング耐性(`ECC_TIMING_RESISTANT`)が必要です。`--disable-harden` でビルドした wolfSSL では、ホストは ID 鍵を使用できません。鍵を指定すると `WOLFSPDM_E_NOT_AVAILABLE` が返り、TPM が相互認証を要求した場合、ID 鍵セッションは失敗します。PSK セッションは引き続き動作します。fwTPM SPDM レスポンダーは、タイミング耐性なしではビルドできません。
+
 ### 3. wolfTPM
 
 ```sh

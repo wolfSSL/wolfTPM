@@ -1597,7 +1597,9 @@ int wolfTPM2_SpdmGetPubKey(WOLFTPM2_DEV* dev, byte* pubKey, word32* pubKeySz)
 #endif /* WOLFTPM_SPDM_TCG */
 
 #ifdef WOLFTPM_SPDM_TCG
-#if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC)
+/* wolfSPDM does not sign with an identity key without timing resistance */
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC) && \
+    defined(ECC_TIMING_RESISTANT)
 static int wolfTPM2_SpdmGenerateRequesterKey(WOLFTPM2_DEV* dev)
 {
     ecc_key key;
@@ -1763,14 +1765,15 @@ static int wolfTPM2_SpdmConnectIdentityMode(WOLFTPM2_DEV* dev,
             return rc;
         }
     }
-#if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC)
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC) && \
+    defined(ECC_TIMING_RESISTANT)
     else {
         rc = wolfTPM2_SpdmGenerateRequesterKey(dev);
         if (rc != TPM_RC_SUCCESS) {
             return rc;
         }
     }
-#endif /* !WOLFTPM2_NO_WOLFCRYPT && HAVE_ECC */
+#endif /* !WOLFTPM2_NO_WOLFCRYPT && HAVE_ECC && ECC_TIMING_RESISTANT */
 
     /* Perform the selected TCG SPDM handshake. */
     return wolfSPDM_Connect(dev->spdmCtx->spdmCtx);
