@@ -48,6 +48,13 @@
     #define wc_HashFinal(hash, type, out) \
         (FWTPM_TestShouldFailHash() ? WC_HW_E : \
             wc_HashFinal(hash, type, out))
+    #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    int FWTPM_TestMakeRsaKey(RsaKey* key, int size, long e, WC_RNG* rng);
+    #define FWTPM_MAKE_RSA_KEY FWTPM_TestMakeRsaKey
+    #endif
+#endif
+#ifndef FWTPM_MAKE_RSA_KEY
+    #define FWTPM_MAKE_RSA_KEY wc_MakeRsaKey
 #endif
 
 #ifdef WOLFTPM_FWTPM_TIS
@@ -296,6 +303,11 @@
     #else
         #define FWTPM_MAX_PRIVKEY_DER  ((MAX_RSA_KEY_BITS / 8) * 5)
     #endif
+#endif
+
+/* Attempts at an RSA key when wolfCrypt finds no prime (PRIME_GEN_E) */
+#ifndef FWTPM_RSA_KEYGEN_TRIES
+#define FWTPM_RSA_KEYGEN_TRIES 4
 #endif
 
 /* Private keys of the persistent objects and of the primary cache share one

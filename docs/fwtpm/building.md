@@ -126,6 +126,7 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_NV_DATA_POOL_SIZE` | `4 * FWTPM_MAX_NV_DATA` | Bytes shared by the data of all NV indices, see [Static RAM](#static-ram) |
 | `FWTPM_NV_DATA_POOL_MAX` | `FWTPM_MAX_NV_INDICES * FWTPM_MAX_NV_DATA` | Value for `FWTPM_NV_DATA_POOL_SIZE` that holds the largest data size for every NV index |
 | `FWTPM_FULL_POOLS` | not defined | Size both pools at their `_MAX` value, see [Static RAM](#static-ram) |
+| `FWTPM_RSA_KEYGEN_TRIES` | 4 | Attempts at an RSA key in `TPM2_Create` and `TPM2_CreateLoaded` when wolfCrypt finds no prime, which FIPS builds limit |
 | `FWTPM_DA_DEFAULT_MAX_TRIES` | 32 | DA failed-auth count before lockout |
 | `FWTPM_DA_DEFAULT_RECOVERY` | 600 | DA self-heal interval (seconds per try) |
 | `FWTPM_DA_DEFAULT_LOCKOUT_RECOVERY` | 86400 | lockoutAuth recovery time (seconds) |
