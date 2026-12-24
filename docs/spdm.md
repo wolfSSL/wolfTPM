@@ -165,6 +165,8 @@ sudo make install && sudo ldconfig
 cd -   # back to the wolfTPM checkout
 ```
 
+Keep wolfSSL's default `--enable-harden`. Signing with the host identity key needs its ECC timing resistance (`ECC_TIMING_RESISTANT`). With a wolfSSL built with `--disable-harden`, the host has no identity key: supplying one returns `WOLFSPDM_E_NOT_AVAILABLE`, and an identity key session fails if the TPM requests mutual authentication. PSK sessions still work. The fwTPM SPDM responder does not build without timing resistance.
+
 ### 3. wolfTPM
 
 ```sh

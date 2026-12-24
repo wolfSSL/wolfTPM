@@ -154,15 +154,17 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-ecc --enable-sha384 --enable-aesgcm --enable-hkdf --enable-sp
             wolftpm_config: --enable-spdm --enable-nations --enable-smallstack --disable-fwtpm
             needs_swtpm: false
-          # SPDM vendors with wolfSSL without timing resistance (compile-only)
+          # SPDM vendors with wolfSSL without timing resistance (offline unit test)
           - name: spdm-nuvoton-no-harden
             wolfssl_config: --enable-wolftpm --enable-ecc --enable-sha384 --enable-aesgcm --enable-hkdf --enable-sp --disable-harden
             wolftpm_config: --enable-spdm --enable-nuvoton --disable-fwtpm
             needs_swtpm: false
+            test_command: "./src/spdm/unit_test"
           - name: spdm-nations-no-harden
             wolfssl_config: --enable-wolftpm --enable-ecc --enable-sha384 --enable-aesgcm --enable-hkdf --enable-sp --disable-harden
             wolftpm_config: --enable-spdm --enable-nations --disable-fwtpm
             needs_swtpm: false
+            test_command: "./src/spdm/unit_test"
           # Microchip
           - name: microchip
             wolftpm_config: --enable-microchip --disable-fwtpm
