@@ -10077,6 +10077,7 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 {
     TPM_RC rc = TPM_RC_SUCCESS;
     UINT16 inPrivSize = 0;
+    int inPrivEnd = 0;
     TPM2B_AUTH authValue;
     UINT16 sensitiveType = 0;
     FWTPM_DECLARE_BUF(qBuf, FWTPM_MAX_DER_SIG_BUF);
@@ -10116,6 +10117,7 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (inPrivSize > 0 && cmd->pos + inPrivSize > cmdSize) {
             rc = TPM_RC_COMMAND_SIZE;
         }
+        inPrivEnd = cmd->pos + inPrivSize;
     }
 
     XMEMSET(&authValue, 0, sizeof(authValue));
@@ -10184,6 +10186,10 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 TPM2_Packet_ParseBytes(cmd, qBuf, qSz);
             }
         }
+        /* The sensitive area fills inPrivate exactly */
+        if (rc == 0 && cmd->pos != inPrivEnd) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+        }
     }
 
     if (rc == 0) {
@@ -10250,6 +10256,13 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         rc = FwCmdEnd(cmd);
+    }
+    /* An object loaded with its private key must not appear to be one that
+     * this TPM created (Part 3 Sec.12.3.1) */
+    if (rc == 0 && inPrivSize > 0 &&
+            (inPublic->publicArea.objectAttributes & (TPMA_OBJECT_fixedTPM |
+            TPMA_OBJECT_fixedParent | TPMA_OBJECT_restricted)) != 0) {
+        rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 
     if (rc == 0) {

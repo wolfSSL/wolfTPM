@@ -22218,6 +22218,58 @@ static TPM_RC SendLoadExternalHmacKey(FWTPM_CTX* ctx, const byte* seed,
         seedSz, key, keySz, unique, handle);
 }
 
+/* An object loaded with its private key cannot claim to be from this TPM, and
+ * its sensitive area fills inPrivate exactly (Part 3 Sec.12.3.1) */
+static void test_fwtpm_loadexternal_private_rules(void)
+{
+    static const UINT32 refused[] = {
+        TPMA_OBJECT_fixedTPM, TPMA_OBJECT_fixedParent, TPMA_OBJECT_restricted,
+        TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent |
+            TPMA_OBJECT_restricted
+    };
+    static const int sizeDelta[] = { -1, 1 };
+    FWTPM_CTX ctx;
+    UINT32 keyH = 0;
+    byte seed[WC_SHA256_DIGEST_SIZE];
+    byte key[20];
+    byte hashSrc[sizeof(seed) + sizeof(key)];
+    byte unique[WC_SHA256_DIGEST_SIZE];
+    UINT16 privSz;
+    int i, cmdSz, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    memset(seed, 0x11, sizeof(seed));
+    memset(key, 0x22, sizeof(key));
+    memcpy(hashSrc, seed, sizeof(seed));
+    memcpy(hashSrc + sizeof(seed), key, sizeof(key));
+    AssertIntEQ(wc_Sha256Hash(hashSrc, (word32)sizeof(hashSrc), unique), 0);
+
+    for (i = 0; i < (int)(sizeof(refused) / sizeof(refused[0])); i++) {
+        AssertIntEQ(SendLoadExternalKeyedHash(&ctx, refused[i] |
+            TPMA_OBJECT_userWithAuth | TPMA_OBJECT_sign, TPM_ALG_HMAC, seed,
+            sizeof(seed), key, sizeof(key), unique, &keyH),
+            TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+    }
+
+    AssertIntEQ(SendLoadExternalHmacKey(&ctx, seed, sizeof(seed), key,
+        sizeof(key), unique, &keyH), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, keyH);
+    AssertIntEQ(SendLoadExternalHmacKey(&ctx, seed, sizeof(seed), key,
+        sizeof(key), unique, &keyH), TPM_RC_SUCCESS);
+    cmdSz = (int)GetU32BE(gCmd + 2);
+    privSz = GetU16BE(gCmd + TPM2_HEADER_SIZE);
+    for (i = 0; i < (int)(sizeof(sizeDelta) / sizeof(sizeDelta[0])); i++) {
+        PutU16BE(gCmd + TPM2_HEADER_SIZE, (UINT16)(privSz + sizeDelta[i]));
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("LoadExternal private key rules:", 0);
+}
+
 /* An external HMAC key loads with its sensitive area and is usable; its
  * unique is checked against seedValue || key (Part 3 Sec.12.3.1). */
 static void test_fwtpm_loadexternal_keyedhash(void)
@@ -48468,6 +48520,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_read_public();
     test_fwtpm_loadexternal_symcipher_bad_keysize_rejected();
     test_fwtpm_loadexternal_symcipher_unique();
+    test_fwtpm_loadexternal_private_rules();
     test_fwtpm_loadexternal_keyedhash();
     test_fwtpm_load_private_seed_value();
     test_fwtpm_wrap_private_max_sensitive();
