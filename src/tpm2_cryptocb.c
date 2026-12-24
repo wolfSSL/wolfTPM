@@ -458,6 +458,27 @@ static int wolfTPM2_KeyIdMlDsaKeyGen(TpmCryptoDevCtx* tlsCtx,
 #endif
 #endif /* WOLF_PRIVATE_KEY_ID && (!NO_RSA || HAVE_ECC || WOLFTPM_MLDSA_SIGN) */
 
+#ifdef HAVE_ECC
+/* The TPM never holds a key that software generates, so take the key off the
+ * callback or its later use reaches whichever TPM key the context then has */
+static int wolfTPM2_EccKeyGenFallback(wc_CryptoInfo* info, int exit_rc)
+{
+#ifndef WOLF_CRYPTO_CB_ONLY_ECC
+    if (exit_rc == CRYPTOCB_UNAVAILABLE) {
+    #ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+        if (WC_CRYPTOCB_HAS_ID(info->pk.eckg.key)) {
+            /* wolfCrypt refuses to make this key in software */
+            return exit_rc;
+        }
+    #endif
+        info->pk.eckg.key->devId = INVALID_DEVID;
+    }
+#endif
+    (void)info;
+    return exit_rc;
+}
+#endif
+
 int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 {
     int rc = CRYPTOCB_UNAVAILABLE;
@@ -645,7 +666,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 
         #ifdef WOLFTPM2_USE_SW_ECDHE
             if (tlsCtx->ecdhKey == NULL) {
-                return exit_rc;
+                return wolfTPM2_EccKeyGenFallback(info, exit_rc);
             }
         #endif
 
@@ -657,7 +678,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 printf("No crypto callback TPM key set, "
                        "fallback to software crypto\n");
             #endif
-                return exit_rc;
+                return wolfTPM2_EccKeyGenFallback(info, exit_rc);
             }
 
             /* Make sure an ECDH key has been set and curve is supported */
@@ -668,7 +689,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             rc = TPM2_GetTpmCurve(curve_id);
             if (rc < 0) {
                 /* curve not available, so fallback to sw crypto */
-                return exit_rc;
+                return wolfTPM2_EccKeyGenFallback(info, exit_rc);
             }
             curve_id = rc;
             rc = 0;
@@ -682,7 +703,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     (WOLFTPM2_KEY*)tlsCtx->ecdsaKey : tlsCtx->eccKey;
                 if (key == NULL) {
                     /* fallback to software crypto */
-                    return exit_rc;
+                    return wolfTPM2_EccKeyGenFallback(info, exit_rc);
                 }
 
                 /* Create an ECC key for ECDSA - if one isn't already created */
@@ -692,6 +713,11 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     TPMT_PUBLIC publicTemplate;
                     TPM2B_AUTH keyAuth;
                     TPMI_ALG_HASH hashAlg;
+
+                    if (tlsCtx->storageKey == NULL) {
+                        /* no parent, fallback to software crypto */
+                        return wolfTPM2_EccKeyGenFallback(info, exit_rc);
+                    }
 
                     hashAlg = TPM2_GetCurveHashAlg(curve_id);
 
@@ -762,7 +788,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             }
             else if ((rc & RC_MAX_FMT1) == TPM_RC_CURVE) {
                 /* if the curve is not supported on TPM, then fall-back to software */
-                rc = exit_rc;
+                rc = wolfTPM2_EccKeyGenFallback(info, exit_rc);
                 /* Make sure key indicates nothing loaded */
                 key->handle.hndl = TPM_RH_NULL;
             }
@@ -791,7 +817,8 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 return WC_HW_E;
         #endif
 
-            if (key == NULL) {
+            if (key == NULL || key->handle.hndl == 0 ||
+                    key->handle.hndl == TPM_RH_NULL) {
                 /* TPM key not setup, fallback to software */
                 return exit_rc;
             }

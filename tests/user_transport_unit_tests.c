@@ -49,6 +49,22 @@
     #endif
 #endif
 
+#if defined(WOLFTPM_CRYPTOCB) && defined(HAVE_ECC) && \
+    defined(HAVE_ECC_DHE) && defined(HAVE_ECC_SIGN) && \
+    defined(HAVE_ECC_VERIFY) && \
+    !defined(NO_ECC256) && (ECC_MIN_KEY_SZ <= 256) && \
+    !defined(WC_NO_RNG) && !defined(WOLFTPM2_NO_WRAPPER)
+    #define TEST_ECC_KEYGEN
+    #if !defined(NO_ECC_SECP) && !defined(WOLFSSL_ASYNC_CRYPT) && \
+        !defined(WOLF_CRYPTO_CB_ONLY_ECC) && !defined(WOLFSSL_SE050) && \
+        !defined(WOLFSSL_ATECC508A) && !defined(WOLFSSL_ATECC608A) && \
+        !defined(WOLFSSL_MICROCHIP_TA100) && !defined(WOLFSSL_KCAPI_ECC) && \
+        !defined(HAVE_FIPS)
+        /* wolfCrypt passes ECC to the callback and falls back to software */
+        #define TEST_ECC_SOFTWARE
+    #endif
+#endif
+
 enum {
     RSP_OK,
     RSP_SHORT,
@@ -56,7 +72,8 @@ enum {
     RSP_LEN_MISMATCH,
     RSP_SEND_ERROR,
     RSP_RETRY_ONCE,
-    RSP_BODY
+    RSP_BODY,
+    RSP_CURVE
 };
 
 static const byte startupCmd[] = {
@@ -135,6 +152,9 @@ static int stubSend(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
     }
     else if (stub.mode == RSP_LEN_MISMATCH) {
         rsp[5] = 0x0B;
+    }
+    else if (stub.mode == RSP_CURVE) {
+        rsp[9] = (BYTE)TPM_RC_CURVE;
     }
     else if (stub.mode == RSP_BODY) {
         if (stub.bodySz > rspMax - TPM2_HEADER_SIZE) {
@@ -526,6 +546,166 @@ static void test_get_handles_truncated(void)
     }
     (void)wolfTPM2_Cleanup(&dev);
     printf("Test user transport: truncated handle list done\n");
+}
+#endif
+
+#ifdef TEST_ECC_SOFTWARE
+static int eccKeyGens;
+static int eccSigns;
+
+/* Counts the ECC requests wolfCrypt passes to the TPM callback */
+static int eccCountCb(int devId, wc_CryptoInfo* info, void* ctx)
+{
+    if (info->algo_type == WC_ALGO_TYPE_PK) {
+        eccKeyGens += (info->pk.type == WC_PK_TYPE_EC_KEYGEN);
+        eccSigns += (info->pk.type == WC_PK_TYPE_ECDSA_SIGN);
+    }
+    return wolfTPM2_CryptoDevCb(devId, info, ctx);
+}
+#endif
+
+#ifdef TEST_ECC_KEYGEN
+/* A key left to software comes off the callback, except when only the callback
+ * can make one or FIPS mode refuses it */
+static void checkEccKeyGenFallback(wc_CryptoInfo* info, TpmCryptoDevCtx* tpmCtx)
+{
+    ecc_key* ecc = info->pk.eckg.key;
+
+    ecc->devId = 1;
+    tpmCtx->useFIPSMode = 1;
+    CHECK(wolfTPM2_CryptoDevCb(1, info, tpmCtx) == FIPS_NOT_ALLOWED_E);
+    CHECK(ecc->devId == 1);
+    tpmCtx->useFIPSMode = 0;
+    CHECK(wolfTPM2_CryptoDevCb(1, info, tpmCtx) == CRYPTOCB_UNAVAILABLE);
+#ifdef WOLF_CRYPTO_CB_ONLY_ECC
+    CHECK(ecc->devId == 1);
+#else
+    CHECK(ecc->devId == INVALID_DEVID);
+#endif
+}
+
+/* ECC key generation with no storage key set is left to software, and so is
+ * signing with the key it makes, whatever TPM key is loaded by then */
+static void test_ecc_keygen_no_parent(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_KEY parent;
+    WOLFTPM2_KEYBLOB keyBlob;
+    TpmCryptoDevCtx tpmCtx;
+    wc_CryptoInfo info;
+    ecc_key ecc;
+    int sends;
+#ifdef TEST_ECC_SOFTWARE
+    WC_RNG rng;
+    byte hash[WC_MAX_DIGEST_SIZE];
+    byte sig[ECC_MAX_SIG_SIZE];
+    word32 sigSz = (word32)sizeof(sig);
+    int devId = INVALID_DEVID;
+    int verified = 0;
+#ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+    ecc_key labelKey;
+    int i;
+#endif
+#endif
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&parent, 0, sizeof(parent));
+    XMEMSET(&keyBlob, 0, sizeof(keyBlob));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    XMEMSET(&info, 0, sizeof(info));
+    CHECK(wolfTPM2_Init(&dev, stubSend, &gUser) == TPM_RC_SUCCESS);
+    CHECK(wc_ecc_init(&ecc) == 0);
+    key.handle.auth.size = 4;
+    tpmCtx.dev = &dev;
+    info.algo_type = WC_ALGO_TYPE_PK;
+    info.pk.type = WC_PK_TYPE_EC_KEYGEN;
+    info.pk.eckg.size = 32;
+    info.pk.eckg.key = &ecc;
+    info.pk.eckg.curveId = ECC_SECP256R1;
+    sends = stub.sends;
+
+    checkEccKeyGenFallback(&info, &tpmCtx); /* no TPM key set */
+#ifdef WOLFTPM2_USE_SW_ECDHE
+    tpmCtx.ecdhKey = &key; /* key generation is left to software without it */
+#endif
+    tpmCtx.eccKey = &key;
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    CHECK(key.handle.auth.size == 4);
+    tpmCtx.ecdsaKey = &keyBlob;
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    tpmCtx.ecdsaKey = NULL;
+    info.pk.eckg.curveId = ECC_SECP256K1; /* not a TPM curve */
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    CHECK(stub.sends == sends);
+
+    /* the TPM itself refuses the curve */
+    info.pk.eckg.curveId = ECC_SECP256R1;
+    tpmCtx.storageKey = &parent;
+    stub.mode = RSP_CURVE;
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    CHECK(stub.sends == sends + 2);
+    CHECK(key.handle.hndl == TPM_RH_NULL);
+    stub.mode = RSP_OK;
+    tpmCtx.storageKey = NULL;
+    sends = stub.sends;
+
+    /* no key is loaded at either of these handles */
+    XMEMSET(&info, 0, sizeof(info));
+    info.algo_type = WC_ALGO_TYPE_PK;
+    info.pk.type = WC_PK_TYPE_ECDSA_SIGN;
+    info.pk.eccsign.key = &ecc;
+    key.handle.hndl = TPM_RH_NULL;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == CRYPTOCB_UNAVAILABLE);
+    tpmCtx.useFIPSMode = 1;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == FIPS_NOT_ALLOWED_E);
+    key.handle.hndl = 0;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == FIPS_NOT_ALLOWED_E);
+    tpmCtx.useFIPSMode = 0;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == CRYPTOCB_UNAVAILABLE);
+    CHECK(stub.sends == sends);
+    wc_ecc_free(&ecc);
+
+#ifdef TEST_ECC_SOFTWARE
+    XMEMSET(hash, 0x5A, sizeof(hash));
+    CHECK(wc_InitRng(&rng) == 0);
+    CHECK(wolfTPM2_SetCryptoDevCb(&dev, eccCountCb, &tpmCtx, &devId) == 0);
+    CHECK(wc_ecc_init_ex(&ecc, NULL, devId) == 0);
+    eccKeyGens = 0;
+    eccSigns = 0;
+    sends = stub.sends;
+    CHECK(wc_ecc_make_key_ex(&rng, 32, &ecc, ECC_SECP256R1) == 0);
+#ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+    /* wolfCrypt refuses a labeled key the TPM did not make, on a retry too */
+    CHECK(wc_ecc_init_label(&labelKey, "label", NULL, devId) == 0);
+    for (i = 0; i < 2; i++) {
+        CHECK(wc_ecc_make_key_ex(&rng, 32, &labelKey, ECC_SECP256R1) ==
+            NO_VALID_DEVID);
+        CHECK(labelKey.devId == devId);
+    }
+    wc_ecc_free(&labelKey);
+    eccKeyGens -= 2;
+#endif
+    /* another key on the same curve is loaded before signing */
+    key.handle.hndl = TRANSIENT_FIRST;
+    key.pub.publicArea.type = TPM_ALG_ECC;
+    key.pub.publicArea.parameters.eccDetail.curveID = TPM_ECC_NIST_P256;
+    CHECK(wc_ecc_sign_hash(hash, (word32)sizeof(hash), sig, &sigSz, &rng,
+        &ecc) == 0);
+    CHECK(eccKeyGens == 1);
+    CHECK(eccSigns == 0);
+    CHECK(stub.sends == sends);
+    CHECK(wolfTPM2_ClearCryptoDevCb(&dev, devId) == 0);
+    CHECK(wc_ecc_verify_hash(sig, sigSz, hash, (word32)sizeof(hash),
+        &verified, &ecc) == 0);
+    CHECK(verified == 1);
+
+    wc_ecc_free(&ecc);
+    wc_FreeRng(&rng);
+#endif
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: ECC key generation without a parent done\n");
 }
 #endif
 
@@ -1514,6 +1694,9 @@ int main(void)
 #ifndef WOLFTPM2_NO_WRAPPER
     test_wrapper_init();
     test_get_handles_truncated();
+#endif
+#ifdef TEST_ECC_KEYGEN
+    test_ecc_keygen_no_parent();
 #endif
 #ifdef TEST_IFX12_FW_UPGRADE
     for (ifx12VendorId = 0; ifx12VendorId <= 1; ifx12VendorId++) {

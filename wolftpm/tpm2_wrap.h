@@ -4844,6 +4844,12 @@ typedef struct TpmCryptoDevCtx {
     the free of an HMAC from v5.9.4; with that and both macros a copy can outlive its
     source, and in any other build an HMAC that has been updated must not be copied.
 
+    An ECC key whose generation falls back to software has its devId set to
+    INVALID_DEVID, so later operations with that key stay in software unless a
+    WOLF_CRYPTO_CB_FIND callback maps that devId to the TPM. The devId is kept when
+    wolfCrypt cannot make the key in software: with WOLF_CRYPTO_CB_ONLY_ECC, or for a
+    key with a label where wolfCrypt requires the device.
+
     \return TPM_RC_SUCCESS: successful
     \return CRYPTOCB_UNAVAILABLE: Do not use TPM hardware, fall-back to default software crypto.
     \return WC_HW_E: generic hardware failure
