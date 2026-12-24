@@ -1424,9 +1424,10 @@ int wolfTPM2_GetHandles(TPM_HANDLE handle, TPML_HANDLE* handles)
         XMEMSET(handles, 0, sizeof(TPML_HANDLE));
     }
     rc = TPM2_GetCapability(&in, &out);
-    /* the response selects which capability member was filled in */
-    if (rc == TPM_RC_SUCCESS &&
-            out.capabilityData.capability != TPM_CAP_HANDLES) {
+    /* The response selects which capability member was filled in. TPM_RC_SIZE
+     * is also a valid handle count, so it cannot be returned. */
+    if (rc == TPM_RC_SIZE || (rc == TPM_RC_SUCCESS &&
+            out.capabilityData.capability != TPM_CAP_HANDLES)) {
         rc = BUFFER_E;
     }
     if (rc != TPM_RC_SUCCESS) {

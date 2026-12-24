@@ -52,7 +52,8 @@ enum {
     RSP_OVERSIZE,
     RSP_LEN_MISMATCH,
     RSP_SEND_ERROR,
-    RSP_RETRY_ONCE
+    RSP_RETRY_ONCE,
+    RSP_BODY
 };
 
 static const byte startupCmd[] = {
@@ -73,6 +74,8 @@ static struct {
     byte lastCmd[64];
     byte firstCmd[64];
     UINT32 lastCmdSz;
+    const byte* body;
+    UINT32 bodySz;
 } stub;
 
 static int gUser;
@@ -129,6 +132,14 @@ static int stubSend(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
     }
     else if (stub.mode == RSP_LEN_MISMATCH) {
         rsp[5] = 0x0B;
+    }
+    else if (stub.mode == RSP_BODY) {
+        if (stub.bodySz > rspMax - TPM2_HEADER_SIZE) {
+            return TEST_ERR;
+        }
+        *rspSz = TPM2_HEADER_SIZE + stub.bodySz;
+        stubSetRspSize(rsp, *rspSz);
+        XMEMCPY(&rsp[TPM2_HEADER_SIZE], stub.body, stub.bodySz);
     }
     return 0;
 }
@@ -192,6 +203,207 @@ static void test_bad_responses(void)
         (void)TPM2_Cleanup(&ctx);
     }
     printf("Test user transport: bad responses done\n");
+}
+
+/* Responses to TPM2_GetCapability with one entry, from moreData on */
+static const struct {
+    UINT32 sz;
+    byte body[48];
+} capRsp[] = {
+    /* TPM_CAP_ALGS */
+    { 15, { 0, 0, 0, 0, 0x00, 0, 0, 0, 1, 0, 0x0B, 0, 0, 0, 4 } },
+    /* TPM_CAP_HANDLES */
+    { 13, { 0, 0, 0, 0, 0x01, 0, 0, 0, 1, 0x81, 0, 0, 1 } },
+    /* TPM_CAP_COMMANDS */
+    { 13, { 0, 0, 0, 0, 0x02, 0, 0, 0, 1, 0, 0, 0x01, 0x7A } },
+    /* TPM_CAP_PP_COMMANDS */
+    { 13, { 0, 0, 0, 0, 0x03, 0, 0, 0, 1, 0, 0, 0x01, 0x7A } },
+    /* TPM_CAP_PCRS */
+    { 15, { 0, 0, 0, 0, 0x05, 0, 0, 0, 1, 0, 0x0B, 3, 0xFF, 0xFF, 0xFF } },
+    /* TPM_CAP_TPM_PROPERTIES */
+    { 17, { 0, 0, 0, 0, 0x06, 0, 0, 0, 1, 0, 0, 1, 5, 1, 2, 3, 4 } },
+    /* TPM_CAP_ECC_CURVES */
+    { 11, { 0, 0, 0, 0, 0x08, 0, 0, 0, 1, 0, 3 } },
+    /* TPM_CAP_AUTH_POLICIES, no policy hash */
+    { 15, { 0, 0, 0, 0, 0x09, 0, 0, 0, 1, 0x40, 0, 0, 1, 0, 0x10 } },
+    /* TPM_CAP_AUTH_POLICIES, SHA-256 policy hash */
+    { 47, { 0, 0, 0, 0, 0x09, 0, 0, 0, 1, 0x40, 0, 0, 1, 0, 0x0B,
+            0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8,
+            0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB0,
+            0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8,
+            0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0 } },
+    /* TPM_CAP_ACT */
+    { 21, { 0, 0, 0, 0, 0x0A, 0, 0, 0, 1, 0x40, 0, 1, 0x10, 0, 0, 0, 5,
+            0, 0, 0, 1 } }
+};
+
+/* The entry of a complete capRsp response is decoded */
+static void checkCapEntry(const GetCapability_Out* out, const byte* body)
+{
+    const TPMU_CAPABILITIES* data = &out->capabilityData.data;
+    const TPMS_TAGGED_POLICY* pol = &data->authPolicies.policies[0];
+    const TPMS_PCR_SELECTION* pcr = &data->assignedPCR.pcrSelections[0];
+
+    switch (out->capabilityData.capability) {
+        case TPM_CAP_ALGS:
+            CHECK(data->algorithms.count == 1);
+            CHECK(data->algorithms.algProperties[0].alg == TPM_ALG_SHA256);
+            CHECK(data->algorithms.algProperties[0].algProperties == 4);
+            break;
+        case TPM_CAP_HANDLES:
+            CHECK(data->handles.count == 1);
+            CHECK(data->handles.handle[0] == 0x81000001);
+            break;
+        case TPM_CAP_COMMANDS:
+            CHECK(data->command.count == 1);
+            CHECK(data->command.commandAttributes[0] == 0x17A);
+            break;
+        case TPM_CAP_PP_COMMANDS:
+            CHECK(data->ppCommands.count == 1);
+            CHECK(data->ppCommands.commandCodes[0] == 0x17A);
+            break;
+        case TPM_CAP_PCRS:
+            CHECK(data->assignedPCR.count == 1);
+            CHECK(pcr->hash == TPM_ALG_SHA256);
+            CHECK(pcr->sizeofSelect == ((PCR_SELECT_MAX < 3) ?
+                PCR_SELECT_MAX : 3));
+            CHECK(XMEMCMP(pcr->pcrSelect, &body[12], pcr->sizeofSelect) == 0);
+            break;
+        case TPM_CAP_TPM_PROPERTIES:
+            CHECK(data->tpmProperties.count == 1);
+            CHECK(data->tpmProperties.tpmProperty[0].property == 0x105);
+            CHECK(data->tpmProperties.tpmProperty[0].value == 0x01020304);
+            break;
+        case TPM_CAP_ECC_CURVES:
+            CHECK(data->eccCurves.count == 1);
+            CHECK(data->eccCurves.eccCurves[0] == TPM_ECC_NIST_P256);
+            break;
+        case TPM_CAP_AUTH_POLICIES:
+            CHECK(data->authPolicies.count == 1);
+            CHECK(pol->handle == 0x40000001);
+            CHECK(pol->policyHash.hashAlg == body[14]);
+            if (body[14] == TPM_ALG_SHA256) {
+                CHECK(XMEMCMP(pol->policyHash.digest.H, &body[15],
+                    TPM_SHA256_DIGEST_SIZE) == 0);
+            }
+            break;
+        case TPM_CAP_ACT:
+            CHECK(data->actData.count == 1);
+            CHECK(data->actData.actData[0].handle == 0x40000110);
+            CHECK(data->actData.actData[0].timeout == 5);
+            CHECK(data->actData.actData[0].attributes == 1);
+            break;
+        default:
+            CHECK(0);
+            break;
+    }
+}
+
+/* A capability response cut short anywhere is refused */
+static void test_capability_truncated(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    UINT32 i;
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    in.propertyCount = 1;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    for (i = 0; i < (UINT32)(sizeof(capRsp) / sizeof(capRsp[0])); i++) {
+        in.capability = capRsp[i].body[4];
+        stub.body = capRsp[i].body;
+        stub.bodySz = capRsp[i].sz;
+        XMEMSET(&out, 0, sizeof(out));
+        CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+        CHECK(out.capabilityData.capability == in.capability);
+        checkCapEntry(&out, capRsp[i].body);
+        while (stub.bodySz > 0) {
+            stub.bodySz--;
+            CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+        }
+    }
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: truncated capability done\n");
+}
+
+/* Every declared entry has to be in the response, also those past the local
+ * capacity */
+static void test_capability_over_capacity(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    static byte body[9 + (MAX_CAP_HANDLES + 1) * sizeof(UINT32)];
+    const UINT32 count = (UINT32)MAX_CAP_HANDLES + 1;
+
+    if (sizeof(body) > sizeof(ctx.cmdBuf) - TPM2_HEADER_SIZE) {
+        return; /* no response can carry that many handles */
+    }
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(&out, 0, sizeof(out));
+    XMEMSET(body, 0, sizeof(body));
+    body[4] = TPM_CAP_HANDLES;
+    body[7] = (byte)(count >> 8);
+    body[8] = (byte)count;
+    in.capability = TPM_CAP_HANDLES;
+    in.propertyCount = count;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    stub.body = body;
+    stub.bodySz = (UINT32)sizeof(body);
+    CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+    CHECK(out.capabilityData.data.handles.count == MAX_CAP_HANDLES);
+    stub.bodySz -= (UINT32)sizeof(UINT32);
+    CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: capability over capacity done\n");
+}
+
+/* The digest of a policy past the local capacity has to be in the response */
+static void test_policies_over_capacity(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    static byte body[9 + (MAX_TAGGED_POLICIES + 1) *
+        (6 + TPM_SHA256_DIGEST_SIZE)];
+    const UINT32 count = (UINT32)MAX_TAGGED_POLICIES + 1;
+    UINT32 i;
+
+    if (sizeof(body) > sizeof(ctx.cmdBuf) - TPM2_HEADER_SIZE) {
+        return; /* no response can carry that many policies */
+    }
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(&out, 0, sizeof(out));
+    XMEMSET(body, 0, sizeof(body));
+    body[4] = TPM_CAP_AUTH_POLICIES;
+    body[7] = (byte)(count >> 8);
+    body[8] = (byte)count;
+    for (i = 0; i < count; i++) {
+        body[9 + i * (6 + TPM_SHA256_DIGEST_SIZE) + 5] = TPM_ALG_SHA256;
+        body[9 + i * (6 + TPM_SHA256_DIGEST_SIZE) + 6] = (byte)(i + 1);
+    }
+    in.capability = TPM_CAP_AUTH_POLICIES;
+    in.propertyCount = count;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    stub.body = body;
+    stub.bodySz = (UINT32)sizeof(body);
+    CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+    CHECK(out.capabilityData.data.authPolicies.count == MAX_TAGGED_POLICIES);
+    CHECK(out.capabilityData.data.authPolicies.policies[MAX_TAGGED_POLICIES - 1]
+        .policyHash.digest.H[0] == (byte)MAX_TAGGED_POLICIES);
+    for (i = 1; i <= 6 + TPM_SHA256_DIGEST_SIZE; i++) {
+        stub.bodySz = (UINT32)sizeof(body) - i;
+        CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+    }
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: policies over capacity done\n");
 }
 
 #ifndef WOLFTPM_NO_RETRY
@@ -271,6 +483,46 @@ static void test_wrapper_init(void)
     CHECK(wolfTPM2_New() == NULL);
 #endif
     printf("Test user transport: wrapper init done\n");
+}
+
+/* A truncated handle list is an error, not a handle count */
+static void test_get_handles_truncated(void)
+{
+    WOLFTPM2_DEV dev;
+    TPML_HANDLE handles;
+    static const byte body[] = {
+        0, 0, 0, 0, TPM_CAP_HANDLES, 0, 0, 0, 1, 0x81, 0, 0, 1
+    };
+    static byte sizeRcBody[9 + TPM_RC_SIZE * sizeof(UINT32)];
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    CHECK(wolfTPM2_Init(&dev, stubSend, &gUser) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    stub.body = body;
+    stub.bodySz = (UINT32)sizeof(body);
+    CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == 1);
+    CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, &handles) == 1);
+    CHECK(handles.count == 1 && handles.handle[0] == 0x81000001);
+    while (stub.bodySz > 0) {
+        stub.bodySz--;
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == BUFFER_E);
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, &handles) == BUFFER_E);
+        CHECK(handles.count == 0);
+    }
+    /* as many handles as the value of TPM_RC_SIZE */
+    if (MAX_CAP_HANDLES >= TPM_RC_SIZE &&
+            sizeof(sizeRcBody) <= sizeof(dev.ctx.cmdBuf) - TPM2_HEADER_SIZE) {
+        XMEMSET(sizeRcBody, 0, sizeof(sizeRcBody));
+        sizeRcBody[4] = TPM_CAP_HANDLES;
+        sizeRcBody[8] = TPM_RC_SIZE;
+        stub.body = sizeRcBody;
+        stub.bodySz = (UINT32)sizeof(sizeRcBody);
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == TPM_RC_SIZE);
+        stub.bodySz -= (UINT32)sizeof(UINT32);
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == BUFFER_E);
+    }
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: truncated handle list done\n");
 }
 #endif
 
@@ -1084,12 +1336,16 @@ int main(void)
     test_init_args();
     test_send();
     test_bad_responses();
+    test_capability_truncated();
+    test_capability_over_capacity();
+    test_policies_over_capacity();
 #ifndef WOLFTPM_NO_RETRY
     test_retry();
 #endif
     test_per_context();
 #ifndef WOLFTPM2_NO_WRAPPER
     test_wrapper_init();
+    test_get_handles_truncated();
 #endif
 #ifdef TEST_IFX12_FW_UPGRADE
     for (ifx12VendorId = 0; ifx12VendorId <= 1; ifx12VendorId++) {
