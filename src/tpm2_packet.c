@@ -338,7 +338,7 @@ void TPM2_Packet_ParseU16Buf(TPM2_Packet* packet, UINT16* size, byte* buf,
     }
     else if (packet && (int)wireSize > remaining) {
         packet->overflow = 1;
-        wireSize = (remaining > 0) ? (UINT16)remaining : 0;
+        wireSize = (remaining > 0) ? (UINT16)remaining : (UINT16)0;
     }
     copySz = wireSize;
     if (copySz > maxBufSz) {

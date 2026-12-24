@@ -4109,7 +4109,7 @@ WOLFTPM_API TPM_RC TPM2_Init_minimal(TPM2_CTX* ctx);
     int rc;
     TPM2_CTX tpm2Ctx;
 
-    rc = TPM2_Cleanup(&tpm2Ctx->dev);
+    rc = TPM2_Cleanup(&tpm2Ctx);
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
@@ -4630,12 +4630,12 @@ WOLFTPM_API TPM_ALG_ID TPM2_GetCurveHashAlg(TPM_ECC_CURVE curveID);
     \param curveID pointer to a BYTE buffer
 
     _Example_
+    In this case tpmCurve will be TPM_ECC_NIST_P256.
     \code
     int tpmCurve;
     int wc_curve = ECC_SECP256R1;
 
-    tpmCurve = TPM2_GetTpmCurve(curve);
-    \\in this case tpmCurve will be TPM_ECC_NIST_P256
+    tpmCurve = TPM2_GetTpmCurve(wc_curve);
     if (tpmCurve == ECC_CURVE_OID_E) {
         return BAD_FUNC_ARG;
     }
@@ -4655,12 +4655,12 @@ WOLFTPM_API int TPM2_GetTpmCurve(int curveID);
     \param curve_id pointer to a BYTE buffer
 
     _Example_
+    In this case wc_curve will be ECC_SECP256R1.
     \code
     int tpmCurve = TPM_ECC_NIST_P256;
     int wc_curve;
 
     wc_curve = TPM2_GetWolfCurve(tpmCurve);
-    \\in this case tpmCurve will be ECC_SECP256R1
     if (wc_curve == ECC_CURVE_OID_E || wc_curve == -1) {
         return BAD_FUNC_ARG;
     }
@@ -4685,6 +4685,7 @@ WOLFTPM_API int TPM2_GetWolfCurve(int curve_id);
 
     _Example_
     \code
+    int rc;
     TPM2B_ATTEST in;
     TPMS_ATTEST out;
 
@@ -4711,11 +4712,12 @@ WOLFTPM_API int TPM2_ParseAttest(const TPM2B_ATTEST* in, TPMS_ATTEST* out);
 
     _Example_
     \code
+    int rc;
     TPMS_NV_PUBLIC nvPublic;
     BYTE buffer[TPM_MAX_DIGEST_SIZE];
     UINT16 size;
 
-    rc = TPM2_HashNvPublic(&nvPublic, &buffer, &size);
+    rc = TPM2_HashNvPublic(&nvPublic, buffer, &size);
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
@@ -4766,7 +4768,7 @@ WOLFTPM_API int TPM2_HashNvPublic2(TPMT_NV_PUBLIC_2* nvPublic, byte* buffer,
     BYTE buffer[sizeof(TPM2B_PUBLIC)];
     word32 size = sizeof(buffer);
 
-    rc = TPM2_AppendPublic(&buffer, size, &sizeUsed, &pub);
+    rc = TPM2_AppendPublic(buffer, size, &sizeUsed, &pub);
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
@@ -4825,8 +4827,8 @@ WOLFTPM_API int TPM2_ParsePublic(TPM2B_PUBLIC* pub, byte* buf, word32 size, int*
     \code
     int rc;
     UINT32 handleValue = TRANSIENT_FIRST;
-    handleCount = 1;
-    sessionIdx = 0;
+    int handleCount = 1;
+    int sessionIdx = 0;
     TPM2B_NAME name;
 
     rc = TPM2_GetName(ctx, handleValue, handleCount, sessionIdx, &name);

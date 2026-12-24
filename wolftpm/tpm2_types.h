@@ -53,6 +53,18 @@
 
 #include <wolftpm/visibility.h>
 
+/* Take a big-endian byte order from the compiler. Installed wolfSSL headers do
+ * not carry the WORDS_BIGENDIAN result of its configure, and without wolfCrypt
+ * nothing else sets it. Must come before the wolfCrypt headers. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__)
+    #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        #undef LITTLE_ENDIAN_ORDER
+        #ifndef BIG_ENDIAN_ORDER
+            #define BIG_ENDIAN_ORDER
+        #endif
+    #endif
+#endif
+
 /* Resolve the TPM 2.0 v1.85 / post-quantum feature macros into a single,
  * consistent set used by every translation unit. Entry points (set by the
  * user or by configure) are the umbrella WOLFTPM_V185 / WOLFTPM_PQC and the
