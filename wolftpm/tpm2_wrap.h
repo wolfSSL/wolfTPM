@@ -268,16 +268,22 @@ WOLFTPM_API int wolfTPM2_Init(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb, void* userCtx
     \param sigSz sizeof(TPMT_SIGNATURE)
     \param bufferSz sizeof(WOLFTPM2_BUFFER)
     \param capsSz sizeof(WOLFTPM2_CAPS)
+    \param contextSz sizeof(TPMS_CONTEXT)
+    \param contextBufSz MAX_CONTEXT_SIZE, as the structure padding can hide a
+    different value
+    \param cmdListSz sizeof(TPML_CCA)
 
     \sa wolfTPM2_Init
 */
 WOLFTPM_API int wolfTPM2_CheckAbi_ex(word32 devSz, word32 keySz,
-    word32 keyBlobSz, word32 sigSz, word32 bufferSz, word32 capsSz);
+    word32 keyBlobSz, word32 sigSz, word32 bufferSz, word32 capsSz,
+    word32 contextSz, word32 contextBufSz, word32 cmdListSz);
 #define wolfTPM2_CheckAbi() \
     wolfTPM2_CheckAbi_ex((word32)sizeof(WOLFTPM2_DEV), \
         (word32)sizeof(WOLFTPM2_KEY), (word32)sizeof(WOLFTPM2_KEYBLOB), \
         (word32)sizeof(TPMT_SIGNATURE), (word32)sizeof(WOLFTPM2_BUFFER), \
-        (word32)sizeof(WOLFTPM2_CAPS))
+        (word32)sizeof(WOLFTPM2_CAPS), (word32)sizeof(TPMS_CONTEXT), \
+        (word32)(MAX_CONTEXT_SIZE), (word32)sizeof(TPML_CCA))
 
 #if defined(WOLFTPM_SPDM) && defined(WOLFTPM_SPDM_TCG)
 /*!

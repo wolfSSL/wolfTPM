@@ -519,20 +519,23 @@ static void test_wolfTPM2_SpdmConnectInfineonTcg(void)
 
 static void test_wolfTPM2_CheckAbi(void)
 {
-    word32 sz[6];
+    word32 sz[9];
     int i;
 
     AssertIntEQ(wolfTPM2_CheckAbi(), 0);
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 9; i++) {
         sz[0] = (word32)sizeof(WOLFTPM2_DEV);
         sz[1] = (word32)sizeof(WOLFTPM2_KEY);
         sz[2] = (word32)sizeof(WOLFTPM2_KEYBLOB);
         sz[3] = (word32)sizeof(TPMT_SIGNATURE);
         sz[4] = (word32)sizeof(WOLFTPM2_BUFFER);
         sz[5] = (word32)sizeof(WOLFTPM2_CAPS);
+        sz[6] = (word32)sizeof(TPMS_CONTEXT);
+        sz[7] = (word32)(MAX_CONTEXT_SIZE);
+        sz[8] = (word32)sizeof(TPML_CCA);
         sz[i]++;
         AssertIntEQ(wolfTPM2_CheckAbi_ex(sz[0], sz[1], sz[2], sz[3], sz[4],
-            sz[5]), BAD_FUNC_ARG);
+            sz[5], sz[6], sz[7], sz[8]), BAD_FUNC_ARG);
     }
     printf("Test TPM Wrapper:\tCheck ABI:\tPassed\n");
 }
