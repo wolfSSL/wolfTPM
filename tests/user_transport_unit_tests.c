@@ -1268,6 +1268,27 @@ static void test_st33_fw_read_error(void)
     CHECK(st33.blobs == 1);
     printf("Test user transport: ST33 firmware read error done\n");
 }
+
+/* A size past the int range is refused before anything is sent */
+static void test_st33_fw_size(void)
+{
+    TPM2_CTX ctx;
+    byte data[16];
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(data, 0, sizeof(data));
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    CHECK(TPM2_ST33_FieldUpgradeCommand(TPM_CC_FieldUpgradeDataVendor_ST33,
+        data, 0xFFFFFFFFU) == BUFFER_E);
+    CHECK(TPM2_ST33_FieldUpgradeCommand(TPM_CC_FieldUpgradeDataVendor_ST33,
+        data, 0x7FFFFFFFU) == BUFFER_E);
+    CHECK(stub.sends == 0);
+    CHECK(TPM2_ST33_FieldUpgradeCommand(TPM_CC_FieldUpgradeDataVendor_ST33,
+        data, (uint32_t)sizeof(data)) == TPM_RC_SUCCESS);
+    CHECK(stub.lastCmdSz == TPM2_HEADER_SIZE + sizeof(data));
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: ST33 firmware size done\n");
+}
 #endif /* TEST_ST33_FW_UPGRADE */
 
 int main(void)
@@ -1301,6 +1322,7 @@ int main(void)
 #ifdef TEST_ST33_FW_UPGRADE
     test_st33_fw_upgrade();
     test_st33_fw_read_error();
+    test_st33_fw_size();
 #endif
 
     printf("User transport tests: %s\n", gFailures == 0 ? "passed" : "failed");
