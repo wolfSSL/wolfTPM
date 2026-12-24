@@ -158,7 +158,9 @@ jobs:
               --with-wolfcrypt=/tmp/wolfssl-install \
               CFLAGS="${{ matrix.cflags }}" \
               LDFLAGS="${{ matrix.ldflags }}"
-          make -j"$(nproc)"
+          # fwtpm_unit.test syncs its NV file thousands of times, which can
+          # take longer than the job timeout on a slow disk.
+          make -j"$(nproc)" FWTPM_TEST_NV_FILE=/dev/shm/fwtpm_test_nv.bin
 
       - name: Run tests (make check)
         env:
