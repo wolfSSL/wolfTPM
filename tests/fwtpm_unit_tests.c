@@ -21941,6 +21941,154 @@ static void test_fwtpm_da_bound_session_empty_hmac(void)
     (void)remove(FWTPM_NV_FILE);
     fwtpm_pass("DA bound session with an empty HMAC:", 0);
 }
+
+#if !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_NV)
+/* Start a policy session bound to the given entity, or salted to an ECC key
+ * when saltKey is not TPM_RH_NULL, that satisfies a
+ * PolicyCommandCode(DictionaryAttackLockReset) policy. */
+static UINT32 DaStartKeyedPolicy(FWTPM_CTX* ctx, UINT32 saltKey, UINT32 bind)
+{
+    FWTPM_Object* obj;
+    UINT32 sessH;
+    byte tail[5]; /* sessionType, symmetric, authHash */
+    int pos, rspSize = 0;
+
+    pos = BuildStartAuthSessionCmd(gCmd, TPM_SE_POLICY, TPM_ALG_SHA256);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE, saltKey);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE + 4, bind);
+    if (saltKey != TPM_RH_NULL) {
+        /* Any point on the curve is a valid ephemeral key */
+        obj = TransientObj(ctx, saltKey);
+        AssertNotNull(obj);
+        pos -= (int)sizeof(tail);
+        memcpy(tail, gCmd + pos, sizeof(tail));
+        PutU16BE(gCmd + pos - 2, (UINT16)(4 + obj->pub.unique.ecc.x.size +
+            obj->pub.unique.ecc.y.size));
+        PutU16BE(gCmd + pos, obj->pub.unique.ecc.x.size); pos += 2;
+        memcpy(gCmd + pos, obj->pub.unique.ecc.x.buffer,
+            obj->pub.unique.ecc.x.size);
+        pos += obj->pub.unique.ecc.x.size;
+        PutU16BE(gCmd + pos, obj->pub.unique.ecc.y.size); pos += 2;
+        memcpy(gCmd + pos, obj->pub.unique.ecc.y.buffer,
+            obj->pub.unique.ecc.y.size);
+        pos += obj->pub.unique.ecc.y.size;
+        memcpy(gCmd + pos, tail, sizeof(tail)); pos += (int)sizeof(tail);
+        PutU32BE(gCmd + 2, (UINT32)pos);
+    }
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    sessH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_PolicyCommandCode);
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU32BE(gCmd + pos, TPM_CC_DictionaryAttackLockReset); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    return sessH;
+}
+
+static TPM_RC DaSetLockoutPolicy(FWTPM_CTX* ctx, const byte* digest)
+{
+    int pos, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_SetPrimaryPolicy);
+    PutU32BE(gCmd + pos, TPM_RH_LOCKOUT); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    memcpy(gCmd + pos, digest, WC_SHA256_DIGEST_SIZE);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* A bound or salted policy session has a session key, so an empty HMAC fails
+ * even when the policy needs no authValue. It counts when the session is bound
+ * to a DA protected entity. */
+static void test_fwtpm_da_keyed_policy_empty_hmac(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 daKey, noDaKey, saltKey, sessH;
+    byte cc[4];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+
+    (void)remove(FWTPM_NV_FILE);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(DaSetParams(&ctx, 2, 1000, 1000), TPM_RC_SUCCESS);
+    daKey = DaMakeEccSignKey(&ctx, 0x00040072);
+    AssertIntNE(daKey, 0);
+    noDaKey = DaMakeEccSignKey(&ctx, 0x00040472);
+    AssertIntNE(noDaKey, 0);
+
+    PutU32BE(cc, TPM_CC_DictionaryAttackLockReset);
+    sessH = StartPolicyWith(&ctx, TPM_SE_TRIAL, TPM_CC_PolicyCommandCode,
+        cc, (int)sizeof(cc), digest);
+    FlushHandle(&ctx, sessH);
+    AssertIntEQ(DaSetLockoutPolicy(&ctx, digest), TPM_RC_SUCCESS);
+
+    /* Unbound and unsalted: the HMAC key is empty */
+    sessH = StartPolicyWith(&ctx, TPM_SE_POLICY, TPM_CC_PolicyCommandCode,
+        cc, (int)sizeof(cc), NULL);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, sessH);
+
+    /* Bound to a noDA object: fails without being counted, and the correct
+     * HMAC then passes */
+    sessH = DaStartKeyedPolicy(&ctx, TPM_RH_NULL, noDaKey);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), FW_RC_S(TPM_RC_BAD_AUTH, 1));
+    AssertIntEQ((int)ctx.daFailedTries, 0);
+    AssertIntEQ(DaSendHierarchyHmacCmd(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH, 0), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, sessH);
+    FlushHandle(&ctx, noDaKey);
+
+    /* Salted and unbound: the same */
+    saltKey = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(saltKey, 0);
+    sessH = DaStartKeyedPolicy(&ctx, saltKey, TPM_RH_NULL);
+    FlushHandle(&ctx, saltKey);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), FW_RC_S(TPM_RC_BAD_AUTH, 1));
+    AssertIntEQ((int)ctx.daFailedTries, 0);
+    AssertIntEQ(DaSendHierarchyHmacCmd(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH, 0), TPM_RC_SUCCESS);
+    FlushHandle(&ctx, sessH);
+
+    /* Bound to a DA protected object: counted, then locked out */
+    sessH = DaStartKeyedPolicy(&ctx, TPM_RH_NULL, daKey);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), FW_RC_S(TPM_RC_AUTH_FAIL, 1));
+    AssertIntEQ((int)ctx.daFailedTries, 1);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), TPM_RC_LOCKOUT);
+    AssertIntEQ((int)ctx.daFailedTries, 2);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), TPM_RC_LOCKOUT);
+    AssertIntEQ((int)ctx.daFailedTries, 2);
+
+    /* An empty PolicyPassword does not hide the bind entity either */
+    AssertIntEQ(SendPolicyCmd(&ctx, TPM_CC_PolicyPassword, sessH),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendPolicyCmd(&ctx, TPM_CC_PolicyGetDigest, sessH),
+        TPM_RC_SUCCESS);
+    memcpy(digest, gRsp + TPM2_HEADER_SIZE + 2, sizeof(digest));
+    AssertIntEQ(DaSetLockoutPolicy(&ctx, digest), TPM_RC_SUCCESS);
+    AssertIntEQ(DaSendEmptyHmac(&ctx, TPM_CC_DictionaryAttackLockReset,
+        TPM_RH_LOCKOUT, sessH), TPM_RC_LOCKOUT);
+    AssertIntEQ((int)ctx.daFailedTries, 2);
+
+    FWTPM_Cleanup(&ctx);
+    (void)remove(FWTPM_NV_FILE);
+    fwtpm_pass("DA keyed policy session with an empty HMAC:", 0);
+}
+#endif /* !FWTPM_NO_POLICY && !FWTPM_NO_NV */
 #endif /* HAVE_ECC */
 #endif /* !FWTPM_NO_DA */
 
@@ -48602,6 +48750,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_da_bound_session_no_auth_slot();
     test_fwtpm_da_bound_session_locked_out();
     test_fwtpm_da_bound_session_empty_hmac();
+#if !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_NV)
+    test_fwtpm_da_keyed_policy_empty_hmac();
+#endif
     test_fwtpm_da_lockoutauth_failure();
     test_fwtpm_da_clear_resets();
     test_fwtpm_da_permanent_bits();
