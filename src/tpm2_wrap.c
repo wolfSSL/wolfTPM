@@ -6156,14 +6156,14 @@ int wolfTPM2_SignHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 
 /* Reject a signature the TPM cannot accept as a parameter. Some parts stop
  * responding until a hardware reset rather than erroring, so this must not be
- * left to the TPM. Two limits apply: TPM_PT_INPUT_BUFFER bounds the parameter
- * and TPM_PT_MAX_COMMAND_SIZE bounds the whole command, so the capability read
- * is skipped only when the signature plus overhead fits inside
- * TPM_MIN_INPUT_BUFFER, the floor every conformant TPM meets. That still
- * covers every ECC signature and RSA up to 4096. Above it the limit must be
- * established, so this fails closed. Returns TPM_RC_SUCCESS if it fits,
- * BUFFER_E if it provably does not, and the query error otherwise so callers
- * can tell the two apart. */
+ * left to the TPM. TPM_PT_MAX_COMMAND_SIZE bounds the whole command, and only
+ * a signature by an ML-DSA key type that the TPM lists may exceed
+ * TPM_PT_INPUT_BUFFER. The capability read is skipped only when the signature
+ * plus overhead fits inside TPM_MIN_INPUT_BUFFER, the floor every conformant
+ * TPM meets. That still covers every ECC signature and RSA up to 4096. Above it
+ * the limit must be established, so this fails closed. Returns TPM_RC_SUCCESS
+ * if it fits, BUFFER_E if it provably does not, and the query error otherwise
+ * so callers can tell the two apart. */
 
 /* Bytes that share the command with the signature: 10-byte header, up to two
  * 4-byte handles, a 4-byte auth-area size, a password session (~9) or an HMAC
@@ -6177,7 +6177,8 @@ int wolfTPM2_SignHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 
 /* extraSz is the caller's other variable-length parameters (digest, context),
  * which the fixed overhead estimate does not cover. */
-static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
+static int wolfTPM2_CheckSigInputBuffer(TPMI_ALG_PUBLIC keyType, int sigSz,
+    int extraSz)
 {
     int rc;
     GetCapability_In  in;
@@ -6186,6 +6187,7 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     UINT32 inputBuffer;
     UINT32 cmdSz;
     UINT32 i;
+    int isSupported = 0;
 
     if (sigSz < 0 || extraSz < 0) {
         return BUFFER_E;
@@ -6227,12 +6229,23 @@ static int wolfTPM2_CheckSigInputBuffer(int sigSz, int extraSz)
     if (inputBuffer == 0) {
         return TPM_RC_VALUE; /* nonsensical limit, treat as unreadable */
     }
+    /* A TPM that lists the ML-DSA key type takes its signatures above
+     * TPM_PT_INPUT_BUFFER; one that does not may stop responding. */
     if ((UINT32)sigSz > inputBuffer) {
-    #ifdef DEBUG_WOLFTPM
-        printf("Signature size check: signature %d bytes exceeds the TPM's "
-            "%u byte input buffer\n", sigSz, (unsigned int)inputBuffer);
+    #ifdef WOLFTPM_PQC
+        if (keyType == TPM_ALG_MLDSA || keyType == TPM_ALG_HASH_MLDSA) {
+            rc = TPM2_IsAlgSupported(keyType, &isSupported);
+        }
+    #else
+        (void)keyType;
     #endif
-        return BUFFER_E;
+        if (rc != TPM_RC_SUCCESS || !isSupported) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Signature size check: signature %d bytes exceeds the TPM's "
+                "%u byte input buffer\n", sigSz, (unsigned int)inputBuffer);
+        #endif
+            return (rc != TPM_RC_SUCCESS) ? rc : BUFFER_E;
+        }
     }
 
     /* The whole command has to fit too, and that is the limit this guard
@@ -6303,7 +6316,8 @@ int wolfTPM2_VerifyHashTicket(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         return BUFFER_E;
     }
 
-    rc = wolfTPM2_CheckSigInputBuffer(sigSz, digestSz);
+    rc = wolfTPM2_CheckSigInputBuffer(key->pub.publicArea.type, sigSz,
+        digestSz);
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
@@ -6807,7 +6821,7 @@ static int wolfTPM2_VerifySequenceFinish(WOLFTPM2_DEV* dev,
      * would leave the sequence slot allocated. The data is hashed by the TPM
      * rather than carried in the verify command, so only the signature and
      * the fixed overhead count here. */
-    rc = wolfTPM2_CheckSigInputBuffer(sigSz, 0);
+    rc = wolfTPM2_CheckSigInputBuffer(key->pub.publicArea.type, sigSz, 0);
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
@@ -7106,7 +7120,8 @@ int wolfTPM2_VerifyDigestSignature(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         return BAD_FUNC_ARG;
     }
 
-    rc = wolfTPM2_CheckSigInputBuffer(sigSz, digestSz + contextSz);
+    rc = wolfTPM2_CheckSigInputBuffer(key->pub.publicArea.type, sigSz,
+        digestSz + contextSz);
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }

@@ -121,6 +121,11 @@ pick_available_port() {
 #                   server fails unless each size check made one query
 #   sig-cap-short   GetCapability returns one property a query, and the server
 #                   fails unless each size check made two
+#   sig-cap-mldsa       An input buffer smaller than an ML-DSA signature, on
+#                       a TPM that lists only ML-DSA
+#   sig-cap-hash-mldsa  The same limits, and the TPM lists only Hash-ML-DSA
+#   sig-cap-no-mldsa    The same limits, and the TPM lists neither
+#   sig-cap-alg-fail    The same limits, and the algorithm query fails
 run_mock_tpm_test() {
     local mode="$1"
     local port server_pid rc
@@ -137,7 +142,13 @@ mode = sys.argv[2]
 
 # TPM_PT_INPUT_BUFFER, TPM_PT_HR_TRANSIENT_MIN, TPM_PT_MAX_COMMAND_SIZE
 SIG_PROPS = [(0x10D, 2048), (0x10E, 3), (0x11E, 1500)]
-SIG_QUERIES = {"sig-cap-full": 2, "sig-cap-short": 4}
+SIG_QUERIES = {"sig-cap-full": 2, "sig-cap-short": 4, "sig-cap-mldsa": 8,
+    "sig-cap-hash-mldsa": 8, "sig-cap-no-mldsa": 8, "sig-cap-alg-fail": 8}
+# TPM_ALG_MLDSA, TPM_ALG_HASH_MLDSA
+SIG_ALGS = {"sig-cap-mldsa": [0xA1], "sig-cap-hash-mldsa": [0xA2],
+    "sig-cap-no-mldsa": [], "sig-cap-alg-fail": []}
+if mode in SIG_ALGS:
+    SIG_PROPS = [(0x10D, 1024), (0x10E, 3), (0x11E, 6144)]
 sig_queries = 0
 
 def recv_exact(conn, size):
@@ -177,6 +188,14 @@ def respond(command):
             body = struct.pack(">BII", 0, cap, len(props))
             for p in props:
                 body += struct.pack(">II", *p)
+            return 0, body
+        if cap == 0 and prop >= 0xA1 and mode in SIG_ALGS:  # TPM_CAP_ALGS
+            if mode == "sig-cap-alg-fail":
+                return 0x101, b""  # TPM_RC_FAILURE
+            algs = [a for a in SIG_ALGS[mode] if a >= prop][:count]
+            body = struct.pack(">BII", 0, cap, len(algs))
+            for a in algs:
+                body += struct.pack(">HI", a, 0)
             return 0, body
     if mode == "nonce-fail" and cc == 0x17B:  # GetRandom
         return 0x101, b""  # TPM_RC_FAILURE
@@ -549,7 +568,8 @@ if [ $IS_SWTPM_MODE -eq 1 ] && [ $HAS_GETENV -eq 1 ] && \
     echo ""
     echo "=== Running mock TPM regressions ==="
     for mode in init-upgrade session-handle cap-selector nonce-fail \
-            open-existing-fail sig-cap-full sig-cap-short; do
+            open-existing-fail sig-cap-full sig-cap-short sig-cap-mldsa \
+            sig-cap-hash-mldsa sig-cap-no-mldsa sig-cap-alg-fail; do
         run_mock_tpm_test "$mode"
         rc=$?
         if [ $rc -eq 0 ]; then
