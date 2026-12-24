@@ -25513,16 +25513,14 @@ enum {
 };
 
 /* Classify the authValues used by one authorization slot. A pure policy
- * session does not use the target authValue, but any command HMAC from a bound
- * session still depends on the bind authValue. failHandle preserves lockout
- * precedence when attributing an authorization failure. */
+ * session does not use the target authValue, but a bound session always depends
+ * on the bind authValue. failHandle preserves lockout precedence when
+ * attributing an authorization failure. */
 static int FwAuthSlotDAUse(FWTPM_CTX* ctx, TPM_HANDLE entityH,
-    int isPassword, const FWTPM_Session* sess, UINT16 cmdHmacSize,
-    TPM_HANDLE* failHandle)
+    int isPassword, const FWTPM_Session* sess, TPM_HANDLE* failHandle)
 {
     int daUse = 0;
     int usesEntityAuth = isPassword;
-    int usesBindAuth;
 
     if (sess != NULL &&
             (sess->sessionType == TPM_SE_HMAC ||
@@ -25530,8 +25528,6 @@ static int FwAuthSlotDAUse(FWTPM_CTX* ctx, TPM_HANDLE entityH,
               (sess->isPasswordPolicy || sess->isAuthValuePolicy)))) {
         usesEntityAuth = 1;
     }
-    usesBindAuth = sess != NULL && sess->isBound &&
-        (cmdHmacSize > 0 || sess->sessionType == TPM_SE_HMAC);
     if (usesEntityAuth) {
         if (entityH == TPM_RH_LOCKOUT) {
             daUse |= FW_AUTH_USES_LOCKOUT;
@@ -25540,7 +25536,7 @@ static int FwAuthSlotDAUse(FWTPM_CTX* ctx, TPM_HANDLE entityH,
             daUse |= FW_AUTH_USES_ENTITY_DA;
         }
     }
-    if (usesBindAuth) {
+    if (sess != NULL && sess->isBound) {
         if (sess->isLockoutBound) {
             daUse |= FW_AUTH_USES_LOCKOUT;
         }
@@ -26733,8 +26729,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     pj < (int)entry->authHandleCnt ?
                         cmdHandles[pj] : (TPM_HANDLE)TPM_RH_NULL,
                     cmdAuths[pj].handle == TPM_RS_PW,
-                    cmdAuths[pj].sess, cmdAuths[pj].cmdHmacSize,
-                    NULL) & FW_AUTH_USES_LOCKOUT) != 0) {
+                    cmdAuths[pj].sess, NULL) & FW_AUTH_USES_LOCKOUT) != 0) {
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
                     TPM_ST_NO_SESSIONS, TPM_RC_LOCKOUT);
                 TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
@@ -26752,7 +26747,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             int daUse = FwAuthSlotDAUse(ctx,
                     authSlot ? cmdHandles[pj] : (TPM_HANDLE)TPM_RH_NULL,
                     cmdAuths[pj].handle == TPM_RS_PW,
-                    cmdAuths[pj].sess, cmdAuths[pj].cmdHmacSize, NULL);
+                    cmdAuths[pj].sess, NULL);
             if ((daUse & FW_AUTH_USES_BIND_DA) != 0) {
                 hasDaSess = 1;
             }
@@ -26822,7 +26817,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
 
             daUse = FwAuthSlotDAUse(ctx, entityH,
                     cmdAuths[pj].handle == TPM_RS_PW,
-                    cmdAuths[pj].sess, cmdAuths[pj].cmdHmacSize, NULL);
+                    cmdAuths[pj].sess, NULL);
             if (((daUse & FW_AUTH_USES_ENTITY_DA) && entityIsObj) ||
                     ((daUse & FW_AUTH_USES_BIND_DA) && bindIsObj)) {
                 armDa = 1;
@@ -26987,7 +26982,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     "0x%x (CC=0x%x)\n", entityH, cmdCode);
             #endif
             #ifndef FWTPM_NO_DA
-                if (FwAuthSlotDAUse(ctx, entityH, 1, NULL, 0,
+                if (FwAuthSlotDAUse(ctx, entityH, 1, NULL,
                         &daHandle) != 0) {
                     authRc = TPM_RC_AUTH_FAIL;
                     if (FwDaRegisterFailure(ctx, daHandle)) {
@@ -27014,7 +27009,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
         int isAuthSess = (hj < (int)entry->authHandleCnt);
         if (cmdAuths[hj].sess != NULL && (cmdAuths[hj].cmdHmacSize > 0 ||
                 cmdAuths[hj].sess->sessionType == TPM_SE_HMAC ||
-                (!isAuthSess && cmdAuths[hj].sess->sessionKey.size > 0) ||
+                cmdAuths[hj].sess->sessionKey.size > 0 ||
                 (cmdAuths[hj].sess->sessionType == TPM_SE_POLICY &&
                  (cmdAuths[hj].sess->isPasswordPolicy ||
                   cmdAuths[hj].sess->isAuthValuePolicy)))) {
@@ -27082,7 +27077,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 #endif
                 #ifndef FWTPM_NO_DA
                     if (FwAuthSlotDAUse(ctx, entityH, 0, hSess,
-                            cmdAuths[hj].cmdHmacSize, &daHandle) != 0) {
+                            &daHandle) != 0) {
                         authRc = TPM_RC_AUTH_FAIL;
                         if (FwDaRegisterFailure(ctx, daHandle)) {
                             *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
@@ -27158,7 +27153,7 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             #endif
             #ifndef FWTPM_NO_DA
                 if (FwAuthSlotDAUse(ctx, entityH, 0, hSess,
-                        cmdAuths[hj].cmdHmacSize, &daHandle) != 0) {
+                        &daHandle) != 0) {
                     authRc = TPM_RC_AUTH_FAIL;
                     if (FwDaRegisterFailure(ctx, daHandle)) {
                         *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
