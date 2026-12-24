@@ -239,6 +239,30 @@ static TPM_RC GetRspRC(const byte* rsp)
 static byte gCmd[FWTPM_MAX_COMMAND_SIZE];
 static byte gRsp[FWTPM_MAX_COMMAND_SIZE];
 
+/* The command in gCmd, which has to be valid, is refused with a byte after its
+ * last parameter before it uses the RNG: a failed DRBG goes unnoticed. */
+static void AssertTrailingByteRefused(FWTPM_CTX* ctx)
+{
+    static byte rsp[FWTPM_MAX_COMMAND_SIZE];
+    int cmdSz = (int)GetU32BE(gCmd + 2);
+    int rspSize = 0;
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_HASHDRBG)
+    byte rngStatus = ctx->rng.status;
+
+    ctx->rng.status = FWTPM_TEST_DRBG_FAILED;
+#endif
+    AssertTrue(cmdSz < (int)sizeof(gCmd));
+    gCmd[cmdSz] = 0;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz + 1);
+    AssertIntEQ(FWTPM_ProcessCommand(ctx, gCmd, cmdSz + 1, rsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(rsp), TPM_RC_SIZE);
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_HASHDRBG)
+    ctx->rng.status = rngStatus;
+#endif
+}
+
 /* Print a test result with column-aligned output. If is_pqc is non-zero
  * the line is tagged "[PQC]" so v1.85 post-quantum tests are visually
  * distinguishable from the classical fwTPM suite at a glance. */
@@ -827,6 +851,7 @@ static void test_fwtpm_getrandom(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Parse response: header(10) + TPM2B_DIGEST(2+N) */
     ParseRspHeader(gRsp, &rspTag, &rspSizeHdr, NULL);
@@ -4175,6 +4200,7 @@ static void test_fwtpm_mlkem_roundtrip(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Response: header | sharedSecret TPM2B | ciphertext TPM2B */
     pos = TPM2_HEADER_SIZE;
@@ -4207,6 +4233,7 @@ static void test_fwtpm_mlkem_roundtrip(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Response: header | paramSize (U32 because ST_SESSIONS) | sharedSecret */
     paramSzPos = TPM2_HEADER_SIZE;
@@ -4303,6 +4330,7 @@ static void RunEccDhkemRoundtrip(UINT16 curveID, UINT16 hashAlg,
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE;
     ssSz1 = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ((int)ssSz1 <= (int)sizeof(ss1), 1);
@@ -4330,6 +4358,7 @@ static void RunEccDhkemRoundtrip(UINT16 curveID, UINT16 hashAlg,
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     ssSz2 = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ((int)ssSz1, (int)ssSz2);
@@ -15072,6 +15101,7 @@ static void CreateChildBlobs(FWTPM_CTX* ctx, UINT32 parent,
     AssertTrue(*pubSz <= sizeof(TPM2B_PUBLIC) - 2);   /* fits caller's buffer */
     AssertIntLE(pos + 2 + *pubSz, rspSize);          /* payload present */
     memcpy(pub, gRsp + pos, 2 + *pubSz);              /* keep the size prefix */
+    AssertTrailingByteRefused(ctx);
 }
 
 /* Load(parent, priv, pub) and return the response code */
@@ -15370,6 +15400,7 @@ static void ChangeAuthBlob(FWTPM_CTX* ctx, UINT32 objectH, UINT32 parentH,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(ctx);
     *privSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 4);
     AssertTrue(*privSz <= sizeof(TPM2B_PRIVATE));
     memcpy(priv, gRsp + TPM2_HEADER_SIZE + 6, *privSz);
@@ -22386,6 +22417,9 @@ static TPM_RC SendEcdhZGen(FWTPM_CTX* ctx, UINT32 keyH, const byte* x,
     memcpy(gCmd + pos, y, ySz); pos += ySz;
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        AssertTrailingByteRefused(ctx);
+    }
     return GetRspRC(gRsp);
 }
 
@@ -22553,6 +22587,7 @@ static void test_fwtpm_rsa_credential_oaep_label(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE;
     blobSz = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ(blobSz <= sizeof(blob), 1);
@@ -22584,6 +22619,7 @@ static void test_fwtpm_rsa_credential_oaep_label(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     outSz = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ((int)outSz, (int)sizeof(credential));
@@ -23229,6 +23265,7 @@ static TPM_RC DupSend(FWTPM_CTX* ctx, UINT32 objH, UINT32 newParentH,
         PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
     }
     PutU32BE(gCmd + 2, (UINT32)pos);
+    AssertTrailingByteRefused(ctx);
     rspSize = 0;
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     rc = GetRspRC(gRsp);
@@ -23274,7 +23311,9 @@ static TPM_RC DupImport(FWTPM_CTX* ctx, UINT32 parentH, const byte* key,
     PutU16BE(gCmd + pos, symAlg); pos += 2;
     if (symAlg != TPM_ALG_NULL) {
         PutU16BE(gCmd + pos, keyBits); pos += 2;
-        PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
+        if (symAlg != TPM_ALG_XOR) {
+            PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
+        }
     }
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
@@ -23284,6 +23323,7 @@ static TPM_RC DupImport(FWTPM_CTX* ctx, UINT32 parentH, const byte* key,
         blob->privSz = GetU16BE(gRsp + pos); pos += 2;
         AssertTrue(blob->privSz <= sizeof(blob->priv));
         memcpy(blob->priv, gRsp + pos, blob->privSz);
+        AssertTrailingByteRefused(ctx);
     }
     return rc;
 }
@@ -23812,6 +23852,7 @@ static void test_fwtpm_duplicate_rewrap_import(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     gDup.dupSz = GetU16BE(gRsp + pos); pos += 2;
     AssertTrue(gDup.dupSz <= sizeof(gDup.dup));
@@ -23885,6 +23926,9 @@ static void test_fwtpm_duplicate_import_rejections(void)
         &gDup), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
     AssertIntEQ(DupImport(&ctx, parentH, gDupInnerKey, 16, TPM_ALG_NULL, 0,
         &gDup), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    /* XOR has a hash algorithm in place of keyBits and mode */
+    AssertIntEQ(DupImport(&ctx, parentH, gDupInnerKey, 16, TPM_ALG_XOR,
+        TPM_ALG_SHA256, &gDup), TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_5);
     AssertIntEQ(DupImport(&ctx, parentH, gDupInnerKey, 16, TPM_ALG_AES, 128,
         &gDup), TPM_RC_SUCCESS);
 
@@ -37704,6 +37748,7 @@ static void test_fwtpm_ecc_encrypt(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Response: C1 || C2 || C3 */
     pos = TPM2_HEADER_SIZE;
@@ -37729,6 +37774,7 @@ static void test_fwtpm_ecc_encrypt(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     AssertIntEQ(GetU16BE(gRsp + pos), msgSz);
     AssertIntEQ(memcmp(gRsp + pos + 2, msg, msgSz), 0);
@@ -47062,6 +47108,7 @@ static TPM_RC SendRsaCrypt(FWTPM_CTX* ctx, UINT32 cc, UINT32 keyH,
         *outSz = GetU16BE(gRsp + rspPos);
         AssertTrue(*outSz <= 256);
         memcpy(out, gRsp + rspPos + 2, *outSz);
+        AssertTrailingByteRefused(ctx);
     }
     return rc;
 }

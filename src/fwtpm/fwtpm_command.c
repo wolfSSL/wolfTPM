@@ -2195,6 +2195,9 @@ static TPM_RC FwCmd_GetRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     if (rc == 0) {
         bytesRequested = FwGetU16(cmd);
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         if (bytesRequested > FWTPM_MAX_RANDOM_BYTES) {
             bytesRequested = FWTPM_MAX_RANDOM_BYTES;
         }
@@ -9409,6 +9412,9 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             cmd->pos += selectSize;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -9741,6 +9747,9 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (rc == 0) {
             TPM2_Packet_ParseBytes(cmd, newAuth.buffer, newAuth.size);
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* newAuth must not exceed the object nameAlg digest size */
@@ -11004,6 +11013,9 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPMA_OBJECT_encryptedDuplication) != 0) {
         rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_4;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -11295,6 +11307,9 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Find the object to duplicate */
     obj = FwFindObject(ctx, objectHandle);
@@ -11537,6 +11552,9 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * duplicate suffix would otherwise be re-wrapped and disclosed. */
     if (rc == 0 && cmd->overflow) {
         rc = TPM_RC_SIZE;
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* Look up oldParent (TPM_RH_NULL means no outer protection) */
@@ -14198,7 +14216,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, inPoint->point.y.buffer,
             inPoint->point.y.size);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
     if (rc == 0) {
         curveId = obj->pub.parameters.eccDetail.curveID;
@@ -14520,6 +14538,9 @@ static TPM_RC FwCmd_ECC_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwEccEncParseScheme(cmd, cmdSize, &inScheme, &inHash);
     }
     if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         rc = FwEccEncScheme(obj, inScheme, inHash, &hashAlg);
     }
 
@@ -14722,6 +14743,9 @@ static TPM_RC FwCmd_ECC_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, c3, c3Sz);
         rc = FwEccEncParseScheme(cmd, cmdSize, &inScheme, &inHash);
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
     if (rc == 0) {
         rc = FwEccEncScheme(obj, inScheme, inHash, &hashAlg);
@@ -22036,6 +22060,9 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, objectName.name, objectName.size);
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -22202,6 +22229,9 @@ static TPM_RC FwCmd_ActivateCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, secretBuf, secretSz);
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* keyHandle decrypts the credential seed, so any key type FwDecryptSeed
@@ -22885,7 +22915,7 @@ static TPM_RC FwCmd_Encapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
      * None per spec, but the dispatch table allows ST_SESSIONS so consume
      * the bytes for forward compatibility with future input parameters). */
     if (rc == 0) {
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
     /* KEM types per Part 2 Sec.10.3.13 Table 100: ML-KEM (FIPS 203) and ECC
      * DHKEM (RFC 9180 Sec.4.1, ECC kdf MUST be HKDF). Part 3 Sec.14.10.1
@@ -23012,6 +23042,9 @@ static TPM_RC FwCmd_Decapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, ciphertext->buffer, ciphertext->size);
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         if (obj->pub.type == TPM_ALG_MLKEM) {
             ps = obj->pub.parameters.mlkemDetail.parameterSet;
             rc = FwDecapsulateMlkem(ps, obj->privKey,
