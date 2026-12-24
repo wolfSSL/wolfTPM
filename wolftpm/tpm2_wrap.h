@@ -5760,6 +5760,10 @@ WOLFTPM_LOCAL int wolfTPM2_HashFinishData(WOLFTPM2_DEV* dev,
 
 
 #ifdef WOLFTPM_FIRMWARE_UPGRADE
+/* Copies up to data_req_sz bytes of firmware data from offset. Returns the
+ * number of bytes copied, 0 at the end of the data or a negative error, which
+ * stops the update. An ST33 update ends at a blob header that is empty or has a
+ * zero type byte. Any other short read there fails with BUFFER_E. */
 typedef int (*wolfTPM2FwDataCb)(
     uint8_t* data, uint32_t data_req_sz, uint32_t offset, void* cb_ctx);
 

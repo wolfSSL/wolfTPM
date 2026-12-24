@@ -44,6 +44,9 @@
     #elif defined(WOLFTPM_IFX_FW_UPGRADE)
         #define TEST_IFX_FW_UPGRADE
     #endif
+    #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
+        #define TEST_ST33_FW_UPGRADE
+    #endif
 #endif
 
 enum {
@@ -1331,6 +1334,150 @@ static void test_ifx_fw_refused(void)
 }
 #endif /* TEST_IFX_FW_UPGRADE */
 
+#ifdef TEST_ST33_FW_UPGRADE
+#define ST33_MANIFEST_SZ 177 /* ST33KTPM below firmware 9.512 */
+
+/* An ST33KTPM at firmware 9.256 */
+static const byte st33Properties[] = {
+    0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x01, 0x05, 'S', 'T', 'M', ' ',
+    0x00, 0x00, 0x01, 0x0B, 0x00, 0x09, 0x01, 0x00
+};
+static const byte st33NoCommands[] = {
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00
+};
+/* Two blobs and an end marker, each a type, a length and data */
+static const byte st33Image[] = {
+    0x01, 0x00, 0x02, 0xA1, 0xA2,
+    0x02, 0x00, 0x01, 0xB1,
+    0x00, 0x00, 0x00
+};
+#define ST33_HEADER_SZ  3
+#define ST33_BLOB2_POS  5
+#define ST33_MARKER_POS 9
+
+static struct {
+    uint32_t imageSz;
+    uint32_t failPos; /* offset at which the callback returns failRc */
+    uint32_t failSz;  /* smallest request that fails there */
+    int failRc;
+    int starts;
+    int blobs;
+} st33;
+
+static int st33Send(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
+    UINT32 rspMax, UINT32* rspSz, void* userCtx)
+{
+    TPM_CC cc = ((TPM_CC)cmd[6] << 24) | ((TPM_CC)cmd[7] << 16) |
+        ((TPM_CC)cmd[8] << 8) | cmd[9];
+
+    stub.mode = RSP_OK;
+    if (cc == TPM_CC_GetCapability) {
+        stub.mode = RSP_BODY;
+        stub.body = st33NoCommands;
+        stub.bodySz = (UINT32)sizeof(st33NoCommands);
+        if (cmd[TPM2_HEADER_SIZE + 3] == TPM_CAP_TPM_PROPERTIES) {
+            stub.body = st33Properties;
+            stub.bodySz = (UINT32)sizeof(st33Properties);
+        }
+    }
+    else if (cc == TPM_CC_FieldUpgradeStartVendor_ST33) {
+        st33.starts++;
+    }
+    else if (cc == TPM_CC_FieldUpgradeDataVendor_ST33) {
+        st33.blobs++;
+    }
+    return stubSend(ctx, cmd, cmdSz, rsp, rspMax, rspSz, userCtx);
+}
+
+static int st33DataCb(uint8_t* data, uint32_t data_req_sz, uint32_t offset,
+    void* cb_ctx)
+{
+    uint32_t sz;
+
+    (void)cb_ctx;
+    if (offset > st33.imageSz) {
+        return BUFFER_E;
+    }
+    if (st33.failRc != 0 && offset == st33.failPos &&
+            data_req_sz >= st33.failSz) {
+        XMEMSET(data, 0, data_req_sz);
+        return st33.failRc;
+    }
+    sz = st33.imageSz - offset;
+    if (sz > data_req_sz) {
+        sz = data_req_sz;
+    }
+    if (sz > 0) {
+        XMEMCPY(data, &st33Image[offset], sz);
+    }
+    return (int)sz;
+}
+
+static int st33Upgrade(uint32_t imageSz, uint32_t failPos, uint32_t failSz,
+    int failRc)
+{
+    WOLFTPM2_DEV dev;
+    byte manifest[ST33_MANIFEST_SZ];
+    byte hash[TPM_SHA384_DIGEST_SIZE];
+    int rc;
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&st33, 0, sizeof(st33));
+    st33.imageSz = imageSz;
+    st33.failPos = failPos;
+    st33.failSz = failSz;
+    st33.failRc = failRc;
+    XMEMSET(hash, 0, sizeof(hash));
+    XMEMSET(manifest, 0, sizeof(manifest));
+    manifest[2] = 9; /* targets 9.257 */
+    manifest[3] = 1;
+    manifest[4] = 1;
+
+    CHECK(wolfTPM2_Init(&dev, st33Send, NULL) == TPM_RC_SUCCESS);
+    rc = wolfTPM2_FirmwareUpgradeHash(&dev, TPM_ALG_SHA384, hash,
+        (uint32_t)sizeof(hash), manifest, (uint32_t)sizeof(manifest),
+        st33DataCb, NULL);
+    CHECK(st33.starts == 1);
+    (void)wolfTPM2_Cleanup(&dev);
+    return rc;
+}
+
+/* The data ends at the end of the image or at an end marker */
+static void test_st33_fw_upgrade(void)
+{
+    CHECK(st33Upgrade((uint32_t)sizeof(st33Image), 0, 0, 0) == TPM_RC_SUCCESS);
+    CHECK(st33.blobs == 2);
+    CHECK(st33Upgrade(ST33_MARKER_POS, 0, 0, 0) == TPM_RC_SUCCESS);
+    CHECK(st33.blobs == 2);
+    CHECK(st33Upgrade(ST33_MARKER_POS + 1, 0, 0, 0) == TPM_RC_SUCCESS);
+    CHECK(st33.blobs == 2);
+    printf("Test user transport: ST33 firmware upgrade done\n");
+}
+
+/* A callback error, a cut header or a cut blob is not the end of the data */
+static void test_st33_fw_read_error(void)
+{
+    const uint32_t imageSz = (uint32_t)sizeof(st33Image);
+
+    CHECK(st33Upgrade(imageSz, 0, 0, -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 0);
+    CHECK(st33Upgrade(imageSz, ST33_BLOB2_POS, 0, -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 1);
+    /* the header is read, then the read of the whole blob fails */
+    CHECK(st33Upgrade(imageSz, 0, ST33_HEADER_SZ + 1, -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 0);
+    CHECK(st33Upgrade(imageSz, ST33_BLOB2_POS, ST33_HEADER_SZ + 1,
+        -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 1);
+    CHECK(st33Upgrade(ST33_BLOB2_POS + ST33_HEADER_SZ, 0, 0, 0) == BUFFER_E);
+    CHECK(st33.blobs == 1);
+    CHECK(st33Upgrade(ST33_BLOB2_POS + 2, 0, 0, 0) == BUFFER_E);
+    CHECK(st33.blobs == 1);
+    printf("Test user transport: ST33 firmware read error done\n");
+}
+#endif /* TEST_ST33_FW_UPGRADE */
+
 int main(void)
 {
     test_init_args();
@@ -1361,6 +1508,10 @@ int main(void)
     test_ifx_fw_recover();
     test_ifx_fw_finalize();
     test_ifx_fw_refused();
+#endif
+#ifdef TEST_ST33_FW_UPGRADE
+    test_st33_fw_upgrade();
+    test_st33_fw_read_error();
 #endif
 
     printf("User transport tests: %s\n", gFailures == 0 ? "passed" : "failed");
