@@ -52,7 +52,8 @@ enum {
     RSP_OVERSIZE,
     RSP_LEN_MISMATCH,
     RSP_SEND_ERROR,
-    RSP_RETRY_ONCE
+    RSP_RETRY_ONCE,
+    RSP_BODY
 };
 
 static const byte startupCmd[] = {
@@ -73,6 +74,8 @@ static struct {
     byte lastCmd[64];
     byte firstCmd[64];
     UINT32 lastCmdSz;
+    const byte* body;
+    UINT32 bodySz;
 } stub;
 
 static int gUser;
@@ -129,6 +132,11 @@ static int stubSend(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
     }
     else if (stub.mode == RSP_LEN_MISMATCH) {
         rsp[5] = 0x0B;
+    }
+    else if (stub.mode == RSP_BODY) {
+        *rspSz = TPM2_HEADER_SIZE + stub.bodySz;
+        stubSetRspSize(rsp, *rspSz);
+        XMEMCPY(&rsp[TPM2_HEADER_SIZE], stub.body, stub.bodySz);
     }
     return 0;
 }
@@ -192,6 +200,61 @@ static void test_bad_responses(void)
         (void)TPM2_Cleanup(&ctx);
     }
     printf("Test user transport: bad responses done\n");
+}
+
+/* Responses to TPM2_GetCapability with one entry, from moreData on */
+static const struct {
+    UINT32 sz;
+    byte body[32];
+} capRsp[] = {
+    /* TPM_CAP_ALGS */
+    { 15, { 0, 0, 0, 0, 0x00, 0, 0, 0, 1, 0, 0x0B, 0, 0, 0, 4 } },
+    /* TPM_CAP_HANDLES */
+    { 13, { 0, 0, 0, 0, 0x01, 0, 0, 0, 1, 0x81, 0, 0, 1 } },
+    /* TPM_CAP_COMMANDS */
+    { 13, { 0, 0, 0, 0, 0x02, 0, 0, 0, 1, 0, 0, 0x01, 0x7A } },
+    /* TPM_CAP_PP_COMMANDS */
+    { 13, { 0, 0, 0, 0, 0x03, 0, 0, 0, 1, 0, 0, 0x01, 0x7A } },
+    /* TPM_CAP_PCRS */
+    { 15, { 0, 0, 0, 0, 0x05, 0, 0, 0, 1, 0, 0x0B, 3, 0xFF, 0xFF, 0xFF } },
+    /* TPM_CAP_TPM_PROPERTIES */
+    { 17, { 0, 0, 0, 0, 0x06, 0, 0, 0, 1, 0, 0, 1, 5, 1, 2, 3, 4 } },
+    /* TPM_CAP_ECC_CURVES */
+    { 11, { 0, 0, 0, 0, 0x08, 0, 0, 0, 1, 0, 3 } },
+    /* TPM_CAP_AUTH_POLICIES, no policy hash */
+    { 15, { 0, 0, 0, 0, 0x09, 0, 0, 0, 1, 0x40, 0, 0, 1, 0, 0x10 } },
+    /* TPM_CAP_ACT */
+    { 21, { 0, 0, 0, 0, 0x0A, 0, 0, 0, 1, 0x40, 0, 1, 0x10, 0, 0, 0, 5,
+            0, 0, 0, 1 } }
+};
+
+/* A capability response cut short anywhere is refused */
+static void test_capability_truncated(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    UINT32 i;
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    in.propertyCount = 1;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    for (i = 0; i < (UINT32)(sizeof(capRsp) / sizeof(capRsp[0])); i++) {
+        in.capability = capRsp[i].body[4];
+        stub.body = capRsp[i].body;
+        stub.bodySz = capRsp[i].sz;
+        XMEMSET(&out, 0, sizeof(out));
+        CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+        CHECK(out.capabilityData.capability == in.capability);
+        while (stub.bodySz > 0) {
+            stub.bodySz--;
+            CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+        }
+    }
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: truncated capability done\n");
 }
 
 #ifndef WOLFTPM_NO_RETRY
@@ -1084,6 +1147,7 @@ int main(void)
     test_init_args();
     test_send();
     test_bad_responses();
+    test_capability_truncated();
 #ifndef WOLFTPM_NO_RETRY
     test_retry();
 #endif

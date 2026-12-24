@@ -1897,6 +1897,10 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
             #endif
                     break;
             }
+            /* The entries of a truncated response were not all received */
+            if (rc == TPM_RC_SUCCESS && packet.overflow) {
+                rc = TPM_RC_SIZE;
+            }
         }
 
         TPM2_ReleaseLock(ctx);
