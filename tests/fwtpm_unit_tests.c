@@ -239,6 +239,30 @@ static TPM_RC GetRspRC(const byte* rsp)
 static byte gCmd[FWTPM_MAX_COMMAND_SIZE];
 static byte gRsp[FWTPM_MAX_COMMAND_SIZE];
 
+/* The command in gCmd, which has to be valid, is refused with a byte after its
+ * last parameter before it uses the RNG: a failed DRBG goes unnoticed. */
+static void AssertTrailingByteRefused(FWTPM_CTX* ctx)
+{
+    static byte rsp[FWTPM_MAX_COMMAND_SIZE];
+    int cmdSz = (int)GetU32BE(gCmd + 2);
+    int rspSize = 0;
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_HASHDRBG)
+    byte rngStatus = ctx->rng.status;
+
+    ctx->rng.status = FWTPM_TEST_DRBG_FAILED;
+#endif
+    AssertTrue(cmdSz < (int)sizeof(gCmd));
+    gCmd[cmdSz] = 0;
+    PutU32BE(gCmd + 2, (UINT32)cmdSz + 1);
+    AssertIntEQ(FWTPM_ProcessCommand(ctx, gCmd, cmdSz + 1, rsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(rsp), TPM_RC_SIZE);
+    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_HASHDRBG)
+    ctx->rng.status = rngStatus;
+#endif
+}
+
 /* Print a test result with column-aligned output. If is_pqc is non-zero
  * the line is tagged "[PQC]" so v1.85 post-quantum tests are visually
  * distinguishable from the classical fwTPM suite at a glance. */
@@ -840,6 +864,7 @@ static void test_fwtpm_getrandom(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Parse response: header(10) + TPM2B_DIGEST(2+N) */
     ParseRspHeader(gRsp, &rspTag, &rspSizeHdr, NULL);
@@ -3137,6 +3162,33 @@ static void test_fwtpm_readclock_counters(void)
     #define FWTPM_TEST_MLKEM_CT_SZ  768
 #endif
 
+/* Append the symmetric algorithm and the scheme that an RSA or ECC template
+ * with these attributes has to carry */
+static int PutKeyUseParms(byte* buf, int pos, UINT32 attributes,
+    UINT16 signScheme)
+{
+    if ((attributes & TPMA_OBJECT_restricted) != 0 &&
+            (attributes & TPMA_OBJECT_decrypt) != 0) {
+        PutU16BE(buf + pos, TPM_ALG_AES); pos += 2;
+        PutU16BE(buf + pos, 128); pos += 2;
+        PutU16BE(buf + pos, TPM_ALG_CFB); pos += 2;
+        PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2;
+    }
+    else if ((attributes & TPMA_OBJECT_restricted) != 0) {
+        PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2;
+        PutU16BE(buf + pos, signScheme); pos += 2;
+        PutU16BE(buf + pos, TPM_ALG_SHA256); pos += 2;
+        if (signScheme == TPM_ALG_ECDAA) {
+            PutU16BE(buf + pos, 0); pos += 2; /* count */
+        }
+    }
+    else {
+        PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2;
+        PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2;
+    }
+    return pos;
+}
+
 /* Build a minimal CreatePrimary command for RSA-2048 or ECC-256.
  * Uses password auth with empty password on owner hierarchy. An attributes
  * value of zero selects the default attributes for the requested key type. */
@@ -3183,12 +3235,8 @@ static int BuildCreatePrimaryCmdEx(byte* buf, TPM_ALG_ID algType,
         }
         PutU32BE(buf + pos, objectAttributes); pos += 4;
         PutU16BE(buf + pos, 0); pos += 2; /* authPolicy size = 0 */
-        /* TPMS_RSA_PARMS: symmetric(AES-128-CFB) + scheme(NULL) +
-         * keyBits + exponent */
-        PutU16BE(buf + pos, TPM_ALG_AES); pos += 2;  /* sym.algorithm */
-        PutU16BE(buf + pos, 128); pos += 2;           /* sym.keyBits */
-        PutU16BE(buf + pos, TPM_ALG_CFB); pos += 2;  /* sym.mode */
-        PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2;  /* scheme */
+        /* TPMS_RSA_PARMS: symmetric + scheme + keyBits + exponent */
+        pos = PutKeyUseParms(buf, pos, objectAttributes, TPM_ALG_RSASSA);
         PutU16BE(buf + pos, 2048); pos += 2;           /* keyBits */
         PutU32BE(buf + pos, 0); pos += 4;              /* exponent (0=default) */
         /* unique (TPM2B): size=0 (TPM generates) */
@@ -3202,12 +3250,8 @@ static int BuildCreatePrimaryCmdEx(byte* buf, TPM_ALG_ID algType,
         }
         PutU32BE(buf + pos, objectAttributes); pos += 4;
         PutU16BE(buf + pos, 0); pos += 2;                /* authPolicy = 0 */
-        /* TPMS_ECC_PARMS: symmetric(AES-128-CFB) + scheme(NULL) +
-         * curveID + kdf(NULL) */
-        PutU16BE(buf + pos, TPM_ALG_AES); pos += 2;
-        PutU16BE(buf + pos, 128); pos += 2;
-        PutU16BE(buf + pos, TPM_ALG_CFB); pos += 2;
-        PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2; /* scheme */
+        /* TPMS_ECC_PARMS: symmetric + scheme + curveID + kdf(NULL) */
+        pos = PutKeyUseParms(buf, pos, objectAttributes, TPM_ALG_ECDSA);
         PutU16BE(buf + pos, TPM_ECC_NIST_P256); pos += 2; /* curveID */
         PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2; /* kdf */
         /* unique: x(2+0) + y(2+0) */
@@ -4169,6 +4213,7 @@ static void test_fwtpm_mlkem_roundtrip(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Response: header | sharedSecret TPM2B | ciphertext TPM2B */
     pos = TPM2_HEADER_SIZE;
@@ -4201,6 +4246,7 @@ static void test_fwtpm_mlkem_roundtrip(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Response: header | paramSize (U32 because ST_SESSIONS) | sharedSecret */
     paramSzPos = TPM2_HEADER_SIZE;
@@ -4297,6 +4343,7 @@ static void RunEccDhkemRoundtrip(UINT16 curveID, UINT16 hashAlg,
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE;
     ssSz1 = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ((int)ssSz1 <= (int)sizeof(ss1), 1);
@@ -4324,6 +4371,7 @@ static void RunEccDhkemRoundtrip(UINT16 curveID, UINT16 hashAlg,
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     ssSz2 = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ((int)ssSz1, (int)ssSz2);
@@ -11707,10 +11755,11 @@ static void test_fwtpm_limited_attrs_rejected_all_paths(void)
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
     !defined(FWTPM_NO_NV)
 /* Build an ECC-P256 sign-capable primary with caller-supplied attributes
- * and no scheme bound at create time. Only consumed by the attestation
+ * and signScheme bound to a restricted one. Only consumed by the attestation
  * tests nested inside the NV-tests section, so gated to avoid
  * -Werror=unused-function in FWTPM_NO_ATTESTATION or FWTPM_NO_NV builds. */
-static int BuildCreatePrimaryEccSignCmd(byte* buf, UINT32 attributes)
+static int BuildCreatePrimaryEccSignCmd(byte* buf, UINT32 attributes,
+    UINT16 signScheme)
 {
     int pos = 0;
     int pubAreaStart, pubAreaLen;
@@ -11739,8 +11788,7 @@ static int BuildCreatePrimaryEccSignCmd(byte* buf, UINT32 attributes)
     PutU16BE(buf + pos, TPM_ALG_SHA256); pos += 2;
     PutU32BE(buf + pos, attributes); pos += 4;
     PutU16BE(buf + pos, 0); pos += 2; /* authPolicy */
-    PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2; /* sym.algorithm = NULL */
-    PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2; /* scheme = NULL */
+    pos = PutKeyUseParms(buf, pos, attributes, signScheme);
     PutU16BE(buf + pos, TPM_ECC_NIST_P256); pos += 2;
     PutU16BE(buf + pos, TPM_ALG_NULL); pos += 2; /* kdf */
     PutU16BE(buf + pos, 0); pos += 2; /* x */
@@ -11760,17 +11808,18 @@ static UINT32 CreatePrimaryEccSignHelper(FWTPM_CTX* ctx)
 {
     int cmdSz, rspSize = 0;
     /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
-    cmdSz = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472);
+    cmdSz = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472, TPM_ALG_NULL);
     FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     if (GetRspRC(gRsp) != TPM_RC_SUCCESS) return 0;
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
 
-static UINT32 CreatePrimaryEccSignRestrictedHelper(FWTPM_CTX* ctx)
+static UINT32 CreatePrimaryEccSignRestrictedHelper(FWTPM_CTX* ctx,
+    UINT16 signScheme)
 {
     int cmdSz, rspSize = 0;
     /* As above plus restricted: a valid attestation key (AIK) */
-    cmdSz = BuildCreatePrimaryEccSignCmd(gCmd, 0x00050472);
+    cmdSz = BuildCreatePrimaryEccSignCmd(gCmd, 0x00050472, signScheme);
     FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     if (GetRspRC(gRsp) != TPM_RC_SUCCESS) return 0;
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
@@ -15065,6 +15114,7 @@ static void CreateChildBlobs(FWTPM_CTX* ctx, UINT32 parent,
     AssertTrue(*pubSz <= sizeof(TPM2B_PUBLIC) - 2);   /* fits caller's buffer */
     AssertIntLE(pos + 2 + *pubSz, rspSize);          /* payload present */
     memcpy(pub, gRsp + pos, 2 + *pubSz);              /* keep the size prefix */
+    AssertTrailingByteRefused(ctx);
 }
 
 /* Load(parent, priv, pub) and return the response code */
@@ -15363,6 +15413,7 @@ static void ChangeAuthBlob(FWTPM_CTX* ctx, UINT32 objectH, UINT32 parentH,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(ctx);
     *privSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 4);
     AssertTrue(*privSz <= sizeof(TPM2B_PRIVATE));
     memcpy(priv, gRsp + TPM2_HEADER_SIZE + 6, *privSz);
@@ -17461,7 +17512,7 @@ static void test_fwtpm_quote_ecdaa_scheme(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    keyH = CreatePrimaryEccSignRestrictedHelper(&ctx);
+    keyH = CreatePrimaryEccSignRestrictedHelper(&ctx, TPM_ALG_ECDAA);
     AssertIntNE(keyH, 0);
 
     /* Build TPM2_Quote with ECDAA inScheme. */
@@ -17963,7 +18014,7 @@ static void test_fwtpm_quote_clockinfo_resetcount_nonzero(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    keyH = CreatePrimaryEccSignRestrictedHelper(&ctx);
+    keyH = CreatePrimaryEccSignRestrictedHelper(&ctx, TPM_ALG_ECDSA);
     AssertIntNE(keyH, 0);
 
     cmdSz = BuildQuoteCmd(gCmd, keyH);
@@ -22379,6 +22430,9 @@ static TPM_RC SendEcdhZGen(FWTPM_CTX* ctx, UINT32 keyH, const byte* x,
     memcpy(gCmd + pos, y, ySz); pos += ySz;
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        AssertTrailingByteRefused(ctx);
+    }
     return GetRspRC(gRsp);
 }
 
@@ -22546,6 +22600,7 @@ static void test_fwtpm_rsa_credential_oaep_label(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE;
     blobSz = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ(blobSz <= sizeof(blob), 1);
@@ -22577,6 +22632,7 @@ static void test_fwtpm_rsa_credential_oaep_label(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     outSz = GetU16BE(gRsp + pos); pos += 2;
     AssertIntEQ((int)outSz, (int)sizeof(credential));
@@ -23222,6 +23278,7 @@ static TPM_RC DupSend(FWTPM_CTX* ctx, UINT32 objH, UINT32 newParentH,
         PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
     }
     PutU32BE(gCmd + 2, (UINT32)pos);
+    AssertTrailingByteRefused(ctx);
     rspSize = 0;
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     rc = GetRspRC(gRsp);
@@ -23267,7 +23324,9 @@ static TPM_RC DupImport(FWTPM_CTX* ctx, UINT32 parentH, const byte* key,
     PutU16BE(gCmd + pos, symAlg); pos += 2;
     if (symAlg != TPM_ALG_NULL) {
         PutU16BE(gCmd + pos, keyBits); pos += 2;
-        PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
+        if (symAlg != TPM_ALG_XOR) {
+            PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
+        }
     }
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
@@ -23277,6 +23336,7 @@ static TPM_RC DupImport(FWTPM_CTX* ctx, UINT32 parentH, const byte* key,
         blob->privSz = GetU16BE(gRsp + pos); pos += 2;
         AssertTrue(blob->privSz <= sizeof(blob->priv));
         memcpy(blob->priv, gRsp + pos, blob->privSz);
+        AssertTrailingByteRefused(ctx);
     }
     return rc;
 }
@@ -23805,6 +23865,7 @@ static void test_fwtpm_duplicate_rewrap_import(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     gDup.dupSz = GetU16BE(gRsp + pos); pos += 2;
     AssertTrue(gDup.dupSz <= sizeof(gDup.dup));
@@ -23878,6 +23939,9 @@ static void test_fwtpm_duplicate_import_rejections(void)
         &gDup), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
     AssertIntEQ(DupImport(&ctx, parentH, gDupInnerKey, 16, TPM_ALG_NULL, 0,
         &gDup), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+    /* XOR has a hash algorithm in place of keyBits and mode */
+    AssertIntEQ(DupImport(&ctx, parentH, gDupInnerKey, 16, TPM_ALG_XOR,
+        TPM_ALG_SHA256, &gDup), TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_5);
     AssertIntEQ(DupImport(&ctx, parentH, gDupInnerKey, 16, TPM_ALG_AES, 128,
         &gDup), TPM_RC_SUCCESS);
 
@@ -37697,6 +37761,7 @@ static void test_fwtpm_ecc_encrypt(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
 
     /* Response: C1 || C2 || C3 */
     pos = TPM2_HEADER_SIZE;
@@ -37722,6 +37787,7 @@ static void test_fwtpm_ecc_encrypt(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertTrailingByteRefused(&ctx);
     pos = TPM2_HEADER_SIZE + 4;
     AssertIntEQ(GetU16BE(gRsp + pos), msgSz);
     AssertIntEQ(memcmp(gRsp + pos + 2, msg, msgSz), 0);
@@ -40324,7 +40390,7 @@ static void PcrAttestLastSha256LeftOut(FWTPM_CTX* ctx)
     int pos, rspSize = 0;
 
     /* creationPCR is the last parameter */
-    pos = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472);
+    pos = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472, TPM_ALG_NULL);
     PutU32BE(gCmd + pos - 4, 1);
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
     gCmd[pos++] = PCR_SELECT_MAX;
@@ -46465,7 +46531,8 @@ static void TruncSnapshot(const FWTPM_CTX* ctx, UINT32 sessH,
 /* Sends cc with every parameter length short of the whole and expects each
  * to be refused, with TPM_RC_INSUFFICIENT for the first parameter cut off or
  * the TPM_RC_COMMAND_SIZE some handlers return for a short parameter, and no
- * change. ends holds where each parameter ends. Then sends the whole
+ * change. ends holds where each parameter ends. A byte after the last
+ * parameter has to be refused with no change too. Then sends the whole
  * command. */
 static TPM_RC SendTruncatedParams(FWTPM_CTX* ctx, UINT32 cc,
     const UINT32* handles, int n, int nAuth, UINT32 sessH,
@@ -46473,9 +46540,11 @@ static TPM_RC SendTruncatedParams(FWTPM_CTX* ctx, UINT32 cc,
 {
     TruncState before, after;
     TPM_RC rc, expect;
+    byte longer[256];
     int paramsSz = ends[nEnds - 1];
     int i, k = 0;
 
+    AssertTrue(paramsSz < (int)sizeof(longer));
     for (i = 0; i < paramsSz; i++) {
         while (ends[k] <= i) {
             k++;
@@ -46493,6 +46562,21 @@ static TPM_RC SendTruncatedParams(FWTPM_CTX* ctx, UINT32 cc,
         TruncSnapshot(ctx, sessH, &after);
         AssertIntEQ(memcmp(&before, &after, sizeof(before)), 0);
     }
+
+    memcpy(longer, params, paramsSz);
+    longer[paramsSz] = 0;
+    AssertIntEQ(FWTPM_Clock_Update(ctx), 0);
+    TruncSnapshot(ctx, sessH, &before);
+    rc = SendHandleParams(ctx, cc, handles, n, nAuth, NULL, 0, longer,
+        paramsSz + 1);
+    if ((rc & ~(TPM_RC)0xF40) != TPM_RC_SIZE) {
+        printf("CC 0x%x, trailing byte: rc 0x%x\n", (unsigned)cc,
+            (unsigned)rc);
+    }
+    AssertIntEQ(rc & ~(TPM_RC)0xF40, TPM_RC_SIZE);
+    TruncSnapshot(ctx, sessH, &after);
+    AssertIntEQ(memcmp(&before, &after, sizeof(before)), 0);
+
     return SendHandleParams(ctx, cc, handles, n, nAuth, NULL, 0, params,
         paramsSz);
 }
@@ -46796,6 +46880,486 @@ static void test_fwtpm_truncated_params(void)
     (void)sessH;
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Truncated parameters:", 0);
+}
+
+#if IMPLEMENTATION_PCR > 16
+/* Commands without parameters refuse a trailing byte and stay without effect,
+ * and a session with a reserved attribute bit is refused (Part 2 Sec.8.4) */
+static void test_fwtpm_trailing_and_reserved_bits(void)
+{
+    static const byte extra[] = { 0 };
+    static const byte event[] = { 0, 1, 0x5A };
+    static const byte resBits[] = { 0x08, 0x10 };
+    FWTPM_CTX ctx;
+    byte pcr[FWTPM_PCR_SIZE];
+    UINT32 h[2];
+    int i, pos, rspSize;
+#ifndef FWTPM_NO_NV
+    UINT32 nvIdx = 0x01500063;
+    byte count;
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    h[0] = 16;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_PCR_Event, h, 1, 1, NULL, 0,
+        event, (int)sizeof(event)), TPM_RC_SUCCESS);
+    memcpy(pcr, ctx.pcrDigest[16], sizeof(pcr));
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_PCR_Reset, h, 1, 1, NULL, 0,
+        extra, 1), TPM_RC_SIZE);
+    AssertIntEQ(memcmp(pcr, ctx.pcrDigest[16], sizeof(pcr)), 0);
+
+    /* The attribute byte follows the handle, session handle and nonce */
+    for (i = 0; i < (int)sizeof(resBits); i++) {
+        AssertIntEQ(SendHandleParams(&ctx, TPM_CC_PCR_Reset, h, 1, 1, NULL,
+            0, extra, 1), TPM_RC_SIZE);
+        pos = (int)GetU32BE(gCmd + 2) - 1;
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        gCmd[TPM2_HEADER_SIZE + 4 + 4 + 4 + 2] = resBits[i];
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_RESERVED_BITS | TPM_RC_S |
+            TPM_RC_1);
+        AssertIntEQ(memcmp(pcr, ctx.pcrDigest[16], sizeof(pcr)), 0);
+    }
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_PCR_Reset, h, 1, 1, NULL, 0,
+        NULL, 0), TPM_RC_SUCCESS);
+    AssertIntNE(memcmp(pcr, ctx.pcrDigest[16], sizeof(pcr)), 0);
+
+#ifndef FWTPM_NO_NV
+    pos = BuildNvDefineCmd(gCmd, nvIdx, 8, TPMA_NV_OWNERWRITE |
+        TPMA_NV_OWNERREAD | TPMA_NV_NO_DA | ((UINT32)TPM_NT_COUNTER << 4));
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    h[0] = TPM_RH_OWNER;
+    h[1] = nvIdx;
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_NV_Increment, h, 2, 1, NULL, 0,
+        extra, 1), TPM_RC_SIZE);
+    for (i = 0; i < FWTPM_MAX_NV_INDICES; i++) {
+        if (ctx.nvIndices[i].inUse &&
+                ctx.nvIndices[i].nvPublic.nvIndex == nvIdx) {
+            break;
+        }
+    }
+    AssertTrue(i < FWTPM_MAX_NV_INDICES);
+    AssertIntEQ(ctx.nvIndices[i].written, 0);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_NV_Increment, h, 2, 1, NULL, 0,
+        NULL, 0), TPM_RC_SUCCESS);
+    count = ctx.nvIndices[i].data[7];
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_NV_Increment, h, 2, 1, NULL, 0,
+        extra, 1), TPM_RC_SIZE);
+    AssertTrue(ctx.nvIndices[i].data[7] == count);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_NV_UndefineSpace, h, 2, 1, NULL,
+        0, extra, 1), TPM_RC_SIZE);
+    AssertIntEQ(ctx.nvIndices[i].inUse, 1);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_NV_UndefineSpace, h, 2, 1, NULL,
+        0, NULL, 0), TPM_RC_SUCCESS);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Trailing bytes and reserved bits:", 0);
+}
+#endif /* IMPLEMENTATION_PCR > 16 */
+
+#if !defined(FWTPM_NO_HASH_CMDS) && !defined(FWTPM_NO_PARAM_ENC) && \
+    FWTPM_MAX_SESSIONS >= 2
+/* A session for audit or parameter encryption is not a trailing byte of a
+ * command that needs no authorization and has no parameters */
+static void test_fwtpm_audit_session_without_params(void)
+{
+    static const UINT32 codes[] = {
+    #ifndef FWTPM_NO_CLOCK
+        TPM_CC_ReadClock,
+    #endif
+    #ifndef FWTPM_NO_POLICY
+        TPM_CC_PolicyRestart,
+    #endif
+    #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
+        TPM_CC_ECDH_KeyGen,
+    #endif
+        TPM_CC_GetTestResult
+    };
+    const UINT8 attrs = TPMA_SESSION_audit | TPMA_SESSION_continueSession;
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    byte cp[4 + sizeof(TPMU_NAME)], cpHash[WC_SHA256_DIGEST_SIZE];
+    byte nonce[WC_SHA256_DIGEST_SIZE], mac[WC_SHA256_DIGEST_SIZE];
+    UINT32 handle, sessH;
+    int i, extra, pos, cpSz, nHandles, rspSize;
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
+    UINT32 keyH;
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    memset(nonce, 0x5C, sizeof(nonce));
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
+    pos = BuildCreatePrimaryCmdEx(gCmd, TPM_ALG_ECC, 0x00020472);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+#endif
+    pos = BuildStartAuthSessionCmd(gCmd, TPM_SE_HMAC, TPM_ALG_SHA256);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    sessH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    sess = &ctx.sessions[0];
+    AssertIntEQ(sess->handle, sessH);
+    pos = BuildStartAuthSessionCmd(gCmd, TPM_SE_POLICY, TPM_ALG_SHA256);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    for (i = 0; i < (int)(sizeof(codes) / sizeof(codes[0])); i++) {
+        nHandles = 0;
+        PutU32BE(cp, codes[i]); cpSz = 4;
+        if (codes[i] == TPM_CC_PolicyRestart) {
+            handle = ctx.sessions[1].handle;
+            nHandles = 1;
+            PutU32BE(cp + cpSz, handle); cpSz += 4;
+        }
+    #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
+        if (codes[i] == TPM_CC_ECDH_KeyGen) {
+            handle = keyH;
+            nHandles = 1;
+            memcpy(cp + cpSz, ctx.objects[0].name.name,
+                ctx.objects[0].name.size);
+            cpSz += ctx.objects[0].name.size;
+        }
+    #endif
+        for (extra = 1; extra >= 0; extra--) {
+            cp[cpSz] = 0;
+            AssertIntEQ(wc_Sha256Hash(cp, cpSz + extra, cpHash), 0);
+            ComputeAuthHmac(NULL, 0, cpHash, nonce, sizeof(nonce),
+                sess->nonceTPM.buffer, sess->nonceTPM.size, NULL, 0, attrs,
+                mac);
+            /* Without the two parameter bytes that the builder adds */
+            pos = BuildHmacSessionCmd(codes[i], nHandles, &handle, 0, sessH,
+                nonce, sizeof(nonce), attrs, mac, sizeof(mac)) - 2 + extra;
+            PutU32BE(gCmd + 2, (UINT32)pos);
+            rspSize = 0;
+            FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+            AssertIntEQ(GetRspRC(gRsp), extra ? TPM_RC_SIZE :
+                TPM_RC_SUCCESS);
+        }
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Audit session without parameters:", 0);
+}
+#endif /* !FWTPM_NO_HASH_CMDS && !FWTPM_NO_PARAM_ENC && sessions >= 2 */
+
+/* The scheme and symmetric algorithm that go with an RSA or ECC key's use
+ * (Part 2 Tables 228 and 229 of v1.85), and the reserved attribute bits */
+static void test_fwtpm_asym_template_rules(void)
+{
+    enum { NONE, SIGN, ENC };
+    #define FW_RC_SCHEME (TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2)
+    #define FW_RC_SYM    (TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2)
+    #define FW_RC_BITS   (TPM_RC_RESERVED_BITS | TPM_RC_P | TPM_RC_2)
+    static const struct {
+        UINT32 attributes;
+        byte scheme;
+        byte sym;
+        TPM_RC rc;
+    } cases[] = {
+        { 0x00040472, NONE, 0, TPM_RC_SUCCESS }, /* sign */
+        { 0x00040472, SIGN, 0, TPM_RC_SUCCESS },
+        { 0x00040472, ENC,  0, FW_RC_SCHEME },
+        { 0x00040472, NONE, 1, FW_RC_SYM },
+        { 0x00050472, SIGN, 0, TPM_RC_SUCCESS }, /* restricted sign */
+        { 0x00050472, NONE, 0, FW_RC_SCHEME },
+        { 0x00050472, ENC,  0, FW_RC_SCHEME },
+        { 0x00050472, SIGN, 1, FW_RC_SYM },
+        { 0x00020472, NONE, 0, TPM_RC_SUCCESS }, /* decrypt */
+        { 0x00020472, ENC,  0, TPM_RC_SUCCESS },
+        { 0x00020472, SIGN, 0, FW_RC_SCHEME },
+        { 0x00020472, NONE, 1, FW_RC_SYM },
+        { 0x00030472, NONE, 1, TPM_RC_SUCCESS }, /* parent */
+        { 0x00030472, NONE, 0, FW_RC_SYM },
+        { 0x00030472, ENC,  1, FW_RC_SCHEME },
+        { 0x00060472, NONE, 0, TPM_RC_SUCCESS }, /* sign and decrypt */
+        { 0x00060472, SIGN, 0, FW_RC_SCHEME },
+        { 0x00060472, ENC,  0, FW_RC_SCHEME },
+        { 0x00040473, NONE, 0, FW_RC_BITS },
+        { 0x0004047A, NONE, 0, FW_RC_BITS },
+        { 0x00041472, NONE, 0, FW_RC_BITS },
+        { 0x80040472, NONE, 0, FW_RC_BITS }
+    };
+    static const UINT16 types[] = {
+    #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+        TPM_ALG_RSA,
+    #endif
+    #ifdef HAVE_ECC
+        TPM_ALG_ECC,
+    #endif
+        TPM_ALG_NULL
+    };
+    FWTPM_CTX ctx;
+    UINT16 scheme;
+    int i, t, pos, rspSize;
+    TPM_RC rc;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (t = 0; types[t] != TPM_ALG_NULL; t++) {
+        for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+            BuildCreatePrimaryCmdEx(gCmd, types[t], cases[i].attributes);
+            /* Rewrite the template after its empty authPolicy */
+            pos = TPM2_HEADER_SIZE + 4 + 13 + 6 + 2 + 2 + 2 + 4 + 2;
+            if (cases[i].sym) {
+                PutU16BE(gCmd + pos, TPM_ALG_AES); pos += 2;
+                PutU16BE(gCmd + pos, 128); pos += 2;
+                PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
+            }
+            else {
+                PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+            }
+            scheme = TPM_ALG_NULL;
+            if (cases[i].scheme == SIGN) {
+                scheme = (types[t] == TPM_ALG_RSA) ? TPM_ALG_RSASSA :
+                    TPM_ALG_ECDSA;
+            }
+            else if (cases[i].scheme == ENC) {
+                scheme = (types[t] == TPM_ALG_RSA) ? TPM_ALG_OAEP :
+                    TPM_ALG_ECDH;
+            }
+            PutU16BE(gCmd + pos, scheme); pos += 2;
+            if (scheme != TPM_ALG_NULL) {
+                PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+            }
+            if (types[t] == TPM_ALG_RSA) {
+                PutU16BE(gCmd + pos, 2048); pos += 2;
+                PutU32BE(gCmd + pos, 0); pos += 4;
+                PutU16BE(gCmd + pos, 0); pos += 2;
+            }
+            else {
+                PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+                PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+                PutU32BE(gCmd + pos, 0); pos += 4;
+            }
+            PutU16BE(gCmd + 33, (UINT16)(pos - 35));
+            PutU16BE(gCmd + pos, 0); pos += 2; /* outsideInfo */
+            PutU32BE(gCmd + pos, 0); pos += 4; /* creationPCR */
+            PutU32BE(gCmd + 2, (UINT32)pos);
+
+            rspSize = 0;
+            FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+            rc = GetRspRC(gRsp);
+            if (rc != cases[i].rc) {
+                printf("type 0x%x case %d: rc 0x%x, expected 0x%x\n",
+                    types[t], i, (unsigned)rc, (unsigned)cases[i].rc);
+            }
+            AssertIntEQ(rc, cases[i].rc);
+            if (rc == TPM_RC_SUCCESS) {
+                FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+            }
+        }
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA and ECC template rules:", 0);
+}
+
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+/* RSA_Encrypt or RSA_Decrypt with an empty password for the latter. The
+ * result is left in out when it succeeds. */
+static TPM_RC SendRsaCrypt(FWTPM_CTX* ctx, UINT32 cc, UINT32 keyH,
+    const byte* in, int inSz, UINT16 scheme, UINT16 hashAlg,
+    const byte* label, int labelSz, byte* out, int* outSz)
+{
+    byte params[2 + 512 + 6 + 16];
+    int pos = 0, rspPos = TPM2_HEADER_SIZE;
+    int nAuth = (cc == TPM_CC_RSA_Decrypt) ? 1 : 0;
+    TPM_RC rc;
+
+    AssertTrue(inSz <= 512 && labelSz <= 16);
+    PutU16BE(params + pos, (UINT16)inSz); pos += 2;
+    if (inSz > 0) {
+        memcpy(params + pos, in, inSz); pos += inSz;
+    }
+    PutU16BE(params + pos, scheme); pos += 2;
+    if (scheme != TPM_ALG_NULL && scheme != TPM_ALG_RSAES) {
+        PutU16BE(params + pos, hashAlg); pos += 2;
+    }
+    PutU16BE(params + pos, (UINT16)labelSz); pos += 2;
+    if (labelSz > 0) {
+        memcpy(params + pos, label, labelSz); pos += labelSz;
+    }
+    rc = SendHandleParams(ctx, cc, &keyH, 1, nAuth, NULL, 0, params, pos);
+    if (rc == TPM_RC_SUCCESS) {
+        rspPos += nAuth * 4;
+        *outSz = GetU16BE(gRsp + rspPos);
+        AssertTrue(*outSz <= 256);
+        memcpy(out, gRsp + rspPos + 2, *outSz);
+        AssertTrailingByteRefused(ctx);
+    }
+    return rc;
+}
+
+/* The padding schemes, message limits and response codes of RSA_Encrypt and
+ * RSA_Decrypt (Part 3 Sec.14.2 and 14.3) */
+static void test_fwtpm_rsa_crypt_limits(void)
+{
+    static const struct {
+        UINT16 scheme;
+        int maxSz;
+    } limits[] = {
+        { TPM_ALG_RSAES, 256 - 11 },
+        { TPM_ALG_OAEP, 256 - 2 * 32 - 2 }
+    };
+    static const byte label[] = { 'L', 0 };
+    static const int rawSz[] = { 1, 2, 190, 255 };
+    FWTPM_CTX ctx;
+    FWTPM_Object* obj;
+    byte msg[257], cipher[256], plain[256];
+    int i, k, cipherSz, plainSz, rspSize = 0;
+    UINT32 keyH;
+    UINT16 scheme;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    k = BuildCreatePrimaryCmdEx(gCmd, TPM_ALG_RSA, 0x00020472);
+    FWTPM_ProcessCommand(&ctx, gCmd, k, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    obj = &ctx.objects[0];
+    AssertIntEQ(obj->handle, keyH);
+    memset(msg, 0x6D, sizeof(msg));
+
+    for (i = 0; i < 2; i++) {
+        scheme = limits[i].scheme;
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg,
+            limits[i].maxSz, scheme, TPM_ALG_SHA256, label, 2, cipher,
+            &cipherSz), TPM_RC_SUCCESS);
+        AssertIntEQ(cipherSz, 256);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+            scheme, TPM_ALG_SHA256, label, 2, plain, &plainSz),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(plainSz, limits[i].maxSz);
+        AssertIntEQ(memcmp(plain, msg, plainSz), 0);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg,
+            limits[i].maxSz + 1, scheme, TPM_ALG_SHA256, NULL, 0, cipher,
+            &cipherSz), TPM_RC_VALUE);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 0,
+            scheme, TPM_ALG_SHA256, NULL, 0, cipher, &cipherSz),
+            TPM_RC_VALUE);
+
+        /* Ciphertext of the wrong size, above the modulus and corrupted */
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 255,
+            scheme, TPM_ALG_SHA256, NULL, 0, plain, &plainSz), TPM_RC_SIZE);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, NULL, 0,
+            scheme, TPM_ALG_SHA256, NULL, 0, plain, &plainSz), TPM_RC_SIZE);
+        memset(plain, 0xFF, sizeof(plain));
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, plain, 256,
+            scheme, TPM_ALG_SHA256, NULL, 0, plain, &plainSz), TPM_RC_SIZE);
+        cipher[255] ^= 1;
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+            scheme, TPM_ALG_SHA256, label, 2, plain, &plainSz),
+            TPM_RC_VALUE);
+    }
+
+    /* The modulus itself is out of range */
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH,
+        obj->pub.unique.rsa.buffer, 256, TPM_ALG_RSAES, 0, NULL, 0, plain,
+        &plainSz), TPM_RC_SIZE);
+
+#ifdef WC_RSA_NO_PADDING
+    /* Without padding the message is an integer below the modulus */
+    for (i = 0; i < (int)(sizeof(rawSz) / sizeof(rawSz[0])); i++) {
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg,
+            rawSz[i], TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(cipherSz, 256);
+        AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+            TPM_ALG_NULL, 0, NULL, 0, plain, &plainSz), TPM_RC_SUCCESS);
+        AssertIntEQ(plainSz, 256);
+        for (k = 0; k < 256; k++) {
+            AssertIntEQ(plain[k], (k < 256 - rawSz[i]) ? 0 : 0x6D);
+        }
+    }
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH,
+        obj->pub.unique.rsa.buffer, 256, TPM_ALG_NULL, 0, NULL, 0, cipher,
+        &cipherSz), TPM_RC_SIZE);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 257,
+        TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz), TPM_RC_SIZE);
+#else
+    (void)rawSz;
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+#endif
+
+    /* A signing scheme, a NULL hash and a label without its terminator */
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_RSASSA, TPM_ALG_SHA256, NULL, 0, cipher, &cipherSz),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, msg, 256,
+        TPM_ALG_RSASSA, TPM_ALG_SHA256, NULL, 0, plain, &plainSz),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_OAEP, TPM_ALG_NULL, NULL, 0, cipher, &cipherSz),
+        TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_RSAES, 0, label, 1, cipher, &cipherSz),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_3);
+
+    /* The scheme of the key takes no other scheme or hash */
+    obj->pub.parameters.rsaDetail.scheme.scheme = TPM_ALG_OAEP;
+    obj->pub.parameters.rsaDetail.scheme.details.anySig.hashAlg =
+        TPM_ALG_SHA256;
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_RSAES, 0, NULL, 0, cipher, &cipherSz),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+#ifdef WOLFSSL_SHA384
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_OAEP, TPM_ALG_SHA384, NULL, 0, cipher, &cipherSz),
+        TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+#endif
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Encrypt, keyH, msg, 2,
+        TPM_ALG_NULL, 0, NULL, 0, cipher, &cipherSz), TPM_RC_SUCCESS);
+    AssertIntEQ(SendRsaCrypt(&ctx, TPM_CC_RSA_Decrypt, keyH, cipher, 256,
+        TPM_ALG_OAEP, TPM_ALG_SHA256, NULL, 0, plain, &plainSz),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(plainSz, 2);
+
+    FlushHandle(&ctx, keyH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA_Encrypt/Decrypt limits and codes:", 0);
+}
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
+
+/* A created object needs a Name, so nameAlg cannot be NULL */
+static void test_fwtpm_create_name_alg_null(void)
+{
+    static const UINT16 types[] = {
+    #ifndef NO_RSA
+        TPM_ALG_RSA,
+    #endif
+    #ifdef HAVE_ECC
+        TPM_ALG_ECC,
+    #endif
+        TPM_ALG_NULL
+    };
+    FWTPM_CTX ctx;
+    int i, pos, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    for (i = 0; types[i] != TPM_ALG_NULL; i++) {
+        pos = BuildCreatePrimaryCmdEx(gCmd, types[i], 0x00040472);
+        PutU16BE(gCmd + 37, TPM_ALG_NULL);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
+    }
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("CreatePrimary nameAlg NULL:", 0);
 }
 
 #ifdef HAVE_ECC
@@ -48243,6 +48807,18 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_parameter_numbers();
     test_fwtpm_truncated_params();
+#if IMPLEMENTATION_PCR > 16
+    test_fwtpm_trailing_and_reserved_bits();
+#endif
+#if !defined(FWTPM_NO_HASH_CMDS) && !defined(FWTPM_NO_PARAM_ENC) && \
+    FWTPM_MAX_SESSIONS >= 2
+    test_fwtpm_audit_session_without_params();
+#endif
+    test_fwtpm_asym_template_rules();
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+    test_fwtpm_rsa_crypt_limits();
+#endif
+    test_fwtpm_create_name_alg_null();
     test_fwtpm_xor_scheme_kdf();
 #ifdef HAVE_ECC
     test_fwtpm_sign_ticket_codes();

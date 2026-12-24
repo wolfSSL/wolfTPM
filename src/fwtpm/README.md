@@ -378,7 +378,7 @@ The eight v1.85 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`,
 `TPM2_SignSequenceComplete`, `TPM2_VerifySequenceStart`,
 `TPM2_VerifySequenceComplete`) are implemented under `--enable-pqc`
 (alias `--enable-v185`). See "v1.85 Limitations / Scope" below for the
-documented PQC-only restriction.
+key types that each one takes.
 
 | Spec Version | Total Commands | Implemented | Missing | Coverage |
 |-------------|---------------|-------------|---------|----------|
@@ -538,20 +538,18 @@ list applies. That case surfaces as `TPM_RC_HASH`.
 
 ### v1.85 Limitations / Scope
 
-The following v1.85 commands are implemented for **post-quantum keys only**;
-non-PQC key types are rejected with `TPM_RC_KEY` / `TPM_RC_SCHEME` even when
-the v1.85 spec defines them generically:
+The v1.85 commands take classical keys as well as post-quantum ones:
 
-- `TPM2_Encapsulate` / `TPM2_Decapsulate` — ML-KEM only. ECC DHKEM (Table 100
-  `ecdh` arm with non-NULL KDF) is not implemented.
 - `TPM2_SignSequenceStart` / `VerifySequenceStart` /
-  `SignSequenceComplete` / `VerifySequenceComplete` — ML-DSA and Hash-ML-DSA
-  only. Classical schemes (RSASSA, RSAPSS, ECDSA, SM2, ECSCHNORR, HMAC) that
-  the spec also permits via these commands are not supported.
-- `TPM2_SignDigest` / `TPM2_VerifyDigestSignature` — ML-DSA and Hash-ML-DSA
-  only. Classical digest signing (RSASSA, RSAPSS, ECDSA) over these new
-  commands is not supported; use the existing `TPM2_Sign` /
-  `TPM2_VerifySignature` commands for those schemes.
+  `SignSequenceComplete` / `VerifySequenceComplete`: RSA and ECC signing keys
+  with a scheme, and HMAC keys.
+- `TPM2_SignDigest` / `TPM2_VerifyDigestSignature`: RSA and ECC signing keys
+  with a scheme.
+- `TPM2_Encapsulate` / `TPM2_Decapsulate`: ECC keys with an HKDF `kdf` (DHKEM),
+  when wolfCrypt is built with `HAVE_HKDF`.
+
+External mu for ML-DSA is not supported: a key with `allowExternalMu` set is
+refused with `TPM_RC_EXT_MU`.
 
 Clock persistence requires a clock HAL returning milliseconds since the current
 power-on. The standalone server registers a monotonic host clock. Server loops

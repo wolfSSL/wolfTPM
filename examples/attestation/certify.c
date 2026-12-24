@@ -151,6 +151,11 @@ int TPM2_Certify_Example(void* userCtx, int argc, char *argv[])
         goto exit;
     }
     printf("wolfTPM2_Init: success\n");
+#ifndef WOLFTPM_NO_RETRY
+    /* The first use of a key without noDA can return TPM_RC_RETRY */
+    rc = TPM2_SetCommandRetries(&dev.ctx, 3);
+    if (rc != TPM_RC_SUCCESS) goto exit;
+#endif
 
     /* Read public information for each handle */
     rc = wolfTPM2_ReadPublicKey(&dev, &certify, certifyHandle);

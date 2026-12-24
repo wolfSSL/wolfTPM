@@ -529,6 +529,36 @@ static TPM_RC FwParamRead(const TPM2_Packet* cmd, TPM_RC index)
         TPM_RC_SUCCESS;
 }
 
+/* A command holds nothing after its last parameter. The dispatcher checks
+ * this again after the handler, too late for one that changes state. */
+static TPM_RC FwCmdEnd(const TPM2_Packet* cmd)
+{
+    return (!cmd->overflow && cmd->pos != cmd->size) ? TPM_RC_SIZE :
+        TPM_RC_SUCCESS;
+}
+
+/* FwParamRead for the last parameter of a command. */
+static TPM_RC FwParamLast(const TPM2_Packet* cmd, TPM_RC index)
+{
+    TPM_RC rc = FwParamRead(cmd, index);
+
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    return rc;
+}
+
+/* FwSkipAuthArea for a command without parameters. */
+static TPM_RC FwSkipAuthLast(TPM2_Packet* cmd, int cmdSize, UINT16 cmdTag)
+{
+    TPM_RC rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    return rc;
+}
+
 /* When a command ends inside the parameter just parsed, the reference
  * refuses an unknown algorithm selector in it that arrived whole, ahead of
  * the fields after it that are missing. rc is the code for a selector at
@@ -641,6 +671,9 @@ static TPM_RC FwPublicSelectorRc(const TPMT_PUBLIC* area, int* pos)
         alg == TPM_ALG_HKDF) ? 0 : TPM_RC_KDF;
 }
 
+/* TPMA_OBJECT bits 0, 3, 15:12 and 31:20 are reserved (Part 2 Sec.8.3) */
+#define FWTPM_OBJECT_RESERVED_ATTR_MASK 0xFFF0F009UL
+
 static TPM_RC FwParsePublic(TPM2_Packet* cmd, TPM2B_PUBLIC* pub,
     TPM_RC index)
 {
@@ -649,7 +682,12 @@ static TPM_RC FwParsePublic(TPM2_Packet* cmd, TPM2B_PUBLIC* pub,
 
     TPM2_Packet_ParsePublic(cmd, pub);
     rc = FwPublicSelectorRc(&pub->publicArea, &selPos);
-    return FwSelectorRead(cmd, selPos, rc, index);
+    rc = FwSelectorRead(cmd, selPos, rc, index);
+    if (rc == 0 && (pub->publicArea.objectAttributes &
+            FWTPM_OBJECT_RESERVED_ATTR_MASK) != 0) {
+        rc = TPM_RC_RESERVED_BITS | TPM_RC_P | index;
+    }
+    return rc;
 }
 
 static TPM_RC FwValidatePcrSelection(TPM2_Packet* cmd, int cmdSize)
@@ -1625,6 +1663,9 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     if (rc == 0 && !ctx->powerOn) {
         rc = TPM_RC_FAILURE;
@@ -1962,6 +2003,9 @@ static TPM_RC FwCmd_Shutdown(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* A staged PCR_Allocate needs a TPM Reset, so the state cannot be saved
      * for a Resume (Part 3 Sec.22.5). */
@@ -2012,6 +2056,9 @@ static TPM_RC FwCmd_SelfTest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         fullTest = FwGetU8(cmd);
         if (fullTest > 1) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+        }
+        else {
+            rc = FwCmdEnd(cmd);
         }
 
     #ifdef DEBUG_WOLFTPM
@@ -2113,10 +2160,14 @@ static TPM_RC FwCmd_IncrementalSelfTest(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 static TPM_RC FwCmd_GetTestResult(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
 {
+    TPM_RC rc;
     UINT32 testResult;
     int paramSzPos;
 
-    (void)cmd; (void)cmdSize;
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
+    if (rc != 0) {
+        return rc;
+    }
 
     /* Report NEEDS_TEST until TPM2_SelfTest has completed successfully */
     testResult = ctx->selfTestRun ? TPM_RC_SUCCESS : TPM_RC_NEEDS_TEST;
@@ -2144,6 +2195,9 @@ static TPM_RC FwCmd_GetRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     if (rc == 0) {
         bytesRequested = FwGetU16(cmd);
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         if (bytesRequested > FWTPM_MAX_RANDOM_BYTES) {
             bytesRequested = FWTPM_MAX_RANDOM_BYTES;
         }
@@ -2198,6 +2252,9 @@ static TPM_RC FwCmd_StirRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         else if (cmd->pos + inDataSize > cmdSize) {
             rc = TPM_RC_INSUFFICIENT | TPM_RC_P | TPM_RC_1;
         }
+        else if (cmd->pos + inDataSize != cmdSize) {
+            rc = TPM_RC_SIZE;
+        }
     }
 
     if (rc == 0) {
@@ -2227,6 +2284,7 @@ static TPM_RC FwCmd_StirRandom(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     if (rc == 0) {
+        cmd->pos += inDataSize;
         FwRspNoParams(rsp, cmdTag);
     }
 
@@ -3528,7 +3586,10 @@ static TPM_RC FwTestCreateParms(const TPMT_PUBLIC* pub)
     TPM_RC rc = TPM_RC_SUCCESS;
 
     /* The symmetric definition unmarshals before the key size or curve */
-    if (pub->type == TPM_ALG_RSA) {
+    if (pub->nameAlg == TPM_ALG_NULL) {
+        rc = TPM_RC_HASH;
+    }
+    else if (pub->type == TPM_ALG_RSA) {
         rc = FwTestSymDef(&pub->parameters.rsaDetail.symmetric);
     }
     else if (pub->type == TPM_ALG_ECC) {
@@ -3783,6 +3844,50 @@ static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
     return rc;
 }
 
+/* The scheme and the symmetric algorithm that an RSA or ECC key may carry
+ * for its use (Part 2 Sec.12.2.3.4 and 12.2.3.5). */
+static TPM_RC FwValidateAsymScheme(const TPMT_PUBLIC* pub)
+{
+    TPM_RC rc = TPM_RC_TYPE;
+    UINT16 alg = pub->parameters.asymDetail.scheme.scheme;
+    int restricted = (pub->objectAttributes & TPMA_OBJECT_restricted) != 0;
+    int sign = (pub->objectAttributes & TPMA_OBJECT_sign) != 0;
+    int decrypt = (pub->objectAttributes & TPMA_OBJECT_decrypt) != 0;
+    int signScheme;
+
+#ifndef NO_RSA
+    if (pub->type == TPM_ALG_RSA) {
+        rc = FwTestRsaScheme(&pub->parameters.rsaDetail.scheme);
+    }
+#endif
+#ifdef HAVE_ECC
+    if (pub->type == TPM_ALG_ECC) {
+        rc = FwTestEccScheme(&pub->parameters.eccDetail.scheme);
+    }
+#endif
+    if (rc == 0 && alg == TPM_ALG_NULL) {
+        /* Only a restricted signing key has to name its scheme */
+        if (restricted && sign && !decrypt) {
+            rc = TPM_RC_SCHEME;
+        }
+    }
+    else if (rc == 0) {
+        signScheme = (alg != TPM_ALG_RSAES && alg != TPM_ALG_OAEP &&
+            alg != TPM_ALG_ECDH);
+        if (sign == decrypt || (decrypt && restricted) ||
+                signScheme != sign) {
+            rc = TPM_RC_SCHEME;
+        }
+    }
+    /* Only a parent has a symmetric algorithm */
+    if (rc == 0 && (restricted && decrypt) !=
+            (pub->parameters.asymDetail.symmetric.algorithm !=
+                TPM_ALG_NULL)) {
+        rc = TPM_RC_SYMMETRIC;
+    }
+    return rc;
+}
+
 /* Usage checks that hold however the object arrives: created, loaded or
  * imported. */
 static TPM_RC FwValidateKeyUsage(const TPMT_PUBLIC* pub)
@@ -3808,6 +3913,10 @@ static TPM_RC FwValidateKeyUsage(const TPMT_PUBLIC* pub)
     if (pub->type == TPM_ALG_KEYEDHASH && sign == decrypt &&
             pub->parameters.keyedHashDetail.scheme.scheme != TPM_ALG_NULL) {
         return TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+    }
+    if (pub->type == TPM_ALG_RSA || pub->type == TPM_ALG_ECC) {
+        return FwRcAddIndex(FwValidateAsymScheme(pub),
+            TPM_RC_P | TPM_RC_2);
     }
     return TPM_RC_SUCCESS;
 }
@@ -3963,13 +4072,7 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #endif
-    /* A parent needs a symmetric algorithm for its children, and an ECC
-     * signing key has no KDF (Part 2 Sec.12.2.3.5 and 12.2.3.6) */
-    if (asymmetric && restricted && decrypt &&
-            (pub->type == TPM_ALG_RSA || pub->type == TPM_ALG_ECC) &&
-            pub->parameters.asymDetail.symmetric.algorithm == TPM_ALG_NULL) {
-        return TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2;
-    }
+    /* An ECC signing key has no KDF (Part 2 Sec.12.2.3.6) */
     if (pub->type == TPM_ALG_ECC && sign && !decrypt &&
             pub->parameters.eccDetail.kdf.scheme != TPM_ALG_NULL) {
         return TPM_RC_KDF | TPM_RC_P | TPM_RC_2;
@@ -4451,6 +4554,9 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         cmd->pos += dSize;
         extended++;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     if (rc == 0) {
         XMEMCPY(ctx->pcrDigest[pcrIndex], pcrDigest, FWTPM_PCR_SIZE);
@@ -4495,7 +4601,7 @@ static TPM_RC FwCmd_PCR_Reset(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
 
     if (rc == 0) {
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -4578,7 +4684,7 @@ static TPM_RC FwCmd_PCR_Event(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseBytes(cmd, eventData, eventSize);
     }
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
     for (b = 0; b < FWTPM_PCR_BANKS && rc == 0; b++) {
@@ -4728,6 +4834,9 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             /* Unsupported hash algorithms are silently ignored per spec */
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     if (rc == 0) {
     #ifdef DEBUG_WOLFTPM
@@ -4825,7 +4934,7 @@ static TPM_RC FwCmd_PCR_SetAuthPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         pcrNum = FwGetU32(cmd);
-        rc = FwParamRead(cmd, TPM_RC_3);
+        rc = FwParamLast(cmd, TPM_RC_3);
         if (rc == 0 && pcrNum > PCR_LAST) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
@@ -4898,7 +5007,7 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseBytes(cmd, newAuthBuf, newAuthSz);
     }
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
     /* PCR auth must not exceed the SHA-256 bank digest size */
@@ -4969,11 +5078,14 @@ static UINT64 FwClockReported(FWTPM_CTX* ctx)
 static TPM_RC FwCmd_ReadClock(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM2_Packet* rsp, UINT16 cmdTag)
 {
+    TPM_RC rc;
     UINT64 clockMs;
     int paramSzPos;
 
-    (void)cmd;
-    (void)cmdSize;
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
+    if (rc != 0) {
+        return rc;
+    }
 
 #ifdef DEBUG_WOLFTPM
     printf("fwTPM: ReadClock\n");
@@ -4992,7 +5104,7 @@ static TPM_RC FwCmd_ReadClock(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM2_Packet_AppendU8(rsp, FwClockSafe(ctx));
 
     FwRspParamsEnd(rsp, paramSzPos);
-    return TPM_RC_SUCCESS; /* always succeeds */
+    return rc;
 }
 
 /* --- TPM2_ClockSet (CC 0x0128) --- */
@@ -5011,7 +5123,7 @@ static TPM_RC FwCmd_ClockSet(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         TPM2_Packet_ParseU64(cmd, &newTime);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -5092,6 +5204,9 @@ static TPM_RC FwCmd_ClockRateAdjust(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
             }
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     if (rc == 0) {
@@ -5752,6 +5867,9 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             cmd->pos += selectSize;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Compute hashUnique = H(sensData || unique) for seed-based derivation.
      * Per TPM 2.0 Part 1 Section 26.1. */
@@ -6198,6 +6316,9 @@ static TPM_RC FwCmd_FlushContext(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* flushHandle is a TPMI_DH_CONTEXT */
         if (!FwHandleKindValid(FW_HK_CONTEXT, flushHandle)) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+        }
+        else if (cmd->pos != cmdSize) {
+            rc = TPM_RC_SIZE;
         }
         else if ((flushHandle & 0xFF000000) == HMAC_SESSION_FIRST ||
             (flushHandle & 0xFF000000) == POLICY_SESSION_FIRST) {
@@ -7449,7 +7570,10 @@ static TPM_RC FwCmd_ContextSave(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
 
         /* Validate handle */
-        if ((saveHandle & 0xFF000000) == TRANSIENT_FIRST) {
+        if (cmd->pos != cmdSize) {
+            rc = TPM_RC_SIZE;
+        }
+        else if ((saveHandle & 0xFF000000) == TRANSIENT_FIRST) {
             saveObj = FwFindObject(ctx, saveHandle);
             if (saveObj == NULL) {
                 if (FwIsSequenceHandle(ctx, saveHandle)) {
@@ -7673,6 +7797,9 @@ static TPM_RC FwCmd_ContextLoad(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * branches, which each consume blobSz. */
     if (rc == 0 && cmd->pos + (int)blobSz > cmdSize) {
         rc = TPM_RC_COMMAND_SIZE;
+    }
+    if (rc == 0 && cmd->pos + (int)blobSz != cmdSize) {
+        rc = TPM_RC_SIZE;
     }
 
     /* Replay protection applies to session contexts only: a saved session
@@ -7967,7 +8094,7 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     /* Skip auth area */
     if (rc == 0) {
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
 
     /* Check if Clear is disabled by ClearControl (TPM 2.0 spec Section 24.6) */
@@ -8145,7 +8272,7 @@ static TPM_RC FwCmd_ChangeEPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -8221,7 +8348,7 @@ static TPM_RC FwCmd_ChangePPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0) {
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
 
     if (rc == 0) {
@@ -8290,7 +8417,7 @@ static TPM_RC FwCmd_ClearControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         disable = FwGetU8(cmd);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
         if (rc == 0 && disable > 1) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
@@ -8348,7 +8475,7 @@ static TPM_RC FwCmd_HierarchyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         state = FwGetU8(cmd);
-        rc = FwParamRead(cmd, TPM_RC_2);
+        rc = FwParamLast(cmd, TPM_RC_2);
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -8495,6 +8622,9 @@ static TPM_RC FwCmd_ReadOnlyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cmd->overflow) {
         rc = TPM_RC_COMMAND_SIZE;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     printf("fwTPM: ReadOnlyControl(auth=0x%x, state=%d)\n",
@@ -8598,6 +8728,9 @@ static TPM_RC FwCmd_SetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         else if (dataSz != 4 + 4 + 1 + 1) {
             rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -8750,7 +8883,7 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseBytes(cmd, newAuthBuf, newAuthSize);
     }
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
     /* Hierarchy auth must not exceed the SHA-256 digest size */
@@ -8833,7 +8966,7 @@ static TPM_RC FwCmd_SetPrimaryPolicy(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse hashAlg */
     if (rc == 0) {
         hashAlg = FwGetU16(cmd);
-        rc = FwParamRead(cmd, TPM_RC_2);
+        rc = FwParamLast(cmd, TPM_RC_2);
         if (rc == 0 && hashAlg != TPM_ALG_NULL &&
                 FwGetWcHashType(hashAlg) == WC_HASH_TYPE_NONE) {
             rc = TPM_RC_HASH | TPM_RC_P | TPM_RC_2;
@@ -8943,7 +9076,7 @@ static TPM_RC FwCmd_EvictControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse persistent handle */
     if (rc == 0) {
         persistentHandle = FwGetU32(cmd);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
     /* Per TPM 2.0 Part 2 Sec.7.4, persistent handles MUST fall in the
@@ -9285,6 +9418,9 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             cmd->pos += selectSize;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -9622,6 +9758,9 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM2_Packet_ParseBytes(cmd, newAuth.buffer, newAuth.size);
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* newAuth must not exceed the object nameAlg digest size */
     if (rc == 0 && obj != NULL) {
@@ -9744,6 +9883,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         XMEMSET(inPublic, 0, sizeof(*inPublic));
         rc = FwParsePublic(cmd, inPublic, TPM_RC_2);
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     if (rc == 0) {
@@ -10105,6 +10247,9 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         else if (inPrivSize > 0 && hierarchy != TPM_RH_NULL) {
             rc = TPM_RC_HIERARCHY;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     if (rc == 0) {
@@ -10878,6 +11023,9 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPMA_OBJECT_encryptedDuplication) != 0) {
         rc = TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_4;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -11169,6 +11317,9 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Find the object to duplicate */
     obj = FwFindObject(ctx, objectHandle);
@@ -11412,6 +11563,9 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && cmd->overflow) {
         rc = TPM_RC_SIZE;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Look up oldParent (TPM_RH_NULL means no outer protection) */
     if (rc == 0 && oldParentH != TPM_RH_NULL) {
@@ -11627,6 +11781,9 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse inPublic (TPM2B_TEMPLATE = TPM2B_PUBLIC) */
     if (rc == 0) {
         rc = FwParsePublic(cmd, inPublic, TPM_RC_2);
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     if (rc == 0) {
@@ -11976,8 +12133,12 @@ static TPM_RC FwCmd_Commit(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         else if (cmd->overflow || y2Sz > cmdSize - cmd->pos) {
             rc = TPM_RC_COMMAND_SIZE;
         }
+        else if (y2Sz != cmdSize - cmd->pos) {
+            rc = TPM_RC_SIZE;
+        }
     }
     if (rc == 0) {
+        cmd->pos += y2Sz;
         if (obj->pub.type != TPM_ALG_ECC || obj->privKeySize == 0) {
             rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
         }
@@ -12143,6 +12304,9 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Validate TK_HASHCHECK ticket per TPM 2.0 Part 3 Section 18.7 / 12.4:
      *   - Restricted signing keys REQUIRE a valid ticket.
@@ -12302,6 +12466,127 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 }
 
 #ifndef NO_RSA
+/* Read the inScheme and label of TPM2_RSA_Encrypt or TPM2_RSA_Decrypt and pick
+ * the padding (Part 3 Table 42). label holds sizeof(TPMT_HA) bytes. */
+static TPM_RC FwParseRsaPadding(TPM2_Packet* cmd, const TPMT_PUBLIC* pub,
+    UINT16* scheme, UINT16* hashAlg, byte* label, word32* labelSz)
+{
+    const TPMT_RSA_SCHEME* keyScheme = &pub->parameters.rsaDetail.scheme;
+    TPM_RC rc;
+
+    *hashAlg = TPM_ALG_NULL;
+    *labelSz = 0;
+    *scheme = FwGetU16(cmd);
+    if (*scheme == TPM_ALG_OAEP) {
+        *hashAlg = FwGetU16(cmd);
+    }
+    rc = FwParamRead(cmd, TPM_RC_2);
+    if (rc == 0 && *scheme == TPM_ALG_OAEP) {
+        rc = FwRcAddIndex(FwTestHashAlg(*hashAlg), TPM_RC_P | TPM_RC_2);
+    }
+    else if (rc == 0 && *scheme != TPM_ALG_NULL && *scheme != TPM_ALG_RSAES) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_2;
+    }
+    if (rc == 0) {
+        *labelSz = FwGetU16(cmd);
+        rc = FwParamRead(cmd, TPM_RC_3);
+    }
+    if (rc == 0 && *labelSz > sizeof(TPMT_HA)) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
+    }
+    if (rc == 0) {
+        TPM2_Packet_ParseBytes(cmd, label, (int)*labelSz);
+        rc = FwParamLast(cmd, TPM_RC_3);
+    }
+    if (rc == 0 && *labelSz > 0 && label[*labelSz - 1] != 0) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
+    }
+
+    /* A key with a scheme takes no other scheme or hash */
+    if (rc == 0 && keyScheme->scheme != TPM_ALG_NULL) {
+        if (*scheme == TPM_ALG_NULL) {
+            *scheme = keyScheme->scheme;
+            if (*scheme == TPM_ALG_OAEP) {
+                *hashAlg = keyScheme->details.anySig.hashAlg;
+            }
+        }
+        else if (*scheme != keyScheme->scheme || (*scheme == TPM_ALG_OAEP &&
+                *hashAlg != keyScheme->details.anySig.hashAlg)) {
+            rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+        }
+    }
+    if (rc == 0 && ((*scheme != TPM_ALG_NULL && *scheme != TPM_ALG_RSAES &&
+            *scheme != TPM_ALG_OAEP) || (*scheme == TPM_ALG_OAEP &&
+            FwGetMgfType(*hashAlg) == WC_MGF1NONE))) {
+        rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+    }
+#ifndef WC_RSA_NO_PADDING
+    if (rc == 0 && *scheme == TPM_ALG_NULL) {
+        rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+    }
+#endif
+    return rc;
+}
+
+/* TPM_RC_SIZE unless value is as long as the modulus and less than it */
+static TPM_RC FwCheckRsaRange(const TPM2B_PUBLIC_KEY_RSA* value,
+    const TPM2B_PUBLIC_KEY_RSA* modulus)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    if (value->size != modulus->size ||
+            XMEMCMP(value->buffer, modulus->buffer, modulus->size) >= 0) {
+        rc = TPM_RC_SIZE;
+    }
+    return rc;
+}
+
+/* The message size limits of Part 3 Table 43. A message without padding is an
+ * integer, so it is extended to the size of the modulus. */
+static TPM_RC FwPrepareRsaMessage(TPM2B_PUBLIC_KEY_RSA* message,
+    const TPM2B_PUBLIC_KEY_RSA* modulus, UINT16 scheme, UINT16 hashAlg)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int maxSz = (int)modulus->size - 11;
+    int padSz = (int)modulus->size - (int)message->size;
+
+    if (scheme == TPM_ALG_NULL) {
+        if (padSz > 0) {
+            XMEMMOVE(message->buffer + padSz, message->buffer, message->size);
+            XMEMSET(message->buffer, 0, padSz);
+            message->size = modulus->size;
+        }
+        rc = FwCheckRsaRange(message, modulus);
+    }
+    else {
+        if (scheme == TPM_ALG_OAEP) {
+            maxSz = (int)modulus->size -
+                2 * TPM2_GetHashDigestSize(hashAlg) - 2;
+        }
+        /* wolfCrypt has no padding of an empty message */
+        if (message->size == 0 || (int)message->size > maxSz) {
+            rc = TPM_RC_VALUE;
+        }
+    }
+    return rc;
+}
+
+/* The response code for a wolfCrypt RSA result. The padding errors are not
+ * told apart. */
+static TPM_RC FwRsaResultRc(int ret)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    if (ret == RSA_PAD_E || ret == BAD_PADDING_E || ret == RSA_BUFFER_E ||
+            ret == RSA_OUT_OF_RANGE_E) {
+        rc = TPM_RC_VALUE;
+    }
+    else if (ret < 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    return rc;
+}
+
 /* --- TPM2_RSA_Encrypt (CC 0x0174) --- */
 static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
@@ -12310,8 +12595,7 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 keyHandle;
     FWTPM_DECLARE_VAR(message, TPM2B_PUBLIC_KEY_RSA);
     UINT16 encScheme, encHashAlg;
-    UINT16 labelSize;
-    byte label[sizeof(TPMT_HA) + 1];
+    byte label[sizeof(TPMT_HA)];
     word32 oaepLabelSz = 0;
     FWTPM_Object* obj = NULL;
     FWTPM_DECLARE_VAR(rsaKey, RsaKey);
@@ -12366,55 +12650,18 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, message->buffer, message->size);
 
-        /* Parse inScheme */
-        encScheme = FwGetU16(cmd);
-        encHashAlg = TPM_ALG_NULL;
-        if (encScheme != TPM_ALG_NULL && encScheme != TPM_ALG_RSAES) {
-            encHashAlg = FwGetU16(cmd);
-        }
-
-        /* Parse label */
-        labelSize = FwGetU16(cmd);
-        if (labelSize > sizeof(label) - 1) {
-            rc = TPM_RC_SIZE;
-        }
-        else if (cmd->pos + labelSize > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-        else {
-            TPM2_Packet_ParseBytes(cmd, label, labelSize);
-            oaepLabelSz = labelSize;
-            if (oaepLabelSz > 0 && label[oaepLabelSz - 1] != 0) {
-                rc = TPM_RC_VALUE;
-            }
-        }
-
-        if (rc == 0 && encScheme == TPM_ALG_NULL) {
-            /* Use the key's scheme if set, otherwise keep NULL */
-            if (obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-                encScheme = obj->pub.parameters.rsaDetail.scheme.scheme;
-                encHashAlg = obj->pub.parameters.rsaDetail.scheme.details
-                    .anySig.hashAlg;
-            }
-        }
-        /* A key with a fixed scheme must not be used with a different wire
-         * scheme or hash (Part 3 Sec.17.2) */
-        else if (rc == 0 &&
-                obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-            if (encScheme != obj->pub.parameters.rsaDetail.scheme.scheme) {
-                rc = TPM_RC_SCHEME;
-            }
-            else if (encHashAlg != TPM_ALG_NULL &&
-                    encHashAlg != obj->pub.parameters.rsaDetail.scheme.details
-                        .anySig.hashAlg) {
-                rc = TPM_RC_SCHEME;
-            }
-        }
+        rc = FwParseRsaPadding(cmd, &obj->pub, &encScheme, &encHashAlg,
+            label, &oaepLabelSz);
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: RSA_Encrypt(handle=0x%x, scheme=0x%x, msgSz=%d)\n",
             keyHandle, encScheme, message->size);
     #endif
+    }
+
+    if (rc == 0) {
+        rc = FwPrepareRsaMessage(message, &obj->pub.unique.rsa, encScheme,
+            encHashAlg);
     }
 
     /* Import key (can use private or public) */
@@ -12430,19 +12677,12 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         if (encScheme == TPM_ALG_OAEP) {
-            TPMI_ALG_HASH oaepHash = (encHashAlg != TPM_ALG_NULL) ?
-                encHashAlg : (TPMI_ALG_HASH)TPM_ALG_SHA256;
-            int wcHashType = FwGetRsaHashOid(oaepHash);
-            int mgf = FwGetMgfType(oaepHash);
-            if (mgf == WC_MGF1NONE) {
-                rc = TPM_RC_SCHEME;
-            }
-            else {
-                outSz = wc_RsaPublicEncrypt_ex(message->buffer, message->size,
-                    outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng,
-                    WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType, mgf,
-                    label, oaepLabelSz);
-            }
+            int wcHashType = FwGetRsaHashOid(encHashAlg);
+
+            outSz = wc_RsaPublicEncrypt_ex(message->buffer, message->size,
+                outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng,
+                WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType,
+                FwGetMgfType(encHashAlg), label, oaepLabelSz);
         }
         else if (encScheme == TPM_ALG_NULL) {
             /* Raw RSA (no padding) */
@@ -12450,8 +12690,6 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPublicEncrypt_ex(message->buffer, message->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng,
                 WC_RSA_NO_PAD, WC_HASH_TYPE_NONE, 0, NULL, 0);
-        #else
-            rc = TPM_RC_SCHEME;
         #endif
         }
         else {
@@ -12459,9 +12697,7 @@ static TPM_RC FwCmd_RSA_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPublicEncrypt(message->buffer, message->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey, &ctx->rng);
         }
-        if (outSz < 0) {
-            rc = TPM_RC_FAILURE;
-        }
+        rc = FwRsaResultRc(outSz);
     }
 
     if (rc == 0) {
@@ -12492,8 +12728,7 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 keyHandle;
     FWTPM_DECLARE_VAR(cipherText, TPM2B_PUBLIC_KEY_RSA);
     UINT16 decScheme, decHashAlg;
-    UINT16 labelSize;
-    byte label[sizeof(TPMT_HA) + 1];
+    byte label[sizeof(TPMT_HA)];
     word32 oaepLabelSz = 0;
     FWTPM_Object* obj = NULL;
     FWTPM_DECLARE_VAR(rsaKey, RsaKey);
@@ -12555,49 +12790,8 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, cipherText->buffer, cipherText->size);
 
-        /* Parse inScheme */
-        decScheme = FwGetU16(cmd);
-        decHashAlg = TPM_ALG_NULL;
-        if (decScheme != TPM_ALG_NULL && decScheme != TPM_ALG_RSAES) {
-            decHashAlg = FwGetU16(cmd);
-        }
-
-        /* Parse label */
-        labelSize = FwGetU16(cmd);
-        if (labelSize > sizeof(label) - 1) {
-            rc = TPM_RC_SIZE;
-        }
-        else if (cmd->pos + labelSize > cmdSize) {
-            rc = TPM_RC_COMMAND_SIZE;
-        }
-        else {
-            TPM2_Packet_ParseBytes(cmd, label, labelSize);
-            oaepLabelSz = labelSize;
-            if (oaepLabelSz > 0 && label[oaepLabelSz - 1] != 0) {
-                rc = TPM_RC_VALUE;
-            }
-        }
-
-        if (rc == 0 && decScheme == TPM_ALG_NULL) {
-            if (obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-                decScheme = obj->pub.parameters.rsaDetail.scheme.scheme;
-                decHashAlg = obj->pub.parameters.rsaDetail.scheme.details
-                    .anySig.hashAlg;
-            }
-        }
-        /* A key with a fixed scheme must not be used with a different wire
-         * scheme or hash (Part 3 Sec.17.2) */
-        else if (rc == 0 &&
-                obj->pub.parameters.rsaDetail.scheme.scheme != TPM_ALG_NULL) {
-            if (decScheme != obj->pub.parameters.rsaDetail.scheme.scheme) {
-                rc = TPM_RC_SCHEME;
-            }
-            else if (decHashAlg != TPM_ALG_NULL &&
-                    decHashAlg != obj->pub.parameters.rsaDetail.scheme.details
-                        .anySig.hashAlg) {
-                rc = TPM_RC_SCHEME;
-            }
-        }
+        rc = FwParseRsaPadding(cmd, &obj->pub, &decScheme, &decHashAlg,
+            label, &oaepLabelSz);
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: RSA_Decrypt(handle=0x%x, scheme=0x%x, ctSz=%d)\n",
@@ -12605,6 +12799,9 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     #endif
     }
 
+    if (rc == 0) {
+        rc = FwCheckRsaRange(cipherText, &obj->pub.unique.rsa);
+    }
     if (rc == 0) {
         rc = FwImportRsaKeyFromDer(obj, rsaKey);
         if (rc != 0) {
@@ -12618,19 +12815,12 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         if (decScheme == TPM_ALG_OAEP) {
-            TPMI_ALG_HASH oaepHash = (decHashAlg != TPM_ALG_NULL) ?
-                decHashAlg : (TPMI_ALG_HASH)TPM_ALG_SHA256;
-            int wcHashType = FwGetRsaHashOid(oaepHash);
-            int mgf = FwGetMgfType(oaepHash);
-            if (mgf == WC_MGF1NONE) {
-                rc = TPM_RC_SCHEME;
-            }
-            else {
-                outSz = wc_RsaPrivateDecrypt_ex(cipherText->buffer,
-                    cipherText->size, outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey,
-                    WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType, mgf,
-                    label, oaepLabelSz);
-            }
+            int wcHashType = FwGetRsaHashOid(decHashAlg);
+
+            outSz = wc_RsaPrivateDecrypt_ex(cipherText->buffer,
+                cipherText->size, outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey,
+                WC_RSA_OAEP_PAD, (enum wc_HashType)wcHashType,
+                FwGetMgfType(decHashAlg), label, oaepLabelSz);
         }
         else if (decScheme == TPM_ALG_NULL) {
             /* Raw RSA (no padding) */
@@ -12638,8 +12828,6 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPrivateDecrypt_ex(cipherText->buffer, cipherText->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey,
                 WC_RSA_NO_PAD, WC_HASH_TYPE_NONE, 0, NULL, 0);
-        #else
-            rc = TPM_RC_SCHEME;
         #endif
         }
         else {
@@ -12647,9 +12835,7 @@ static TPM_RC FwCmd_RSA_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             outSz = wc_RsaPrivateDecrypt(cipherText->buffer, cipherText->size,
                 outBuf, (word32)FWTPM_MAX_PUB_BUF, rsaKey);
         }
-        if (outSz < 0) {
-            rc = TPM_RC_FAILURE;
-        }
+        rc = FwRsaResultRc(outSz);
     }
 
     if (rc == 0) {
@@ -13040,7 +13226,7 @@ static TPM_RC FwCmd_HMAC_Start(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* Parse hashAlg */
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, (UINT16*)&hashAlg);
-        rc = FwParamRead(cmd, TPM_RC_2);
+        rc = FwParamLast(cmd, TPM_RC_2);
     }
     if (rc == 0) {
         if (obj->pub.parameters.keyedHashDetail.scheme.scheme != TPM_ALG_NULL &&
@@ -13158,7 +13344,7 @@ static TPM_RC FwCmd_HashSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         /* Parse hashAlg */
         TPM2_Packet_ParseU16(cmd, (UINT16*)&hashAlg);
-        rc = FwParamRead(cmd, TPM_RC_2);
+        rc = FwParamLast(cmd, TPM_RC_2);
     }
     if (rc == 0) {
         if (hashAlg == TPM_ALG_NULL) {
@@ -13298,6 +13484,9 @@ static TPM_RC FwCmd_SequenceUpdate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0 && cmd->pos + dataSize > cmdSize) {
         rc = TPM_RC_COMMAND_SIZE;
+    }
+    if (rc == 0 && cmd->pos + dataSize != cmdSize) {
+        rc = TPM_RC_SIZE;
     }
     if (rc == 0) {
         dataBuf = cmd->buf + cmd->pos;
@@ -13516,6 +13705,9 @@ static TPM_RC FwCmd_SequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_VALUE;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Feed final data and finalize */
     if (rc == 0) {
@@ -13680,6 +13872,9 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0 && cmd->pos + dataSize > cmdSize) {
         rc = TPM_RC_COMMAND_SIZE;
+    }
+    if (rc == 0 && cmd->pos + dataSize != cmdSize) {
+        rc = TPM_RC_SIZE;
     }
 
     if (rc == 0) {
@@ -13857,6 +14052,9 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (!(obj->pub.objectAttributes & TPMA_OBJECT_decrypt))
             rc = TPM_RC_ATTRIBUTES;
     }
+    if (rc == 0) {
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
+    }
 
     if (rc == 0) {
         curveId = obj->pub.parameters.eccDetail.curveID;
@@ -14028,7 +14226,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, inPoint->point.y.buffer,
             inPoint->point.y.size);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
     if (rc == 0) {
         curveId = obj->pub.parameters.eccDetail.curveID;
@@ -14350,6 +14548,9 @@ static TPM_RC FwCmd_ECC_Encrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwEccEncParseScheme(cmd, cmdSize, &inScheme, &inHash);
     }
     if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         rc = FwEccEncScheme(obj, inScheme, inHash, &hashAlg);
     }
 
@@ -14554,6 +14755,9 @@ static TPM_RC FwCmd_ECC_Decrypt(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwEccEncParseScheme(cmd, cmdSize, &inScheme, &inHash);
     }
     if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         rc = FwEccEncScheme(obj, inScheme, inHash, &hashAlg);
     }
     if (rc == 0 && c3Sz != (UINT16)TPM2_GetHashDigestSize(hashAlg)) {
@@ -14734,7 +14938,7 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         authHash = FwGetU16(cmd);
-        rc = FwParamRead(cmd, TPM_RC_5);
+        rc = FwParamLast(cmd, TPM_RC_5);
     }
 
     /* Validate session type */
@@ -15080,8 +15284,6 @@ static TPM_RC FwCmd_PolicyRestart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 sessHandle;
     FWTPM_Session* sess;
 
-    (void)cmdSize;
-
     /* Parse handle */
     sessHandle = FwGetU32(cmd);
 
@@ -15092,6 +15294,9 @@ static TPM_RC FwCmd_PolicyRestart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     sess = FwFindSession(ctx, sessHandle);
     if (sess == NULL) {
         rc = TPM_RC_VALUE;
+    }
+    if (rc == 0) {
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
 
     /* Only policy/trial sessions can be restarted */
@@ -15158,6 +15363,9 @@ static TPM_RC FwCmd_PolicyPCR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (cmd->overflow) {
             rc = TPM_RC_COMMAND_SIZE;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -15467,6 +15675,9 @@ static TPM_RC FwCmd_PolicyPassword(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (sess == NULL) {
         rc = TPM_RC_VALUE;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
     if (rc == 0 && sess->sessionType != TPM_SE_POLICY &&
         sess->sessionType != TPM_SE_TRIAL) {
         rc = TPM_RC_AUTH_TYPE;
@@ -15502,6 +15713,9 @@ static TPM_RC FwCmd_PolicyAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     sess = FwPolicyParseSession(ctx, cmd, cmdSize, cmdTag);
     if (sess == NULL) {
         rc = TPM_RC_VALUE;
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
     if (rc == 0 && sess->sessionType != TPM_SE_POLICY &&
         sess->sessionType != TPM_SE_TRIAL) {
@@ -15544,7 +15758,7 @@ static TPM_RC FwCmd_PolicyCommandCode(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         commandCode = FwGetU32(cmd);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
 
         if (rc == 0 && sess->sessionType != TPM_SE_POLICY &&
             sess->sessionType != TPM_SE_TRIAL) {
@@ -15638,6 +15852,9 @@ static TPM_RC FwCmd_PolicyOR(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 break;
             }
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     if (rc == 0) {
@@ -15935,7 +16152,7 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         TPM2_Packet_ParseU32(cmd, (UINT32*)&expiration);
-        rc = FwParamRead(cmd, TPM_RC_4);
+        rc = FwParamLast(cmd, TPM_RC_4);
 
     #ifdef DEBUG_WOLFTPM
         if (rc == 0) {
@@ -16200,7 +16417,7 @@ static TPM_RC FwCmd_PolicyAuthorize(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
         }
         if (rc == 0) {
-            rc = FwParamRead(cmd, TPM_RC_4);
+            rc = FwParamLast(cmd, TPM_RC_4);
         }
         /* Look up the session before ticket verification so the ticket
          * policy below can branch on the session type. */
@@ -16436,7 +16653,7 @@ static TPM_RC FwCmd_PolicyLocality(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     locality = FwGetU8(cmd);
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
     sess = FwFindSession(ctx, sessHandle);
@@ -16557,6 +16774,7 @@ static TPM_RC FwCmd_PolicyTransportSPDM(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
     if (rc == 0) rc = FwSpdmParseName(cmd, cmdSize, &reqKeyName);
     if (rc == 0) rc = FwSpdmParseName(cmd, cmdSize, &tpmKeyName);
+    if (rc == 0) rc = FwCmdEnd(cmd);
 
     sess = FwFindSession(ctx, sessHandle);
     if (rc == 0 && sess == NULL) {
@@ -16723,7 +16941,7 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_5;
     }
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_5);
+        rc = FwParamLast(cmd, TPM_RC_5);
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -16968,7 +17186,7 @@ static TPM_RC FwCmd_PolicyNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &operation);
-        rc = FwParamRead(cmd, TPM_RC_3);
+        rc = FwParamLast(cmd, TPM_RC_3);
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -17216,6 +17434,9 @@ static TPM_RC FwCmd_PolicyPhysicalPresence(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (sess == NULL) {
         rc = TPM_RC_VALUE;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
     if (rc == 0 && sess->sessionType != TPM_SE_POLICY &&
         sess->sessionType != TPM_SE_TRIAL) {
         rc = TPM_RC_AUTH_TYPE;
@@ -17260,7 +17481,7 @@ static TPM_RC FwCmd_PolicyNvWritten(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         writtenSet = FwGetU8(cmd);
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
         if (rc == 0 && writtenSet > 1) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
@@ -17314,6 +17535,9 @@ static TPM_RC FwCmd_PolicyTemplate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (rc == TPM_RC_SIZE) {
             rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
     if (rc == 0) {
         /* cpHash, nameHash and templateHash share one session slot
@@ -17393,6 +17617,9 @@ static TPM_RC FwCmd_PolicyCpHash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         /* cpHash, nameHash, templateHash and paramHash share one slot.
          * If cpHashA already set, must be identical - always run
          * TPM2_ConstantCompare so timing doesn't leak size match */
@@ -17462,6 +17689,9 @@ static TPM_RC FwCmd_PolicyParameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
     if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         /* Shares the single command-binding slot with cpHash, nameHash and
          * templateHash, and fails once any of them or pHash is set (Part 3
          * Sec.23.24). */
@@ -17519,6 +17749,9 @@ static TPM_RC FwCmd_PolicyNameHash(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 nameHashSz != (UINT16)expectedSz))) {
             rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
     if (rc == 0) {
         /* cpHash, nameHash, templateHash and paramHash share one slot.
@@ -17597,6 +17830,10 @@ static TPM_RC FwCmd_PolicyDuplicationSelect(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+
     /* Binds both a command code and a name hash, so neither may already
      * be set on the session (Part 3 Sec.23.14) */
     if (rc == 0 && sess->commandCode != 0) {
@@ -17744,6 +17981,9 @@ static TPM_RC FwCmd_PolicyCounterTimer(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         else if (operation > TPM_EO_BITCLEAR) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* Marshal TPMS_TIME_INFO into timeInfo buffer */
@@ -18132,6 +18372,9 @@ static TPM_RC FwCmd_PolicyCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_COMMAND_SIZE;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* TPM_EO is an enumeration, so a value outside it is a parameter error
      * whatever the session type and whether or not the property exists. A
@@ -18389,6 +18632,9 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && ticketDigestSz > 0) {
         TPM2_Packet_ParseBytes(cmd, ticketDigest, ticketDigestSz);
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Validate ticket tag */
     if (rc == 0 && ticketTag != TPM_ST_AUTH_SIGNED &&
@@ -18523,7 +18769,7 @@ static TPM_RC FwCmd_PolicyAuthorizeNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     nvHandle = FwGetU32(cmd);
     sessHandle = FwGetU32(cmd);
     if (rc == 0)
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -18900,6 +19146,9 @@ static TPM_RC FwNvDefineSpaceEx(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && publicInfo.size != (UINT16)(cmd->pos - pubStart)) {
         rc = TPM_RC_SIZE;
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Part 3 Sec.31.17: no permanent index can be defined, and the expanded
      * attributes of an external index have no behavior defined, so both are
@@ -19080,7 +19329,7 @@ static TPM_RC FwCmd_NV_UndefineSpace(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
@@ -19132,7 +19381,7 @@ static TPM_RC FwCmd_NV_UndefineSpaceSpecial(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     nvHandle = FwGetU32(cmd);
     platformHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     /* Second handle must be TPM_RH_PLATFORM */
     if (rc == 0 && platformHandle != TPM_RH_PLATFORM) {
@@ -19354,7 +19603,7 @@ static TPM_RC FwCmd_NV_Write(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         offset = FwGetU16(cmd);
-        rc = FwParamRead(cmd, TPM_RC_2);
+        rc = FwParamLast(cmd, TPM_RC_2);
     }
     if (rc == 0) {
         if (offset > nv->nvPublic.dataSize) {
@@ -19543,6 +19792,9 @@ static TPM_RC FwCmd_NV_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwParamRead(cmd, TPM_RC_1);
     }
+    if (rc == 0 && cmd->pos + dataSize != cmdSize) {
+        rc = TPM_RC_SIZE;
+    }
     if (rc == 0) {
         data = cmd->buf + cmd->pos;
         cmd->pos += dataSize;
@@ -19620,7 +19872,7 @@ static TPM_RC FwCmd_NV_Increment(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -19697,7 +19949,7 @@ static TPM_RC FwCmd_NV_WriteLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -19756,7 +20008,7 @@ static TPM_RC FwCmd_NV_ReadLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     authHandle = FwGetU32(cmd);
     nvHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0) {
         rc = FwNvCheckHandleTypes(ctx, authHandle, nvHandle, TPM_RC_1);
@@ -19825,6 +20077,9 @@ static TPM_RC FwCmd_NV_SetBits(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (cmd->overflow) {
             rc = TPM_RC_COMMAND_SIZE;
         }
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     if (rc == 0) {
@@ -19918,7 +20173,7 @@ static TPM_RC FwCmd_NV_ChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_ParseBytes(cmd, newAuthBuf, newAuthSize);
     }
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_1);
+        rc = FwParamLast(cmd, TPM_RC_1);
     }
 
     nv = FwFindNvIndex(ctx, nvHandle);
@@ -19979,7 +20234,7 @@ static TPM_RC FwCmd_NV_GlobalWriteLock(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     (void)cmdSize;
 
     authHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && authHandle != TPM_RH_OWNER &&
         authHandle != TPM_RH_PLATFORM) {
@@ -20022,7 +20277,7 @@ static TPM_RC FwCmd_DictionaryAttackLockReset(FWTPM_CTX* ctx,
     (void)cmdSize;
 
     lockHandle = FwGetU32(cmd);
-    rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+    rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
 
     if (rc == 0 && lockHandle != TPM_RH_LOCKOUT) {
         rc = TPM_RC_VALUE | TPM_RC_H | TPM_RC_1;
@@ -20081,7 +20336,7 @@ static TPM_RC FwCmd_DictionaryAttackParameters(FWTPM_CTX* ctx,
     }
     if (rc == 0) {
         lockoutRecovery = FwGetU32(cmd);
-        rc = FwParamRead(cmd, TPM_RC_3);
+        rc = FwParamLast(cmd, TPM_RC_3);
     }
 
     if (rc == 0 && lockHandle != TPM_RH_LOCKOUT) {
@@ -20792,6 +21047,10 @@ static TPM_RC FwCmd_Quote(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
     }
 
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+
     /* Build TPMS_ATTEST for QUOTE */
     if (rc == 0) {
         XMEMSET(attestBuf, 0, FWTPM_MAX_ATTEST_BUF);
@@ -20926,6 +21185,10 @@ static TPM_RC FwCmd_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwParseAttestParams(cmd, cmdSize, cmdTag, sigObj,
             &qualifyingData, &sigScheme, &sigHashAlg, &count);
+    }
+
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* Make sure certified object has a name */
@@ -21145,6 +21408,10 @@ static TPM_RC FwCmd_CertifyCreation(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
+
     /* Make sure certified object has a name */
     if (rc == 0) {
         if (objToSign->name.size == 0)
@@ -21220,6 +21487,10 @@ static TPM_RC FwCmd_GetTime(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwParseAttestParams(cmd, cmdSize, cmdTag, sigObj,
             &qualifyingData, &sigScheme, &sigHashAlg, &count);
+    }
+
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* Build TPMS_ATTEST for TIME */
@@ -21348,6 +21619,10 @@ static TPM_RC FwCmd_NV_Certify(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         XMEMSET(&nvName, 0, sizeof(nvName));
         rc = FwNvIndexName(nv, nvName.name, &nvName.size);
+    }
+
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* Build TPMS_ATTEST for NV */
@@ -21488,6 +21763,9 @@ static TPM_RC FwCmd_SetCommandCodeAuditStatus(FWTPM_CTX* ctx,
     if (rc == 0) {
         cmd->pos += (int)(clearCnt * 4);
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     XMEMCPY(oldCmds, ctx->auditCmds, sizeof(oldCmds));
     if (rc == 0 && auditAlg != TPM_ALG_NULL && auditAlg != ctx->auditHashAlg) {
@@ -21551,6 +21829,9 @@ static TPM_RC FwAuditAttest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     if (rc == 0) {
         rc = FwParseAttestParams(cmd, cmdSize, cmdTag, sigObj,
             &qualifyingData, &sigScheme, &sigHashAlg, &count);
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
     if (rc == 0) {
         XMEMSET(attestBuf, 0, FWTPM_MAX_PUB_BUF);
@@ -21789,6 +22070,9 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, objectName.name, objectName.size);
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
@@ -21955,6 +22239,9 @@ static TPM_RC FwCmd_ActivateCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, secretBuf, secretSz);
+    }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
     }
 
     /* keyHandle decrypts the credential seed, so any key type FwDecryptSeed
@@ -22234,6 +22521,9 @@ static TPM_RC FwCmd_EC_Ephemeral(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_CURVE;
         }
     }
+    if (rc == 0) {
+        rc = FwCmdEnd(cmd);
+    }
 
     /* Generate ephemeral key pair */
     if (rc == 0) {
@@ -22410,7 +22700,7 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         counter = FwGetU16(cmd);
-        rc = FwParamRead(cmd, TPM_RC_4);
+        rc = FwParamLast(cmd, TPM_RC_4);
     }
 
     /* Only ECDH scheme supported */
@@ -22635,7 +22925,7 @@ static TPM_RC FwCmd_Encapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
      * None per spec, but the dispatch table allows ST_SESSIONS so consume
      * the bytes for forward compatibility with future input parameters). */
     if (rc == 0) {
-        rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
+        rc = FwSkipAuthLast(cmd, cmdSize, cmdTag);
     }
     /* KEM types per Part 2 Sec.10.3.13 Table 100: ML-KEM (FIPS 203) and ECC
      * DHKEM (RFC 9180 Sec.4.1, ECC kdf MUST be HKDF). Part 3 Sec.14.10.1
@@ -22762,6 +23052,9 @@ static TPM_RC FwCmd_Decapsulate(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     }
     if (rc == 0) {
         TPM2_Packet_ParseBytes(cmd, ciphertext->buffer, ciphertext->size);
+        rc = FwCmdEnd(cmd);
+    }
+    if (rc == 0) {
         if (obj->pub.type == TPM_ALG_MLKEM) {
             ps = obj->pub.parameters.mlkemDetail.parameterSet;
             rc = FwDecapsulateMlkem(ps, obj->privKey,
@@ -23098,7 +23391,7 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         seq->context.size = ctxSz;
         TPM2_Packet_ParseBytes(cmd, seq->context.buffer, ctxSz);
-        rc = FwParamRead(cmd, TPM_RC_2);
+        rc = FwParamLast(cmd, TPM_RC_2);
     }
     if (rc == 0) {
         seq->isVerifySeq = 0;
@@ -23301,7 +23594,7 @@ static TPM_RC FwCmd_VerifySequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         seq->context.size = ctxSz;
         TPM2_Packet_ParseBytes(cmd, seq->context.buffer, ctxSz);
-        rc = FwParamRead(cmd, TPM_RC_3);
+        rc = FwParamLast(cmd, TPM_RC_3);
     }
     if (rc == 0) {
         seq->isVerifySeq = 1;
@@ -23496,6 +23789,9 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
             else if ((int)bufSize > cmdSize - cmd->pos) {
                 rc = TPM_RC_INSUFFICIENT;
+            }
+            else if ((int)bufSize != cmdSize - cmd->pos) {
+                rc = TPM_RC_SIZE;
             }
         }
     }
@@ -23906,6 +24202,11 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_COMMAND_SIZE;
         }
     }
+    if (rc == 0 && (sigAlg == TPM_ALG_MLDSA ||
+            sigAlg == TPM_ALG_HASH_MLDSA || sigAlg == TPM_ALG_HMAC) &&
+            cmd->pos + wireSize != cmdSize) {
+        rc = TPM_RC_SIZE;
+    }
     if (rc == 0) {
         if (sigAlg == TPM_ALG_MLDSA) {
             byte mu[MLDSA_MU_SZ];
@@ -24006,10 +24307,12 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
             cmd->pos = sigStartPos;
             TPM2_Packet_ParseSignature(cmd, &classicalSig);
+            rc = FwCmdEnd(cmd);
 
-            if (keyScheme == TPM_ALG_NULL || keyHashAlg == TPM_ALG_NULL ||
+            if (rc == 0 && (keyScheme == TPM_ALG_NULL ||
+                    keyHashAlg == TPM_ALG_NULL ||
                     keyScheme != classicalSig.sigAlg ||
-                    keyHashAlg != classicalSig.signature.any.hashAlg) {
+                    keyHashAlg != classicalSig.signature.any.hashAlg)) {
                 rc = TPM_RC_SCHEME;
             }
 
@@ -24223,7 +24526,7 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         }
     }
     if (rc == 0) {
-        rc = FwParamRead(cmd, TPM_RC_3);
+        rc = FwParamLast(cmd, TPM_RC_3);
     }
 
     /* Part 2 Sec.10.6.4: TPMT_TK_HASHCHECK MUST carry tag = TPM_ST_HASHCHECK
@@ -25595,6 +25898,10 @@ static TPM_RC FwCheckSessionAttributes(const FWTPM_CMD_ENTRY* entry,
 #ifdef FWTPM_NO_PARAM_ENC
     flags &= (UINT16)~(FW_CMD_FLAG_ENC | FW_CMD_FLAG_DEC);
 #endif
+    /* Part 2 Sec.8.4: bits 4:3 are reserved */
+    if ((attribs & 0x18) != 0) {
+        return TPM_RC_RESERVED_BITS;
+    }
     if (sessHandle == TPM_RS_PW) {
         if (sessIdx >= (int)entry->authHandleCnt) {
             return TPM_RC_HANDLE;
@@ -26939,6 +27246,9 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
      * before they commit. */
     if (rc == TPM_RC_SUCCESS && cmdPkt.overflow) {
         rc = TPM_RC_INSUFFICIENT;
+    }
+    if (rc == TPM_RC_SUCCESS) {
+        rc = FwCmdEnd(&cmdPkt);
     }
 #ifndef FWTPM_NO_NV
     XMEMSET(ctx->activeCmdAuthIsPolicy, 0,
