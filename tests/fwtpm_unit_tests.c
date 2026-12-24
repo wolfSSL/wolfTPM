@@ -659,6 +659,19 @@ static void test_fwtpm_zero_size_command(void)
     fwtpm_pass("Zero-size command (MEDIUM-4):", 0);
 }
 
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+static int gFwTpmHashFailCount;
+
+int FWTPM_TestShouldFailHash(void)
+{
+    if (gFwTpmHashFailCount > 0) {
+        gFwTpmHashFailCount--;
+        return gFwTpmHashFailCount == 0;
+    }
+    return 0;
+}
+#endif
+
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
 static int gFwTpmAllocFailCount;
 
@@ -44678,6 +44691,73 @@ static void test_fwtpm_evictcontrol_stclear_public_only(void)
 }
 #endif /* !FWTPM_NO_NV */
 
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_ECC)
+/* CreatePrimary (create 0) and Create fail when any one of their hashes
+ * fails. The primary cache is emptied first, so a wrong key left in it shows
+ * in the next CreatePrimary. */
+static void HashFailSweep(FWTPM_CTX* ctx, UINT32 primaryH, int create)
+{
+    static byte expected[FWTPM_MAX_COMMAND_SIZE];
+    int cmdSz, expectedSz, rspSize = 0;
+    int i, n;
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntLE(rspSize, (int)sizeof(expected));
+    memcpy(expected, gRsp, (size_t)rspSize);
+    expectedSz = rspSize;
+    FlushHandle(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+    for (n = 1; n < 64; n++) {
+        for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+            FwPrimaryCacheFree(&ctx->primaryCache[i]);
+        }
+        cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+        if (create) {
+            PutU32BE(gCmd + 6, TPM_CC_Create);
+            PutU32BE(gCmd + 10, primaryH);
+        }
+        gFwTpmHashFailCount = n;
+        rspSize = 0;
+        FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        if (gFwTpmHashFailCount != 0) {
+            break;
+        }
+        AssertIntNE(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+        cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+        rspSize = 0;
+        FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rspSize, expectedSz);
+        AssertIntEQ(memcmp(gRsp, expected, (size_t)expectedSz), 0);
+        FlushHandle(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+    }
+    gFwTpmHashFailCount = 0;
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntGT(n, 2);
+    if (!create) {
+        FlushHandle(ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+    }
+}
+
+static void test_fwtpm_create_hash_failure(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 primaryH;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    primaryH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(primaryH, 0);
+    HashFailSweep(&ctx, primaryH, 0);
+    HashFailSweep(&ctx, primaryH, 1);
+    FlushHandle(&ctx, primaryH);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Create hash failure:", 0);
+}
+#endif
+
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK) && \
     !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_CONTEXT)
 /* Send the cmdSz octets in gCmd once for each of their allocations, with
@@ -44733,6 +44813,15 @@ static void test_fwtpm_handler_alloc_failure(void)
     /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
     keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
+
+    /* CreatePrimary and Create: up to the creationTicket */
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    AllocFailSweep(&ctx, cmdSz, 1);
+    FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + 6, TPM_CC_Create);
+    PutU32BE(gCmd + 10, primaryH);
+    AllocFailSweep(&ctx, cmdSz, 1);
 
     /* Load: inPrivate and inPublic */
     cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
@@ -48128,6 +48217,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     !defined(FWTPM_NO_POLICY) && !defined(FWTPM_NO_CONTEXT)
     test_fwtpm_handler_alloc_failure();
 #endif
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(HAVE_ECC)
+    test_fwtpm_create_hash_failure();
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION)
     test_fwtpm_attest_null_signer();

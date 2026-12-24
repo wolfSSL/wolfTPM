@@ -5823,6 +5823,10 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             rc = TPM_RC_MEMORY;
             hashUniqueSz = 0;
         }
+        else if (hashUniqueSz !=
+                TPM2_GetHashDigestSize(inPublic->publicArea.nameAlg)) {
+            rc = TPM_RC_FAILURE;
+        }
     }
 
     /* Hash the public template + sensData for cache lookup */
@@ -6139,9 +6143,11 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             cmd->buf + outsideInfoPos, outsideInfoSize);
         TPM2_Packet_PlaceU16(rsp, cdMarkPos);
 
-        FwAppendCreationHashAndTicket(ctx, rsp, primaryHandle,
-            obj->pub.nameAlg, cdStart, rsp->pos - cdStart,
-            (byte*)obj->name.name, obj->name.size);
+        if (rc == 0) {
+            rc = FwAppendCreationHashAndTicket(ctx, rsp, primaryHandle,
+                obj->pub.nameAlg, cdStart, rsp->pos - cdStart,
+                (byte*)obj->name.name, obj->name.size);
+        }
 
         /* name (TPM2B_NAME) - inside parameter area per spec */
         TPM2_Packet_AppendU16(rsp, obj->name.size);
@@ -9521,15 +9527,19 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     pubBuf2, tmpPkt2.pos, objName + 2, nameDigSz);
                 if (hashRc == 0)
                     objNameSz = 2 + nameDigSz;
+                else
+                    rc = TPM_RC_FAILURE;
             }
         }
         FWTPM_FREE_BUF(pubBuf2);
 
         /* Creation ticket hierarchy = parent's hierarchy per Part 2
          * Sec.10.6.5 Table 112. */
-        FwAppendCreationHashAndTicket(ctx, rsp, parent->hierarchy,
-            inPublic->publicArea.nameAlg, cdStart2, rsp->pos - cdStart2,
-            objName, objNameSz);
+        if (rc == 0) {
+            rc = FwAppendCreationHashAndTicket(ctx, rsp, parent->hierarchy,
+                inPublic->publicArea.nameAlg, cdStart2, rsp->pos - cdStart2,
+                objName, objNameSz);
+        }
 
         FwRspParamsEnd(rsp, paramSzPos);
     }

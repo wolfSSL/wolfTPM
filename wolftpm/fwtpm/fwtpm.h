@@ -40,6 +40,16 @@
 #include <wolfssl/wolfcrypt/hmac.h>
 #endif
 
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+    int FWTPM_TestShouldFailHash(void);
+    #define wc_Hash(type, data, dataSz, hash, hashSz) \
+        (FWTPM_TestShouldFailHash() ? WC_HW_E : \
+            wc_Hash(type, data, dataSz, hash, hashSz))
+    #define wc_HashFinal(hash, type, out) \
+        (FWTPM_TestShouldFailHash() ? WC_HW_E : \
+            wc_HashFinal(hash, type, out))
+#endif
+
 #ifdef WOLFTPM_FWTPM_TIS
 #include <wolftpm/fwtpm/fwtpm_tis.h>
 #endif
