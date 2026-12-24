@@ -550,6 +550,7 @@ TPM_RC FwGenerateRsaKey(WC_RNG* rng,
     TPM_RC rc = TPM_RC_SUCCESS;
     FWTPM_DECLARE_VAR(rsaKey, RsaKey);
     int rsaInit = 0;
+    int tries = 0;
     word32 modSz, eSz;
     byte eBuf[8];
 
@@ -562,12 +563,21 @@ TPM_RC FwGenerateRsaKey(WC_RNG* rng,
         exponent = WC_RSA_EXPONENT;
     }
 
+    /* FIPS wolfCrypt limits the candidates it tries for a prime, and can run
+     * out of them. */
     if (rc == 0) {
-        rc = wc_InitRsaKey(rsaKey, NULL);
-    }
-    if (rc == 0) {
-        rsaInit = 1;
-        rc = wc_MakeRsaKey(rsaKey, keyBits, (long)exponent, rng);
+        do {
+            if (rsaInit) {
+                wc_FreeRsaKey(rsaKey);
+                rsaInit = 0;
+            }
+            rc = wc_InitRsaKey(rsaKey, NULL);
+            if (rc == 0) {
+                rsaInit = 1;
+                rc = FWTPM_MAKE_RSA_KEY(rsaKey, keyBits, (long)exponent, rng);
+            }
+            tries++;
+        } while (rc == PRIME_GEN_E && tries < FWTPM_RSA_KEYGEN_TRIES);
     }
     /* d as it is derived again from the one prime a private blob keeps */
     if (rc == 0) {

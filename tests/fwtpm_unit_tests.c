@@ -694,6 +694,20 @@ int FWTPM_TestShouldFailHash(void)
     }
     return 0;
 }
+
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+static int gFwTpmRsaKeyFailCount;
+static int gFwTpmRsaKeyFailRc;
+
+int FWTPM_TestMakeRsaKey(RsaKey* key, int size, long e, WC_RNG* rng)
+{
+    if (gFwTpmRsaKeyFailCount > 0) {
+        gFwTpmRsaKeyFailCount--;
+        return gFwTpmRsaKeyFailRc;
+    }
+    return wc_MakeRsaKey(key, size, e, rng);
+}
+#endif
 #endif
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
@@ -15087,6 +15101,57 @@ static void test_fwtpm_rsa_4096_create(void)
 #endif /* !NO_RSA && WOLFSSL_KEY_GEN && MAX_RSA_KEY_BITS >= 4096 */
 
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+/* Create an RSA child with the first failCount key generations returning
+ * failRc. Returns the response code. */
+static UINT32 CreateRsaWithFailures(FWTPM_CTX* ctx, UINT32 parent,
+    int failCount, int failRc)
+{
+    int cmdSz, rspSize = 0;
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    PutU32BE(gCmd + 6, TPM_CC_Create);
+    PutU32BE(gCmd + 10, parent);
+    gFwTpmRsaKeyFailCount = failCount;
+    gFwTpmRsaKeyFailRc = failRc;
+    AssertIntEQ(FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0),
+        TPM_RC_SUCCESS);
+    return GetRspRC(gRsp);
+}
+
+/* Create tries again when wolfCrypt finds no prime, up to the limit, and
+ * not after any other error. */
+static void test_fwtpm_rsa_keygen_retry(void)
+{
+    FWTPM_CTX ctx;
+    UINT32 parent;
+    int cmdSz, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    parent = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    /* one failure: the attempts left are real ones, which can fail too */
+    AssertIntEQ(CreateRsaWithFailures(&ctx, parent, 1, PRIME_GEN_E),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(gFwTpmRsaKeyFailCount, 0);
+    AssertIntEQ(CreateRsaWithFailures(&ctx, parent,
+        FWTPM_RSA_KEYGEN_TRIES + 1, PRIME_GEN_E), TPM_RC_FAILURE);
+    AssertIntEQ(gFwTpmRsaKeyFailCount, 1);
+    AssertIntEQ(CreateRsaWithFailures(&ctx, parent, 2, RNG_FAILURE_E),
+        TPM_RC_FAILURE);
+    AssertIntEQ(gFwTpmRsaKeyFailCount, 1);
+    gFwTpmRsaKeyFailCount = 0;
+
+    FlushHandle(&ctx, parent);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA key generation retry:", 0);
+}
+#endif /* WOLFTPM_FWTPM_UNIT_TEST */
+
 /* Create a child under parent; copy its outPrivate and raw outPublic. */
 static void CreateChildBlobs(FWTPM_CTX* ctx, UINT32 parent,
     byte* priv, UINT16* privSz, byte* pub, UINT16* pubSz)
@@ -48552,6 +48617,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 #if MAX_RSA_KEY_BITS >= 4096
     test_fwtpm_rsa_4096_create();
+#endif
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+    test_fwtpm_rsa_keygen_retry();
 #endif
     test_fwtpm_wrap_private_unique_iv();
     test_fwtpm_rsa_private_prime();
