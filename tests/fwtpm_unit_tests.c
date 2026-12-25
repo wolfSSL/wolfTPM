@@ -36543,14 +36543,42 @@ static void test_fwtpm_rsa_primary_prime_exponent(void)
         TPM_RC_SUCCESS);
     AssertIntEQ(memcmp(pub3.buffer, pub.buffer, pub.size), 0);
 
-    /* No prime fits an even exponent. */
+    /* No prime fits an even exponent, and 1 is no RSA exponent. */
     AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
         sizeof(hash), 2048, 4, &rng, &pub, der, sizeof(der), &derSz),
+        TPM_RC_FAILURE);
+    AssertIntEQ(FwDeriveRsaPrimaryKey(TPM_ALG_SHA256, seed, hash,
+        sizeof(hash), 2048, 1, &rng, &pub, der, sizeof(der), &derSz),
         TPM_RC_FAILURE);
 
     TPM2_ForceZero(der, sizeof(der));
     wc_FreeRng(&rng);
     fwtpm_pass("RSA primary prime fits the exponent:", 0);
+}
+
+/* CreatePrimary refuses a public exponent that is even or below 3 (Part 2
+ * Sec.12.2.3.5). */
+static void test_fwtpm_rsa_primary_exponent_range(void)
+{
+    static const UINT32 bad[] = { 1, 2, 4, 0x10000 };
+    FWTPM_CTX ctx;
+    int i, cmdSz, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+    /* keyBits, then the exponent */
+    AssertIntEQ(GetU16BE(gCmd + 53), 2048);
+    AssertIntEQ(GetU32BE(gCmd + 55), 0);
+    for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++) {
+        PutU32BE(gCmd + 55, bad[i]);
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_2);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("RSA primary exponent range:", 0);
 }
 #endif
 
@@ -49009,6 +49037,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     defined(WOLFSSL_KEY_GEN)
     test_fwtpm_rsa_compute_crt();
     test_fwtpm_rsa_primary_prime_exponent();
+    test_fwtpm_rsa_primary_exponent_range();
 #endif
 
     printf("\nAll fwTPM unit tests passed!\n");

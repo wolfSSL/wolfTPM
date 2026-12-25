@@ -2109,8 +2109,9 @@ TPM_RC FwDeriveRsaPrimaryKey(TPMI_ALG_HASH nameAlg,
     }
     fieldBytes = keyBits / 16; /* half key in bytes */
 
-    /* No prime p has an even exponent coprime to p - 1. */
-    if (rc == 0 && (exponent & 1) == 0) {
+    /* No prime p has an even exponent coprime to p - 1, and exponent 1 makes
+     * the private key operation the identity. */
+    if (rc == 0 && (exponent < 3 || (exponent & 1) == 0)) {
         rc = TPM_RC_FAILURE;
     }
     if (rc == 0) {

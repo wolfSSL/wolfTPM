@@ -3552,17 +3552,22 @@ static TPM_RC FwTestKdfScheme(const TPMT_KDF_SCHEME* kdf)
 }
 #endif /* HAVE_ECC */
 
-/* Reject an RSA key size or ECC curve this build cannot generate.
- * TPMI_RSA_KEY_BITS has no default encoding and must describe a size the
- * public and private buffers can hold. */
+/* Reject an RSA key size or ECC curve this build cannot generate, and an RSA
+ * exponent that is even or below 3. TPMI_RSA_KEY_BITS has no default encoding
+ * and must describe a size the public and private buffers can hold. */
 static TPM_RC FwTestKeyParms(UINT16 type, const TPMU_PUBLIC_PARMS* params)
 {
 #ifndef NO_RSA
     if (type == TPM_ALG_RSA) {
         UINT16 keyBits = params->rsaDetail.keyBits;
+        UINT32 exponent = params->rsaDetail.exponent;
         if (keyBits > MAX_RSA_KEY_BITS ||
                 (keyBits != 1024 && keyBits != 2048 &&
                  keyBits != 3072 && keyBits != 4096)) {
+            return TPM_RC_VALUE;
+        }
+        /* exponent 0 selects the default; anything else must be odd > 2. */
+        if (exponent != 0 && (exponent < 3 || (exponent & 1) == 0)) {
             return TPM_RC_VALUE;
         }
     }
@@ -3657,12 +3662,6 @@ static TPM_RC FwTestPublicParms(TPM2_Packet* cmd, UINT16 algType)
         }
         if (rc == 0) {
             rc = FwTestKeyParms(algType, &params);
-        }
-        /* exponent 0 selects the default; anything else must be odd > 2. */
-        if (rc == 0 && params.rsaDetail.exponent != 0 &&
-                (params.rsaDetail.exponent < 3 ||
-                 (params.rsaDetail.exponent & 1) == 0)) {
-            rc = TPM_RC_VALUE;
         }
     }
 #endif
