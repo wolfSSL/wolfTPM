@@ -300,6 +300,8 @@ int FWTPM_HVC_NvBindSeeds(const FWTPM_CTX* ctx)
     byte zero[FWTPM_HVC_NV_SEEDCHK_SIZE];
     int rc, changed = 0;
 
+    if (ctx == NULL)
+        return BAD_FUNC_ARG;
     nvCtx = ctx;
     rc = nv_seed_mac(ctx, mac);
     XMEMSET(zero, 0, sizeof(zero));

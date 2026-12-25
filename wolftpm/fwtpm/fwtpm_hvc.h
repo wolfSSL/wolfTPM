@@ -189,8 +189,8 @@ WOLFTPM_API int FWTPM_HVC_NvLoad(const byte* img, word32 imgLen);
 
 /* After FWTPM_Init: check the seeds the TPM ended up with against the loaded
  * image. Returns 1 when they differ (a new lineage was started), 0 when they
- * match or the TPM is new, or a negative error. Every later export records
- * the seeds ctx holds at that moment. */
+ * match or the TPM is new, BAD_FUNC_ARG when ctx is NULL, or another negative
+ * error. Every later export records the seeds ctx holds at that moment. */
 WOLFTPM_API int FWTPM_HVC_NvBindSeeds(const FWTPM_CTX* ctx);
 
 /* Seal the journal into out. FWTPM_HVC_NV_E_SIZE with *outSz the size needed

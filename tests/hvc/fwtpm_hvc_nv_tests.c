@@ -237,6 +237,8 @@ int main(void)
     XMEMSET(tpmB.endorsementSeed, 0xB2, sizeof(tpmB.endorsementSeed));
     expect("fresh, then bound", FWTPM_HVC_NvLoad(NULL, 0) ==
         FWTPM_HVC_NV_FRESH && FWTPM_HVC_NvBindSeeds(&tpmA) == 0);
+    expect("bind: NULL context refused", FWTPM_HVC_NvBindSeeds(NULL) ==
+        BAD_FUNC_ARG);
     expect("export bound", FWTPM_HVC_NvExport(img, sizeof(img), &sz, &gen) ==
         0);
     XMEMCPY(lin, img + FWTPM_HVC_NV_LINEAGE, sizeof(lin));
