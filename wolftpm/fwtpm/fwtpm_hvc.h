@@ -184,7 +184,8 @@ WOLFTPM_API int FWTPM_HVC_NvLocate(const byte* buf, word32 bufLen,
 
 /* Unseal img into the journal, or with img NULL start a new TPM (new
  * lineage). Returns 0, FWTPM_HVC_NV_FRESH or a FWTPM_HVC_NV_E_* error; on an
- * error the journal is empty. */
+ * error the journal is empty and the lineage is new, except that after
+ * FWTPM_HVC_NV_E_RNG there is no new lineage. */
 WOLFTPM_API int FWTPM_HVC_NvLoad(const byte* img, word32 imgLen);
 
 /* After FWTPM_Init: check the seeds the TPM ended up with against the loaded
