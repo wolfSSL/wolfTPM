@@ -1778,13 +1778,15 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             ctx->ctxProtectKeyValid = 0;
             TPM2_ForceZero(ctx->ctxProtectKey,
                 sizeof(ctx->ctxProtectKey));
-            rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->ctxProtectKey,
-                sizeof(ctx->ctxProtectKey));
             if (rc == 0) {
-                ctx->ctxProtectKeyValid = 1;
-            }
-            else {
-                rc = TPM_RC_FAILURE;
+                rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->ctxProtectKey,
+                    sizeof(ctx->ctxProtectKey));
+                if (rc == 0) {
+                    ctx->ctxProtectKeyValid = 1;
+                }
+                else {
+                    rc = TPM_RC_FAILURE;
+                }
             }
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ZGEN_2PHASE)
@@ -1807,8 +1809,8 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             if (rc == 0) {
                 rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->nullSeed,
                     FWTPM_SEED_SIZE);
+                if (rc != 0) rc = TPM_RC_FAILURE;
             }
-            if (rc != 0) rc = TPM_RC_FAILURE;
 
         #ifndef FWTPM_NO_NV
             /* Reset NV attributes that last only until Startup(CLEAR). */

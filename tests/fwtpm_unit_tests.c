@@ -39756,6 +39756,73 @@ static void test_fwtpm_nv_null_primary_at_capacity(void)
 #endif
 }
 
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+/* Only the first commit fails, so nothing after it can report the error */
+static int mock_nv_write_failhdr_once(void* c, word32 off, const byte* buf,
+    word32 sz)
+{
+    int rc = mock_nv_write_failhdr(c, off, buf, sz);
+
+    if (rc != TPM_RC_SUCCESS) {
+        gMockNvFailHeader = 0;
+        rc = TPM_RC_NV_UNAVAILABLE;
+    }
+    return rc;
+}
+#endif
+
+/* Startup(CLEAR) fails when the deletion of a NULL hierarchy primary cannot
+ * be committed: a later resume would bring the primary back. */
+static void test_fwtpm_nv_null_primary_delete_failure(void)
+{
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    int pos, rspSize = 0;
+
+    memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+    gMockNvFailHeader = 0;
+    gMockNvFailAfterCompact = 0;
+    gMockNvCompactSeen = 0;
+    gMockNvCtx = NULL;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&hal, 0, sizeof(hal));
+    hal.read = mock_nv_read;
+    hal.write = mock_nv_write_failhdr;
+    hal.erase = mock_nv_erase;
+    hal.maxSize = MOCK_NV_SIZE;
+    AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+    PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_NULL);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    /* Unclean restart on the same store */
+    test_fwtpm_power_cut(&ctx);
+    AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+    AssertIntEQ(FWTPM_Init(&ctx), 0);
+    AssertIntEQ(null_cache_count(&ctx), 1);
+
+    ctx.nvHal.write = mock_nv_write_failhdr_once;
+    gMockNvFailHeader = 1;
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, TPM_CC_Startup);
+    PutU16BE(gCmd + pos, TPM_SU_CLEAR); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_NV_UNAVAILABLE);
+    AssertIntEQ(gMockNvFailHeader, 0);
+    AssertIntEQ(null_cache_count(&ctx), 1);
+    FWTPM_Cleanup(&ctx);
+
+    fwtpm_pass("NULL primary deletion failure:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "NULL primary deletion failure:");
+#endif
+}
+
 /* Append-only: an orderly Shutdown appends to the journal and erases
  * nothing, a Shutdown(STATE) resumes with its PCR values, and only the
  * marker of a Shutdown(STATE) authorizes a resume. */
@@ -48777,6 +48844,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_pcr_auth_startup_clear();
     test_fwtpm_shutdown_state_after_pcr_allocate();
     test_fwtpm_nv_null_primary_at_capacity();
+    test_fwtpm_nv_null_primary_delete_failure();
     test_fwtpm_nv_append_shutdown();
     test_fwtpm_nv_append_shutdown_power_cut();
     test_fwtpm_nv_append_shutdown_refused();
