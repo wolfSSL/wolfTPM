@@ -46986,7 +46986,7 @@ static void test_fwtpm_audit_session_without_params(void)
     FWTPM_Session* sess;
     byte cp[4 + sizeof(TPMU_NAME)], cpHash[WC_SHA256_DIGEST_SIZE];
     byte nonce[WC_SHA256_DIGEST_SIZE], mac[WC_SHA256_DIGEST_SIZE];
-    UINT32 handle, sessH;
+    UINT32 handles[1], sessH;
     int i, extra, pos, cpSz, nHandles, rspSize;
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
     UINT32 keyH;
@@ -47018,13 +47018,13 @@ static void test_fwtpm_audit_session_without_params(void)
         nHandles = 0;
         PutU32BE(cp, codes[i]); cpSz = 4;
         if (codes[i] == TPM_CC_PolicyRestart) {
-            handle = ctx.sessions[1].handle;
+            handles[0] = ctx.sessions[1].handle;
             nHandles = 1;
-            PutU32BE(cp + cpSz, handle); cpSz += 4;
+            PutU32BE(cp + cpSz, handles[0]); cpSz += 4;
         }
     #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
         if (codes[i] == TPM_CC_ECDH_KeyGen) {
-            handle = keyH;
+            handles[0] = keyH;
             nHandles = 1;
             memcpy(cp + cpSz, ctx.objects[0].name.name,
                 ctx.objects[0].name.size);
@@ -47038,7 +47038,7 @@ static void test_fwtpm_audit_session_without_params(void)
                 sess->nonceTPM.buffer, sess->nonceTPM.size, NULL, 0, attrs,
                 mac);
             /* Without the two parameter bytes that the builder adds */
-            pos = BuildHmacSessionCmd(codes[i], nHandles, &handle, 0, sessH,
+            pos = BuildHmacSessionCmd(codes[i], nHandles, handles, 0, sessH,
                 nonce, sizeof(nonce), attrs, mac, sizeof(mac)) - 2 + extra;
             PutU32BE(gCmd + 2, (UINT32)pos);
             rspSize = 0;
