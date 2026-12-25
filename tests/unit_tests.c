@@ -13253,6 +13253,7 @@ static void test_TPM2_ASN_DecodeX509Cert_SigAlg(void)
 #if !defined(WOLFTPM2_NO_WRAPPER) && !defined(WOLFTPM2_NO_ASN)
     static byte cert[sizeof(kSTSAFEIntCa20)];
     DecodedX509 x509;
+    DecodedX509 zero;
     word32 outer, inner, algSz, oidLen, param;
     int rc;
 
@@ -13280,6 +13281,9 @@ static void test_TPM2_ASN_DecodeX509Cert_SigAlg(void)
     cert[outer + param - 1] ^= 0x01;
     rc = TPM2_ASN_DecodeX509Cert(cert, (int)sizeof(cert), &x509);
     AssertIntEQ(rc, TPM_RC_ASN_VALUE);
+    /* nothing of the refused certificate is handed back */
+    XMEMSET(&zero, 0, sizeof(zero));
+    AssertIntEQ(XMEMCMP(&x509, &zero, sizeof(x509)), 0);
     cert[outer + param - 1] ^= 0x01;
     cert[inner + param - 1] ^= 0x01;
     rc = TPM2_ASN_DecodeX509Cert(cert, (int)sizeof(cert), &x509);
