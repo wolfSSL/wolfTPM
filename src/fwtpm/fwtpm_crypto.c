@@ -1518,6 +1518,9 @@ TPM_RC FwDecapsulateEcdhDhkem(WC_RNG* rng, const FWTPM_Object* recipObj,
         else if (wc_ecc_import_x963_ex(ctBuf, ctSize, ephKey, wcCurve) != 0) {
             rc = TPM_RC_VALUE;
         }
+        else if (wc_ecc_check_key(ephKey) != 0) {
+            rc = TPM_RC_VALUE;
+        }
     }
     if (rc == 0) {
         PRIVATE_KEY_UNLOCK();

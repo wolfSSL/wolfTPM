@@ -4381,6 +4381,15 @@ static void RunEccDhkemRoundtrip(UINT16 curveID, UINT16 hashAlg,
     PutU16BE(gCmd + pos, ctSz); pos += 2;
     memcpy(gCmd + pos, ct, ctSz); pos += ctSz;
     PutU32BE(gCmd + 2, (UINT32)pos);
+
+    /* A point that is not on the curve is refused */
+    gCmd[pos - 1] ^= 0x01;
+    rspSize = 0;
+    rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
+    gCmd[pos - 1] ^= 0x01;
+
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
