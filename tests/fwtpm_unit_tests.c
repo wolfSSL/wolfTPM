@@ -17182,10 +17182,12 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
 {
     FWTPM_CTX ctx;
     byte seed[FWTPM_SEED_SIZE];
+    byte zero[FWTPM_SEED_SIZE];
     word32 failOffs[2];
     int i;
     static byte snap[TNV_SIZE];
 
+    memset(zero, 0, sizeof(zero));
     memset(gTnvBuf, 0, sizeof(gTnvBuf));
     TnvSetHal(&ctx);
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -17205,6 +17207,10 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
         AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
         AssertIntEQ(gTnvWrites, 0);
         AssertIntEQ(memcmp(snap, gTnvBuf, sizeof(snap)), 0);
+        /* Only the HALs are left in the context */
+        AssertTrue(ctx.nvHal.read == TnvReadFail);
+        AssertIntEQ(memcmp(ctx.timeEpoch, zero, sizeof(ctx.timeEpoch)), 0);
+        AssertIntEQ(memcmp(ctx.ownerSeed, zero, sizeof(zero)), 0);
     }
 
     /* Once storage reads again, the same seeds come back */

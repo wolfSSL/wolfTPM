@@ -458,61 +458,71 @@ void FwNvIndexFree(FWTPM_NvIndex* nv)
 }
 #endif /* !FWTPM_NO_NV */
 
+/* HALs the caller registered before FWTPM_Init */
+typedef struct FwInitHals {
+    FWTPM_NV_HAL nv;
+    struct FWTPM_CLOCK_HAL_S clock;
+#ifndef FWTPM_NO_PP
+    struct FWTPM_PP_HAL_S pp;
+#endif
+#ifdef WOLFTPM_FWTPM_TIS
+    FWTPM_TIS_HAL tis;
+#else
+    FWTPM_IO_HAL io;
+#endif
+} FwInitHals;
+
+static void FwInitRestoreHals(FWTPM_CTX* ctx, const FwInitHals* saved)
+{
+    if (saved->nv.read != NULL) {
+        XMEMCPY(&ctx->nvHal, &saved->nv, sizeof(saved->nv));
+    }
+    if (saved->clock.get_ms != NULL) {
+        XMEMCPY(&ctx->clockHal, &saved->clock, sizeof(saved->clock));
+    }
+#ifndef FWTPM_NO_PP
+    if (saved->pp.get_pp != NULL) {
+        XMEMCPY(&ctx->ppHal, &saved->pp, sizeof(saved->pp));
+    }
+#endif
+#ifdef WOLFTPM_FWTPM_TIS
+    if (saved->tis.init != NULL) {
+        XMEMCPY(&ctx->tisHal, &saved->tis, sizeof(saved->tis));
+    }
+#else
+    if (saved->io.wait != NULL) {
+        XMEMCPY(&ctx->ioHal, &saved->io, sizeof(saved->io));
+    }
+#endif
+}
+
 int FWTPM_Init(FWTPM_CTX* ctx)
 {
     int rc;
     int rngInit = 0;
     int wcInit = 0;
-    FWTPM_NV_HAL savedNvHal;
-    struct FWTPM_CLOCK_HAL_S savedClockHal;
-#ifndef FWTPM_NO_PP
-    struct FWTPM_PP_HAL_S savedPpHal;
-#endif
-#ifdef WOLFTPM_FWTPM_TIS
-    FWTPM_TIS_HAL savedTisHal;
-#else
-    FWTPM_IO_HAL savedIoHal;
-#endif
+    FwInitHals savedHals;
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
     }
 
     /* Save any pre-configured HALs before zeroing context */
-    XMEMCPY(&savedNvHal, &ctx->nvHal, sizeof(savedNvHal));
-    XMEMCPY(&savedClockHal, &ctx->clockHal, sizeof(savedClockHal));
+    XMEMCPY(&savedHals.nv, &ctx->nvHal, sizeof(savedHals.nv));
+    XMEMCPY(&savedHals.clock, &ctx->clockHal, sizeof(savedHals.clock));
 #ifndef FWTPM_NO_PP
-    XMEMCPY(&savedPpHal, &ctx->ppHal, sizeof(savedPpHal));
+    XMEMCPY(&savedHals.pp, &ctx->ppHal, sizeof(savedHals.pp));
 #endif
 #ifdef WOLFTPM_FWTPM_TIS
-    XMEMCPY(&savedTisHal, &ctx->tisHal, sizeof(savedTisHal));
+    XMEMCPY(&savedHals.tis, &ctx->tisHal, sizeof(savedHals.tis));
 #else
-    XMEMCPY(&savedIoHal, &ctx->ioHal, sizeof(savedIoHal));
+    XMEMCPY(&savedHals.io, &ctx->ioHal, sizeof(savedHals.io));
 #endif
 
     XMEMSET(ctx, 0, sizeof(FWTPM_CTX));
 
     /* Restore HALs if they were set before init */
-    if (savedNvHal.read != NULL) {
-        XMEMCPY(&ctx->nvHal, &savedNvHal, sizeof(savedNvHal));
-    }
-    if (savedClockHal.get_ms != NULL) {
-        XMEMCPY(&ctx->clockHal, &savedClockHal, sizeof(savedClockHal));
-    }
-#ifndef FWTPM_NO_PP
-    if (savedPpHal.get_pp != NULL) {
-        XMEMCPY(&ctx->ppHal, &savedPpHal, sizeof(savedPpHal));
-    }
-#endif
-#ifdef WOLFTPM_FWTPM_TIS
-    if (savedTisHal.init != NULL) {
-        XMEMCPY(&ctx->tisHal, &savedTisHal, sizeof(savedTisHal));
-    }
-#else
-    if (savedIoHal.wait != NULL) {
-        XMEMCPY(&ctx->ioHal, &savedIoHal, sizeof(savedIoHal));
-    }
-#endif
+    FwInitRestoreHals(ctx, &savedHals);
 
 #ifndef WOLFTPM_FWTPM_TIS
     /* Set default ports (socket transport only) */
@@ -619,6 +629,10 @@ int FWTPM_Init(FWTPM_CTX* ctx)
         if (wcInit) {
             wolfCrypt_Cleanup();
         }
+        /* The load may have filled in seeds, auth values and private keys.
+         * Keep only the HALs, so that the caller can try again. */
+        TPM2_ForceZero(ctx, sizeof(FWTPM_CTX));
+        FwInitRestoreHals(ctx, &savedHals);
     }
 
     return rc;

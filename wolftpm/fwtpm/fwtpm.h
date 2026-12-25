@@ -1382,7 +1382,8 @@ word32 FwNvDataPoolAvail(FWTPM_CTX* ctx);
     \ingroup wolfTPM_fwTPM
     \brief Initialize a fwTPM context. Seeds the RNG, clears TPM state,
     and initializes NV storage through a previously registered HAL or the
-    default file backend.
+    default file backend. When it fails, ctx is zeroized except for the HALs
+    that were registered before the call.
 
     \return 0 on success
     \return BAD_FUNC_ARG if ctx is NULL
