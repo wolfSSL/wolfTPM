@@ -42760,17 +42760,19 @@ static void test_fwtpm_policysigned_sig_hash(void)
 }
 #endif /* WOLFSSL_SHA384 */
 
-/* TPM2_PolicySecret by an empty authValue of authHandle, with an empty
- * cpHashA and policyRef */
-static TPM_RC SendPolicySecretAuth(FWTPM_CTX* ctx, UINT32 authHandle,
-    UINT32 sessH, const byte* nonce, UINT16 nonceSz, INT32 expiration)
+/* TPM2_PolicySecret by an empty authValue of authHandle in the session authSess,
+ * with an empty cpHashA and policyRef */
+static TPM_RC SendPolicySecretBySession(FWTPM_CTX* ctx, UINT32 authHandle,
+    UINT32 authSess, UINT32 sessH, const byte* nonce, UINT16 nonceSz,
+    INT32 expiration)
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PolicySecret);
     int rspSize = 0;
 
     PutU32BE(gCmd + pos, authHandle); pos += 4;
     PutU32BE(gCmd + pos, sessH); pos += 4;
-    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    pos = AppendAuth(gCmd, pos, authSess, TPMA_SESSION_continueSession,
+        NULL, 0);
     PutU16BE(gCmd + pos, nonceSz); pos += 2;
     if (nonceSz > 0) {
         memcpy(gCmd + pos, nonce, nonceSz);
@@ -42782,6 +42784,13 @@ static TPM_RC SendPolicySecretAuth(FWTPM_CTX* ctx, UINT32 authHandle,
     PutU32BE(gCmd + 2, (UINT32)pos);
     FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
     return GetRspRC(gRsp);
+}
+
+static TPM_RC SendPolicySecretAuth(FWTPM_CTX* ctx, UINT32 authHandle,
+    UINT32 sessH, const byte* nonce, UINT16 nonceSz, INT32 expiration)
+{
+    return SendPolicySecretBySession(ctx, authHandle, TPM_RS_PW, sessH, nonce,
+        nonceSz, expiration);
 }
 
 static TPM_RC SendPolicySecretExp(FWTPM_CTX* ctx, UINT32 sessH,
@@ -43207,6 +43216,163 @@ static void test_fwtpm_policysecret_auth_handle_type(void)
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PolicySecret authHandle type:", 0);
+}
+
+#if FWTPM_MAX_SESSIONS >= 2
+/* TPM2_PolicySecret with ownerAuth proven by an HMAC in the unsalted policy
+ * session authSess, corrupted when bad is set */
+static TPM_RC SendPolicySecretByHmac(FWTPM_CTX* ctx, FWTPM_Session* authSess,
+    UINT32 sessH, const byte* auth, UINT16 authSz, int bad)
+{
+    byte cpBuf[4 + 4 + 4 + 10];
+    byte cpHash[WC_SHA256_DIGEST_SIZE];
+    byte hmac[WC_SHA256_DIGEST_SIZE];
+    int pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PolicySecret);
+    int rspSize = 0;
+
+    /* nonceTPM, cpHashA and policyRef empty, expiration 0 */
+    memset(cpBuf, 0, sizeof(cpBuf));
+    PutU32BE(cpBuf, TPM_CC_PolicySecret);
+    PutU32BE(cpBuf + 4, TPM_RH_OWNER);
+    PutU32BE(cpBuf + 8, sessH);
+    AssertIntEQ(wc_Sha256Hash(cpBuf, (word32)sizeof(cpBuf), cpHash), 0);
+    ComputeAuthHmac(auth, authSz, cpHash, (const byte*)"", 0,
+        authSess->nonceTPM.buffer, authSess->nonceTPM.size, NULL, 0,
+        TPMA_SESSION_continueSession, hmac);
+    hmac[0] ^= (byte)bad;
+
+    memcpy(gCmd + pos, cpBuf + 4, 8); pos += 8;
+    pos = AppendAuth(gCmd, pos, authSess->handle, TPMA_SESSION_continueSession,
+        hmac, (int)sizeof(hmac));
+    memcpy(gCmd + pos, cpBuf + 12, 10); pos += 10;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+/* Make the policyDigest of the session sessH the authPolicy of the owner, or
+ * take the authPolicy away when sessH is zero */
+static void SetOwnerPolicyFromSession(FWTPM_CTX* ctx, UINT32 sessH)
+{
+    byte digest[2 + WC_SHA256_DIGEST_SIZE];
+    int pos, rspSize = 0;
+    int digestSz = 2;
+
+    memset(digest, 0, sizeof(digest));
+    if (sessH != 0) {
+        AssertIntEQ(SendPolicyCmd(ctx, TPM_CC_PolicyGetDigest, sessH),
+            TPM_RC_SUCCESS);
+        AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE), WC_SHA256_DIGEST_SIZE);
+        digestSz = (int)sizeof(digest);
+        memcpy(digest, gRsp + TPM2_HEADER_SIZE, sizeof(digest));
+    }
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_SetPrimaryPolicy);
+    PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, digest, digestSz); pos += digestSz;
+    PutU16BE(gCmd + pos, (sessH != 0) ? TPM_ALG_SHA256 : TPM_ALG_NULL);
+    pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+#endif
+
+/* A policy session authorizes PolicySecret only when its policy asks for the
+ * authValue, and any session the authValue of an NV index only when the index
+ * has TPMA_NV_AUTHREAD (Part 3 Sec.23.4.1). */
+static void test_fwtpm_policysecret_needs_auth_value(void)
+{
+#if FWTPM_MAX_SESSIONS >= 2
+    FWTPM_CTX ctx;
+    FWTPM_Session* sess;
+    FWTPM_Session* hmacSess;
+    UINT32 authSess;
+    static const byte auth[] = { 'o', 'w', 'n', 'e', 'r' };
+    byte zero[WC_SHA256_DIGEST_SIZE];
+#ifndef FWTPM_NO_NV
+    const UINT32 nvIdx = 0x01500082;
+    const UINT32 nvAttrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+        TPMA_NV_POLICYREAD | TPMA_NV_NO_DA;
+    FWTPM_Session* nvSess;
+    int i, cmdSz, rspSize;
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(zero, 0, sizeof(zero));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    authSess = StartSessionHelper(&ctx, TPM_SE_POLICY);
+    AssertIntNE(authSess, 0);
+    AssertIntEQ(SendPolicySecret(&ctx, authSess, NULL, 0), TPM_RC_SUCCESS);
+    SetOwnerPolicyFromSession(&ctx, authSess);
+    sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    AssertIntEQ(SendPolicySecretBySession(&ctx, TPM_RH_OWNER, authSess,
+        sess->handle, NULL, 0, 0), TPM_RC_MODE | TPM_RC_S | TPM_RC_1);
+    AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
+
+    AssertIntEQ(SendPolicyCmd(&ctx, TPM_CC_PolicyPassword, authSess),
+        TPM_RC_SUCCESS);
+    SetOwnerPolicyFromSession(&ctx, authSess);
+    AssertIntEQ(SendPolicySecretBySession(&ctx, TPM_RH_OWNER, authSess,
+        sess->handle, NULL, 0, 0), TPM_RC_SUCCESS);
+    AssertIntNE(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
+    FlushHandle(&ctx, authSess);
+
+    /* PolicyAuthValue: ownerAuth keys the HMAC */
+    AssertIntEQ(SendPolicyCmd(&ctx, TPM_CC_PolicyRestart, sess->handle),
+        TPM_RC_SUCCESS);
+    hmacSess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    AssertIntEQ(SendPolicyCmd(&ctx, TPM_CC_PolicyAuthValue, hmacSess->handle),
+        TPM_RC_SUCCESS);
+    SetOwnerPolicyFromSession(&ctx, hmacSess->handle);
+    ctx.ownerAuth.size = (UINT16)sizeof(auth);
+    memcpy(ctx.ownerAuth.buffer, auth, sizeof(auth));
+    AssertIntEQ(SendPolicySecretByHmac(&ctx, hmacSess, sess->handle, auth,
+        (UINT16)sizeof(auth), 1), FW_RC_S(TPM_RC_BAD_AUTH, 1));
+    AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
+    AssertIntEQ(SendPolicySecretByHmac(&ctx, hmacSess, sess->handle, auth,
+        (UINT16)sizeof(auth), 0), TPM_RC_SUCCESS);
+    AssertIntNE(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)), 0);
+    ctx.ownerAuth.size = 0;
+    SetOwnerPolicyFromSession(&ctx, 0);
+    FlushHandle(&ctx, hmacSess->handle);
+    FlushHandle(&ctx, sess->handle);
+
+#ifndef FWTPM_NO_NV
+    nvSess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    AssertIntEQ(SendPolicyCmd(&ctx, TPM_CC_PolicyPassword, nvSess->handle),
+        TPM_RC_SUCCESS);
+    sess = StartPolicySecretSession(&ctx, TPM_SE_POLICY);
+    for (i = 0; i < 2; i++) {
+        rspSize = 0;
+        cmdSz = BuildNvDefineCmdEx(gCmd, nvIdx, 8,
+            nvAttrs | ((i == 0) ? 0 : TPMA_NV_AUTHREAD), NULL, 0,
+            nvSess->policyDigest.buffer, WC_SHA256_DIGEST_SIZE);
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicySecretAuth(&ctx, nvIdx, sess->handle, NULL, 0,
+            0), (i == 0) ? TPM_RC_AUTH_UNAVAILABLE : TPM_RC_SUCCESS);
+        AssertIntEQ(SendPolicySecretBySession(&ctx, nvIdx, nvSess->handle,
+            sess->handle, NULL, 0, 0),
+            (i == 0) ? TPM_RC_AUTH_UNAVAILABLE : TPM_RC_SUCCESS);
+        if (i == 0) {
+            AssertIntEQ(memcmp(sess->policyDigest.buffer, zero, sizeof(zero)),
+                0);
+        }
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+            TPM_RC_SUCCESS);
+    }
+    FlushHandle(&ctx, sess->handle);
+    FlushHandle(&ctx, nvSess->handle);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PolicySecret needs the authValue:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "PolicySecret needs the authValue:");
+#endif
 }
 
 /* TPM2_PolicySecret by ownerAuth, or TPM2_PolicySigned by keyH when it is
@@ -48923,6 +49089,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_policy_trial_cphash();
     test_fwtpm_policysecret_auth_handle_type();
+    test_fwtpm_policysecret_needs_auth_value();
     test_fwtpm_policy_hash_slot();
     test_fwtpm_policy_hash_size_parameter();
     test_fwtpm_policysigned_check_order();

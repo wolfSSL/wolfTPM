@@ -26587,6 +26587,17 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 return TPM_RC_SUCCESS;
             }
 
+            /* TPM2_PolicySecret proves knowledge of the authValue, so the
+             * policy has to ask for it (Part 3 Sec.23.4.1). */
+            if (cmdCode == TPM_CC_PolicySecret &&
+                !pSess->isPasswordPolicy && !pSess->isAuthValuePolicy) {
+                *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                    TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_MODE,
+                        TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
+                TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
+                return TPM_RC_SUCCESS;
+            }
+
             /* PCR values changed since PolicyPCR: the session no longer
              * reflects the PCR state it was evaluated against. */
             if (pSess->hasPcrUpdateCounter &&
@@ -26964,6 +26975,22 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             }
         }
     }
+
+#ifndef FWTPM_NO_NV
+    /* The authValue of an NV index is not for TPM2_PolicySecret without
+     * TPMA_NV_AUTHREAD, whatever the session type (Part 3 Sec.23.4.1). */
+    if (cmdCode == TPM_CC_PolicySecret && FW_IS_NV_HANDLE(cmdHandles[0])) {
+        FWTPM_NvIndex* secretNv = FwFindNvIndex(ctx, cmdHandles[0]);
+
+        if (secretNv != NULL &&
+                !(secretNv->nvPublic.attributes & TPMA_NV_AUTHREAD)) {
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, TPM_RC_AUTH_UNAVAILABLE);
+            TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
+            return TPM_RC_SUCCESS;
+        }
+    }
+#endif
 
     /* Password auth validation: for password sessions (TPM_RS_PW),
      * verify the password matches the entity's authValue.
