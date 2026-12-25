@@ -1327,13 +1327,16 @@ WOLFTPM_API int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* p
     \brief Change the authorization secret of a TPM 2.0 key
     \note TPM does not allow the authorization secret of a Primary Key to be changed.
     Instead, use wolfTPM2_CreatePrimary to create the same PrimaryKey with a new auth.
+    \note A persistent key is refused, because its persistent copy would keep the old
+    authorization. Change the loaded key, then store it with wolfTPM2_NVStoreKey. To
+    reuse the persistent handle, remove the old copy with wolfTPM2_NVDeleteKey first.
 
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO and TPM return code)
-    \return BAD_FUNC_ARG: check the provided arguments
+    \return BAD_FUNC_ARG: check the provided arguments, or the key is persistent
 
     \param dev pointer to a TPM2_DEV struct
-    \param key pointer to an empty struct of WOLFTPM2_KEY type
+    \param key pointer to a struct of WOLFTPM2_KEY type, holding the loaded key
     \param parent pointer to a struct of WOLFTPM2_HANDLE type, specifying a TPM 2.0 Primary Key to be used as the parent(Storage Key)
     \param auth pointer to a string constant, specifying the password authorization of the TPM 2.0 key
     \param authSz integer value, specifying the size of the password authorization, in bytes

@@ -14208,6 +14208,48 @@ static void test_wolfTPM2_Cleanup_shutdown(void)
 #endif
 }
 
+/* TPM2_ObjectChangeAuth leaves the persistent copy with its old auth, so a
+ * persistent key is refused before the TPM is contacted. */
+static void test_wolfTPM2_ChangeAuthKey_Persistent(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_HANDLE parent;
+    const byte auth[] = "newauth";
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&parent, 0, sizeof(parent));
+    parent.hndl = TRANSIENT_FIRST;
+
+#ifdef TEST_CLEANUP_IOCB
+    AssertIntEQ(TPM2_Init_ex(&dev.ctx, test_ovf_ioCb, NULL, 0),
+        TPM_RC_SUCCESS);
+#ifdef TEST_CLEANUP_FD
+    if (dev.ctx.fd >= 0) {
+        close(dev.ctx.fd);
+        dev.ctx.fd = -1;
+    }
+#endif
+    test_ovf_ioCalls = 0;
+#else
+    AssertIntEQ(TPM2_Init_minimal(&dev.ctx), TPM_RC_SUCCESS);
+#endif
+
+    key.handle.hndl = PERSISTENT_FIRST;
+    AssertIntEQ(wolfTPM2_ChangeAuthKey(&dev, &key, &parent, auth,
+        (int)sizeof(auth) - 1), BAD_FUNC_ARG);
+    key.handle.hndl = PERSISTENT_LAST;
+    AssertIntEQ(wolfTPM2_ChangeAuthKey(&dev, &key, &parent, auth,
+        (int)sizeof(auth) - 1), BAD_FUNC_ARG);
+    AssertIntEQ(key.handle.hndl, PERSISTENT_LAST);
+#ifdef TEST_CLEANUP_IOCB
+    AssertIntEQ(test_ovf_ioCalls, 0);
+#endif
+    wolfTPM2_Cleanup_ex(&dev, 0);
+    printf("Test TPM Wrapper: %-40s Passed\n", "ChangeAuthKey persistent:");
+}
+
 static void test_wolfTPM2_thread_local_storage(void)
 {
 #if defined(HAVE_THREAD_LS) && defined(HAVE_PTHREAD)
@@ -16740,6 +16782,7 @@ int unit_tests(int argc, char *argv[])
     /* needs no TPM */
     if (argc == 2 && XSTRCMP(argv[1], "--cleanup-shutdown") == 0) {
         test_wolfTPM2_Cleanup_shutdown();
+        test_wolfTPM2_ChangeAuthKey_Persistent();
         return 0;
     }
 #endif
@@ -16813,6 +16856,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_Hmac_ParamEnc();
     test_wolfTPM2_ChangeAuthKey_ParamEnc(0);
     test_wolfTPM2_ChangeAuthKey_ParamEnc(1);
+    test_wolfTPM2_ChangeAuthKey_Persistent();
     test_wolfTPM2_StartSession_KeepsSlot0();
     test_wolfTPM2_BoundSaltedSession_PaddedAuth();
     test_wolfTPM2_BoundOwnEntity_PaddedAuth();

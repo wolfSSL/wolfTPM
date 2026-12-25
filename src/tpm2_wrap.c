@@ -3383,6 +3383,10 @@ int wolfTPM2_ChangeAuthKey(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 
     if (dev == NULL || key == NULL || parent == NULL)
         return BAD_FUNC_ARG;
+    /* the persistent copy would keep the old auth */
+    if (key->handle.hndl >= PERSISTENT_FIRST &&
+            key->handle.hndl <= PERSISTENT_LAST)
+        return BAD_FUNC_ARG;
 
     rc = TPM_RC_SUCCESS;
     WOLFTPM2_ALLOC_VAR(changeOut, ObjectChangeAuth_Out);
