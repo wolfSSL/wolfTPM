@@ -16322,6 +16322,8 @@ static void test_wolfTPM2_MLKEM_RoundTrip(WOLFTPM2_DEV* dev,
     byte sharedSecret1[64], sharedSecret2[64];
     int sharedSecret1Sz = (int)sizeof(sharedSecret1);
     int sharedSecret2Sz = (int)sizeof(sharedSecret2);
+    UINT16 nameSz;
+    TPM2B_AUTH keyAuth;
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && MAX_SESSION_NUM > 1
     WOLFTPM2_SESSION encSess;
     TPM2B_NONCE nonceTPM;
@@ -16331,15 +16333,30 @@ static void test_wolfTPM2_MLKEM_RoundTrip(WOLFTPM2_DEV* dev,
     XMEMSET(sharedSecret1, 0, sizeof(sharedSecret1));
     XMEMSET(sharedSecret2, 0, sizeof(sharedSecret2));
 
-    /* Encapsulate */
+    /* A Name that does not fit the session is refused */
+    nameSz = mlkemKey->handle.name.size;
+    mlkemKey->handle.name.size =
+        (UINT16)sizeof(mlkemKey->handle.name.name) + 1;
+    AssertIntEQ(wolfTPM2_Encapsulate(dev, mlkemKey, ciphertext, &ciphertextSz,
+        sharedSecret1, &sharedSecret1Sz), BUFFER_E);
+    mlkemKey->handle.name.size = nameSz;
+
+    /* Encapsulate takes no authorization, so the key auth stays out of the
+     * session */
+    keyAuth = mlkemKey->handle.auth;
+    mlkemKey->handle.auth.size = 4;
+    XMEMSET(mlkemKey->handle.auth.buffer, 0x5A, 4);
+    wolfTPM2_SetAuthPassword(dev, 0, NULL);
     rc = wolfTPM2_Encapsulate(dev, mlkemKey, ciphertext, &ciphertextSz,
         sharedSecret1, &sharedSecret1Sz);
+    mlkemKey->handle.auth = keyAuth;
     if (rc == TPM_RC_SCHEME || rc == TPM_RC_COMMAND_CODE ||
         rc == (int)(RC_VER1 + 0x043)) {
         printf("Test TPM Wrapper: %-40s Skipped (not supported)\n", "ML-KEM Round Trip:");
         return;
     }
     AssertIntEQ(rc, 0);
+    AssertIntEQ(dev->session[0].auth.size, 0);
     AssertIntGT(ciphertextSz, 0);
     AssertIntGT(sharedSecret1Sz, 0);
 

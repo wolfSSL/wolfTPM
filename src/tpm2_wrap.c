@@ -6500,10 +6500,10 @@ int wolfTPM2_SignSequenceStart(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
 
     /* keyHandle has Auth Index None per Part 3 Sec.17.6.3, but a parameter
      * encryption session covers the key Name */
-    rc = wolfTPM2_SetAuthHandleName(dev, 0, &key->handle);
-    if (rc != TPM_RC_SUCCESS) {
-        return rc;
+    if (key->handle.name.size > sizeof(dev->session[0].name.name)) {
+        return BUFFER_E;
     }
+    wolfTPM2_CopyName(&dev->session[0].name, &key->handle.name);
 
     XMEMSET(&signSeqStartIn, 0, sizeof(signSeqStartIn));
     signSeqStartIn.keyHandle = key->handle.hndl;
@@ -6748,10 +6748,10 @@ int wolfTPM2_VerifySequenceStart(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     }
 
     /* a parameter encryption session covers the key Name */
-    rc = wolfTPM2_SetAuthHandleName(dev, 0, &key->handle);
-    if (rc != TPM_RC_SUCCESS) {
-        return rc;
+    if (key->handle.name.size > sizeof(dev->session[0].name.name)) {
+        return BUFFER_E;
     }
+    wolfTPM2_CopyName(&dev->session[0].name, &key->handle.name);
 
     XMEMSET(&verifySeqStartIn, 0, sizeof(verifySeqStartIn));
     verifySeqStartIn.keyHandle = key->handle.hndl;
@@ -7250,10 +7250,10 @@ int wolfTPM2_Encapsulate(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
     }
 
     /* a parameter encryption session covers the key Name */
-    rc = wolfTPM2_SetAuthHandleName(dev, 0, &key->handle);
-    if (rc != TPM_RC_SUCCESS) {
-        return rc;
+    if (key->handle.name.size > sizeof(dev->session[0].name.name)) {
+        return BUFFER_E;
     }
+    wolfTPM2_CopyName(&dev->session[0].name, &key->handle.name);
 
     XMEMSET(&encapsulateIn, 0, sizeof(encapsulateIn));
     encapsulateIn.keyHandle = key->handle.hndl;
