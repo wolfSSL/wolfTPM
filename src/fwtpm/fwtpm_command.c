@@ -6281,6 +6281,8 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     TPM2_ForceZero(&userAuth, sizeof(userAuth));
+    TPM2_ForceZero(templateHash, sizeof(templateHash));
+    TPM2_ForceZero(hashUnique, sizeof(hashUnique));
     TPM2_ForceZero(sensData, FWTPM_SIZEOF_BUF(sensData, FWTPM_MAX_DATA_BUF));
     FWTPM_FREE_BUF(sensData);
     FWTPM_FREE_VAR(inPublic);
