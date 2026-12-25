@@ -14723,6 +14723,40 @@ static void test_wolfTPM2_DecodeDer_DefaultAttribs(void)
     printf("Test TPM Wrapper: %-40s Passed\n", "DecodeDer DefaultAttribs:");
 }
 
+#if defined(HAVE_ECC) && defined(HAVE_ECC_KOBLITZ) && \
+    defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+/* A curve with no TPM curve ID is refused, and pub stays as it was */
+static void test_wolfTPM2_DecodeEccDer_UnsupportedCurve(void)
+{
+    WC_RNG rng;
+    ecc_key eccKey;
+    byte derBuf[256];
+    int derSz;
+    TPM2B_PUBLIC pub;
+    TPM2B_PUBLIC zero;
+
+    if (wc_ecc_get_curve_idx(ECC_SECP256K1) == ECC_CURVE_INVALID) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "DecodeEccDer other curve:");
+        return;
+    }
+    AssertIntEQ(wc_InitRng(&rng), 0);
+    AssertIntEQ(wc_ecc_init(&eccKey), 0);
+    AssertIntEQ(wc_ecc_make_key_ex(&rng, 32, &eccKey, ECC_SECP256K1), 0);
+    PRIVATE_KEY_UNLOCK();
+    derSz = wc_EccKeyToDer(&eccKey, derBuf, (word32)sizeof(derBuf));
+    PRIVATE_KEY_LOCK();
+    AssertIntGT(derSz, 0);
+    XMEMSET(&pub, 0, sizeof(pub));
+    XMEMSET(&zero, 0, sizeof(zero));
+    AssertIntEQ(wolfTPM2_DecodeEccDer(derBuf, (word32)derSz, &pub, NULL, 0),
+        ECC_CURVE_OID_E);
+    AssertIntEQ(XMEMCMP(&pub, &zero, sizeof(pub)), 0);
+    wc_ecc_free(&eccKey);
+    wc_FreeRng(&rng);
+    printf("Test TPM Wrapper: %-40s Passed\n", "DecodeEccDer other curve:");
+}
+#endif
+
 /* Verify the AES wrap-key strength selected by wolfTPM2_DecodeRsaDer /
  * wolfTPM2_DecodeEccDer scales with the imported parent's strength: 2048-bit
  * RSA / P-256 -> AES-128, 3072-bit RSA / P-384 -> AES-256. */
@@ -16909,6 +16943,10 @@ int unit_tests(int argc, char *argv[])
     #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_ASN)
     test_wolfTPM2_DecodeDer_DefaultAttribs();
     test_wolfTPM2_DecodeDer_WrapKeyScaling();
+    #if defined(HAVE_ECC) && defined(HAVE_ECC_KOBLITZ) && \
+        defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+    test_wolfTPM2_DecodeEccDer_UnsupportedCurve();
+    #endif
     #endif
     test_wolfTPM2_RsaMaxKeyBits();
     test_wolfTPM2_RsaNullScheme();

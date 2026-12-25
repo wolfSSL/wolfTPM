@@ -4845,8 +4845,10 @@ int wolfTPM2_DecodeEccDer(const byte* der, word32 derSz, TPM2B_PUBLIC* pub,
         }
         if (rc == 0) {
             curveId = TPM2_GetTpmCurve(key->dp->id);
-
-            if (isPrivateKey) {
+            if (curveId < 0) {
+                rc = curveId;
+            }
+            else if (isPrivateKey) {
                 PRIVATE_KEY_UNLOCK();
                 rc = wc_ecc_export_private_raw(key, qx, &qxSz, qy, &qySz,
                     d, &dSz);
