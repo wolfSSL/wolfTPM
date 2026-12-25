@@ -5379,11 +5379,11 @@ WOLFTPM_API int wolfTPM2_PolicyAuthorize(WOLFTPM2_DEV* dev, TPM_HANDLE sessionHa
     \return BAD_FUNC_ARG: check the provided arguments
 
     \param dev pointer to a TPM2_DEV struct
-    \param pcrAlg the hash algorithm to use with pcr policy
-    \param pcrArray array of pcr Index to use when creating the policy
+    \param pcrAlg the hash algorithm of the PCR bank and of the digest
+    \param pcrArray array of pcr Index to include in the digest
     \param pcrArraySz the number of Index in the pcrArray
-    \param pcrDigest digest for the PCR(s) collected with wolfTPM2_PCRGetDigest
-    \param pcrDigestSz size of the PCR digest
+    \param pcrDigest output buffer with room for TPM2_GetHashDigestSize(pcrAlg) bytes
+    \param pcrDigestSz set to the size of the digest on return, the size of pcrDigest is not read from it
 
     \sa wolfTPM2_PolicyPCR
     \sa wolfTPM2_PolicyAuthorize
