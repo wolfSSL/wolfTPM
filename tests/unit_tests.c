@@ -5270,6 +5270,8 @@ static void test_wolfTPM2_PolicyPassword_ModeReset(void)
     int rc;
     WOLFTPM2_DEV dev;
     WOLFTPM2_SESSION session;
+    WOLFTPM2_SESSION before;
+    TPM_HANDLE sessHndl;
     const byte auth[] = "policyauthvalue";
     const int authSz = (int)sizeof(auth) - 1;
 
@@ -5284,6 +5286,7 @@ static void test_wolfTPM2_PolicyPassword_ModeReset(void)
     rc = wolfTPM2_StartSession(&dev, &session, NULL, NULL, TPM_SE_POLICY,
         TPM_ALG_NULL);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
+    sessHndl = session.handle.hndl;
 
     rc = wolfTPM2_PolicyPassword(&dev, &session, auth, authSz);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -5328,6 +5331,29 @@ static void test_wolfTPM2_PolicyPassword_ModeReset(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(session.handle.policyPass, 1);
     AssertIntEQ(session.handle.policyAuth, 0);
+
+    /* no auth with a size of 0 is an empty password */
+    rc = wolfTPM2_PolicyAuthValue(&dev, &session, auth, authSz);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    rc = wolfTPM2_PolicyPassword(&dev, &session, NULL, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(session.handle.policyPass, 1);
+    AssertIntEQ(session.handle.policyAuth, 0);
+    AssertIntEQ(session.handle.auth.size, 0);
+
+    /* a failed command leaves the session as it was */
+    rc = wolfTPM2_PolicyAuthValue(&dev, &session, auth, authSz);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    XMEMCPY(&before, &session, sizeof(before));
+    before.handle.hndl = TPM_RH_NULL;
+    session.handle.hndl = TPM_RH_NULL;
+    AssertIntNE(wolfTPM2_PolicyPassword(&dev, &session, NULL, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(XMEMCMP(&before, &session, sizeof(before)), 0);
+    AssertIntNE(wolfTPM2_PolicyPassword(&dev, &session, auth, 4),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(XMEMCMP(&before, &session, sizeof(before)), 0);
+    session.handle.hndl = sessHndl;
 
     wolfTPM2_SetAuthSession(&dev, 0, NULL, 0);
     wolfTPM2_UnloadHandle(&dev, &session.handle);

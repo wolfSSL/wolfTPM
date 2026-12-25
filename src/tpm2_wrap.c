@@ -12482,14 +12482,18 @@ int wolfTPM2_PolicyTransportSPDM(WOLFTPM2_DEV* dev, TPM_HANDLE sessionHandle,
 int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
     const byte* auth, int authSz)
 {
+    int rc;
+    int authDigestSz = 0;
+    int setAuth;
     PolicyPassword_In policyPasswordIn;
 
     if (dev == NULL || tpmSession == NULL) {
         return BAD_FUNC_ARG;
     }
 
-    if (auth != NULL && authSz >= 0) {
-        int authDigestSz = 0;
+    /* no auth with a size of 0 is an empty password */
+    setAuth = ((auth != NULL && authSz >= 0) || authSz == 0);
+    if (setAuth) {
         /* the session key stays in front for parameter encryption */
         if (!tpmSession->handle.noSessionKey) {
             authDigestSz = TPM2_GetHashDigestSize(tpmSession->authHash);
@@ -12502,7 +12506,21 @@ int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
                 authDigestSz) {
             return BUFFER_E;
         }
-        XMEMMOVE(&tpmSession->handle.auth.buffer[authDigestSz], auth, authSz);
+    }
+
+    XMEMSET(&policyPasswordIn, 0, sizeof(policyPasswordIn));
+    policyPasswordIn.policySession = tpmSession->handle.hndl;
+
+    rc = TPM2_PolicyPassword(&policyPasswordIn);
+    if (rc != TPM_RC_SUCCESS) {
+        return rc;
+    }
+
+    if (setAuth) {
+        if (authSz > 0) {
+            XMEMMOVE(&tpmSession->handle.auth.buffer[authDigestSz], auth,
+                authSz);
+        }
         tpmSession->handle.auth.size = (UINT16)(authDigestSz + authSz);
         if (tpmSession->handle.auth.size <
                 sizeof(tpmSession->handle.auth.buffer)) {
@@ -12515,10 +12533,7 @@ int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
     }
     tpmSession->handle.policyAuth = 0;
 
-    XMEMSET(&policyPasswordIn, 0, sizeof(policyPasswordIn));
-    policyPasswordIn.policySession = tpmSession->handle.hndl;
-
-    return TPM2_PolicyPassword(&policyPasswordIn);
+    return rc;
 }
 
 /* Use this auth with HMAC key on HMAC computation */
