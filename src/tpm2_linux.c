@@ -67,6 +67,9 @@ int TPM2_LINUX_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
         #endif
             rc = TPM_RC_FAILURE;
         }
+        else {
+            packet->size = (int)rspSz;
+        }
     }
 
 #ifdef WOLFTPM_DEBUG_VERBOSE
@@ -190,6 +193,7 @@ int TPM2_LINUX_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
                 if (ret >= TPM2_HEADER_SIZE) {
                     /* Enough bytes for a TPM response */
                     rspSz = (int)ret;
+                    packet->size = rspSz;
                     rc = TPM_RC_SUCCESS;
                 }
                 else {

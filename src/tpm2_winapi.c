@@ -90,6 +90,9 @@ int TPM2_WinApi_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
                                   packet->buf,
                                   (UINT32*)&tmp);
         packet->pos = tmp;
+        if (rc == 0) {
+            packet->size = (int)tmp;
+        }
     }
 
     return rc;

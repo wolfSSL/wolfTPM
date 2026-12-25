@@ -14254,6 +14254,46 @@ static void test_wolfTPM2_ChangeAuthKey_Persistent(void)
     printf("Test TPM Wrapper: %-40s Passed\n", "ChangeAuthKey persistent:");
 }
 
+#ifdef TEST_CLEANUP_FD
+/* A response shorter than the size in its header is refused, with a socket in
+ * place of /dev/tpmX. */
+static void test_TPM2_LinuxDev_ShortResponse(void)
+{
+    static const byte rsp[TPM2_HEADER_SIZE + 4] = {
+        0x80, 0x01, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0xA5, 0x5A
+    };
+    TPM2_CTX ctx;
+    GetRandom_In in;
+    GetRandom_Out out;
+    int sv[2];
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        size_t rspSz = (i == 0) ? sizeof(rsp) : TPM2_HEADER_SIZE;
+
+        XMEMSET(&ctx, 0, sizeof(ctx));
+        XMEMSET(&in, 0, sizeof(in));
+        XMEMSET(&out, 0, sizeof(out));
+        AssertIntEQ(TPM2_Init_minimal(&ctx), TPM_RC_SUCCESS);
+        if (ctx.fd >= 0) {
+            close(ctx.fd);
+        }
+        AssertIntEQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv), 0);
+        AssertIntEQ((int)write(sv[1], rsp, rspSz), (int)rspSz);
+        ctx.fd = sv[0];
+
+        in.bytesRequested = 2;
+        AssertIntEQ(TPM2_GetRandom(&in, &out),
+            (i == 0) ? TPM_RC_SUCCESS : TPM_RC_SIZE);
+        AssertIntEQ(out.randomBytes.size, (i == 0) ? 2 : 0);
+        TPM2_Cleanup(&ctx);
+        close(sv[1]);
+    }
+    printf("Test TPM Wrapper: %-40s Passed\n", "Linux device short response:");
+}
+#endif
+
 static void test_wolfTPM2_thread_local_storage(void)
 {
 #if defined(HAVE_THREAD_LS) && defined(HAVE_PTHREAD)
@@ -16804,6 +16844,9 @@ int unit_tests(int argc, char *argv[])
     if (argc == 2 && XSTRCMP(argv[1], "--cleanup-shutdown") == 0) {
         test_wolfTPM2_Cleanup_shutdown();
         test_wolfTPM2_ChangeAuthKey_Persistent();
+    #ifdef TEST_CLEANUP_FD
+        test_TPM2_LinuxDev_ShortResponse();
+    #endif
         return 0;
     }
 #endif
@@ -16857,6 +16900,9 @@ int unit_tests(int argc, char *argv[])
 #endif
     test_wolfTPM2_CheckAbi();
     test_wolfTPM2_Cleanup_shutdown();
+#ifdef TEST_CLEANUP_FD
+    test_TPM2_LinuxDev_ShortResponse();
+#endif
     test_wolfTPM2_Init();
     test_wolfTPM2_OpenExisting();
     test_wolfTPM2_GetCapabilities();
