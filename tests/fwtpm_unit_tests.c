@@ -38472,6 +38472,15 @@ static void test_fwtpm_command_audit(void)
     byte ccList[8];
     byte expected[WC_SHA256_DIGEST_SIZE];
     byte digest[WC_SHA256_DIGEST_SIZE];
+#ifndef NO_SHA
+    UINT16 altHash = TPM_ALG_SHA1;
+#elif defined(WOLFSSL_SHA384)
+    UINT16 altHash = TPM_ALG_SHA384;
+#elif defined(WOLFSSL_SHA512)
+    UINT16 altHash = TPM_ALG_SHA512;
+#else
+    UINT16 altHash = TPM_ALG_NULL;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     rc = fwtpm_test_startup(&ctx);
@@ -38505,11 +38514,13 @@ static void test_fwtpm_command_audit(void)
     AssertIntEQ(ccs[1], TPM_CC_GetRandom);
 
     /* The algorithm and the list cannot change together */
-    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_SHA1, TPM_CC_GetTime, 0);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    if (altHash != TPM_ALG_NULL) {
+        cmdSz = fwtpm_build_set_cc_audit(altHash, TPM_CC_GetTime, 0);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    }
 
     /* The first audited command started a new digest: counter 1 */
     fwtpm_audit_get_random(&ctx);
