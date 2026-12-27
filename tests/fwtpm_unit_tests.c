@@ -14390,6 +14390,8 @@ static void test_fwtpm_policy_nv_read_locked(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_NV_LOCKED);
 
     FlushHandle(&ctx, sessH);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+        TPM_RC_SUCCESS);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Policy NV read lock:", 0);
 }
@@ -16332,6 +16334,10 @@ static void test_fwtpm_admin_authorization_requires_policy(void)
     FlushHandle(&ctx, policySessHandle);
     FlushHandle(&ctx, keyHandle);
     FlushHandle(&ctx, parentHandle);
+#ifndef FWTPM_NO_NV
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+        TPM_RC_SUCCESS);
+#endif
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ADMIN authorization requires policy:", 0);
 }
@@ -16568,6 +16574,10 @@ static void test_fwtpm_nv_access_matches_auth_method(void)
         authValue, sizeof(authValue), 0), TPM_RC_SUCCESS);
 
     FlushHandle(&ctx, policySess);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, policyIdx),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, authIdx),
+        TPM_RC_SUCCESS);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("NV access method matches attributes:", 0);
 }
@@ -16965,6 +16975,10 @@ static void test_fwtpm_nv_policy_auth_proof_required(void)
     }
 
     FlushHandle(&ctx, sessH);
+    for (i = 0; i < 4; i++) {
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace,
+            0x01500078 + (UINT32)i), TPM_RC_SUCCESS);
+    }
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("NV policy authValue proof required:", 0);
 }
