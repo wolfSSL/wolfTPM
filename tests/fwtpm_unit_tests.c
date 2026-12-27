@@ -2828,79 +2828,71 @@ static void test_fwtpm_pcr_extend_and_read(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, cmdSz;
-    byte digestBefore[32], digestAfter[32];
-    int i;
-    int allZero;
+    byte digestBefore[32], digestAfter[32], expect[32];
+    byte extendBuf[64];
+    int pass;
 
     memset(&ctx, 0, sizeof(ctx));
     rc = fwtpm_test_startup(&ctx);
     AssertIntEQ(rc, 0);
 
-    /* Read PCR 16 (resettable) before extend */
-    cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* Two passes, so the second extends a PCR that is no longer zero */
+    for (pass = 0; pass < 2; pass++) {
+        /* Read PCR 16 (resettable) before extend */
+        cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
-    /* Extract digest from response. Response format:
-     * header(10) + updateCounter(4) + pcrSelectionOut(varies) + pcrDigest
-     * Skip to find the digest - locate the TPML_DIGEST section.
-     * For simplicity, look for the 32-byte digest near end of response. */
-    if (rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32) {
-        /* Last 32 bytes before end should be the digest value */
+        /* Response format:
+         * header(10) + updateCounter(4) + pcrSelectionOut(varies) + pcrDigest
+         * The 32-byte SHA-256 digest is the last field of the response. */
+        AssertTrue(rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32);
         memcpy(digestBefore, gRsp + rspSize - 32, 32);
-    }
-    else {
-        memset(digestBefore, 0, 32);
-    }
 
-    /* PCR_Extend on PCR 16 with SHA-256 */
-    cmdSz = 0;
-    PutU16BE(gCmd + cmdSz, TPM_ST_SESSIONS); cmdSz += 2;
-    PutU32BE(gCmd + cmdSz, 0); cmdSz += 4; /* size placeholder */
-    PutU32BE(gCmd + cmdSz, TPM_CC_PCR_Extend); cmdSz += 4;
-    /* pcrHandle */
-    PutU32BE(gCmd + cmdSz, FW_TEST_PCR); cmdSz += 4;
-    /* Auth area: size(4) + sessionHandle(4) + nonce(2) + attrs(1) + hmac(2) */
-    PutU32BE(gCmd + cmdSz, 9); cmdSz += 4; /* authAreaSize */
-    PutU32BE(gCmd + cmdSz, TPM_RS_PW); cmdSz += 4; /* password session */
-    PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* nonce size = 0 */
-    gCmd[cmdSz++] = 0; /* attributes */
-    PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* hmac size = 0 (empty password) */
-    /* TPML_DIGEST_VALUES: count=1 */
-    PutU32BE(gCmd + cmdSz, 1); cmdSz += 4;
-    /* TPMT_HA: hashAlg + digest */
-    PutU16BE(gCmd + cmdSz, TPM_ALG_SHA256); cmdSz += 2;
-    /* 32 bytes of digest data */
-    memset(gCmd + cmdSz, 0x42, 32); cmdSz += 32;
-    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+        /* PCR_Extend on PCR 16 with SHA-256 */
+        cmdSz = 0;
+        PutU16BE(gCmd + cmdSz, TPM_ST_SESSIONS); cmdSz += 2;
+        PutU32BE(gCmd + cmdSz, 0); cmdSz += 4; /* size placeholder */
+        PutU32BE(gCmd + cmdSz, TPM_CC_PCR_Extend); cmdSz += 4;
+        /* pcrHandle */
+        PutU32BE(gCmd + cmdSz, FW_TEST_PCR); cmdSz += 4;
+        /* Auth area: size(4) + sessionHandle(4) + nonce(2) + attrs(1) +
+         * hmac(2) */
+        PutU32BE(gCmd + cmdSz, 9); cmdSz += 4; /* authAreaSize */
+        PutU32BE(gCmd + cmdSz, TPM_RS_PW); cmdSz += 4; /* password session */
+        PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* nonce size = 0 */
+        gCmd[cmdSz++] = 0; /* attributes */
+        PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* hmac size = 0 */
+        /* TPML_DIGEST_VALUES: count=1 */
+        PutU32BE(gCmd + cmdSz, 1); cmdSz += 4;
+        /* TPMT_HA: hashAlg + digest */
+        PutU16BE(gCmd + cmdSz, TPM_ALG_SHA256); cmdSz += 2;
+        /* 32 bytes of digest data */
+        memset(gCmd + cmdSz, 0x42, 32); cmdSz += 32;
+        PutU32BE(gCmd + 2, (UINT32)cmdSz);
 
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
-    /* Read PCR 16 again - should be different from before */
-    cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
-
-    if (rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32) {
+        cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertTrue(rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32);
         memcpy(digestAfter, gRsp + rspSize - 32, 32);
-    }
-    else {
-        memset(digestAfter, 0xFF, 32);
-    }
 
-    /* Digest should have changed */
-    allZero = 1;
-    for (i = 0; i < 32; i++) {
-        if (digestAfter[i] != 0) allZero = 0;
+        /* PCR_new = SHA-256(PCR_old || digest) */
+        memcpy(extendBuf, digestBefore, 32);
+        memset(extendBuf + 32, 0x42, 32);
+        AssertIntEQ(wc_Sha256Hash(extendBuf, (word32)sizeof(extendBuf),
+            expect), 0);
+        AssertIntEQ(XMEMCMP(digestAfter, expect, 32), 0);
     }
-    AssertFalse(allZero); /* After extend, PCR should not be all zeros */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Extend + Read(16):", 0);
