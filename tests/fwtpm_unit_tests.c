@@ -20167,6 +20167,11 @@ static void test_fwtpm_nv_buffer_max(void)
     UINT32 keyH;
 #endif
 
+    if (FWTPM_MAX_NV_DATA < MAX_NV_BUFFER_SIZE + 8) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "NV buffer maximum:");
+        return;
+    }
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
@@ -20348,6 +20353,7 @@ static void test_fwtpm_nv_define_consistency(void)
         { TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD, 8,
             WC_SHA256_DIGEST_SIZE + 1, TPM_RC_SIZE | TPM_RC_P | TPM_RC_1 },
         { TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_WRITEALL,
+            (FWTPM_MAX_NV_DATA < MAX_NV_BUFFER_SIZE) ? FWTPM_MAX_NV_DATA :
             MAX_NV_BUFFER_SIZE, WC_SHA256_DIGEST_SIZE, TPM_RC_SUCCESS }
     };
     byte auth[WC_SHA256_DIGEST_SIZE + 1];
@@ -20359,6 +20365,10 @@ static void test_fwtpm_nv_define_consistency(void)
     memset(auth, 0x11, sizeof(auth));
 
     for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+        /* An index above FWTPM_MAX_NV_DATA fails before the WRITEALL check */
+        if (cases[i].dataSize > FWTPM_MAX_NV_DATA) {
+            continue;
+        }
         cmdSz = BuildNvDefineCmdEx(gCmd, nvIdx, cases[i].dataSize,
             cases[i].attrs | TPMA_NV_NO_DA, auth, cases[i].authSz, NULL, 0);
         rspSize = 0;
@@ -20396,6 +20406,7 @@ static void test_fwtpm_nv_define_consistency(void)
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 
+#if FWTPM_MAX_NV_DATA > MAX_NV_BUFFER_SIZE
     /* The WRITEALL size is the last check: here the owner asking for a
      * platform index comes first */
     cmdSz = BuildNvDefineCmd(gCmd, nvIdx, MAX_NV_BUFFER_SIZE + 1, base |
@@ -20403,6 +20414,7 @@ static void test_fwtpm_nv_define_consistency(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
+#endif
 
     /* The auth is stored without its trailing zeros */
     auth[2] = 0;
@@ -37352,6 +37364,8 @@ static void test_fwtpm_nv_define_data_size(void)
         rspSize = 0;
         FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
         AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, idx),
+            TPM_RC_SUCCESS);
         idx++;
     }
 
