@@ -41459,7 +41459,10 @@ static int BuildKeyedHashPublic(byte* pub, UINT32 attributes, int hmac)
  * parameter 2 of both commands. */
 static void test_fwtpm_x509sign_load_import(void)
 {
-    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import,
+    static const UINT32 cc[] = { TPM_CC_LoadExternal,
+#ifndef FWTPM_NO_KEY_MIGRATION
+        TPM_CC_Import,
+#endif
         TPM_CC_Load };
     FWTPM_CTX ctx;
     UINT32 keyH, parentH;
