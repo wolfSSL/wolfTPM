@@ -44931,23 +44931,31 @@ static void AllocFailSweep(FWTPM_CTX* ctx, int cmdSz, int memAllocs)
 static void test_fwtpm_handler_alloc_failure(void)
 {
     FWTPM_CTX ctx;
+#ifndef FWTPM_NO_ATTESTATION
     FWTPM_Session* sess;
-    UINT32 primaryH, keyH, childH, sessH;
-    byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
-    byte saved[MAX_CONTEXT_SIZE];
+    UINT32 sessH;
     byte digest[WC_SHA256_DIGEST_SIZE];
     byte r[32], s[32];
+#endif
+    UINT32 primaryH, keyH, childH;
+    byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
+    byte saved[MAX_CONTEXT_SIZE];
     int cmdSz, pos, blobSz, savedSz, rspSize = 0;
     int i, j, n;
 
     memset(&ctx, 0, sizeof(ctx));
-    memset(digest, 0x3C, sizeof(digest));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
     primaryH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
     AssertIntNE(primaryH, 0);
+#ifndef FWTPM_NO_ATTESTATION
+    memset(digest, 0x3C, sizeof(digest));
     /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
     keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
+#else
+    /* The signing key helpers need attestation: load the primary instead */
+    keyH = primaryH;
+#endif
 
     /* CreatePrimary and Create: up to the creationTicket */
     cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
@@ -44998,6 +45006,7 @@ static void test_fwtpm_handler_alloc_failure(void)
     AllocFailSweep(&ctx, pos, 3);
     FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
 
+#ifndef FWTPM_NO_ATTESTATION
     /* VerifySignature: signature */
     AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL, digest,
         sizeof(digest), r, s), TPM_RC_SUCCESS);
@@ -45050,6 +45059,7 @@ static void test_fwtpm_handler_alloc_failure(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     AllocFailSweep(&ctx, pos, 2);
     AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE), sessH);
+#endif /* !FWTPM_NO_ATTESTATION */
 
     /* ContextLoad of an object: a load that fails leaves none of the key in
      * the key buffer of the slot it took */
@@ -45085,8 +45095,10 @@ static void test_fwtpm_handler_alloc_failure(void)
     AssertIntGT(n, 1);
     FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
 
+#ifndef FWTPM_NO_ATTESTATION
     FlushHandle(&ctx, sessH);
     FlushHandle(&ctx, keyH);
+#endif
     FlushHandle(&ctx, primaryH);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Handler allocation failure:", 0);
