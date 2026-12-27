@@ -3434,9 +3434,6 @@ static void test_fwtpm_object_auth_policy_size_rejected(void)
     fwtpm_pass("Object authPolicy size mismatch rejected:", 0);
 }
 
-#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
-
-#if defined(WOLFTPM_V185) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
 /* Build a CreatePrimary for an unrestricted RSA-2048 SIGN key with the
  * supplied scheme (TPM_ALG_RSASSA / TPM_ALG_RSAPSS) and hashAlg. Returns
  * command size. */
@@ -3479,9 +3476,7 @@ static int BuildRsa2048SignPrimary(byte* buf, UINT16 sigScheme,
     PutU32BE(buf + 2, (UINT32)pos);
     return pos;
 }
-#endif /* WOLFTPM_V185 || (!NO_RSA && WOLFSSL_KEY_GEN) */
 
-#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* Build a TPM2_Sign command (empty password auth, NULL ticket) for keyHandle
  * with the supplied inScheme. Returns command size. */
 static int BuildSignCmd(byte* buf, UINT32 keyHandle, const byte* digest,
@@ -4052,14 +4047,19 @@ static int BuildCreateLoadedCmd(byte* buf, TPM_ALG_ID algType,
     return BuildCreateLoadedCmdEx(buf, algType, parentHandle, 0);
 }
 
-/* Create a fresh RSA SRK under owner hierarchy and return its transient
- * handle, used as the parent for PQC CreateLoaded tests below. */
+/* Create a fresh RSA (or ECC without RSA) SRK under owner hierarchy and
+ * return its transient handle, used as the parent for PQC CreateLoaded tests
+ * below. */
 static UINT32 make_srk_parent(FWTPM_CTX* ctx)
 {
     int rc, rspSize, cmdSz;
     UINT32 handle;
 
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+#else
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+#endif
     rspSize = 0;
     rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -5523,6 +5523,7 @@ static void test_fwtpm_mldsa_verify_only_attest_key(void)
 #endif /* WOLFTPM_MLDSA && !WOLFTPM_MLDSA_SIGN && !FWTPM_NO_ATTESTATION */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
 /* TPM2_SignDigest + TPM2_VerifyDigestSignature roundtrip with ECC P-256
  * (scheme + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
  * digest-sign/verify commands accept classical signing schemes. */
@@ -5799,9 +5800,11 @@ static void test_fwtpm_signsequence_classical_ecc_roundtrip(UINT16 scheme)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignSequence/VerifySequence ECC Roundtrip:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
-#if defined(WOLFTPM_MLDSA_SIGN) || defined(WOLFTPM_MLDSA_VERIFY)
+#if defined(HAVE_ECC) && (defined(WOLFTPM_MLDSA_SIGN) || \
+    defined(WOLFTPM_MLDSA_VERIFY))
 /* Build a CreatePrimary command for an ECC P-256 key with the supplied
  * scheme (TPM_ALG_NULL for unspecified). Returns command size. Used by the
  * v1.85 negative-scheme tests below. */
@@ -5845,9 +5848,10 @@ static int BuildEccP256SignPrimary(byte* buf, UINT16 sigScheme,
     PutU32BE(buf + 2, (UINT32)pos);
     return pos;
 }
-#endif /* WOLFTPM_MLDSA_SIGN || WOLFTPM_MLDSA_VERIFY */
+#endif /* HAVE_ECC && (WOLFTPM_MLDSA_SIGN || WOLFTPM_MLDSA_VERIFY) */
 
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
 /* HIGH-3 negative: TPM2_SignDigest on a NULL-scheme RSA/ECC key MUST fail
  * with TPM_RC_SCHEME (Part 3 Sec.20.7.1) — no scheme synthesis. */
 static void test_fwtpm_signdigest_null_scheme_rejected(void)
@@ -5928,9 +5932,11 @@ static void test_fwtpm_signsequencestart_null_scheme_rejected(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignSequenceStart NULL-scheme RSA/ECC rejected:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 
 #ifdef WOLFTPM_MLDSA_VERIFY
+#ifdef HAVE_ECC
 /* HIGH-4 negative: TPM2_VerifyDigestSignature with a wire signature scheme
  * that doesn't match the key's configured scheme MUST fail with
  * TPM_RC_SCHEME (Part 3 Sec.20.4.1). Builds an ECDSA-SHA256 key, then
@@ -6022,9 +6028,11 @@ static void test_fwtpm_verifydigestsig_digest_size_mismatch(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("VerifyDigestSig classical digest-size mismatch rejected:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_VERIFY */
 
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
 /* MEDIUM-2 negative: TPM2_SignDigest with a digest size that doesn't match
  * the key's hashAlg digest size MUST fail TPM_RC_SIZE per Part 3 Sec.20.7.1. */
 static void test_fwtpm_signdigest_digest_size_mismatch(void)
@@ -6069,9 +6077,11 @@ static void test_fwtpm_signdigest_digest_size_mismatch(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignDigest classical digest-size mismatch rejected:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* MEDIUM-34: RSA SignDigest + VerifyDigestSignature roundtrip
  * (RSASSA). Mirror of the ECDSA test for the RSA classical arm. Run with
  * SHA-512 to cover the largest PKCS#1 v1.5 DigestInfo (83 bytes). */
@@ -6286,6 +6296,7 @@ static void test_fwtpm_signsequence_classical_rsa_roundtrip(void)
     FWTPM_FREE_BUF(sig);
     fwtpm_pass("SignSequence/VerifySequence RSA Roundtrip:", 1);
 }
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
 
 /* HIGH-1 positive: HMAC SignSequence + VerifySequence roundtrip with a
  * KEYEDHASH HMAC-SHA256 key. Verifies HMAC streaming through Update +
@@ -6449,6 +6460,7 @@ static void test_fwtpm_signsequence_hmac_roundtrip(void)
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
 /* HIGH-1 negative: SignSequence handle authorization. SignSequenceStart
  * accepts a non-empty TPM2B_AUTH; subsequent SequenceUpdate against that
  * handle MUST validate the per-sequence auth (not silently accept an
@@ -6527,9 +6539,11 @@ static void test_fwtpm_signsequence_handle_auth_required(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignSequence handle auth enforced:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
 /* HIGH-3 positive: VerifySequence MUST handle messages > 1024 bytes for
  * hash-then-sign schemes. Streams a 4 KB ECDSA verify successfully. */
 static void test_fwtpm_verifysequence_long_message(void)
@@ -6690,6 +6704,7 @@ static void test_fwtpm_verifysequence_long_message(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Sign/VerifySequence ECDSA 4KB long-message:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
 /* Layer D: Hash-MLDSA-44 SignDigest → VerifyDigestSignature round-trip.
@@ -48395,6 +48410,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
     test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECDSA);
 #ifndef FWTPM_NO_ECSCHNORR
     test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
@@ -48403,28 +48419,41 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifndef FWTPM_NO_ECSCHNORR
     test_fwtpm_signsequence_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
 #endif
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
     test_fwtpm_signdigest_null_scheme_rejected();
     test_fwtpm_signsequencestart_null_scheme_rejected();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 #ifdef WOLFTPM_MLDSA_VERIFY
+#ifdef HAVE_ECC
     test_fwtpm_verifydigestsig_scheme_mismatch_rejected();
     test_fwtpm_verifydigestsig_digest_size_mismatch();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
     test_fwtpm_signdigest_digest_size_mismatch();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     test_fwtpm_signdigest_classical_rsa_roundtrip();
     test_fwtpm_signsequence_classical_rsa_roundtrip();
+#endif
     test_fwtpm_signsequence_hmac_roundtrip();
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
     test_fwtpm_signsequence_handle_auth_required();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
     test_fwtpm_verifysequence_long_message();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #if defined(FWTPM_HAVE_DHKEM) && defined(WOLFTPM_MLKEM_ENCAP) && \
     defined(WOLFTPM_MLKEM_DECAP)
