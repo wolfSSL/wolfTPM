@@ -3922,6 +3922,7 @@ static void test_fwtpm_create_primary_ecc(void)
 #endif /* HAVE_ECC */
 
 #ifdef WOLFTPM_V185
+#ifdef WOLFTPM_MLKEM
 static void test_fwtpm_create_primary_mlkem(void)
 {
     FWTPM_CTX ctx;
@@ -3951,7 +3952,9 @@ static void test_fwtpm_create_primary_mlkem(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreatePrimary(MLKEM):", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 
+#ifdef WOLFTPM_MLDSA
 static void test_fwtpm_create_primary_mldsa(void)
 {
     FWTPM_CTX ctx;
@@ -3981,8 +3984,9 @@ static void test_fwtpm_create_primary_mldsa(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreatePrimary(MLDSA-65):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
-#ifndef WOLFTPM_HASH_MLDSA
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_HASH_MLDSA)
 static void test_fwtpm_hash_mldsa_disabled(void)
 {
     FWTPM_CTX ctx;
@@ -4002,7 +4006,7 @@ static void test_fwtpm_hash_mldsa_disabled(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Hash-MLDSA disabled:", 1);
 }
-#endif /* !WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA && !WOLFTPM_HASH_MLDSA */
 
 #ifdef WOLFTPM_V185
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
@@ -4116,6 +4120,7 @@ static void test_fwtpm_create_limited_attrs(void)
 }
 #endif /* !NO_RSA && WOLFSSL_KEY_GEN */
 
+#ifdef WOLFTPM_MLDSA
 static void test_fwtpm_create_loaded_mldsa(void)
 {
     FWTPM_CTX ctx;
@@ -4150,7 +4155,9 @@ static void test_fwtpm_create_loaded_mldsa(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreateLoaded(MLDSA-65):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
 static void test_fwtpm_create_loaded_mlkem(void)
 {
     FWTPM_CTX ctx;
@@ -4185,6 +4192,7 @@ static void test_fwtpm_create_loaded_mlkem(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreateLoaded(MLKEM):", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 #endif /* WOLFTPM_V185 */
 
 #if defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
@@ -4516,6 +4524,7 @@ static void test_fwtpm_ecc_dhkem_unsupported(void)
 }
 #endif /* !FWTPM_HAVE_DHKEM && HAVE_ECC && MLKEM_ENCAP && MLKEM_DECAP */
 
+#ifdef WOLFTPM_MLKEM
 /* ML-KEM Labeled KEM seed roundtrip per Part 1 Sec.47.4 Eq.66:
  *   seed = KDFa(nameAlg, K, label, ciphertext, publicKey, bits).
  * FwEncryptSeed(MLKEM) outputs (seed1, ciphertext); FwDecryptSeed(MLKEM)
@@ -4572,6 +4581,7 @@ static void test_fwtpm_encseed_decseed_mlkem_roundtrip(void)
     FWTPM_FREE_BUF(encSeed);
     fwtpm_pass("FwEncryptSeed/FwDecryptSeed MLKEM Roundtrip:", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 
 /* FlushHandle is defined later in this file. */
 static void FlushHandle(FWTPM_CTX* ctx, UINT32 handle);
@@ -7048,6 +7058,7 @@ static void test_fwtpm_mlkem_wolfssl_keygen_kat(void)
 }
 #endif /* !FWTPM_NO_MLKEM_512 */
 
+#ifdef WOLFTPM_MLDSA
 /* Layer C: Load NIST MLDSA-44 pub into fwTPM via LoadExternal, then
  * VerifyDigestSignature — proves fwTPM's verify handler is spec-correct. */
 static void test_fwtpm_mldsa_loadexternal_verify(void)
@@ -7113,6 +7124,7 @@ static void test_fwtpm_mldsa_loadexternal_verify(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("MLDSA LoadExternal (NIST pub):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && !defined(FWTPM_NO_ATTESTATION)
 /* A public-only ML-DSA key (loaded via TPM2_LoadExternal, no private seed)
@@ -7306,6 +7318,7 @@ static void test_fwtpm_mldsa_sign_public_only_returns_key(void)
 }
 #endif /* WOLFTPM_MLDSA_SIGN */
 
+#ifdef WOLFTPM_MLDSA
 /* TPM2_LoadExternal must reject ML public areas with an unsupported parameter
  * set, an out-of-range allowExternalMu, an invalid Hash-ML-DSA hash, invalid
  * ML-KEM symmetric parameters, or a public key size inconsistent with the
@@ -7345,7 +7358,9 @@ static TPM_RC tmp_load_mldsa(FWTPM_CTX* ctx, UINT16 algType, UINT16 ps,
     }
     return GetRspRC(gRsp);
 }
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
 static TPM_RC tmp_load_mlkem(FWTPM_CTX* ctx, UINT16 ps, UINT16 symAlg,
     UINT16 symBits, int pkSz)
 {
@@ -7381,15 +7396,19 @@ static TPM_RC tmp_load_mlkem(FWTPM_CTX* ctx, UINT16 ps, UINT16 symAlg,
     }
     return GetRspRC(gRsp);
 }
+#endif /* WOLFTPM_MLKEM */
 
 static void test_fwtpm_loadexternal_ml_validation(void)
 {
     FWTPM_CTX ctx;
+#ifdef WOLFTPM_MLDSA
     int n = (int)sizeof(gNistMldsa44Pk);
+#endif
     TPM_RC rc;
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
+#ifdef WOLFTPM_MLDSA
     /* Baseline: valid MLDSA-44 public loads. */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_MLDSA, TPM_MLDSA_44, NO, 0,
         gNistMldsa44Pk, n);
@@ -7426,7 +7445,9 @@ static void test_fwtpm_loadexternal_ml_validation(void)
     printf("  HASH_MLDSA bad hash rc=0x%x\n", rc);
     AssertIntEQ(rc, TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 #endif /* WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
     /* ML-KEM unsupported parameter set. */
     rc = tmp_load_mlkem(&ctx, 0x0099, TPM_ALG_NULL, 0, 8);
     printf("  MLKEM bad ps rc=0x%x\n", rc);
@@ -7437,6 +7458,8 @@ static void test_fwtpm_loadexternal_ml_validation(void)
     printf("  MLKEM bad symmetric rc=0x%x\n", rc);
     /* Field-specific error from FwTestSymDef (bad AES key size). */
     AssertIntEQ(rc, TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_2);
+#endif /* WOLFTPM_MLKEM */
+    (void)rc;
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("LoadExternal ML validation:", 1);
@@ -7452,8 +7475,8 @@ static int AppendPwAuth(byte* buf, int pos, const byte* pw, int pwSz);
  * test_mlkem.c) translated to TPM command-level errors. Every assertion
  * cites Part 3 / Part 2 text that mandates the returned code. */
 
-#if defined(WOLFTPM_MLDSA_SIGN) || defined(WOLFTPM_MLDSA_VERIFY) || \
-    defined(WOLFTPM_MLKEM_DECAP)
+#if defined(WOLFTPM_MLKEM) && (defined(WOLFTPM_MLDSA_SIGN) || \
+    defined(WOLFTPM_MLDSA_VERIFY) || defined(WOLFTPM_MLKEM_DECAP))
 /* Helper: create a valid MLKEM primary and return its handle. */
 static UINT32 fwtpm_neg_mk_mlkem_primary(FWTPM_CTX* ctx)
 {
@@ -7465,8 +7488,9 @@ static UINT32 fwtpm_neg_mk_mlkem_primary(FWTPM_CTX* ctx)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
-#endif /* WOLFTPM_MLDSA_SIGN || WOLFTPM_MLDSA_VERIFY || WOLFTPM_MLKEM_DECAP */
+#endif /* WOLFTPM_MLKEM && (MLDSA_SIGN || MLDSA_VERIFY || MLKEM_DECAP) */
 
+#ifdef WOLFTPM_MLDSA
 /* Helper: create a valid MLDSA-65 primary. */
 static UINT32 fwtpm_neg_mk_mldsa_primary(FWTPM_CTX* ctx)
 {
@@ -7478,6 +7502,7 @@ static UINT32 fwtpm_neg_mk_mldsa_primary(FWTPM_CTX* ctx)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
+#endif /* WOLFTPM_MLDSA */
 
 #ifdef WOLFTPM_MLKEM_ENCAP
 /* Handler 1: TPM2_Encapsulate. Part 3 Sec.14.10. */
@@ -7485,7 +7510,9 @@ static void test_fwtpm_encapsulate_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize;
+#ifdef WOLFTPM_MLDSA
     UINT32 mldsaHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -7498,6 +7525,7 @@ static void test_fwtpm_encapsulate_neg(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_H0);
 
+#ifdef WOLFTPM_MLDSA
     /* TPM_RC_KEY: key is not an MLKEM object (MLDSA is signing). */
     mldsaHandle = fwtpm_neg_mk_mldsa_primary(&ctx);
     BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_Encapsulate);
@@ -7506,6 +7534,7 @@ static void test_fwtpm_encapsulate_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLDSA */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Encapsulate negatives (HANDLE/KEY):", 1);
@@ -7518,13 +7547,17 @@ static void test_fwtpm_decapsulate_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
-    UINT32 mlkemHandle, mldsaHandle;
+    UINT32 mlkemHandle;
+#ifdef WOLFTPM_MLDSA
+    UINT32 mldsaHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
     /* Helper inline: build Decapsulate with given handle and ciphertext size. */
 
+#ifdef WOLFTPM_MLDSA
     /* TPM_RC_KEY: non-MLKEM key. */
     mldsaHandle = fwtpm_neg_mk_mldsa_primary(&ctx);
     pos = 0;
@@ -7543,6 +7576,7 @@ static void test_fwtpm_decapsulate_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLDSA */
 
     /* TPM_RC_SIZE: oversized ciphertext. */
     mlkemHandle = fwtpm_neg_mk_mlkem_primary(&ctx);
@@ -7575,11 +7609,14 @@ static void test_fwtpm_signseqstart_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
+#ifdef WOLFTPM_MLKEM
     UINT32 mlkemHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
+#ifdef WOLFTPM_MLKEM
     /* TPM_RC_KEY: MLKEM is a decrypt-only KEM key — keyHandle `does not
      * refer to a signing key` per Part 3 Sec.17.5.1. TPM_RC_SCHEME is
      * reserved for signing keys whose scheme is TPM_ALG_NULL (or
@@ -7597,6 +7634,7 @@ static void test_fwtpm_signseqstart_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLKEM */
 
     /* TPM_RC_REFERENCE_H0: invalid handle. */
     pos = 0;
@@ -7623,7 +7661,10 @@ static void test_fwtpm_verifyseqstart_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
-    UINT32 mldsaHandle, mlkemHandle;
+    UINT32 mldsaHandle;
+#ifdef WOLFTPM_MLKEM
+    UINT32 mlkemHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -7648,6 +7689,7 @@ static void test_fwtpm_verifyseqstart_neg(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
 
+#ifdef WOLFTPM_MLKEM
     /* TPM_RC_KEY: MLKEM is not a signing key per Part 3 Sec.17.6.1. */
     mlkemHandle = fwtpm_neg_mk_mlkem_primary(&ctx);
     pos = 0;
@@ -7663,6 +7705,7 @@ static void test_fwtpm_verifyseqstart_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLKEM */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("VerifySeqStart negatives (VALUE/KEY):", 1);
@@ -7835,7 +7878,10 @@ static void test_fwtpm_signdigest_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
-    UINT32 mldsaHandle, mlkemHandle;
+    UINT32 mldsaHandle;
+#ifdef WOLFTPM_MLKEM
+    UINT32 mlkemHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -7867,6 +7913,7 @@ static void test_fwtpm_signdigest_neg(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
 
+#ifdef WOLFTPM_MLKEM
     /* TPM_RC_KEY: MLKEM has TPMA_OBJECT_sign CLEAR (decrypt-only). Per
      * Part 3 Sec.20.7.1, "not a signing key" returns TPM_RC_KEY before any
      * scheme check (TPM_RC_SCHEME is reserved for signing keys whose scheme
@@ -7892,6 +7939,7 @@ static void test_fwtpm_signdigest_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLKEM */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignDigest negatives (ATTRIBUTES/KEY):", 1);
@@ -8444,6 +8492,7 @@ static void test_fwtpm_verifydigest_sig_hashalg_mismatch_returns_scheme(void)
 #endif /* WOLFTPM_MLDSA_VERIFY */
 #endif /* WOLFTPM_HASH_MLDSA */
 
+#ifdef WOLFTPM_MLDSA
 /* F-6a: CreatePrimary(MLDSA, allowExternalMu=YES) returns TPM_RC_EXT_MU per
  * Part 2 Sec.12.2.3.6 on TPMs that do not implement μ-direct sign. */
 static void test_fwtpm_create_primary_mldsa_extmu_returns_ext_mu(void)
@@ -8520,6 +8569,7 @@ static void test_fwtpm_testparms_mldsa_extmu_returns_ext_mu(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("TestParms MLDSA extMu=YES (EXT_MU):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
 /* F-7: SignDigest on Hash-ML-DSA with digest size != key's hashAlg digest
  * size returns TPM_RC_SIZE per Part 3 Sec.20.7.1. Key is SHA-256 (32-byte
@@ -11141,7 +11191,7 @@ static void test_fwtpm_signseq_longmsg_streaming(void)
  * FWTPM_NV_Save / Load path end-to-end for a PQC object; verifies the
  * FWTPM_NV_PUBAREA_EST lift (2720 bytes) is large enough for the MLDSA
  * public area. */
-#ifndef FWTPM_NO_NV
+#if defined(WOLFTPM_MLDSA) && !defined(FWTPM_NO_NV)
 static void test_fwtpm_pqc_nv_persistence(void)
 {
     FWTPM_CTX ctx1, ctx2;
@@ -11232,7 +11282,7 @@ static void test_fwtpm_pqc_nv_persistence(void)
 
     fwtpm_pass("MLDSA NV persistence round-trip:", 1);
 }
-#endif /* !FWTPM_NO_NV */
+#endif /* WOLFTPM_MLDSA && !FWTPM_NO_NV */
 
 /* ---- Determinism tests (Gap 7 / DEC-0001) ---------------------------- */
 /* Same hierarchy seed + same template -> same PQC primary key.
@@ -11400,6 +11450,7 @@ static void test_fwtpm_testparms_mlkem(void)
 }
 #endif /* WOLFTPM_MLKEM */
 
+#ifdef WOLFTPM_MLDSA
 static void test_fwtpm_mldsa_primary_determinism(void)
 {
     FWTPM_CTX ctx;
@@ -11463,7 +11514,9 @@ static void test_fwtpm_mldsa_primary_determinism(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("MLDSA Primary Determinism:", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
 static void test_fwtpm_mlkem_primary_determinism(void)
 {
     FWTPM_CTX ctx;
@@ -11520,6 +11573,7 @@ static void test_fwtpm_mlkem_primary_determinism(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("MLKEM Primary Determinism:", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 #endif /* WOLFTPM_V185 */
 
 #ifdef WOLFTPM_MLDSA
@@ -16975,6 +17029,7 @@ static void test_fwtpm_createloaded_ml_validation(void)
     srk = make_srk_parent(&ctx);
     AssertIntNE(srk, 0);
 
+#ifdef WOLFTPM_MLDSA
     /* Baseline: valid MLDSA-65 template creates. */
     rc = tmp_cl_ml(&ctx, srk, TPM_ALG_MLDSA, TPM_MLDSA_65, NO, 0,
         TPM_ALG_NULL, 0);
@@ -16999,12 +17054,16 @@ static void test_fwtpm_createloaded_ml_validation(void)
     printf("  HASH_MLDSA bad hash CL rc=0x%x\n", rc);
     AssertIntEQ(rc, TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 #endif /* WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
     /* ML-KEM invalid symmetric (AES bogus keyBits). */
     rc = tmp_cl_ml(&ctx, srk, TPM_ALG_MLKEM, FWTPM_TEST_MLKEM_PS, 0, 0,
         TPM_ALG_AES, 7);
     printf("  MLKEM bad symmetric CL rc=0x%x\n", rc);
     AssertIntNE(rc, TPM_RC_SUCCESS);
+#endif /* WOLFTPM_MLKEM */
+    (void)rc;
 
     FlushHandle(&ctx, srk);
     FWTPM_Cleanup(&ctx);
@@ -48247,16 +48306,24 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #ifdef WOLFTPM_V185
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_create_primary_mlkem();
+#endif /* WOLFTPM_MLKEM */
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_create_primary_mldsa();
-#ifndef WOLFTPM_HASH_MLDSA
+#endif /* WOLFTPM_MLDSA */
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_HASH_MLDSA)
     test_fwtpm_hash_mldsa_disabled();
-#endif /* !WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA && !WOLFTPM_HASH_MLDSA */
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     test_fwtpm_create_limited_attrs();
 #endif
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_create_loaded_mldsa();
+#endif /* WOLFTPM_MLDSA */
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_create_loaded_mlkem();
+#endif /* WOLFTPM_MLKEM */
 #if defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     test_fwtpm_mlkem_roundtrip();
 #endif /* WOLFTPM_MLKEM_ENCAP && WOLFTPM_MLKEM_DECAP */
@@ -48268,7 +48335,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     test_fwtpm_ecc_dhkem_unsupported();
 #endif
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_encseed_decseed_mlkem_roundtrip();
+#endif /* WOLFTPM_MLKEM */
 #if defined(WOLFTPM_MLKEM) && !defined(FWTPM_NO_CREDENTIAL)
     test_fwtpm_mlkem_credential_roundtrip();
     test_fwtpm_mlkem_activatecredential_tampered_rejected();
@@ -48358,11 +48427,17 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_mlkem_nist_kat_encap();
     test_fwtpm_mlkem_wolfssl_keygen_kat();
 #endif
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_mldsa_loadexternal_verify();
+#endif /* WOLFTPM_MLDSA */
     test_fwtpm_loadexternal_ml_validation();
     test_fwtpm_createloaded_ml_validation();
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_mldsa_primary_determinism();
+#endif /* WOLFTPM_MLDSA */
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_mlkem_primary_determinism();
+#endif /* WOLFTPM_MLKEM */
     test_fwtpm_getcap_pqc();
 #ifdef WOLFTPM_MLKEM
     test_fwtpm_testparms_mlkem();
@@ -48410,8 +48485,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef WOLFTPM_MLDSA_SIGN
     test_fwtpm_sequenceupdate_neg();
 #endif /* WOLFTPM_MLDSA_SIGN */
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_create_primary_mldsa_extmu_returns_ext_mu();
     test_fwtpm_testparms_mldsa_extmu_returns_ext_mu();
+#endif /* WOLFTPM_MLDSA */
 #if defined(WOLFTPM_HASH_MLDSA) && defined(WOLFTPM_MLDSA_SIGN)
     test_fwtpm_signdigest_wrong_digest_size_returns_size();
 #endif /* WOLFTPM_HASH_MLDSA && WOLFTPM_MLDSA_SIGN */
@@ -48467,7 +48544,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_signseqcomplete_wrong_key_frees_slot();
 #endif /* WOLFTPM_MLDSA_SIGN */
 #endif /* WOLFTPM_HASH_MLDSA */
-#ifndef FWTPM_NO_NV
+#if defined(WOLFTPM_MLDSA) && !defined(FWTPM_NO_NV)
     test_fwtpm_pqc_nv_persistence();
 #endif
 #ifdef WOLFTPM_MLDSA_SIGN
