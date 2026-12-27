@@ -326,5 +326,6 @@ The STM32H5, PolarFire SoC, and ZCU102 projects are also listed as ports in [HAL
 - [Overview](overview.md)
 - [Building](building.md)
 - [HAL and Porting](hal-and-porting.md)
+- [Security](security.md)
 - [Post-Quantum Support](post-quantum.md)
 - [SPDM Responder](spdm.md)

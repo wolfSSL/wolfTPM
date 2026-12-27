@@ -43,6 +43,7 @@ nav:
       - Building: fwtpm/building.md
       - Usage: fwtpm/usage.md
       - HAL and Porting: fwtpm/hal-and-porting.md
+      - Security: fwtpm/security.md
       - Post-Quantum: fwtpm/post-quantum.md
       - SPDM: fwtpm/spdm.md
   - Wrappers:

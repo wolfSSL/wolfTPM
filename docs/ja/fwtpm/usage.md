@@ -310,5 +310,6 @@ STM32H5、PolarFire SoC、ZCU102 のプロジェクトは、[HAL と移植](hal-
 - [概要](overview.md)
 - [ビルド](building.md)
 - [HAL と移植](hal-and-porting.md)
+- [セキュリティ](security.md)
 - [ポスト量子サポート](post-quantum.md)
 - [SPDM レスポンダ](spdm.md)

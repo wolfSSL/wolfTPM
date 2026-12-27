@@ -40,6 +40,7 @@ nav:
       - ビルド: fwtpm/building.md
       - 使い方: fwtpm/usage.md
       - HAL とポーティング: fwtpm/hal-and-porting.md
+      - セキュリティ: fwtpm/security.md
       - ポスト量子暗号: fwtpm/post-quantum.md
       - SPDM: fwtpm/spdm.md
   - ラッパー:

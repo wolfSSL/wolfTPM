@@ -176,5 +176,6 @@ return rc;
 - [概要](overview.md)
 - [ビルド](building.md)
 - [使用方法](usage.md)
+- [セキュリティ](security.md)
 - [ポスト量子サポート](post-quantum.md)
 - [SPDM レスポンダ](spdm.md)
