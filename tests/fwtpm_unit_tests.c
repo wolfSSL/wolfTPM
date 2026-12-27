@@ -36069,8 +36069,7 @@ static void test_fwtpm_resource_properties(void)
     UINT32 sessions[FWTPM_MAX_SESSIONS];
     UINT32 activeMax = FWTPM_MAX_SESSIONS;
     int i;
-#if !defined(FWTPM_NO_CONTEXT) || !defined(FWTPM_NO_NV) || \
-    defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
+#if !defined(FWTPM_NO_CONTEXT) || !defined(FWTPM_NO_NV)
     int pos, rspSize = 0;
 #endif
 #ifndef FWTPM_NO_CONTEXT
