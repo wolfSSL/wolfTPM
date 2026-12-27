@@ -2709,6 +2709,7 @@ static void test_fwtpm_pcr_allocate(void)
     FWTPM_CTX ctx;
     int rc, rspSize, cmdSz;
     UINT16 algs[2];
+    int nAlgs;
     /* A TPM_ST_SESSIONS response prefixes the parameters with paramSize(4),
      * so allocationSuccess sits 4 bytes past the header. */
 
@@ -2717,7 +2718,13 @@ static void test_fwtpm_pcr_allocate(void)
     AssertIntEQ(rc, 0);
 
     algs[0] = TPM_ALG_SHA256;
+#ifdef WOLFSSL_SHA384
     algs[1] = TPM_ALG_SHA384;
+    nAlgs = 2;
+#else
+    algs[1] = TPM_ALG_SHA256;
+    nAlgs = 1;
+#endif
 
     /* Only the platform hierarchy may re-provision the banks */
     cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_OWNER, algs, 1, 1);
@@ -2743,14 +2750,14 @@ static void test_fwtpm_pcr_allocate(void)
 
     /* Both banks selected. Per spec 22.5 the change is staged, so the live
      * allocation must not move until the next Startup(CLEAR). */
-    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 2, 1);
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, nAlgs, 1);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1); /* allocationSuccess */
     AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA256), 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 
     /* SHA-256 only: staged, so SHA-384 is still allocated right now */
     cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 1, 1);
@@ -2759,7 +2766,7 @@ static void test_fwtpm_pcr_allocate(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 
     /* The restart performs the _TPM_Init and Startup(CLEAR) that apply it.
      * A bank left out of the selection keeps its allocation. */
@@ -2769,12 +2776,12 @@ static void test_fwtpm_pcr_allocate(void)
     rc = fwtpm_test_startup(&ctx);
     AssertIntEQ(rc, 0);
     AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA256), 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 #endif
 
     /* An all-zero bitmap deallocates, but must not leave zero banks */
     algs[0] = TPM_ALG_SHA256;
-    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 2, 0);
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, nAlgs, 0);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -2802,7 +2809,7 @@ static void test_fwtpm_pcr_allocate(void)
 
     /* Restore both banks, applied by the restart below */
     algs[0] = TPM_ALG_SHA256;
-    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 2, 1);
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, nAlgs, 1);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -2818,7 +2825,7 @@ static void test_fwtpm_pcr_allocate(void)
     rc = fwtpm_test_startup(&ctx);
     AssertIntEQ(rc, 0);
     AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA256), 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Allocate:", 0);
@@ -4395,13 +4402,15 @@ static void test_fwtpm_ecc_dhkem_roundtrip(void)
         "Encap/Decap ECC DHKEM (P-256/HKDF-SHA256) Roundtrip:");
 }
 
+#ifdef WOLFSSL_SHA384
 static void test_fwtpm_ecc_dhkem_p384_roundtrip(void)
 {
     RunEccDhkemRoundtrip(TPM_ECC_NIST_P384, TPM_ALG_SHA384,
         "Encap/Decap ECC DHKEM (P-384/HKDF-SHA384) Roundtrip:");
 }
+#endif
 
-#ifdef FWTPM_HAVE_ECC521
+#if defined(FWTPM_HAVE_ECC521) && defined(WOLFSSL_SHA512)
 static void test_fwtpm_ecc_dhkem_p521_roundtrip(void)
 {
     RunEccDhkemRoundtrip(TPM_ECC_NIST_P521, TPM_ALG_SHA512,
@@ -48303,8 +48312,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #if defined(FWTPM_HAVE_DHKEM) && defined(WOLFTPM_MLKEM_ENCAP) && \
     defined(WOLFTPM_MLKEM_DECAP)
+#ifdef WOLFSSL_SHA384
     test_fwtpm_ecc_dhkem_p384_roundtrip();
-#ifdef FWTPM_HAVE_ECC521
+#endif
+#if defined(FWTPM_HAVE_ECC521) && defined(WOLFSSL_SHA512)
     test_fwtpm_ecc_dhkem_p521_roundtrip();
 #endif
 #endif
