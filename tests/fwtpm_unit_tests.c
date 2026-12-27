@@ -18196,6 +18196,7 @@ static void test_fwtpm_certify_decrypt_key_returns_key(void)
 }
 #endif /* HAVE_ECC */
 
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
 /* NV_Certify with size=0 and offset=0 must emit TPMS_NV_DIGEST_CERTIFY_INFO
  * inside a TPM_ST_ATTEST_NV_DIGEST (0x801C) attest, not the regular
  * TPMS_NV_CERTIFY_INFO inside TPM_ST_ATTEST_NV (0x8014). Per TPM 2.0
@@ -18213,13 +18214,15 @@ static void test_fwtpm_nv_certify_digest_mode(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    /* Create primary signing key (use existing helper - the FwTPM signer
-     * does not enforce sign attribute, so a restricted-decrypt key suffices
-     * to exercise the attest-tag path under test). */
+    /* Create primary signing key */
 #ifdef HAVE_ECC
     keyH = CreatePrimaryEccSignHelper(&ctx); /* attestation needs a sign key */
 #else
-    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+    cmdSz = BuildRsa2048SignPrimary(gCmd, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
 #endif
     AssertIntNE(keyH, 0);
 
@@ -18303,6 +18306,7 @@ static void test_fwtpm_nv_certify_digest_mode(void)
     FWTPM_Cleanup(&ctx);
     printf("Test fwTPM:\tNV_Certify (digest mode):\tPassed\n");
 }
+#endif /* HAVE_ECC || (!NO_RSA && WOLFSSL_KEY_GEN) */
 
 #ifdef HAVE_ECC
 /* NV_Certify with password authorization for signHandle and ownerAuth */
@@ -48810,7 +48814,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_semantic_entry_skipped();
     test_fwtpm_nv_counter();
 #ifndef FWTPM_NO_ATTESTATION
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
     test_fwtpm_nv_certify_digest_mode();
+#endif
 #ifdef HAVE_ECC
     test_fwtpm_quote_ecdaa_scheme();
     test_fwtpm_sign_ecdaa_scheme();
