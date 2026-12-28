@@ -34552,12 +34552,19 @@ static void test_fwtpm_mssim_platform_signals(void)
         AssertIntEQ(ctx.wasStarted, 1);
     }
 
-    PutU32BE(req, FWTPM_TCP_SIGNAL_RESET);
-    AssertIntEQ((int)write(sockets[1], req, sizeof(req)), (int)sizeof(req));
-    AssertIntEQ(FWTPM_IO_TestHandlePlatformCommand(&ctx, sockets[0]),
-        TPM_RC_SUCCESS);
-    AssertIntEQ((int)read(sockets[1], ack, sizeof(ack)), (int)sizeof(ack));
-    AssertIntEQ(ctx.wasStarted, 0);
+    for (i = 0; i < 4; i++) {
+        ctx.wasStarted = i & 1;
+        ctx.restartPending = 1;
+        PutU32BE(req, (i < 2) ? FWTPM_TCP_SIGNAL_RESET :
+            FWTPM_TCP_SIGNAL_POWER_OFF);
+        AssertIntEQ((int)write(sockets[1], req, sizeof(req)),
+            (int)sizeof(req));
+        AssertIntEQ(FWTPM_IO_TestHandlePlatformCommand(&ctx, sockets[0]),
+            TPM_RC_SUCCESS);
+        AssertIntEQ((int)read(sockets[1], ack, sizeof(ack)), (int)sizeof(ack));
+        AssertIntEQ(ctx.wasStarted, 0);
+        AssertIntEQ(ctx.restartPending, 0);
+    }
 
     (void)close(sockets[1]);
     (void)close(sockets[0]);
@@ -39681,7 +39688,8 @@ static TPM_RC SendShutdown(FWTPM_CTX* ctx, UINT16 shutdownType)
     return GetRspRC(gRsp);
 }
 
-#if defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) && !defined(FWTPM_NO_NV)
+#if !defined(FWTPM_NO_NV) && \
+    (defined(WOLFTPM_FWTPM_NV_APPEND_ONLY) || defined(HAVE_ECC))
 static TPM_RC SendStartupType(FWTPM_CTX* ctx, UINT16 startupType)
 {
     int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_Startup);
@@ -39829,6 +39837,99 @@ static void test_fwtpm_nv_null_primary_delete_failure(void)
 #else
     printf("Test fwTPM: %-6s %-42s Skipped\n", "",
         "NULL primary deletion failure:");
+#endif
+}
+
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+/* Fail the commit that gMockNvFailNth counts down to */
+static int mock_nv_write_failnth_commit(void* c, word32 off, const byte* buf,
+    word32 sz)
+{
+    if ((off == 0 || (sz == 4 && FwLoadU16LE(buf) == FWTPM_NV_TAG_COMMIT)) &&
+            gMockNvFailNth > 0 && --gMockNvFailNth == 0) {
+        return TPM_RC_NV_UNAVAILABLE;
+    }
+    return mock_nv_write(c, off, buf, sz);
+}
+#endif
+
+/* Startup(CLEAR) after Shutdown(STATE) is a TPM Restart, also when it only
+ * succeeds on a retry: the commits end the resume, delete the NULL primary,
+ * clear platformAuth, clear the PCR authValues and save the counters. A power
+ * cycle that keeps the context makes the retry a TPM Reset. */
+static void test_fwtpm_nv_restart_retry(void)
+{
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    static const byte pcrAuth[] = { 'p', 'c', 'r' };
+    UINT32 resetCount, restartCount;
+    int i, pos, rspSize;
+
+    for (i = 1; i <= 6; i++) {
+        memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+        gMockNvFailNth = 0;
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&hal, 0, sizeof(hal));
+        hal.read = mock_nv_read;
+        hal.write = mock_nv_write_failnth_commit;
+        hal.erase = mock_nv_erase;
+        hal.maxSize = MOCK_NV_SIZE;
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+        rspSize = 0;
+        pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+        PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_NULL);
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(SendPcrSetAuthValue(&ctx, FW_TEST_PCR, NULL, 0, pcrAuth,
+            (int)sizeof(pcrAuth)), TPM_RC_SUCCESS);
+        AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
+
+        test_fwtpm_power_cut(&ctx);
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(FWTPM_Init(&ctx), 0);
+        AssertIntEQ(null_cache_count(&ctx), 1);
+        AssertIntEQ(ctx.pcrAuth[FW_TEST_PCR].size, sizeof(pcrAuth));
+        resetCount = ctx.resetCount;
+        restartCount = ctx.restartCount;
+
+        gMockNvFailNth = (i == 6) ? 3 : i;
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR),
+            TPM_RC_NV_UNAVAILABLE);
+        AssertIntEQ(gMockNvFailNth, 0);
+        AssertIntEQ(ctx.resetCount, resetCount);
+        AssertIntEQ(ctx.restartCount, restartCount);
+        if (i > 1) {
+            AssertIntEQ(SendStartupType(&ctx, TPM_SU_STATE),
+                TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+        }
+        if (i == 6) {
+            AssertIntEQ(FWTPM_Clock_PowerOn(&ctx), TPM_RC_SUCCESS);
+            resetCount++;
+        }
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+        AssertIntEQ(null_cache_count(&ctx), 0);
+        AssertIntEQ(ctx.pcrAuth[FW_TEST_PCR].size, 0);
+        AssertIntEQ(ctx.resetCount, resetCount);
+        AssertIntEQ(ctx.restartCount, (i == 6) ? 0 : restartCount + 1);
+
+        /* The next one without a Shutdown is a Reset again */
+        test_fwtpm_power_cut(&ctx);
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(FWTPM_Init(&ctx), 0);
+        AssertIntEQ(ctx.restartCount, (i == 6) ? 0 : restartCount + 1);
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+        AssertIntEQ(ctx.resetCount, resetCount + 1);
+        AssertIntEQ(ctx.restartCount, 0);
+        FWTPM_Cleanup(&ctx);
+    }
+
+    fwtpm_pass("Startup(CLEAR) retry stays a Restart:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+        "Startup(CLEAR) retry stays a Restart:");
 #endif
 }
 
@@ -49020,6 +49121,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_shutdown_state_after_pcr_allocate();
     test_fwtpm_nv_null_primary_at_capacity();
     test_fwtpm_nv_null_primary_delete_failure();
+    test_fwtpm_nv_restart_retry();
     test_fwtpm_nv_append_shutdown();
     test_fwtpm_nv_append_shutdown_power_cut();
     test_fwtpm_nv_append_shutdown_refused();

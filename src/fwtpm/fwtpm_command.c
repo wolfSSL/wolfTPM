@@ -1677,6 +1677,9 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         if (startupType == TPM_SU_STATE && !stateShutdown) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
+        if (ctx->restartPending) {
+            stateShutdown = 1;
+        }
     }
 
     if (rc == 0) {
@@ -1727,13 +1730,14 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     #endif
 
         /* End the resume in NV before clearing any state it would restore */
-        if (startupType == TPM_SU_CLEAR && stateShutdown) {
+        if (startupType == TPM_SU_CLEAR && ctx->shutdownStateSaved) {
             ctx->shutdownStateSaved = 0;
             rc = FWTPM_NV_SaveFlags(ctx);
             if (rc != TPM_RC_SUCCESS) {
                 ctx->shutdownStateSaved = stateShutdown;
                 return rc;
             }
+            ctx->restartPending = 1;
         }
 
         if (startupType == TPM_SU_CLEAR) {
@@ -1894,36 +1898,6 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         (void)wasOrderly;
     #endif
 
-        if (rc == 0) {
-            oldResetCount = ctx->resetCount;
-            oldRestartCount = ctx->restartCount;
-            /* CLEAR after Shutdown(STATE) is Restart for clock counters. */
-            if (startupType == TPM_SU_CLEAR && !stateShutdown) {
-                ctx->resetCount++;
-                ctx->restartCount = 0;
-            }
-            else {
-                ctx->restartCount++;
-            }
-            ctx->shutdownStateSaved = 0;
-            rc = FWTPM_NV_SaveFlags(ctx);
-            if (rc != TPM_RC_SUCCESS) {
-                ctx->shutdownStateSaved = (startupType == TPM_SU_STATE);
-                ctx->resetCount = oldResetCount;
-                ctx->restartCount = oldRestartCount;
-            }
-        #ifndef FWTPM_NO_AUDIT
-            /* The sessions are gone, and TPM Reset clears the command audit
-             * digest */
-            if (rc == TPM_RC_SUCCESS) {
-                ctx->auditExclusive = 0;
-                if (startupType == TPM_SU_CLEAR && !stateShutdown) {
-                    ctx->auditDigest.size = 0;
-                }
-            }
-        #endif
-        }
-
         if (rc == 0 && startupType == TPM_SU_CLEAR) {
             oldPlatformAuth = ctx->platformAuth;
             oldPlatformPolicy = ctx->platformPolicy;
@@ -1966,6 +1940,38 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             }
         }
 
+        /* Last of the state writes, so that a Startup that fails and is sent
+         * again counts once */
+        if (rc == 0) {
+            oldResetCount = ctx->resetCount;
+            oldRestartCount = ctx->restartCount;
+            /* CLEAR after Shutdown(STATE) is Restart for clock counters. */
+            if (startupType == TPM_SU_CLEAR && !stateShutdown) {
+                ctx->resetCount++;
+                ctx->restartCount = 0;
+            }
+            else {
+                ctx->restartCount++;
+            }
+            ctx->shutdownStateSaved = 0;
+            rc = FWTPM_NV_SaveFlags(ctx);
+            if (rc != TPM_RC_SUCCESS) {
+                ctx->shutdownStateSaved = (startupType == TPM_SU_STATE);
+                ctx->resetCount = oldResetCount;
+                ctx->restartCount = oldRestartCount;
+            }
+        #ifndef FWTPM_NO_AUDIT
+            /* The sessions are gone, and TPM Reset clears the command audit
+             * digest */
+            if (rc == TPM_RC_SUCCESS) {
+                ctx->auditExclusive = 0;
+                if (startupType == TPM_SU_CLEAR && !stateShutdown) {
+                    ctx->auditDigest.size = 0;
+                }
+            }
+        #endif
+        }
+
         /* phEnable is SET on every _TPM_Init/Startup (TPM 2.0 Part 2
          * TPMS_STARTUP_CLEAR), regardless of CLEAR vs STATE. */
         ctx->phDisabled = 0;
@@ -1974,6 +1980,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
          * above succeeded; otherwise the non-zero rc yields an error response. */
         if (rc == 0) {
             ctx->wasStarted = 1;
+            ctx->restartPending = 0;
         #ifdef DEBUG_WOLFTPM
             printf("fwTPM: Startup(%s)\n",
                 startupType == TPM_SU_CLEAR ? "CLEAR" : "STATE");

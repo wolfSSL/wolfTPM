@@ -1059,6 +1059,8 @@ typedef struct FWTPM_CTX {
     int powerOn;
     int wasStarted;             /* Has TPM2_Startup been called */
     int shutdownStateSaved;     /* Previous Shutdown(STATE), persisted */
+    int restartPending;         /* A failed Startup(CLEAR) consumed the saved
+                                 * state: the next one is still a Restart */
     int pendingClear;           /* Deferred clear (after response auth) */
     int disableClear;           /* ClearControl: 1 = Clear is disabled */
     int globalNvWriteLock;      /* NV flag of an older image: GLOBALLOCK
@@ -1463,7 +1465,8 @@ WOLFTPM_API UINT64 FWTPM_Clock_GetMs(FWTPM_CTX* ctx);
     FWTPM_CTX. Clock resumes from its last NV checkpoint and powered-off
     time is not counted. After an unclean shutdown, Clock may roll back
     and reports unsafe until the recovery interval has passed. Time
-    restarts at zero. Call it on power-on, before Startup.
+    restarts at zero. If a failed Startup(CLEAR) had already used up the saved
+    state, the next one is a TPM Reset. Call it on power-on, before Startup.
 
     \return TPM_RC_SUCCESS on success
     \return BAD_FUNC_ARG if ctx is NULL
