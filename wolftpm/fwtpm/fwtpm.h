@@ -1055,6 +1055,7 @@ typedef struct FWTPM_CTX {
     byte rspBuf[FWTPM_MAX_COMMAND_SIZE];
 
     /* TPM state */
+    int initDone;               /* FWTPM_Init succeeded */
     int powerOn;
     int wasStarted;             /* Has TPM2_Startup been called */
     int shutdownStateSaved;     /* Previous Shutdown(STATE), persisted */
@@ -1402,7 +1403,8 @@ WOLFTPM_API int FWTPM_Init(FWTPM_CTX* ctx);
     \ingroup wolfTPM_fwTPM
     \brief Release resources held by a fwTPM context. Zeros all
     hierarchy seeds, session keys, and sensitive auth values before
-    freeing. Safe to call on a partially-initialized context.
+    freeing. After a failed FWTPM_Init it only clears the context and does
+    not write to NV.
 
     \return 0 on success
 

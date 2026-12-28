@@ -17211,6 +17211,9 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
         AssertTrue(ctx.nvHal.read == TnvReadFail);
         AssertIntEQ(memcmp(ctx.timeEpoch, zero, sizeof(ctx.timeEpoch)), 0);
         AssertIntEQ(memcmp(ctx.ownerSeed, zero, sizeof(zero)), 0);
+        AssertIntEQ(FWTPM_Cleanup(&ctx), 0);
+        AssertIntEQ(gTnvWrites, 0);
+        AssertIntEQ(memcmp(snap, gTnvBuf, sizeof(snap)), 0);
     }
 
     /* Once storage reads again, the same seeds come back */

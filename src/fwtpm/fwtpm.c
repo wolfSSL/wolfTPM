@@ -634,32 +634,38 @@ int FWTPM_Init(FWTPM_CTX* ctx)
         TPM2_ForceZero(ctx, sizeof(FWTPM_CTX));
         FwInitRestoreHals(ctx, &savedHals);
     }
+    else {
+        ctx->initDone = 1;
+    }
 
     return rc;
 }
 
 int FWTPM_Cleanup(FWTPM_CTX* ctx)
 {
-    int rc;
+    int rc = TPM_RC_SUCCESS;
 
     if (ctx == NULL) {
         return BAD_FUNC_ARG;
     }
 
-    /* Save NV state before cleanup */
-#ifndef FWTPM_NO_NV
-    rc = FWTPM_NV_Save(ctx);
-#else
-    rc = TPM_RC_SUCCESS;
-#endif
+    /* A failed FWTPM_Init has released its resources, and saving its empty
+     * state would replace the journal it could not load. */
+    if (ctx->initDone) {
+        /* Save NV state before cleanup */
+    #ifndef FWTPM_NO_NV
+        rc = FWTPM_NV_Save(ctx);
+    #endif
 
-    /* Release transient objects, sessions, and hash/sign sequence slots first.
-     * ForceZero alone would drop the live wc_HashAlg / Hmac contexts they own,
-     * leaking their heap allocations under WOLFTPM_SMALL_STACK. */
-    FWTPM_ResetCommandClient(ctx);
+        /* Release transient objects, sessions, and hash/sign sequence slots
+         * first. ForceZero alone would drop the live wc_HashAlg / Hmac
+         * contexts they own, leaking their heap allocations under
+         * WOLFTPM_SMALL_STACK. */
+        FWTPM_ResetCommandClient(ctx);
 
-    wc_FreeRng(&ctx->rng);
-    wolfCrypt_Cleanup();
+        wc_FreeRng(&ctx->rng);
+        wolfCrypt_Cleanup();
+    }
 
     TPM2_ForceZero(ctx, sizeof(FWTPM_CTX));
 
