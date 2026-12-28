@@ -36289,6 +36289,8 @@ static void test_fwtpm_rsa_check_crt(RsaKey* key)
     mp_clear(&pm1);
 }
 
+#include "rsa_keygen.h"
+
 /* FwRsaComputeCRT() must agree with wolfCrypt's own key generation. */
 static void test_fwtpm_rsa_compute_crt(void)
 {
@@ -36302,7 +36304,7 @@ static void test_fwtpm_rsa_compute_crt(void)
     AssertIntEQ(wc_InitRng(&rng), 0);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
     AssertIntEQ(wc_InitRsaKey(&key, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, WC_RSA_EXPONENT, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, WC_RSA_EXPONENT, &rng), 0);
 
     /* p from n and q, for keys given by their modulus and one prime. */
     AssertIntEQ(mp_copy(&gen.n, &key.n), 0);
@@ -36347,7 +36349,7 @@ static void test_fwtpm_rsa_compute_crt(void)
     /* A composite e, above the FIPS 186-5 minimum of 65537. */
     wc_FreeRsaKey(&gen);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 257L * 65537, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, 257L * 65537, &rng), 0);
     AssertIntEQ(mp_copy(&gen.p, &key.p), 0);
     AssertIntEQ(mp_copy(&gen.q, &key.q), 0);
     AssertIntEQ(mp_copy(&gen.e, &key.e), 0);
@@ -36359,9 +36361,9 @@ static void test_fwtpm_rsa_compute_crt(void)
     wc_FreeRsaKey(&gen);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
 #if LONG_MAX > 2147483647L
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 4294967291L, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, 4294967291L, &rng), 0);
 #else
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 2147483647L, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, 2147483647L, &rng), 0);
 #endif
     AssertIntEQ(mp_copy(&gen.p, &key.p), 0);
     AssertIntEQ(mp_copy(&gen.q, &key.q), 0);

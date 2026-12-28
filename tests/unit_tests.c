@@ -14667,6 +14667,11 @@ static void test_wolfTPM2_KeyBlob(TPM_ALG_ID alg)
         rc == 0 ? "Passed" : "Failed");
 }
 
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_RSA) && \
+    defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG)
+#include "rsa_keygen.h"
+#endif
+
 /* Test DecodeRsaDer/DecodeEccDer default attributes for private key imports */
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_ASN)
 static void test_wolfTPM2_DecodeDer_DefaultAttribs(void)
@@ -14786,7 +14791,7 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
 #if !defined(NO_RSA)
     /* 2048-bit RSA -> AES-128 */
     AssertIntEQ(wc_InitRsaKey(&rsaKey, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&rsaKey, 2048, WC_RSA_EXPONENT, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&rsaKey, 2048, WC_RSA_EXPONENT, &rng), 0);
     rsaDerSz = wc_RsaKeyToDer(&rsaKey, rsaDer, (word32)sizeof(rsaDer));
     AssertIntGT(rsaDerSz, 0);
     XMEMSET(&pub, 0, sizeof(pub));
@@ -14801,7 +14806,7 @@ static void test_wolfTPM2_DecodeDer_WrapKeyScaling(void)
 
     /* 3072-bit RSA -> AES-256 */
     AssertIntEQ(wc_InitRsaKey(&rsaKey, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&rsaKey, 3072, WC_RSA_EXPONENT, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&rsaKey, 3072, WC_RSA_EXPONENT, &rng), 0);
     rsaDerSz = wc_RsaKeyToDer(&rsaKey, rsaDer, (word32)sizeof(rsaDer));
     AssertIntGT(rsaDerSz, 0);
     XMEMSET(&pub, 0, sizeof(pub));
@@ -14919,7 +14924,7 @@ static void test_wolfTPM2_RsaMaxKeyBits(void)
     XMEMSET(&imported, 0, sizeof(imported));
     AssertIntEQ(wc_InitRng(&rng), 0);
     AssertIntEQ(wc_InitRsaKey(&wolfKey, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&wolfKey, MAX_RSA_KEY_BITS, WC_RSA_EXPONENT,
+    AssertIntEQ(test_MakeRsaKey(&wolfKey, MAX_RSA_KEY_BITS, WC_RSA_EXPONENT,
         &rng), 0);
     eSz = (word32)sizeof(e);
     nSz = dSz = pSz = qSz = (word32)sizeof(n);
