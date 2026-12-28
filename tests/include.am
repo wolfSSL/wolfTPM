@@ -158,7 +158,8 @@ dist_noinst_SCRIPTS += tests/fwtpm_check.sh \
                        tests/fwtpm_da_retry.sh
 endif
 
-EXTRA_DIST += tests/pqc_kat_vectors.h
+EXTRA_DIST += tests/pqc_kat_vectors.h \
+              tests/rsa_keygen.h
 
 if BUILD_EXAMPLES
 if BUILD_SPDM

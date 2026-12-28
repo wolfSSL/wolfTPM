@@ -543,14 +543,18 @@ int wolfTPM2_InitWithSpdmKey_ex(WOLFTPM2_DEV* dev, TPM2HalIoCb ioCb,
 #endif /* WOLFTPM_SPDM && WOLFTPM_SPDM_TCG */
 
 int wolfTPM2_CheckAbi_ex(word32 devSz, word32 keySz, word32 keyBlobSz,
-    word32 sigSz, word32 bufferSz, word32 capsSz)
+    word32 sigSz, word32 bufferSz, word32 capsSz, word32 contextSz,
+    word32 contextBufSz, word32 cmdListSz)
 {
     if (devSz != (word32)sizeof(WOLFTPM2_DEV) ||
             keySz != (word32)sizeof(WOLFTPM2_KEY) ||
             keyBlobSz != (word32)sizeof(WOLFTPM2_KEYBLOB) ||
             sigSz != (word32)sizeof(TPMT_SIGNATURE) ||
             bufferSz != (word32)sizeof(WOLFTPM2_BUFFER) ||
-            capsSz != (word32)sizeof(WOLFTPM2_CAPS)) {
+            capsSz != (word32)sizeof(WOLFTPM2_CAPS) ||
+            contextSz != (word32)sizeof(TPMS_CONTEXT) ||
+            contextBufSz != (word32)(MAX_CONTEXT_SIZE) ||
+            cmdListSz != (word32)sizeof(TPML_CCA)) {
         return BAD_FUNC_ARG;
     }
     return TPM_RC_SUCCESS;
@@ -6238,16 +6242,19 @@ static int wolfTPM2_CheckSigInputBuffer(TPMI_ALG_PUBLIC keyType, int sigSz,
     #ifdef WOLFTPM_PQC
         if (keyType == TPM_ALG_MLDSA || keyType == TPM_ALG_HASH_MLDSA) {
             rc = TPM2_IsAlgSupported(keyType, &isSupported);
+            if (rc != TPM_RC_SUCCESS) {
+                return rc;
+            }
         }
     #else
         (void)keyType;
     #endif
-        if (rc != TPM_RC_SUCCESS || !isSupported) {
+        if (!isSupported) {
         #ifdef DEBUG_WOLFTPM
             printf("Signature size check: signature %d bytes exceeds the TPM's "
                 "%u byte input buffer\n", sigSz, (unsigned int)inputBuffer);
         #endif
-            return (rc != TPM_RC_SUCCESS) ? rc : BUFFER_E;
+            return BUFFER_E;
         }
     }
 

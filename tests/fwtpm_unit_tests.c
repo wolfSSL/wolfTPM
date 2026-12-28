@@ -36593,6 +36593,8 @@ static void test_fwtpm_rsa_check_crt(RsaKey* key)
     mp_clear(&pm1);
 }
 
+#include "rsa_keygen.h"
+
 /* FwRsaComputeCRT() must agree with wolfCrypt's own key generation. */
 static void test_fwtpm_rsa_compute_crt(void)
 {
@@ -36606,7 +36608,7 @@ static void test_fwtpm_rsa_compute_crt(void)
     AssertIntEQ(wc_InitRng(&rng), 0);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
     AssertIntEQ(wc_InitRsaKey(&key, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, WC_RSA_EXPONENT, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, WC_RSA_EXPONENT, &rng), 0);
 
     /* p from n and q, for keys given by their modulus and one prime. */
     AssertIntEQ(mp_copy(&gen.n, &key.n), 0);
@@ -36651,7 +36653,7 @@ static void test_fwtpm_rsa_compute_crt(void)
     /* A composite e, above the FIPS 186-5 minimum of 65537. */
     wc_FreeRsaKey(&gen);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 257L * 65537, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, 257L * 65537, &rng), 0);
     AssertIntEQ(mp_copy(&gen.p, &key.p), 0);
     AssertIntEQ(mp_copy(&gen.q, &key.q), 0);
     AssertIntEQ(mp_copy(&gen.e, &key.e), 0);
@@ -36663,9 +36665,9 @@ static void test_fwtpm_rsa_compute_crt(void)
     wc_FreeRsaKey(&gen);
     AssertIntEQ(wc_InitRsaKey(&gen, NULL), 0);
 #if LONG_MAX > 2147483647L
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 4294967291L, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, 4294967291L, &rng), 0);
 #else
-    AssertIntEQ(wc_MakeRsaKey(&gen, bits, 2147483647L, &rng), 0);
+    AssertIntEQ(test_MakeRsaKey(&gen, bits, 2147483647L, &rng), 0);
 #endif
     AssertIntEQ(mp_copy(&gen.p, &key.p), 0);
     AssertIntEQ(mp_copy(&gen.q, &key.q), 0);
@@ -47290,7 +47292,7 @@ static void test_fwtpm_audit_session_without_params(void)
     FWTPM_Session* sess;
     byte cp[4 + sizeof(TPMU_NAME)], cpHash[WC_SHA256_DIGEST_SIZE];
     byte nonce[WC_SHA256_DIGEST_SIZE], mac[WC_SHA256_DIGEST_SIZE];
-    UINT32 handle, sessH;
+    UINT32 handles[1], sessH;
     int i, extra, pos, cpSz, nHandles, rspSize;
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
     UINT32 keyH;
@@ -47322,13 +47324,13 @@ static void test_fwtpm_audit_session_without_params(void)
         nHandles = 0;
         PutU32BE(cp, codes[i]); cpSz = 4;
         if (codes[i] == TPM_CC_PolicyRestart) {
-            handle = ctx.sessions[1].handle;
+            handles[0] = ctx.sessions[1].handle;
             nHandles = 1;
-            PutU32BE(cp + cpSz, handle); cpSz += 4;
+            PutU32BE(cp + cpSz, handles[0]); cpSz += 4;
         }
     #if defined(HAVE_ECC) && !defined(FWTPM_NO_ECDH)
         if (codes[i] == TPM_CC_ECDH_KeyGen) {
-            handle = keyH;
+            handles[0] = keyH;
             nHandles = 1;
             memcpy(cp + cpSz, ctx.objects[0].name.name,
                 ctx.objects[0].name.size);
@@ -47342,7 +47344,7 @@ static void test_fwtpm_audit_session_without_params(void)
                 sess->nonceTPM.buffer, sess->nonceTPM.size, NULL, 0, attrs,
                 mac);
             /* Without the two parameter bytes that the builder adds */
-            pos = BuildHmacSessionCmd(codes[i], nHandles, &handle, 0, sessH,
+            pos = BuildHmacSessionCmd(codes[i], nHandles, handles, 0, sessH,
                 nonce, sizeof(nonce), attrs, mac, sizeof(mac)) - 2 + extra;
             PutU32BE(gCmd + 2, (UINT32)pos);
             rspSize = 0;
