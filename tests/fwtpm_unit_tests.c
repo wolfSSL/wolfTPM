@@ -39958,6 +39958,101 @@ static void test_fwtpm_nv_restart_retry(void)
 #endif
 }
 
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+static int gMockNvErrRc; /* what a failing storage callback returns */
+static int mock_nv_write_err(void* c, word32 off, const byte* buf, word32 sz)
+{
+    return (gMockNvErrRc != 0) ? gMockNvErrRc : mock_nv_write(c, off, buf, sz);
+}
+static int mock_nv_erase_err(void* c, word32 off, word32 sz)
+{
+    return (gMockNvErrRc != 0) ? gMockNvErrRc : mock_nv_erase(c, off, sz);
+}
+static int mock_nv_begin_ok(void* c)
+{
+    (void)c;
+    return 0;
+}
+static int mock_nv_commit_err(void* c, int aborted)
+{
+    (void)c;
+    return aborted ? 0 : gMockNvErrRc;
+}
+#endif
+
+/* A storage error that is not a TPM response code is reported as
+ * TPM_RC_NV_UNAVAILABLE */
+static void test_fwtpm_nv_hal_error_code(void)
+{
+#if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
+    static const int errs[] = { -1, 5, 0x1000, TPM_RC_NV_RATE };
+    FWTPM_CTX ctx;
+    FWTPM_NV_HAL hal;
+    UINT32 index = 0x01500003;
+    int i, pos, rspSize, expected;
+
+    for (i = 0; i < (int)(sizeof(errs) / sizeof(errs[0])); i++) {
+        expected = (errs[i] == TPM_RC_NV_RATE) ? TPM_RC_NV_RATE :
+            TPM_RC_NV_UNAVAILABLE;
+        memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+        gMockNvErrRc = 0;
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&hal, 0, sizeof(hal));
+        hal.read = mock_nv_read;
+        hal.write = mock_nv_write_err;
+        hal.erase = mock_nv_erase_err;
+        hal.maxSize = MOCK_NV_SIZE;
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+        rspSize = 0;
+        pos = BuildNvDefineCmd(gCmd, index, 8, TPMA_NV_OWNERWRITE |
+            TPMA_NV_OWNERREAD | TPMA_NV_NO_DA |
+            ((UINT32)TPM_NT_COUNTER << 4));
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+        pos = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+        PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_NULL);
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+        /* write */
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(persistence_increment(&ctx, index), expected);
+        gMockNvErrRc = 0;
+        test_fwtpm_power_cut(&ctx);
+        AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+        AssertIntEQ(FWTPM_Init(&ctx), 0);
+        AssertIntEQ(null_cache_count(&ctx), 1);
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), expected);
+        gMockNvErrRc = 0;
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+
+        /* commit */
+        ctx.nvHal.write = mock_nv_write;
+        ctx.nvHal.begin = mock_nv_begin_ok;
+        ctx.nvHal.commit = mock_nv_commit_err;
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(persistence_increment(&ctx, index), expected);
+        gMockNvErrRc = 0;
+        ctx.nvHal.begin = NULL;
+        ctx.nvHal.commit = NULL;
+
+        /* erase */
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(FWTPM_NV_Save(&ctx), expected);
+        gMockNvErrRc = 0;
+        FWTPM_Cleanup(&ctx);
+    }
+
+    fwtpm_pass("NV storage error code:", 0);
+#else
+    printf("Test fwTPM: %-6s %-42s Skipped\n", "", "NV storage error code:");
+#endif
+}
+
 /* Append-only: an orderly Shutdown appends to the journal and erases
  * nothing, a Shutdown(STATE) resumes with its PCR values, and only the
  * marker of a Shutdown(STATE) authorizes a resume. */
@@ -49147,6 +49242,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_null_primary_at_capacity();
     test_fwtpm_nv_null_primary_delete_failure();
     test_fwtpm_nv_restart_retry();
+    test_fwtpm_nv_hal_error_code();
     test_fwtpm_nv_append_shutdown();
     test_fwtpm_nv_append_shutdown_power_cut();
     test_fwtpm_nv_append_shutdown_refused();
