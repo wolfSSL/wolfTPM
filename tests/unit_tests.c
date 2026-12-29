@@ -15826,9 +15826,14 @@ static void test_wolfTPM2_MLDSA_SequenceStart_ParamEnc(WOLFTPM2_DEV* dev,
     WOLFTPM2_SESSION encSess;
     WOLFTPM2_HANDLE seq;
     TPM2B_NONCE nonceTPM;
+    TPM2B_AUTH keyAuth;
+    TPM2B_AUTH slotAuth;
 
     XMEMSET(&encSess, 0, sizeof(encSess));
     XMEMSET(&seq, 0, sizeof(seq));
+    XMEMSET(&slotAuth, 0, sizeof(slotAuth));
+    slotAuth.size = 6;
+    XMEMSET(slotAuth.buffer, 0xA5, slotAuth.size);
 
     rc = wolfTPM2_StartSession(dev, &encSess, NULL, NULL, TPM_SE_HMAC,
         TPM_ALG_CFB);
@@ -15838,7 +15843,15 @@ static void test_wolfTPM2_MLDSA_SequenceStart_ParamEnc(WOLFTPM2_DEV* dev,
          TPMA_SESSION_continueSession));
     AssertIntEQ(rc, 0);
 
+    /* The start commands take no authorization, so slot 0 keeps its password
+     * and gets only the key Name */
+    keyAuth = mldsaKey->handle.auth;
+    mldsaKey->handle.auth.size = 4;
+    XMEMSET(mldsaKey->handle.auth.buffer, 0x5A, 4);
+
     for (i = 0; i < 2; i++) {
+        AssertIntEQ(wolfTPM2_SetAuthPassword(dev, 0, &slotAuth), 0);
+        XMEMSET(&dev->session[0].name, 0, sizeof(dev->session[0].name));
         XMEMCPY(&nonceTPM, &dev->session[1].nonceTPM, sizeof(nonceTPM));
         if (i == 0)
             rc = wolfTPM2_SignSequenceStart(dev, mldsaKey, NULL, 0, &seq.hndl);
@@ -15852,9 +15865,17 @@ static void test_wolfTPM2_MLDSA_SequenceStart_ParamEnc(WOLFTPM2_DEV* dev,
         AssertIntEQ(rc, 0);
         AssertIntNE(XMEMCMP(&nonceTPM, &dev->session[1].nonceTPM,
             sizeof(nonceTPM)), 0);
+        AssertIntEQ(dev->session[0].auth.size, slotAuth.size);
+        AssertIntEQ(XMEMCMP(dev->session[0].auth.buffer, slotAuth.buffer,
+            slotAuth.size), 0);
+        AssertIntEQ(dev->session[0].name.size, mldsaKey->handle.name.size);
+        AssertIntEQ(XMEMCMP(dev->session[0].name.name,
+            mldsaKey->handle.name.name, mldsaKey->handle.name.size), 0);
         wolfTPM2_UnloadHandle(dev, &seq);
     }
 
+    mldsaKey->handle.auth = keyAuth;
+    wolfTPM2_SetAuthPassword(dev, 0, NULL);
     wolfTPM2_SetAuthSession(dev, 1, NULL, 0);
     wolfTPM2_UnloadHandle(dev, &encSess.handle);
     printf("Test TPM Wrapper: %-40s %s\n", "ML-DSA sequence start param-enc:",

@@ -17166,10 +17166,18 @@ static word32 NvImgMac(const byte* img, word32 size, int last)
 /* A storage read error at start-up must fail FWTPM_Init and leave the journal
  * untouched, not be taken for an empty journal and regenerated. */
 static word32 gTnvFailOff;
+static const FWTPM_CTX* gTnvFailCtx; /* fail once its owner seed is loaded */
+static int gTnvReadFails;
 static int gTnvWrites;
 static int TnvReadFail(void* c, word32 off, byte* buf, word32 sz)
 {
-    if (off == gTnvFailOff) return TPM_RC_FAILURE;
+    static const byte zero[FWTPM_SEED_SIZE] = { 0 };
+
+    if (off == gTnvFailOff || (gTnvFailCtx != NULL &&
+            memcmp(gTnvFailCtx->ownerSeed, zero, sizeof(zero)) != 0)) {
+        gTnvReadFails++;
+        return TPM_RC_FAILURE;
+    }
     return TnvRead(c, off, buf, sz);
 }
 static int TnvWriteCount(void* c, word32 off, const byte* buf, word32 sz)
@@ -17183,7 +17191,7 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
     FWTPM_CTX ctx;
     byte seed[FWTPM_SEED_SIZE];
     byte zero[FWTPM_SEED_SIZE];
-    word32 failOffs[2];
+    word32 failOffs[3];
     int i;
     static byte snap[TNV_SIZE];
 
@@ -17198,13 +17206,18 @@ static void test_fwtpm_nv_read_error_keeps_journal(void)
 
     failOffs[0] = 0; /* header */
     failOffs[1] = NvImgMac(gTnvBuf, sizeof(gTnvBuf), 0);
-    for (i = 0; i < 2; i++) {
+    failOffs[2] = TNV_SIZE; /* none: a read after the owner seed */
+    for (i = 0; i < 3; i++) {
         TnvSetHal(&ctx);
         ctx.nvHal.read = TnvReadFail;
         ctx.nvHal.write = TnvWriteCount;
         gTnvFailOff = failOffs[i];
+        gTnvFailCtx = (i == 2) ? &ctx : NULL;
+        gTnvReadFails = 0;
         gTnvWrites = 0;
         AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+        gTnvFailCtx = NULL;
+        AssertIntGT(gTnvReadFails, 0);
         AssertIntEQ(gTnvWrites, 0);
         AssertIntEQ(memcmp(snap, gTnvBuf, sizeof(snap)), 0);
         /* Only the HALs are left in the context */
