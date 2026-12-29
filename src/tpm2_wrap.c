@@ -1428,9 +1428,10 @@ int wolfTPM2_GetHandles(TPM_HANDLE handle, TPML_HANDLE* handles)
         XMEMSET(handles, 0, sizeof(TPML_HANDLE));
     }
     rc = TPM2_GetCapability(&in, &out);
-    /* the response selects which capability member was filled in */
-    if (rc == TPM_RC_SUCCESS &&
-            out.capabilityData.capability != TPM_CAP_HANDLES) {
+    /* The response selects which capability member was filled in. TPM_RC_SIZE
+     * is also a valid handle count, so it cannot be returned. */
+    if (rc == TPM_RC_SIZE || (rc == TPM_RC_SUCCESS &&
+            out.capabilityData.capability != TPM_CAP_HANDLES)) {
         rc = BUFFER_E;
     }
     if (rc != TPM_RC_SUCCESS) {
@@ -14390,29 +14391,28 @@ static int tpm2_st33_firmware_data(WOLFTPM2_DEV* dev, TPM_CC ccData,
     for (;;) {
         /* Read blob header: type (1 byte) + length (2 bytes big-endian) */
         rc = cb(blob_header, 3, offset, cb_ctx);
-        if (rc < 3) {
-            /* End of data or error */
-            if (rc == 0 || blob_header[0] == 0) {
-            #ifdef DEBUG_WOLFTPM
-                printf("ST33 Firmware data done\n");
-            #endif
-                rc = TPM_RC_SUCCESS;
-            }
-            else {
-            #ifdef DEBUG_WOLFTPM
-                printf("ST33 Firmware data read error at offset %u\n", offset);
-            #endif
-                rc = BUFFER_E;
-            }
+        if (rc < 0) {
+        #ifdef DEBUG_WOLFTPM
+            printf("ST33 Firmware data callback error %d at offset %u\n",
+                rc, offset);
+        #endif
             break;
         }
 
-        /* Check for end marker (type byte = 0) */
-        if (blob_header[0] == 0) {
+        /* Check for end of data or end marker (type byte = 0) */
+        if (rc == 0 || blob_header[0] == 0) {
         #ifdef DEBUG_WOLFTPM
-            printf("ST33 Firmware data end marker at offset %u\n", offset);
+            printf("ST33 Firmware data done at offset %u\n", offset);
         #endif
             rc = TPM_RC_SUCCESS;
+            break;
+        }
+
+        if (rc < 3) {
+        #ifdef DEBUG_WOLFTPM
+            printf("ST33 Firmware data truncated at offset %u\n", offset);
+        #endif
+            rc = BUFFER_E;
             break;
         }
 
@@ -14440,7 +14440,9 @@ static int tpm2_st33_firmware_data(WOLFTPM2_DEV* dev, TPM_CC ccData,
         #ifdef DEBUG_WOLFTPM
             printf("ST33 Failed to read blob data at offset %u\n", offset);
         #endif
-            rc = BUFFER_E;
+            if (rc >= 0) {
+                rc = BUFFER_E;
+            }
             break;
         }
 

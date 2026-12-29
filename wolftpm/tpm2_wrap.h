@@ -598,7 +598,7 @@ WOLFTPM_API int wolfTPM2_IsAlgSupported(WOLFTPM2_DEV* dev, TPM_ALG_ID alg,
     \return 0 or greater: successful, count of handles
     \return TPM_RC_FAILURE: generic failure (check TPM IO communication and TPM return code)
     \return BAD_FUNC_ARG: check the provided arguments
-    \return BUFFER_E: the response did not carry a handle list
+    \return BUFFER_E: the response did not carry a complete handle list
 
     \param handle handle to start from (example: PCR_FIRST, NV_INDEX_FIRST,
         HMAC_SESSION_FIRST, POLICY_SESSION_FIRST, PERMANENT_FIRST,
@@ -4858,6 +4858,12 @@ typedef struct TpmCryptoDevCtx {
     the free of an HMAC from v5.9.4; with that and both macros a copy can outlive its
     source, and in any other build an HMAC that has been updated must not be copied.
 
+    An ECC key whose generation falls back to software has its devId set to
+    INVALID_DEVID, so later operations with that key stay in software unless a
+    WOLF_CRYPTO_CB_FIND callback maps that devId to the TPM. The devId is kept when
+    wolfCrypt cannot make the key in software: with WOLF_CRYPTO_CB_ONLY_ECC, or for a
+    key with a label where wolfCrypt requires the device.
+
     \return TPM_RC_SUCCESS: successful
     \return CRYPTOCB_UNAVAILABLE: Do not use TPM hardware, fall-back to default software crypto.
     \return WC_HW_E: generic hardware failure
@@ -5774,6 +5780,10 @@ WOLFTPM_LOCAL int wolfTPM2_HashFinishData(WOLFTPM2_DEV* dev,
 
 
 #ifdef WOLFTPM_FIRMWARE_UPGRADE
+/* Copies up to data_req_sz bytes of firmware data from offset. Returns the
+ * number of bytes copied, 0 at the end of the data or a negative error, which
+ * stops the update. An ST33 update ends at a blob header that is empty or has a
+ * zero type byte. Any other short read there fails with BUFFER_E. */
 typedef int (*wolfTPM2FwDataCb)(
     uint8_t* data, uint32_t data_req_sz, uint32_t offset, void* cb_ctx);
 

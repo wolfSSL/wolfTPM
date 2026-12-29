@@ -266,7 +266,7 @@ void TPM2_Packet_AppendS32(TPM2_Packet* packet, INT32 data)
 
 void TPM2_Packet_AppendBytes(TPM2_Packet* packet, byte* buf, int size)
 {
-    if (packet && (packet->pos + size <= packet->size)) {
+    if (packet && size >= 0 && size <= packet->size - packet->pos) {
         if (buf)
             XMEMCPY(&packet->buf[packet->pos], buf, size);
         packet->pos += size;

@@ -1681,6 +1681,21 @@ int TPM2_ParsePcrProperties(TPM2_Packet* packet,
     return TPM_RC_SUCCESS;
 }
 
+/* Reads the count of a capability list and limits it to the local capacity.
+ * Entries are at least entrySz bytes each, and a response too short for the
+ * declared count is truncated even when the limited count fits. */
+static void TPM2_ParseCapCount(TPM2_Packet* packet, UINT32* count, UINT32 max,
+    UINT32 entrySz)
+{
+    TPM2_Packet_ParseU32(packet, count);
+    if (*count > (UINT32)(packet->size - packet->pos) / entrySz) {
+        packet->overflow = 1;
+    }
+    if (*count > max) {
+        *count = max;
+    }
+}
+
 TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
 {
     TPM_RC rc;
@@ -1705,9 +1720,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_ALG_PROPERTY* algorithms =
                         &out->capabilityData.data.algorithms;
-                    TPM2_Packet_ParseU32(&packet, &algorithms->count);
-                    if (algorithms->count > MAX_CAP_ALGS)
-                        algorithms->count = MAX_CAP_ALGS;
+                    TPM2_ParseCapCount(&packet, &algorithms->count,
+                        MAX_CAP_ALGS, sizeof(UINT16) + sizeof(UINT32));
                     for (i=0; i<(int)algorithms->count; i++) {
                         TPM2_Packet_ParseU16(&packet,
                             &algorithms->algProperties[i].alg);
@@ -1720,9 +1734,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_HANDLE* handles =
                         &out->capabilityData.data.handles;
-                    TPM2_Packet_ParseU32(&packet, &handles->count);
-                    if (handles->count > MAX_CAP_HANDLES)
-                        handles->count = MAX_CAP_HANDLES;
+                    TPM2_ParseCapCount(&packet, &handles->count,
+                        MAX_CAP_HANDLES, sizeof(UINT32));
                     for (i=0; i<(int)handles->count; i++) {
                         TPM2_Packet_ParseU32(&packet, &handles->handle[i]);
                     }
@@ -1732,9 +1745,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_CCA* cmdAttribs =
                         &out->capabilityData.data.command;
-                    TPM2_Packet_ParseU32(&packet, &cmdAttribs->count);
-                    if (cmdAttribs->count > MAX_CAP_CC)
-                        cmdAttribs->count = MAX_CAP_CC;
+                    TPM2_ParseCapCount(&packet, &cmdAttribs->count,
+                        MAX_CAP_CC, sizeof(UINT32));
                     for (i=0; i<(int)cmdAttribs->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &cmdAttribs->commandAttributes[i]);
@@ -1746,9 +1758,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_CC* cmdCodes =
                         &out->capabilityData.data.ppCommands;
-                    TPM2_Packet_ParseU32(&packet, &cmdCodes->count);
-                    if (cmdCodes->count > MAX_CAP_CC)
-                        cmdCodes->count = MAX_CAP_CC;
+                    TPM2_ParseCapCount(&packet, &cmdCodes->count,
+                        MAX_CAP_CC, sizeof(UINT32));
                     for (i=0; i<(int)cmdCodes->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &cmdCodes->commandCodes[i]);
@@ -1766,9 +1777,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_TAGGED_TPM_PROPERTY* prop =
                         &out->capabilityData.data.tpmProperties;
-                    TPM2_Packet_ParseU32(&packet, &prop->count);
-                    if (prop->count > MAX_TPM_PROPERTIES)
-                        prop->count = MAX_TPM_PROPERTIES;
+                    TPM2_ParseCapCount(&packet, &prop->count,
+                        MAX_TPM_PROPERTIES, 2 * sizeof(UINT32));
                     for (i=0; i<(int)prop->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &prop->tpmProperty[i].property);
@@ -1787,9 +1797,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_ECC_CURVE* eccCurves =
                         &out->capabilityData.data.eccCurves;
-                    TPM2_Packet_ParseU32(&packet, &eccCurves->count);
-                    if (eccCurves->count > MAX_ECC_CURVES)
-                        eccCurves->count = MAX_ECC_CURVES;
+                    TPM2_ParseCapCount(&packet, &eccCurves->count,
+                        MAX_ECC_CURVES, sizeof(UINT16));
                     for (i=0; i<(int)eccCurves->count; i++) {
                         TPM2_Packet_ParseU16(&packet,
                             &eccCurves->eccCurves[i]);
@@ -1823,12 +1832,17 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_TAGGED_POLICY* authPol =
                         &out->capabilityData.data.authPolicies;
-                    TPM2_Packet_ParseU32(&packet, &authPol->count);
-                    if (authPol->count > MAX_TAGGED_POLICIES)
+                    TPMS_TAGGED_POLICY extra; /* entry past the capacity */
+                    UINT32 count, n;
+                    TPM2_Packet_ParseU32(&packet, &count);
+                    authPol->count = count;
+                    if (authPol->count > MAX_TAGGED_POLICIES) {
                         authPol->count = MAX_TAGGED_POLICIES;
-                    for (i=0; i<(int)authPol->count; i++) {
+                    }
+                    for (n=0; n<count && !packet.overflow; n++) {
                         int digSz;
-                        TPMS_TAGGED_POLICY* pol = &authPol->policies[i];
+                        TPMS_TAGGED_POLICY* pol = (n < authPol->count) ?
+                            &authPol->policies[n] : &extra;
                         TPM2_Packet_ParseU32(&packet, &pol->handle);
                         TPM2_Packet_ParseU16(&packet, &pol->policyHash.hashAlg);
                         digSz = (int)TPM2_GetHashDigestSize(
@@ -1845,9 +1859,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                 {
                     TPML_ACT_DATA* actData =
                         &out->capabilityData.data.actData;
-                    TPM2_Packet_ParseU32(&packet, &actData->count);
-                    if (actData->count > MAX_ACT_DATA)
-                        actData->count = MAX_ACT_DATA;
+                    TPM2_ParseCapCount(&packet, &actData->count,
+                        MAX_ACT_DATA, 3 * sizeof(UINT32));
                     for (i=0; i<(int)actData->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &actData->actData[i].handle);
@@ -1896,6 +1909,10 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                         (unsigned int)out->capabilityData.capability);
             #endif
                     break;
+            }
+            /* The entries of a truncated response were not all received */
+            if (rc == TPM_RC_SUCCESS && packet.overflow) {
+                rc = TPM_RC_SIZE;
             }
         }
 

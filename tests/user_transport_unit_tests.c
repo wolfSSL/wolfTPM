@@ -44,6 +44,25 @@
     #elif defined(WOLFTPM_IFX_FW_UPGRADE)
         #define TEST_IFX_FW_UPGRADE
     #endif
+    #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
+        #define TEST_ST33_FW_UPGRADE
+    #endif
+#endif
+
+#if defined(WOLFTPM_CRYPTOCB) && defined(HAVE_ECC) && \
+    defined(HAVE_ECC_DHE) && defined(HAVE_ECC_SIGN) && \
+    defined(HAVE_ECC_VERIFY) && \
+    !defined(NO_ECC256) && (ECC_MIN_KEY_SZ <= 256) && \
+    !defined(WC_NO_RNG) && !defined(WOLFTPM2_NO_WRAPPER)
+    #define TEST_ECC_KEYGEN
+    #if !defined(NO_ECC_SECP) && !defined(WOLFSSL_ASYNC_CRYPT) && \
+        !defined(WOLF_CRYPTO_CB_ONLY_ECC) && !defined(WOLFSSL_SE050) && \
+        !defined(WOLFSSL_ATECC508A) && !defined(WOLFSSL_ATECC608A) && \
+        !defined(WOLFSSL_MICROCHIP_TA100) && !defined(WOLFSSL_KCAPI_ECC) && \
+        !defined(HAVE_FIPS)
+        /* wolfCrypt passes ECC to the callback and falls back to software */
+        #define TEST_ECC_SOFTWARE
+    #endif
 #endif
 
 enum {
@@ -52,7 +71,9 @@ enum {
     RSP_OVERSIZE,
     RSP_LEN_MISMATCH,
     RSP_SEND_ERROR,
-    RSP_RETRY_ONCE
+    RSP_RETRY_ONCE,
+    RSP_BODY,
+    RSP_CURVE
 };
 
 static const byte startupCmd[] = {
@@ -73,6 +94,8 @@ static struct {
     byte lastCmd[64];
     byte firstCmd[64];
     UINT32 lastCmdSz;
+    const byte* body;
+    UINT32 bodySz;
 } stub;
 
 static int gUser;
@@ -129,6 +152,17 @@ static int stubSend(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
     }
     else if (stub.mode == RSP_LEN_MISMATCH) {
         rsp[5] = 0x0B;
+    }
+    else if (stub.mode == RSP_CURVE) {
+        rsp[9] = (BYTE)TPM_RC_CURVE;
+    }
+    else if (stub.mode == RSP_BODY) {
+        if (stub.bodySz > rspMax - TPM2_HEADER_SIZE) {
+            return TEST_ERR;
+        }
+        *rspSz = TPM2_HEADER_SIZE + stub.bodySz;
+        stubSetRspSize(rsp, *rspSz);
+        XMEMCPY(&rsp[TPM2_HEADER_SIZE], stub.body, stub.bodySz);
     }
     return 0;
 }
@@ -192,6 +226,207 @@ static void test_bad_responses(void)
         (void)TPM2_Cleanup(&ctx);
     }
     printf("Test user transport: bad responses done\n");
+}
+
+/* Responses to TPM2_GetCapability with one entry, from moreData on */
+static const struct {
+    UINT32 sz;
+    byte body[48];
+} capRsp[] = {
+    /* TPM_CAP_ALGS */
+    { 15, { 0, 0, 0, 0, 0x00, 0, 0, 0, 1, 0, 0x0B, 0, 0, 0, 4 } },
+    /* TPM_CAP_HANDLES */
+    { 13, { 0, 0, 0, 0, 0x01, 0, 0, 0, 1, 0x81, 0, 0, 1 } },
+    /* TPM_CAP_COMMANDS */
+    { 13, { 0, 0, 0, 0, 0x02, 0, 0, 0, 1, 0, 0, 0x01, 0x7A } },
+    /* TPM_CAP_PP_COMMANDS */
+    { 13, { 0, 0, 0, 0, 0x03, 0, 0, 0, 1, 0, 0, 0x01, 0x7A } },
+    /* TPM_CAP_PCRS */
+    { 15, { 0, 0, 0, 0, 0x05, 0, 0, 0, 1, 0, 0x0B, 3, 0xFF, 0xFF, 0xFF } },
+    /* TPM_CAP_TPM_PROPERTIES */
+    { 17, { 0, 0, 0, 0, 0x06, 0, 0, 0, 1, 0, 0, 1, 5, 1, 2, 3, 4 } },
+    /* TPM_CAP_ECC_CURVES */
+    { 11, { 0, 0, 0, 0, 0x08, 0, 0, 0, 1, 0, 3 } },
+    /* TPM_CAP_AUTH_POLICIES, no policy hash */
+    { 15, { 0, 0, 0, 0, 0x09, 0, 0, 0, 1, 0x40, 0, 0, 1, 0, 0x10 } },
+    /* TPM_CAP_AUTH_POLICIES, SHA-256 policy hash */
+    { 47, { 0, 0, 0, 0, 0x09, 0, 0, 0, 1, 0x40, 0, 0, 1, 0, 0x0B,
+            0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8,
+            0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB0,
+            0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8,
+            0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0 } },
+    /* TPM_CAP_ACT */
+    { 21, { 0, 0, 0, 0, 0x0A, 0, 0, 0, 1, 0x40, 0, 1, 0x10, 0, 0, 0, 5,
+            0, 0, 0, 1 } }
+};
+
+/* The entry of a complete capRsp response is decoded */
+static void checkCapEntry(const GetCapability_Out* out, const byte* body)
+{
+    const TPMU_CAPABILITIES* data = &out->capabilityData.data;
+    const TPMS_TAGGED_POLICY* pol = &data->authPolicies.policies[0];
+    const TPMS_PCR_SELECTION* pcr = &data->assignedPCR.pcrSelections[0];
+
+    switch (out->capabilityData.capability) {
+        case TPM_CAP_ALGS:
+            CHECK(data->algorithms.count == 1);
+            CHECK(data->algorithms.algProperties[0].alg == TPM_ALG_SHA256);
+            CHECK(data->algorithms.algProperties[0].algProperties == 4);
+            break;
+        case TPM_CAP_HANDLES:
+            CHECK(data->handles.count == 1);
+            CHECK(data->handles.handle[0] == 0x81000001);
+            break;
+        case TPM_CAP_COMMANDS:
+            CHECK(data->command.count == 1);
+            CHECK(data->command.commandAttributes[0] == 0x17A);
+            break;
+        case TPM_CAP_PP_COMMANDS:
+            CHECK(data->ppCommands.count == 1);
+            CHECK(data->ppCommands.commandCodes[0] == 0x17A);
+            break;
+        case TPM_CAP_PCRS:
+            CHECK(data->assignedPCR.count == 1);
+            CHECK(pcr->hash == TPM_ALG_SHA256);
+            CHECK(pcr->sizeofSelect == ((PCR_SELECT_MAX < 3) ?
+                PCR_SELECT_MAX : 3));
+            CHECK(XMEMCMP(pcr->pcrSelect, &body[12], pcr->sizeofSelect) == 0);
+            break;
+        case TPM_CAP_TPM_PROPERTIES:
+            CHECK(data->tpmProperties.count == 1);
+            CHECK(data->tpmProperties.tpmProperty[0].property == 0x105);
+            CHECK(data->tpmProperties.tpmProperty[0].value == 0x01020304);
+            break;
+        case TPM_CAP_ECC_CURVES:
+            CHECK(data->eccCurves.count == 1);
+            CHECK(data->eccCurves.eccCurves[0] == TPM_ECC_NIST_P256);
+            break;
+        case TPM_CAP_AUTH_POLICIES:
+            CHECK(data->authPolicies.count == 1);
+            CHECK(pol->handle == 0x40000001);
+            CHECK(pol->policyHash.hashAlg == body[14]);
+            if (body[14] == TPM_ALG_SHA256) {
+                CHECK(XMEMCMP(pol->policyHash.digest.H, &body[15],
+                    TPM_SHA256_DIGEST_SIZE) == 0);
+            }
+            break;
+        case TPM_CAP_ACT:
+            CHECK(data->actData.count == 1);
+            CHECK(data->actData.actData[0].handle == 0x40000110);
+            CHECK(data->actData.actData[0].timeout == 5);
+            CHECK(data->actData.actData[0].attributes == 1);
+            break;
+        default:
+            CHECK(0);
+            break;
+    }
+}
+
+/* A capability response cut short anywhere is refused */
+static void test_capability_truncated(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    UINT32 i;
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    in.propertyCount = 1;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    for (i = 0; i < (UINT32)(sizeof(capRsp) / sizeof(capRsp[0])); i++) {
+        in.capability = capRsp[i].body[4];
+        stub.body = capRsp[i].body;
+        stub.bodySz = capRsp[i].sz;
+        XMEMSET(&out, 0, sizeof(out));
+        CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+        CHECK(out.capabilityData.capability == in.capability);
+        checkCapEntry(&out, capRsp[i].body);
+        while (stub.bodySz > 0) {
+            stub.bodySz--;
+            CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+        }
+    }
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: truncated capability done\n");
+}
+
+/* Every declared entry has to be in the response, also those past the local
+ * capacity */
+static void test_capability_over_capacity(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    static byte body[9 + (MAX_CAP_HANDLES + 1) * sizeof(UINT32)];
+    const UINT32 count = (UINT32)MAX_CAP_HANDLES + 1;
+
+    if (sizeof(body) > sizeof(ctx.cmdBuf) - TPM2_HEADER_SIZE) {
+        return; /* no response can carry that many handles */
+    }
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(&out, 0, sizeof(out));
+    XMEMSET(body, 0, sizeof(body));
+    body[4] = TPM_CAP_HANDLES;
+    body[7] = (byte)(count >> 8);
+    body[8] = (byte)count;
+    in.capability = TPM_CAP_HANDLES;
+    in.propertyCount = count;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    stub.body = body;
+    stub.bodySz = (UINT32)sizeof(body);
+    CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+    CHECK(out.capabilityData.data.handles.count == MAX_CAP_HANDLES);
+    stub.bodySz -= (UINT32)sizeof(UINT32);
+    CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: capability over capacity done\n");
+}
+
+/* The digest of a policy past the local capacity has to be in the response */
+static void test_policies_over_capacity(void)
+{
+    TPM2_CTX ctx;
+    GetCapability_In in;
+    GetCapability_Out out;
+    static byte body[9 + (MAX_TAGGED_POLICIES + 1) *
+        (6 + TPM_SHA256_DIGEST_SIZE)];
+    const UINT32 count = (UINT32)MAX_TAGGED_POLICIES + 1;
+    UINT32 i;
+
+    if (sizeof(body) > sizeof(ctx.cmdBuf) - TPM2_HEADER_SIZE) {
+        return; /* no response can carry that many policies */
+    }
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&in, 0, sizeof(in));
+    XMEMSET(&out, 0, sizeof(out));
+    XMEMSET(body, 0, sizeof(body));
+    body[4] = TPM_CAP_AUTH_POLICIES;
+    body[7] = (byte)(count >> 8);
+    body[8] = (byte)count;
+    for (i = 0; i < count; i++) {
+        body[9 + i * (6 + TPM_SHA256_DIGEST_SIZE) + 5] = TPM_ALG_SHA256;
+        body[9 + i * (6 + TPM_SHA256_DIGEST_SIZE) + 6] = (byte)(i + 1);
+    }
+    in.capability = TPM_CAP_AUTH_POLICIES;
+    in.propertyCount = count;
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    stub.body = body;
+    stub.bodySz = (UINT32)sizeof(body);
+    CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SUCCESS);
+    CHECK(out.capabilityData.data.authPolicies.count == MAX_TAGGED_POLICIES);
+    CHECK(out.capabilityData.data.authPolicies.policies[MAX_TAGGED_POLICIES - 1]
+        .policyHash.digest.H[0] == (byte)MAX_TAGGED_POLICIES);
+    for (i = 1; i <= 6 + TPM_SHA256_DIGEST_SIZE; i++) {
+        stub.bodySz = (UINT32)sizeof(body) - i;
+        CHECK(TPM2_GetCapability(&in, &out) == TPM_RC_SIZE);
+    }
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: policies over capacity done\n");
 }
 
 #ifndef WOLFTPM_NO_RETRY
@@ -271,6 +506,206 @@ static void test_wrapper_init(void)
     CHECK(wolfTPM2_New() == NULL);
 #endif
     printf("Test user transport: wrapper init done\n");
+}
+
+/* A truncated handle list is an error, not a handle count */
+static void test_get_handles_truncated(void)
+{
+    WOLFTPM2_DEV dev;
+    TPML_HANDLE handles;
+    static const byte body[] = {
+        0, 0, 0, 0, TPM_CAP_HANDLES, 0, 0, 0, 1, 0x81, 0, 0, 1
+    };
+    static byte sizeRcBody[9 + TPM_RC_SIZE * sizeof(UINT32)];
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    CHECK(wolfTPM2_Init(&dev, stubSend, &gUser) == TPM_RC_SUCCESS);
+    stub.mode = RSP_BODY;
+    stub.body = body;
+    stub.bodySz = (UINT32)sizeof(body);
+    CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == 1);
+    CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, &handles) == 1);
+    CHECK(handles.count == 1 && handles.handle[0] == 0x81000001);
+    while (stub.bodySz > 0) {
+        stub.bodySz--;
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == BUFFER_E);
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, &handles) == BUFFER_E);
+        CHECK(handles.count == 0);
+    }
+    /* as many handles as the value of TPM_RC_SIZE */
+    if (MAX_CAP_HANDLES >= TPM_RC_SIZE &&
+            sizeof(sizeRcBody) <= sizeof(dev.ctx.cmdBuf) - TPM2_HEADER_SIZE) {
+        XMEMSET(sizeRcBody, 0, sizeof(sizeRcBody));
+        sizeRcBody[4] = TPM_CAP_HANDLES;
+        sizeRcBody[8] = TPM_RC_SIZE;
+        stub.body = sizeRcBody;
+        stub.bodySz = (UINT32)sizeof(sizeRcBody);
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == TPM_RC_SIZE);
+        stub.bodySz -= (UINT32)sizeof(UINT32);
+        CHECK(wolfTPM2_GetHandles(PERSISTENT_FIRST, NULL) == BUFFER_E);
+    }
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: truncated handle list done\n");
+}
+#endif
+
+#ifdef TEST_ECC_SOFTWARE
+static int eccKeyGens;
+static int eccSigns;
+
+/* Counts the ECC requests wolfCrypt passes to the TPM callback */
+static int eccCountCb(int devId, wc_CryptoInfo* info, void* ctx)
+{
+    if (info->algo_type == WC_ALGO_TYPE_PK) {
+        eccKeyGens += (info->pk.type == WC_PK_TYPE_EC_KEYGEN);
+        eccSigns += (info->pk.type == WC_PK_TYPE_ECDSA_SIGN);
+    }
+    return wolfTPM2_CryptoDevCb(devId, info, ctx);
+}
+#endif
+
+#ifdef TEST_ECC_KEYGEN
+/* A key left to software comes off the callback, except when only the callback
+ * can make one or FIPS mode refuses it */
+static void checkEccKeyGenFallback(wc_CryptoInfo* info, TpmCryptoDevCtx* tpmCtx)
+{
+    ecc_key* ecc = info->pk.eckg.key;
+
+    ecc->devId = 1;
+    tpmCtx->useFIPSMode = 1;
+    CHECK(wolfTPM2_CryptoDevCb(1, info, tpmCtx) == FIPS_NOT_ALLOWED_E);
+    CHECK(ecc->devId == 1);
+    tpmCtx->useFIPSMode = 0;
+    CHECK(wolfTPM2_CryptoDevCb(1, info, tpmCtx) == CRYPTOCB_UNAVAILABLE);
+#ifdef WOLF_CRYPTO_CB_ONLY_ECC
+    CHECK(ecc->devId == 1);
+#else
+    CHECK(ecc->devId == INVALID_DEVID);
+#endif
+}
+
+/* ECC key generation with no storage key set is left to software, and so is
+ * signing with the key it makes, whatever TPM key is loaded by then */
+static void test_ecc_keygen_no_parent(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY key;
+    WOLFTPM2_KEY parent;
+    WOLFTPM2_KEYBLOB keyBlob;
+    TpmCryptoDevCtx tpmCtx;
+    wc_CryptoInfo info;
+    ecc_key ecc;
+    int sends;
+#ifdef TEST_ECC_SOFTWARE
+    WC_RNG rng;
+    byte hash[WC_MAX_DIGEST_SIZE];
+    byte sig[ECC_MAX_SIG_SIZE];
+    word32 sigSz = (word32)sizeof(sig);
+    int devId = INVALID_DEVID;
+    int verified = 0;
+#ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+    ecc_key labelKey;
+    int i;
+#endif
+#endif
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(&parent, 0, sizeof(parent));
+    XMEMSET(&keyBlob, 0, sizeof(keyBlob));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    XMEMSET(&info, 0, sizeof(info));
+    CHECK(wolfTPM2_Init(&dev, stubSend, &gUser) == TPM_RC_SUCCESS);
+    CHECK(wc_ecc_init(&ecc) == 0);
+    key.handle.auth.size = 4;
+    tpmCtx.dev = &dev;
+    info.algo_type = WC_ALGO_TYPE_PK;
+    info.pk.type = WC_PK_TYPE_EC_KEYGEN;
+    info.pk.eckg.size = 32;
+    info.pk.eckg.key = &ecc;
+    info.pk.eckg.curveId = ECC_SECP256R1;
+    sends = stub.sends;
+
+    checkEccKeyGenFallback(&info, &tpmCtx); /* no TPM key set */
+#ifdef WOLFTPM2_USE_SW_ECDHE
+    tpmCtx.ecdhKey = &key; /* key generation is left to software without it */
+#endif
+    tpmCtx.eccKey = &key;
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    CHECK(key.handle.auth.size == 4);
+    tpmCtx.ecdsaKey = &keyBlob;
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    tpmCtx.ecdsaKey = NULL;
+    info.pk.eckg.curveId = ECC_SECP256K1; /* not a TPM curve */
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    CHECK(stub.sends == sends);
+
+    /* the TPM itself refuses the curve */
+    info.pk.eckg.curveId = ECC_SECP256R1;
+    tpmCtx.storageKey = &parent;
+    stub.mode = RSP_CURVE;
+    checkEccKeyGenFallback(&info, &tpmCtx);
+    CHECK(stub.sends == sends + 2);
+    CHECK(key.handle.hndl == TPM_RH_NULL);
+    stub.mode = RSP_OK;
+    tpmCtx.storageKey = NULL;
+    sends = stub.sends;
+
+    /* no key is loaded at either of these handles */
+    XMEMSET(&info, 0, sizeof(info));
+    info.algo_type = WC_ALGO_TYPE_PK;
+    info.pk.type = WC_PK_TYPE_ECDSA_SIGN;
+    info.pk.eccsign.key = &ecc;
+    key.handle.hndl = TPM_RH_NULL;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == CRYPTOCB_UNAVAILABLE);
+    tpmCtx.useFIPSMode = 1;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == FIPS_NOT_ALLOWED_E);
+    key.handle.hndl = 0;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == FIPS_NOT_ALLOWED_E);
+    tpmCtx.useFIPSMode = 0;
+    CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == CRYPTOCB_UNAVAILABLE);
+    CHECK(stub.sends == sends);
+    wc_ecc_free(&ecc);
+
+#ifdef TEST_ECC_SOFTWARE
+    XMEMSET(hash, 0x5A, sizeof(hash));
+    CHECK(wc_InitRng(&rng) == 0);
+    CHECK(wolfTPM2_SetCryptoDevCb(&dev, eccCountCb, &tpmCtx, &devId) == 0);
+    CHECK(wc_ecc_init_ex(&ecc, NULL, devId) == 0);
+    eccKeyGens = 0;
+    eccSigns = 0;
+    sends = stub.sends;
+    CHECK(wc_ecc_make_key_ex(&rng, 32, &ecc, ECC_SECP256R1) == 0);
+#ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+    /* wolfCrypt refuses a labeled key the TPM did not make, on a retry too */
+    CHECK(wc_ecc_init_label(&labelKey, "label", NULL, devId) == 0);
+    for (i = 0; i < 2; i++) {
+        CHECK(wc_ecc_make_key_ex(&rng, 32, &labelKey, ECC_SECP256R1) ==
+            NO_VALID_DEVID);
+        CHECK(labelKey.devId == devId);
+    }
+    wc_ecc_free(&labelKey);
+    eccKeyGens -= 2;
+#endif
+    /* another key on the same curve is loaded before signing */
+    key.handle.hndl = TRANSIENT_FIRST;
+    key.pub.publicArea.type = TPM_ALG_ECC;
+    key.pub.publicArea.parameters.eccDetail.curveID = TPM_ECC_NIST_P256;
+    CHECK(wc_ecc_sign_hash(hash, (word32)sizeof(hash), sig, &sigSz, &rng,
+        &ecc) == 0);
+    CHECK(eccKeyGens == 1);
+    CHECK(eccSigns == 0);
+    CHECK(stub.sends == sends);
+    CHECK(wolfTPM2_ClearCryptoDevCb(&dev, devId) == 0);
+    CHECK(wc_ecc_verify_hash(sig, sigSz, hash, (word32)sizeof(hash),
+        &verified, &ecc) == 0);
+    CHECK(verified == 1);
+
+    wc_ecc_free(&ecc);
+    wc_FreeRng(&rng);
+#endif
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: ECC key generation without a parent done\n");
 }
 #endif
 
@@ -1079,17 +1514,189 @@ static void test_ifx_fw_refused(void)
 }
 #endif /* TEST_IFX_FW_UPGRADE */
 
+#ifdef TEST_ST33_FW_UPGRADE
+#define ST33_MANIFEST_SZ 177 /* ST33KTPM below firmware 9.512 */
+
+/* An ST33KTPM at firmware 9.256 */
+static const byte st33Properties[] = {
+    0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x01, 0x05, 'S', 'T', 'M', ' ',
+    0x00, 0x00, 0x01, 0x0B, 0x00, 0x09, 0x01, 0x00
+};
+static const byte st33NoCommands[] = {
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00
+};
+/* Two blobs and an end marker, each a type, a length and data */
+static const byte st33Image[] = {
+    0x01, 0x00, 0x02, 0xA1, 0xA2,
+    0x02, 0x00, 0x01, 0xB1,
+    0x00, 0x00, 0x00
+};
+#define ST33_HEADER_SZ  3
+#define ST33_BLOB2_POS  5
+#define ST33_MARKER_POS 9
+
+static struct {
+    uint32_t imageSz;
+    uint32_t failPos; /* offset at which the callback returns failRc */
+    uint32_t failSz;  /* smallest request that fails there */
+    int failRc;
+    int starts;
+    int blobs;
+} st33;
+
+static int st33Send(TPM2_CTX* ctx, const BYTE* cmd, UINT32 cmdSz, BYTE* rsp,
+    UINT32 rspMax, UINT32* rspSz, void* userCtx)
+{
+    TPM_CC cc = ((TPM_CC)cmd[6] << 24) | ((TPM_CC)cmd[7] << 16) |
+        ((TPM_CC)cmd[8] << 8) | cmd[9];
+
+    stub.mode = RSP_OK;
+    if (cc == TPM_CC_GetCapability) {
+        stub.mode = RSP_BODY;
+        stub.body = st33NoCommands;
+        stub.bodySz = (UINT32)sizeof(st33NoCommands);
+        if (cmd[TPM2_HEADER_SIZE + 3] == TPM_CAP_TPM_PROPERTIES) {
+            stub.body = st33Properties;
+            stub.bodySz = (UINT32)sizeof(st33Properties);
+        }
+    }
+    else if (cc == TPM_CC_FieldUpgradeStartVendor_ST33) {
+        st33.starts++;
+    }
+    else if (cc == TPM_CC_FieldUpgradeDataVendor_ST33) {
+        st33.blobs++;
+    }
+    return stubSend(ctx, cmd, cmdSz, rsp, rspMax, rspSz, userCtx);
+}
+
+static int st33DataCb(uint8_t* data, uint32_t data_req_sz, uint32_t offset,
+    void* cb_ctx)
+{
+    uint32_t sz;
+
+    (void)cb_ctx;
+    if (offset > st33.imageSz) {
+        return BUFFER_E;
+    }
+    if (st33.failRc != 0 && offset == st33.failPos &&
+            data_req_sz >= st33.failSz) {
+        XMEMSET(data, 0, data_req_sz);
+        return st33.failRc;
+    }
+    sz = st33.imageSz - offset;
+    if (sz > data_req_sz) {
+        sz = data_req_sz;
+    }
+    if (sz > 0) {
+        XMEMCPY(data, &st33Image[offset], sz);
+    }
+    return (int)sz;
+}
+
+static int st33Upgrade(uint32_t imageSz, uint32_t failPos, uint32_t failSz,
+    int failRc)
+{
+    WOLFTPM2_DEV dev;
+    byte manifest[ST33_MANIFEST_SZ];
+    byte hash[TPM_SHA384_DIGEST_SIZE];
+    int rc;
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&st33, 0, sizeof(st33));
+    st33.imageSz = imageSz;
+    st33.failPos = failPos;
+    st33.failSz = failSz;
+    st33.failRc = failRc;
+    XMEMSET(hash, 0, sizeof(hash));
+    XMEMSET(manifest, 0, sizeof(manifest));
+    manifest[2] = 9; /* targets 9.257 */
+    manifest[3] = 1;
+    manifest[4] = 1;
+
+    CHECK(wolfTPM2_Init(&dev, st33Send, NULL) == TPM_RC_SUCCESS);
+    rc = wolfTPM2_FirmwareUpgradeHash(&dev, TPM_ALG_SHA384, hash,
+        (uint32_t)sizeof(hash), manifest, (uint32_t)sizeof(manifest),
+        st33DataCb, NULL);
+    CHECK(st33.starts == 1);
+    (void)wolfTPM2_Cleanup(&dev);
+    return rc;
+}
+
+/* The data ends at the end of the image or at an end marker */
+static void test_st33_fw_upgrade(void)
+{
+    CHECK(st33Upgrade((uint32_t)sizeof(st33Image), 0, 0, 0) == TPM_RC_SUCCESS);
+    CHECK(st33.blobs == 2);
+    CHECK(st33Upgrade(ST33_MARKER_POS, 0, 0, 0) == TPM_RC_SUCCESS);
+    CHECK(st33.blobs == 2);
+    CHECK(st33Upgrade(ST33_MARKER_POS + 1, 0, 0, 0) == TPM_RC_SUCCESS);
+    CHECK(st33.blobs == 2);
+    printf("Test user transport: ST33 firmware upgrade done\n");
+}
+
+/* A callback error, a cut header or a cut blob is not the end of the data */
+static void test_st33_fw_read_error(void)
+{
+    const uint32_t imageSz = (uint32_t)sizeof(st33Image);
+
+    CHECK(st33Upgrade(imageSz, 0, 0, -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 0);
+    CHECK(st33Upgrade(imageSz, ST33_BLOB2_POS, 0, -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 1);
+    /* the header is read, then the read of the whole blob fails */
+    CHECK(st33Upgrade(imageSz, 0, ST33_HEADER_SZ + 1, -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 0);
+    CHECK(st33Upgrade(imageSz, ST33_BLOB2_POS, ST33_HEADER_SZ + 1,
+        -TEST_ERR) == -TEST_ERR);
+    CHECK(st33.blobs == 1);
+    CHECK(st33Upgrade(ST33_BLOB2_POS + ST33_HEADER_SZ, 0, 0, 0) == BUFFER_E);
+    CHECK(st33.blobs == 1);
+    CHECK(st33Upgrade(ST33_BLOB2_POS + 2, 0, 0, 0) == BUFFER_E);
+    CHECK(st33.blobs == 1);
+    printf("Test user transport: ST33 firmware read error done\n");
+}
+
+/* A size past the int range is refused before anything is sent */
+static void test_st33_fw_size(void)
+{
+    TPM2_CTX ctx;
+    byte data[16];
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(data, 0, sizeof(data));
+    CHECK(TPM2_Init_ex(&ctx, stubSend, &gUser, 0) == TPM_RC_SUCCESS);
+    CHECK(TPM2_ST33_FieldUpgradeCommand(TPM_CC_FieldUpgradeDataVendor_ST33,
+        data, 0xFFFFFFFFU) == BUFFER_E);
+    CHECK(TPM2_ST33_FieldUpgradeCommand(TPM_CC_FieldUpgradeDataVendor_ST33,
+        data, 0x7FFFFFFFU) == BUFFER_E);
+    CHECK(stub.sends == 0);
+    CHECK(TPM2_ST33_FieldUpgradeCommand(TPM_CC_FieldUpgradeDataVendor_ST33,
+        data, (uint32_t)sizeof(data)) == TPM_RC_SUCCESS);
+    CHECK(stub.lastCmdSz == TPM2_HEADER_SIZE + sizeof(data));
+    (void)TPM2_Cleanup(&ctx);
+    printf("Test user transport: ST33 firmware size done\n");
+}
+#endif /* TEST_ST33_FW_UPGRADE */
+
 int main(void)
 {
     test_init_args();
     test_send();
     test_bad_responses();
+    test_capability_truncated();
+    test_capability_over_capacity();
+    test_policies_over_capacity();
 #ifndef WOLFTPM_NO_RETRY
     test_retry();
 #endif
     test_per_context();
 #ifndef WOLFTPM2_NO_WRAPPER
     test_wrapper_init();
+    test_get_handles_truncated();
+#endif
+#ifdef TEST_ECC_KEYGEN
+    test_ecc_keygen_no_parent();
 #endif
 #ifdef TEST_IFX12_FW_UPGRADE
     for (ifx12VendorId = 0; ifx12VendorId <= 1; ifx12VendorId++) {
@@ -1105,6 +1712,11 @@ int main(void)
     test_ifx_fw_recover();
     test_ifx_fw_finalize();
     test_ifx_fw_refused();
+#endif
+#ifdef TEST_ST33_FW_UPGRADE
+    test_st33_fw_upgrade();
+    test_st33_fw_read_error();
+    test_st33_fw_size();
 #endif
 
     printf("User transport tests: %s\n", gFailures == 0 ? "passed" : "failed");
