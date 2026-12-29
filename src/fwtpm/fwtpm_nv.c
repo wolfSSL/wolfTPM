@@ -1650,9 +1650,9 @@ static int FwNvHalRead(FWTPM_CTX* ctx, word32 offset, byte* buf, word32 size)
     if (hal->read == NULL) {
         return TPM_RC_FAILURE;
     }
-    rc = hal->read(hal->ctx, offset, buf, size);
+    rc = FwNvHalResult(hal->read(hal->ctx, offset, buf, size));
     if (rc != 0) {
-        return TPM_RC_FAILURE;
+        return rc;
     }
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     if (FW_NV_APPEND_ONLY(hal) && hal->writeAlign > 1 &&
@@ -1677,6 +1677,7 @@ static int FwNvComputeJournalMac(FWTPM_CTX* ctx, const byte* key,
     FWTPM_DECLARE_VAR(hmac, Hmac);
     byte chunk[256];
     word32 off = sizeof(FWTPM_NV_HEADER);
+    int readRc = 0;
     int rc = 0;
 
     FWTPM_ALLOC_VAR(hmac, Hmac);
@@ -1692,7 +1693,8 @@ static int FwNvComputeJournalMac(FWTPM_CTX* ctx, const byte* key,
         if (n > sizeof(chunk)) {
             n = sizeof(chunk);
         }
-        rc = FwNvHalRead(ctx, off, chunk, n);
+        readRc = FwNvHalRead(ctx, off, chunk, n);
+        rc = readRc;
         if (rc == 0) {
             rc = wc_HmacUpdate(hmac, chunk, n);
         }
@@ -1704,6 +1706,9 @@ static int FwNvComputeJournalMac(FWTPM_CTX* ctx, const byte* key,
     wc_ForceZero(chunk, sizeof(chunk));
     wc_HmacFree(hmac);
     FWTPM_FREE_VAR(hmac);
+    if (rc != 0 && readRc == 0 && rc != TPM_RC_MEMORY) {
+        rc = TPM_RC_FAILURE;
+    }
     return rc;
 }
 
@@ -1970,6 +1975,7 @@ static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     FWTPM_DECLARE_VAR(hmac, Hmac);
     byte chunk[64];
     word32 n;
+    int readRc = 0;
     int rc = 0;
 
     FWTPM_ALLOC_VAR(hmac, Hmac);
@@ -1995,7 +2001,8 @@ static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
         if (n > sizeof(chunk)) {
             n = sizeof(chunk);
         }
-        rc = FwNvHalRead(ctx, from, chunk, n);
+        readRc = FwNvHalRead(ctx, from, chunk, n);
+        rc = readRc;
         if (rc == 0) {
             rc = wc_HmacUpdate(hmac, chunk, n);
         }
@@ -2010,7 +2017,7 @@ static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     wc_ForceZero(chunk, sizeof(chunk));
     wc_HmacFree(hmac);
     FWTPM_FREE_VAR(hmac);
-    if (rc != 0 && rc != TPM_RC_MEMORY) {
+    if (rc != 0 && readRc == 0 && rc != TPM_RC_MEMORY) {
         rc = TPM_RC_FAILURE;
     }
     return rc;

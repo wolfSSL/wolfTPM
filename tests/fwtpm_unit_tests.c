@@ -39964,6 +39964,10 @@ static int mock_nv_write_err(void* c, word32 off, const byte* buf, word32 sz)
 {
     return (gMockNvErrRc != 0) ? gMockNvErrRc : mock_nv_write(c, off, buf, sz);
 }
+static int mock_nv_read_err(void* c, word32 off, byte* buf, word32 sz)
+{
+    return (gMockNvErrRc != 0) ? gMockNvErrRc : mock_nv_read(c, off, buf, sz);
+}
 static int mock_nv_erase_err(void* c, word32 off, word32 sz)
 {
     return (gMockNvErrRc != 0) ? gMockNvErrRc : mock_nv_erase(c, off, sz);
@@ -39994,6 +39998,10 @@ static int flash_write_err(void* c, word32 off, const byte* buf, word32 sz)
 {
     return (gMockNvErrRc != 0) ? gMockNvErrRc : flash_write(c, off, buf, sz);
 }
+static int flash_read_err(void* c, word32 off, byte* buf, word32 sz)
+{
+    return (gMockNvErrRc != 0) ? gMockNvErrRc : flash_read(c, off, buf, sz);
+}
 #endif
 #endif
 
@@ -40007,7 +40015,7 @@ static void test_fwtpm_nv_hal_error_code(void)
     FWTPM_CTX ctx;
     FWTPM_NV_HAL hal;
     UINT32 index = 0x01500003;
-    int i, pos, rspSize, expected;
+    int i, fmt4, pos, rspSize, expected;
 
     for (i = 0; i < (int)(sizeof(errs) / sizeof(errs[0])); i++) {
         expected = (errs[i] == TPM_RC_FAILURE || errs[i] == TPM_RC_NV_RATE) ?
@@ -40073,6 +40081,32 @@ static void test_fwtpm_nv_hal_error_code(void)
         gMockNvErrRc = 0;
         FWTPM_Cleanup(&ctx);
 
+        /* read of the entry for its MAC, in both journal formats */
+        for (fmt4 = 0; fmt4 <= 1; fmt4++) {
+            FWTPM_NV_TestFormat4(fmt4);
+            memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
+            memset(&ctx, 0, sizeof(ctx));
+            hal.read = mock_nv_read_err;
+            hal.write = mock_nv_write;
+            hal.erase = mock_nv_erase;
+            hal.get_integrity_key = mock_nv_key;
+            AssertIntEQ(FWTPM_NV_SetHAL(&ctx, &hal), 0);
+            AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+            pos = BuildNvDefineCmd(gCmd, index, 8, TPMA_NV_OWNERWRITE |
+                TPMA_NV_OWNERREAD | TPMA_NV_NO_DA |
+                ((UINT32)TPM_NT_COUNTER << 4));
+            FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+            AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+            gMockNvErrRc = errs[i];
+            AssertIntEQ(persistence_increment(&ctx, index), expected);
+            gMockNvErrRc = 0;
+            AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+            AssertIntEQ(persistence_counter(&ctx), 2);
+            FWTPM_Cleanup(&ctx);
+        }
+        FWTPM_NV_TestFormat4(0);
+
     #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
         /* write of an aligned granule */
         XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
@@ -40088,6 +40122,20 @@ static void test_fwtpm_nv_hal_error_code(void)
         gMockNvErrRc = errs[i];
         AssertIntEQ(persistence_increment(&ctx, index), expected);
         gMockNvErrRc = 0;
+
+        /* read of the entry for its MAC */
+        test_fwtpm_power_cut(&ctx);
+        AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_counter(&ctx), 1);
+        ctx.nvHal.read = flash_read_err;
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(persistence_increment(&ctx, index), expected);
+        gMockNvErrRc = 0;
+        test_fwtpm_power_cut(&ctx);
+        AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_counter(&ctx), 1);
         FWTPM_Cleanup(&ctx);
     #endif
     }
