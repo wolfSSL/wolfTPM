@@ -12482,6 +12482,30 @@ int wolfTPM2_PolicyTransportSPDM(WOLFTPM2_DEV* dev, TPM_HANDLE sessionHandle,
 }
 #endif /* WOLFTPM_SPDM */
 
+/* An installed session holds its own copy of the authValue and its mode. The
+ * session key in front of the authValue stays as it is. */
+static void wolfTPM2_UpdatePolicyAuth(WOLFTPM2_DEV* dev,
+    const WOLFTPM2_SESSION* tpmSession, int keySz, int setAuth, int password)
+{
+    int i;
+    TPM2_AUTH_SESSION* session;
+
+    for (i = 0; i < MAX_SESSION_NUM; i++) {
+        session = &dev->session[i];
+        if (session->sessionHandle != tpmSession->handle.hndl) {
+            continue;
+        }
+        if (setAuth) {
+            XMEMCPY(&session->auth.buffer[keySz],
+                &tpmSession->handle.auth.buffer[keySz],
+                sizeof(session->auth.buffer) - keySz);
+            session->auth.size = tpmSession->handle.auth.size;
+        }
+        session->policyPass = (password != 0);
+        session->policyAuth = (password == 0);
+    }
+}
+
 /* Use this password (in clear) for the policy session instead of the HMAC */
 int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
     const byte* auth, int authSz)
@@ -12533,9 +12557,10 @@ int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
                 (word32)sizeof(tpmSession->handle.auth.buffer) -
                     tpmSession->handle.auth.size);
         }
-        tpmSession->handle.policyPass = 1;
     }
+    tpmSession->handle.policyPass = 1;
     tpmSession->handle.policyAuth = 0;
+    wolfTPM2_UpdatePolicyAuth(dev, tpmSession, authDigestSz, setAuth, 1);
 
     return rc;
 }
@@ -12544,14 +12569,18 @@ int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
 int wolfTPM2_PolicyAuthValue(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
     const byte* auth, int authSz)
 {
+    int rc;
+    int authDigestSz = 0;
+    int setAuth;
     PolicyAuthValue_In policyAuthValueIn;
 
     if (dev == NULL || tpmSession == NULL) {
         return BAD_FUNC_ARG;
     }
 
-    if (auth != NULL && authSz >= 0) {
-        int authDigestSz = TPM2_GetHashDigestSize(tpmSession->authHash);
+    setAuth = (auth != NULL && authSz >= 0);
+    if (setAuth) {
+        authDigestSz = TPM2_GetHashDigestSize(tpmSession->authHash);
         if (authDigestSz <= 0 ||
             authDigestSz > (int)sizeof(tpmSession->handle.auth.buffer)) {
             return BUFFER_E;
@@ -12573,15 +12602,19 @@ int wolfTPM2_PolicyAuthValue(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
                 (word32)sizeof(tpmSession->handle.auth.buffer) -
                     tpmSession->handle.auth.size);
         }
-        tpmSession->handle.policyAuth = 1;
     }
+    tpmSession->handle.policyAuth = 1;
     /* the TPM takes an HMAC again after a PolicyPassword */
     tpmSession->handle.policyPass = 0;
 
     XMEMSET(&policyAuthValueIn, 0, sizeof(policyAuthValueIn));
     policyAuthValueIn.policySession = tpmSession->handle.hndl;
 
-    return TPM2_PolicyAuthValue(&policyAuthValueIn);
+    rc = TPM2_PolicyAuthValue(&policyAuthValueIn);
+    if (rc == TPM_RC_SUCCESS) {
+        wolfTPM2_UpdatePolicyAuth(dev, tpmSession, authDigestSz, setAuth, 0);
+    }
+    return rc;
 }
 
 int wolfTPM2_PolicyCommandCode(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,

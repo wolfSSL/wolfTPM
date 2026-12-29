@@ -5555,6 +5555,7 @@ WOLFTPM_API int wolfTPM2_PolicyAuthorizeMake(TPM_ALG_ID pcrAlg,
 
     \brief Wrapper for setting a policy password and calling TPM2_PolicyPassword.
     This will set a password (in clear) for the policy session instead of HMAC.
+    A session already set with wolfTPM2_SetAuthSession is updated too.
 
     \return TPM_RC_SUCCESS: successful
     \return BAD_FUNC_ARG: check the provided arguments
@@ -5574,6 +5575,7 @@ WOLFTPM_API int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev,
     \ingroup wolfTPM2_Wrappers
 
     \brief Wrapper for setting a policy auth value that is added to the HMAC key for a policy session.
+    A session already set with wolfTPM2_SetAuthSession is updated too.
 
     \return TPM_RC_SUCCESS: successful
     \return BAD_FUNC_ARG: check the provided arguments
