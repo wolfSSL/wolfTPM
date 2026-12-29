@@ -39973,27 +39973,45 @@ static int mock_nv_begin_ok(void* c)
     (void)c;
     return 0;
 }
+static int mock_nv_begin_err(void* c)
+{
+    (void)c;
+    return gMockNvErrRc;
+}
+static int mock_nv_commit_ok(void* c, int aborted)
+{
+    (void)c;
+    (void)aborted;
+    return 0;
+}
 static int mock_nv_commit_err(void* c, int aborted)
 {
     (void)c;
     return aborted ? 0 : gMockNvErrRc;
 }
+#ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+static int flash_write_err(void* c, word32 off, const byte* buf, word32 sz)
+{
+    return (gMockNvErrRc != 0) ? gMockNvErrRc : flash_write(c, off, buf, sz);
+}
+#endif
 #endif
 
-/* A storage error that is not a TPM response code is reported as
+/* A storage error other than TPM_RC_FAILURE or TPM_RC_NV_RATE is reported as
  * TPM_RC_NV_UNAVAILABLE */
 static void test_fwtpm_nv_hal_error_code(void)
 {
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
-    static const int errs[] = { -1, 5, 0x1000, TPM_RC_NV_RATE };
+    static const int errs[] = { -1, 5, 0x200, 0x1000, TPM_RC_VALUE,
+        TPM_RC_FAILURE, TPM_RC_NV_RATE };
     FWTPM_CTX ctx;
     FWTPM_NV_HAL hal;
     UINT32 index = 0x01500003;
     int i, pos, rspSize, expected;
 
     for (i = 0; i < (int)(sizeof(errs) / sizeof(errs[0])); i++) {
-        expected = (errs[i] == TPM_RC_NV_RATE) ? TPM_RC_NV_RATE :
-            TPM_RC_NV_UNAVAILABLE;
+        expected = (errs[i] == TPM_RC_FAILURE || errs[i] == TPM_RC_NV_RATE) ?
+            errs[i] : TPM_RC_NV_UNAVAILABLE;
         memset(gMockNvStore, 0xFF, sizeof(gMockNvStore));
         gMockNvErrRc = 0;
         memset(&ctx, 0, sizeof(ctx));
@@ -40037,6 +40055,15 @@ static void test_fwtpm_nv_hal_error_code(void)
         gMockNvErrRc = errs[i];
         AssertIntEQ(persistence_increment(&ctx, index), expected);
         gMockNvErrRc = 0;
+
+        /* begin */
+        ctx.nvHal.begin = mock_nv_begin_err;
+        ctx.nvHal.commit = mock_nv_commit_ok;
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(persistence_increment(&ctx, index), expected);
+        AssertIntEQ(FWTPM_NV_Save(&ctx), expected);
+        gMockNvErrRc = 0;
+        AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
         ctx.nvHal.begin = NULL;
         ctx.nvHal.commit = NULL;
 
@@ -40045,6 +40072,24 @@ static void test_fwtpm_nv_hal_error_code(void)
         AssertIntEQ(FWTPM_NV_Save(&ctx), expected);
         gMockNvErrRc = 0;
         FWTPM_Cleanup(&ctx);
+
+    #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
+        /* write of an aligned granule */
+        XMEMSET(gFlashNv, 0xFF, sizeof(gFlashNv));
+        AssertIntEQ(flash_boot(&ctx, &hal, FNV_PROG, 1), 0);
+        AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
+        pos = BuildNvDefineCmd(gCmd, index, 8, TPMA_NV_OWNERWRITE |
+            TPMA_NV_OWNERREAD | TPMA_NV_NO_DA |
+            ((UINT32)TPM_NT_COUNTER << 4));
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+        ctx.nvHal.write = flash_write_err;
+        gMockNvErrRc = errs[i];
+        AssertIntEQ(persistence_increment(&ctx, index), expected);
+        gMockNvErrRc = 0;
+        FWTPM_Cleanup(&ctx);
+    #endif
     }
 
     fwtpm_pass("NV storage error code:", 0);

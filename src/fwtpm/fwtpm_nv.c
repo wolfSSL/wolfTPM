@@ -1574,10 +1574,11 @@ static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
 }
 
 /* A storage callback may return any non-zero value on failure. The result can
- * become the response code, so only one in the TPM_RC range is kept. */
+ * become the response code, so only the codes that describe a storage failure
+ * are kept. */
 static int FwNvHalResult(int rc)
 {
-    if (rc != 0 && (rc < RC_FMT1 || rc > 0xFFF)) {
+    if (rc != 0 && rc != TPM_RC_FAILURE && rc != TPM_RC_NV_RATE) {
         rc = TPM_RC_NV_UNAVAILABLE;
     }
     return rc;
@@ -1624,10 +1625,10 @@ static int FwNvHalWrite(FWTPM_CTX* ctx, word32 offset, const byte* buf,
             ctx->nvGranuleFill += n;
             src += n;
             if (ctx->nvGranuleFill == align) {
-                rc = hal->write(hal->ctx, ctx->nvGranuleBase,
-                    (const byte*)ctx->nvGranule, align);
+                rc = FwNvHalResult(hal->write(hal->ctx, ctx->nvGranuleBase,
+                    (const byte*)ctx->nvGranule, align));
                 if (rc != 0) {
-                    return TPM_RC_FAILURE;
+                    return rc;
                 }
                 ctx->nvGranuleBase += align;
                 ctx->nvGranuleFill = 0;
@@ -2426,9 +2427,10 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
         return TPM_RC_FAILURE;
     }
     if (FwNvHalHasCommit(hal)) {
-        if (hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+        rc = FwNvHalResult(hal->begin(hal->ctx));
+        if (rc != TPM_RC_SUCCESS) {
             TPM2_ForceZero(key, sizeof(key));
-            return TPM_RC_FAILURE;
+            return rc;
         }
         inCommit = 1;
     }
@@ -2660,9 +2662,10 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
     /* One appended entry is one commit; a compaction is one as a whole */
     hasCommit = FwNvHalHasCommit(hal);
     if (hasCommit && !ctx->nvCompacting) {
-        if (hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+        rc = FwNvHalResult(hal->begin(hal->ctx));
+        if (rc != TPM_RC_SUCCESS) {
             TPM2_ForceZero(key, sizeof(key));
-            return TPM_RC_FAILURE;
+            return rc;
         }
         inCommit = 1;
     }
@@ -5214,10 +5217,13 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     }
 
     hasCommit = FwNvHalHasCommit(hal);
-    if (hasCommit && hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+    if (hasCommit) {
+        rc = FwNvHalResult(hal->begin(hal->ctx));
+    }
+    if (rc != TPM_RC_SUCCESS) {
         TPM2_ForceZero(key, sizeof(key));
         XFREE(buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        return TPM_RC_FAILURE;
+        return rc;
     }
 
     ctx->nvCompacting = 1;
