@@ -419,6 +419,7 @@ Annex C は `TPM_ALG_KDF2` のみをサポートすると述べているため�
 - [ビルド](building.md)
 - [使用方法](usage.md)
 - [HAL と移植](hal-and-porting.md)
+- [セキュリティ](security.md)
 - [ポスト量子サポート](post-quantum.md)
 - [SPDM レスポンダ](spdm.md)
 - [ポスト量子 (ライブラリ全体)](../post-quantum.md)

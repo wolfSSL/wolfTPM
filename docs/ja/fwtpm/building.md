@@ -225,5 +225,6 @@ FIFO とコマンドバッファの 8192 への拡大は、MLDSA-65 または ML
 - [概要](overview.md)
 - [使い方](usage.md)
 - [HAL と移植](hal-and-porting.md)
+- [セキュリティ](security.md)
 - [ポスト量子サポート](post-quantum.md)
 - [SPDM レスポンダ](spdm.md)

@@ -329,5 +329,6 @@ That set retains a core fTPM: `Startup`, `Shutdown`, `SelfTest`, `GetRandom`, `G
 - [Overview](overview.md)
 - [Usage](usage.md)
 - [HAL and Porting](hal-and-porting.md)
+- [Security](security.md)
 - [Post-Quantum Support](post-quantum.md)
 - [SPDM Responder](spdm.md)

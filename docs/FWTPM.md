@@ -5,4 +5,4 @@ This page has moved into the wolfTPM manual.
 Read it here: <https://www.wolfssl.com/documentation/manuals/wolftpm/fwtpm/overview.html>
 
 The firmware TPM section (overview, building, usage, HAL and porting,
-post-quantum, and SPDM) is kept in [`docs/fwtpm/`](fwtpm/overview.md).
+security, post-quantum, and SPDM) is kept in [`docs/fwtpm/`](fwtpm/overview.md).

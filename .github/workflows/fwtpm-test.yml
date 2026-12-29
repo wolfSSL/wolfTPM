@@ -775,6 +775,69 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185 --enable-smallstack
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem
 
+          # The handler tests with an algorithm left out, which the build-only
+          # entries of fwtpm-examples only compile.
+          - name: no-ecc
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --disable-ecc
+
+          - name: v185-no-ecc
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem --disable-ecc
+
+          - name: v185-no-rsa
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem --disable-rsa
+
+          - name: v185-no-sha384
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem --disable-sha384
+
+          - name: pqc-no-sha1
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-pqc
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem --disable-sha
+            extra_cflags: -DNO_SHA
+
+          - name: pqc-no-mlkem
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185 --enable-mlkem=no
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem
+
+          - name: pqc-no-mldsa
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185 --enable-mldsa=no
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem
+
+          # The handler tests with a command group left out.
+          - name: v185-no-key-migration
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-v185
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-experimental --enable-dilithium --enable-mlkem
+            extra_cflags: -DFWTPM_NO_KEY_MIGRATION
+
+          - name: small-stack-no-attestation
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -DFWTPM_NO_ATTESTATION
+
+          - name: no-nv-no-context
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -DFWTPM_NO_NV -DFWTPM_NO_CONTEXT
+
+          # The NV and key pool limits below their defaults, as documented in
+          # docs/fwtpm/building.md.
+          - name: rsa4096-small-privkey-pool
+            wolftpm_config: --enable-fwtpm --enable-swtpm --enable-infineon=slb9672 --enable-smallstack
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -DFWTPM_PRIVKEY_POOL_SIZE=4096
+
+          - name: small-nv
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: >-
+              -DFWTPM_MAX_NV_DATA=512
+              -DFWTPM_MAX_NV_INDICES=8
+              -DFWTPM_NV_DATA_POOL_SIZE=2048
+              -DFWTPM_PRIVKEY_POOL_SIZE=4096
+
     steps:
       - name: Checkout wolfTPM
         uses: actions/checkout@v4

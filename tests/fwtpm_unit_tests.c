@@ -2709,6 +2709,7 @@ static void test_fwtpm_pcr_allocate(void)
     FWTPM_CTX ctx;
     int rc, rspSize, cmdSz;
     UINT16 algs[2];
+    int nAlgs;
     /* A TPM_ST_SESSIONS response prefixes the parameters with paramSize(4),
      * so allocationSuccess sits 4 bytes past the header. */
 
@@ -2717,7 +2718,13 @@ static void test_fwtpm_pcr_allocate(void)
     AssertIntEQ(rc, 0);
 
     algs[0] = TPM_ALG_SHA256;
+#ifdef WOLFSSL_SHA384
     algs[1] = TPM_ALG_SHA384;
+    nAlgs = 2;
+#else
+    algs[1] = TPM_ALG_SHA256;
+    nAlgs = 1;
+#endif
 
     /* Only the platform hierarchy may re-provision the banks */
     cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_OWNER, algs, 1, 1);
@@ -2743,14 +2750,14 @@ static void test_fwtpm_pcr_allocate(void)
 
     /* Both banks selected. Per spec 22.5 the change is staged, so the live
      * allocation must not move until the next Startup(CLEAR). */
-    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 2, 1);
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, nAlgs, 1);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1); /* allocationSuccess */
     AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA256), 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 
     /* SHA-256 only: staged, so SHA-384 is still allocated right now */
     cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 1, 1);
@@ -2759,7 +2766,7 @@ static void test_fwtpm_pcr_allocate(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 
     /* The restart performs the _TPM_Init and Startup(CLEAR) that apply it.
      * A bank left out of the selection keeps its allocation. */
@@ -2769,12 +2776,12 @@ static void test_fwtpm_pcr_allocate(void)
     rc = fwtpm_test_startup(&ctx);
     AssertIntEQ(rc, 0);
     AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA256), 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 #endif
 
     /* An all-zero bitmap deallocates, but must not leave zero banks */
     algs[0] = TPM_ALG_SHA256;
-    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 2, 0);
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, nAlgs, 0);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -2802,7 +2809,7 @@ static void test_fwtpm_pcr_allocate(void)
 
     /* Restore both banks, applied by the restart below */
     algs[0] = TPM_ALG_SHA256;
-    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, 2, 1);
+    cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, algs, nAlgs, 1);
     rspSize = 0;
     rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -2818,7 +2825,7 @@ static void test_fwtpm_pcr_allocate(void)
     rc = fwtpm_test_startup(&ctx);
     AssertIntEQ(rc, 0);
     AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA256), 1);
-    AssertIntEQ(fwtpm_bank_allocated(&ctx, TPM_ALG_SHA384), 1);
+    AssertIntEQ(fwtpm_bank_allocated(&ctx, algs[1]), 1);
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Allocate:", 0);
@@ -2828,79 +2835,71 @@ static void test_fwtpm_pcr_extend_and_read(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, cmdSz;
-    byte digestBefore[32], digestAfter[32];
-    int i;
-    int allZero;
+    byte digestBefore[32], digestAfter[32], expect[32];
+    byte extendBuf[64];
+    int pass;
 
     memset(&ctx, 0, sizeof(ctx));
     rc = fwtpm_test_startup(&ctx);
     AssertIntEQ(rc, 0);
 
-    /* Read PCR 16 (resettable) before extend */
-    cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* Two passes, so the second extends a PCR that is no longer zero */
+    for (pass = 0; pass < 2; pass++) {
+        /* Read PCR 16 (resettable) before extend */
+        cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
-    /* Extract digest from response. Response format:
-     * header(10) + updateCounter(4) + pcrSelectionOut(varies) + pcrDigest
-     * Skip to find the digest - locate the TPML_DIGEST section.
-     * For simplicity, look for the 32-byte digest near end of response. */
-    if (rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32) {
-        /* Last 32 bytes before end should be the digest value */
+        /* Response format:
+         * header(10) + updateCounter(4) + pcrSelectionOut(varies) + pcrDigest
+         * The 32-byte SHA-256 digest is the last field of the response. */
+        AssertTrue(rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32);
         memcpy(digestBefore, gRsp + rspSize - 32, 32);
-    }
-    else {
-        memset(digestBefore, 0, 32);
-    }
 
-    /* PCR_Extend on PCR 16 with SHA-256 */
-    cmdSz = 0;
-    PutU16BE(gCmd + cmdSz, TPM_ST_SESSIONS); cmdSz += 2;
-    PutU32BE(gCmd + cmdSz, 0); cmdSz += 4; /* size placeholder */
-    PutU32BE(gCmd + cmdSz, TPM_CC_PCR_Extend); cmdSz += 4;
-    /* pcrHandle */
-    PutU32BE(gCmd + cmdSz, FW_TEST_PCR); cmdSz += 4;
-    /* Auth area: size(4) + sessionHandle(4) + nonce(2) + attrs(1) + hmac(2) */
-    PutU32BE(gCmd + cmdSz, 9); cmdSz += 4; /* authAreaSize */
-    PutU32BE(gCmd + cmdSz, TPM_RS_PW); cmdSz += 4; /* password session */
-    PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* nonce size = 0 */
-    gCmd[cmdSz++] = 0; /* attributes */
-    PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* hmac size = 0 (empty password) */
-    /* TPML_DIGEST_VALUES: count=1 */
-    PutU32BE(gCmd + cmdSz, 1); cmdSz += 4;
-    /* TPMT_HA: hashAlg + digest */
-    PutU16BE(gCmd + cmdSz, TPM_ALG_SHA256); cmdSz += 2;
-    /* 32 bytes of digest data */
-    memset(gCmd + cmdSz, 0x42, 32); cmdSz += 32;
-    PutU32BE(gCmd + 2, (UINT32)cmdSz);
+        /* PCR_Extend on PCR 16 with SHA-256 */
+        cmdSz = 0;
+        PutU16BE(gCmd + cmdSz, TPM_ST_SESSIONS); cmdSz += 2;
+        PutU32BE(gCmd + cmdSz, 0); cmdSz += 4; /* size placeholder */
+        PutU32BE(gCmd + cmdSz, TPM_CC_PCR_Extend); cmdSz += 4;
+        /* pcrHandle */
+        PutU32BE(gCmd + cmdSz, FW_TEST_PCR); cmdSz += 4;
+        /* Auth area: size(4) + sessionHandle(4) + nonce(2) + attrs(1) +
+         * hmac(2) */
+        PutU32BE(gCmd + cmdSz, 9); cmdSz += 4; /* authAreaSize */
+        PutU32BE(gCmd + cmdSz, TPM_RS_PW); cmdSz += 4; /* password session */
+        PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* nonce size = 0 */
+        gCmd[cmdSz++] = 0; /* attributes */
+        PutU16BE(gCmd + cmdSz, 0); cmdSz += 2; /* hmac size = 0 */
+        /* TPML_DIGEST_VALUES: count=1 */
+        PutU32BE(gCmd + cmdSz, 1); cmdSz += 4;
+        /* TPMT_HA: hashAlg + digest */
+        PutU16BE(gCmd + cmdSz, TPM_ALG_SHA256); cmdSz += 2;
+        /* 32 bytes of digest data */
+        memset(gCmd + cmdSz, 0x42, 32); cmdSz += 32;
+        PutU32BE(gCmd + 2, (UINT32)cmdSz);
 
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
 
-    /* Read PCR 16 again - should be different from before */
-    cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
-
-    if (rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32) {
+        cmdSz = BuildPcrReadCmd(gCmd, FW_TEST_PCR);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertTrue(rspSize >= TPM2_HEADER_SIZE + 4 + 10 + 2 + 2 + 32);
         memcpy(digestAfter, gRsp + rspSize - 32, 32);
-    }
-    else {
-        memset(digestAfter, 0xFF, 32);
-    }
 
-    /* Digest should have changed */
-    allZero = 1;
-    for (i = 0; i < 32; i++) {
-        if (digestAfter[i] != 0) allZero = 0;
+        /* PCR_new = SHA-256(PCR_old || digest) */
+        memcpy(extendBuf, digestBefore, 32);
+        memset(extendBuf + 32, 0x42, 32);
+        AssertIntEQ(wc_Sha256Hash(extendBuf, (word32)sizeof(extendBuf),
+            expect), 0);
+        AssertIntEQ(XMEMCMP(digestAfter, expect, 32), 0);
     }
-    AssertFalse(allZero); /* After extend, PCR should not be all zeros */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("PCR_Extend + Read(16):", 0);
@@ -3435,9 +3434,6 @@ static void test_fwtpm_object_auth_policy_size_rejected(void)
     fwtpm_pass("Object authPolicy size mismatch rejected:", 0);
 }
 
-#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
-
-#if defined(WOLFTPM_V185) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
 /* Build a CreatePrimary for an unrestricted RSA-2048 SIGN key with the
  * supplied scheme (TPM_ALG_RSASSA / TPM_ALG_RSAPSS) and hashAlg. Returns
  * command size. */
@@ -3480,9 +3476,7 @@ static int BuildRsa2048SignPrimary(byte* buf, UINT16 sigScheme,
     PutU32BE(buf + 2, (UINT32)pos);
     return pos;
 }
-#endif /* WOLFTPM_V185 || (!NO_RSA && WOLFSSL_KEY_GEN) */
 
-#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* Build a TPM2_Sign command (empty password auth, NULL ticket) for keyHandle
  * with the supplied inScheme. Returns command size. */
 static int BuildSignCmd(byte* buf, UINT32 keyHandle, const byte* digest,
@@ -3923,6 +3917,7 @@ static void test_fwtpm_create_primary_ecc(void)
 #endif /* HAVE_ECC */
 
 #ifdef WOLFTPM_V185
+#ifdef WOLFTPM_MLKEM
 static void test_fwtpm_create_primary_mlkem(void)
 {
     FWTPM_CTX ctx;
@@ -3952,7 +3947,9 @@ static void test_fwtpm_create_primary_mlkem(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreatePrimary(MLKEM):", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 
+#ifdef WOLFTPM_MLDSA
 static void test_fwtpm_create_primary_mldsa(void)
 {
     FWTPM_CTX ctx;
@@ -3982,8 +3979,9 @@ static void test_fwtpm_create_primary_mldsa(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreatePrimary(MLDSA-65):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
-#ifndef WOLFTPM_HASH_MLDSA
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_HASH_MLDSA)
 static void test_fwtpm_hash_mldsa_disabled(void)
 {
     FWTPM_CTX ctx;
@@ -4003,7 +4001,7 @@ static void test_fwtpm_hash_mldsa_disabled(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Hash-MLDSA disabled:", 1);
 }
-#endif /* !WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA && !WOLFTPM_HASH_MLDSA */
 
 #ifdef WOLFTPM_V185
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
@@ -4049,14 +4047,19 @@ static int BuildCreateLoadedCmd(byte* buf, TPM_ALG_ID algType,
     return BuildCreateLoadedCmdEx(buf, algType, parentHandle, 0);
 }
 
-/* Create a fresh RSA SRK under owner hierarchy and return its transient
- * handle, used as the parent for PQC CreateLoaded tests below. */
+/* Create a fresh RSA (or ECC without RSA) SRK under owner hierarchy and
+ * return its transient handle, used as the parent for PQC CreateLoaded tests
+ * below. */
 static UINT32 make_srk_parent(FWTPM_CTX* ctx)
 {
     int rc, rspSize, cmdSz;
     UINT32 handle;
 
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_RSA);
+#else
+    cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
+#endif
     rspSize = 0;
     rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
@@ -4117,6 +4120,7 @@ static void test_fwtpm_create_limited_attrs(void)
 }
 #endif /* !NO_RSA && WOLFSSL_KEY_GEN */
 
+#ifdef WOLFTPM_MLDSA
 static void test_fwtpm_create_loaded_mldsa(void)
 {
     FWTPM_CTX ctx;
@@ -4151,7 +4155,9 @@ static void test_fwtpm_create_loaded_mldsa(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreateLoaded(MLDSA-65):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
 static void test_fwtpm_create_loaded_mlkem(void)
 {
     FWTPM_CTX ctx;
@@ -4186,6 +4192,7 @@ static void test_fwtpm_create_loaded_mlkem(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("CreateLoaded(MLKEM):", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 #endif /* WOLFTPM_V185 */
 
 #if defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
@@ -4403,13 +4410,15 @@ static void test_fwtpm_ecc_dhkem_roundtrip(void)
         "Encap/Decap ECC DHKEM (P-256/HKDF-SHA256) Roundtrip:");
 }
 
+#ifdef WOLFSSL_SHA384
 static void test_fwtpm_ecc_dhkem_p384_roundtrip(void)
 {
     RunEccDhkemRoundtrip(TPM_ECC_NIST_P384, TPM_ALG_SHA384,
         "Encap/Decap ECC DHKEM (P-384/HKDF-SHA384) Roundtrip:");
 }
+#endif
 
-#ifdef FWTPM_HAVE_ECC521
+#if defined(FWTPM_HAVE_ECC521) && defined(WOLFSSL_SHA512)
 static void test_fwtpm_ecc_dhkem_p521_roundtrip(void)
 {
     RunEccDhkemRoundtrip(TPM_ECC_NIST_P521, TPM_ALG_SHA512,
@@ -4515,6 +4524,7 @@ static void test_fwtpm_ecc_dhkem_unsupported(void)
 }
 #endif /* !FWTPM_HAVE_DHKEM && HAVE_ECC && MLKEM_ENCAP && MLKEM_DECAP */
 
+#ifdef WOLFTPM_MLKEM
 /* ML-KEM Labeled KEM seed roundtrip per Part 1 Sec.47.4 Eq.66:
  *   seed = KDFa(nameAlg, K, label, ciphertext, publicKey, bits).
  * FwEncryptSeed(MLKEM) outputs (seed1, ciphertext); FwDecryptSeed(MLKEM)
@@ -4571,6 +4581,7 @@ static void test_fwtpm_encseed_decseed_mlkem_roundtrip(void)
     FWTPM_FREE_BUF(encSeed);
     fwtpm_pass("FwEncryptSeed/FwDecryptSeed MLKEM Roundtrip:", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 
 /* FlushHandle is defined later in this file. */
 static void FlushHandle(FWTPM_CTX* ctx, UINT32 handle);
@@ -5512,6 +5523,7 @@ static void test_fwtpm_mldsa_verify_only_attest_key(void)
 #endif /* WOLFTPM_MLDSA && !WOLFTPM_MLDSA_SIGN && !FWTPM_NO_ATTESTATION */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
 /* TPM2_SignDigest + TPM2_VerifyDigestSignature roundtrip with ECC P-256
  * (scheme + SHA-256) per Part 3 Sec.20.7 / Sec.20.4. Confirms the v1.85
  * digest-sign/verify commands accept classical signing schemes. */
@@ -5788,9 +5800,11 @@ static void test_fwtpm_signsequence_classical_ecc_roundtrip(UINT16 scheme)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignSequence/VerifySequence ECC Roundtrip:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
-#if defined(WOLFTPM_MLDSA_SIGN) || defined(WOLFTPM_MLDSA_VERIFY)
+#if defined(HAVE_ECC) && (defined(WOLFTPM_MLDSA_SIGN) || \
+    defined(WOLFTPM_MLDSA_VERIFY))
 /* Build a CreatePrimary command for an ECC P-256 key with the supplied
  * scheme (TPM_ALG_NULL for unspecified). Returns command size. Used by the
  * v1.85 negative-scheme tests below. */
@@ -5834,9 +5848,10 @@ static int BuildEccP256SignPrimary(byte* buf, UINT16 sigScheme,
     PutU32BE(buf + 2, (UINT32)pos);
     return pos;
 }
-#endif /* WOLFTPM_MLDSA_SIGN || WOLFTPM_MLDSA_VERIFY */
+#endif /* HAVE_ECC && (WOLFTPM_MLDSA_SIGN || WOLFTPM_MLDSA_VERIFY) */
 
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
 /* HIGH-3 negative: TPM2_SignDigest on a NULL-scheme RSA/ECC key MUST fail
  * with TPM_RC_SCHEME (Part 3 Sec.20.7.1) — no scheme synthesis. */
 static void test_fwtpm_signdigest_null_scheme_rejected(void)
@@ -5917,9 +5932,11 @@ static void test_fwtpm_signsequencestart_null_scheme_rejected(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignSequenceStart NULL-scheme RSA/ECC rejected:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 
 #ifdef WOLFTPM_MLDSA_VERIFY
+#ifdef HAVE_ECC
 /* HIGH-4 negative: TPM2_VerifyDigestSignature with a wire signature scheme
  * that doesn't match the key's configured scheme MUST fail with
  * TPM_RC_SCHEME (Part 3 Sec.20.4.1). Builds an ECDSA-SHA256 key, then
@@ -6011,9 +6028,11 @@ static void test_fwtpm_verifydigestsig_digest_size_mismatch(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("VerifyDigestSig classical digest-size mismatch rejected:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_VERIFY */
 
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
 /* MEDIUM-2 negative: TPM2_SignDigest with a digest size that doesn't match
  * the key's hashAlg digest size MUST fail TPM_RC_SIZE per Part 3 Sec.20.7.1. */
 static void test_fwtpm_signdigest_digest_size_mismatch(void)
@@ -6058,9 +6077,11 @@ static void test_fwtpm_signdigest_digest_size_mismatch(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignDigest classical digest-size mismatch rejected:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* MEDIUM-34: RSA SignDigest + VerifyDigestSignature roundtrip
  * (RSASSA). Mirror of the ECDSA test for the RSA classical arm. Run with
  * SHA-512 to cover the largest PKCS#1 v1.5 DigestInfo (83 bytes). */
@@ -6275,6 +6296,7 @@ static void test_fwtpm_signsequence_classical_rsa_roundtrip(void)
     FWTPM_FREE_BUF(sig);
     fwtpm_pass("SignSequence/VerifySequence RSA Roundtrip:", 1);
 }
+#endif /* !NO_RSA && WOLFSSL_KEY_GEN */
 
 /* HIGH-1 positive: HMAC SignSequence + VerifySequence roundtrip with a
  * KEYEDHASH HMAC-SHA256 key. Verifies HMAC streaming through Update +
@@ -6438,6 +6460,7 @@ static void test_fwtpm_signsequence_hmac_roundtrip(void)
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
 /* HIGH-1 negative: SignSequence handle authorization. SignSequenceStart
  * accepts a non-empty TPM2B_AUTH; subsequent SequenceUpdate against that
  * handle MUST validate the per-sequence auth (not silently accept an
@@ -6516,9 +6539,11 @@ static void test_fwtpm_signsequence_handle_auth_required(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignSequence handle auth enforced:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
 /* HIGH-3 positive: VerifySequence MUST handle messages > 1024 bytes for
  * hash-then-sign schemes. Streams a 4 KB ECDSA verify successfully. */
 static void test_fwtpm_verifysequence_long_message(void)
@@ -6679,6 +6704,7 @@ static void test_fwtpm_verifysequence_long_message(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Sign/VerifySequence ECDSA 4KB long-message:", 1);
 }
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 
 /* Layer D: Hash-MLDSA-44 SignDigest → VerifyDigestSignature round-trip.
@@ -7047,6 +7073,7 @@ static void test_fwtpm_mlkem_wolfssl_keygen_kat(void)
 }
 #endif /* !FWTPM_NO_MLKEM_512 */
 
+#ifdef WOLFTPM_MLDSA
 /* Layer C: Load NIST MLDSA-44 pub into fwTPM via LoadExternal, then
  * VerifyDigestSignature — proves fwTPM's verify handler is spec-correct. */
 static void test_fwtpm_mldsa_loadexternal_verify(void)
@@ -7112,6 +7139,7 @@ static void test_fwtpm_mldsa_loadexternal_verify(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("MLDSA LoadExternal (NIST pub):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
 #if defined(WOLFTPM_MLDSA_SIGN) && !defined(FWTPM_NO_ATTESTATION)
 /* A public-only ML-DSA key (loaded via TPM2_LoadExternal, no private seed)
@@ -7305,6 +7333,7 @@ static void test_fwtpm_mldsa_sign_public_only_returns_key(void)
 }
 #endif /* WOLFTPM_MLDSA_SIGN */
 
+#ifdef WOLFTPM_MLDSA
 /* TPM2_LoadExternal must reject ML public areas with an unsupported parameter
  * set, an out-of-range allowExternalMu, an invalid Hash-ML-DSA hash, invalid
  * ML-KEM symmetric parameters, or a public key size inconsistent with the
@@ -7344,7 +7373,9 @@ static TPM_RC tmp_load_mldsa(FWTPM_CTX* ctx, UINT16 algType, UINT16 ps,
     }
     return GetRspRC(gRsp);
 }
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
 static TPM_RC tmp_load_mlkem(FWTPM_CTX* ctx, UINT16 ps, UINT16 symAlg,
     UINT16 symBits, int pkSz)
 {
@@ -7380,15 +7411,19 @@ static TPM_RC tmp_load_mlkem(FWTPM_CTX* ctx, UINT16 ps, UINT16 symAlg,
     }
     return GetRspRC(gRsp);
 }
+#endif /* WOLFTPM_MLKEM */
 
 static void test_fwtpm_loadexternal_ml_validation(void)
 {
     FWTPM_CTX ctx;
+#ifdef WOLFTPM_MLDSA
     int n = (int)sizeof(gNistMldsa44Pk);
+#endif
     TPM_RC rc;
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
+#ifdef WOLFTPM_MLDSA
     /* Baseline: valid MLDSA-44 public loads. */
     rc = tmp_load_mldsa(&ctx, TPM_ALG_MLDSA, TPM_MLDSA_44, NO, 0,
         gNistMldsa44Pk, n);
@@ -7425,7 +7460,9 @@ static void test_fwtpm_loadexternal_ml_validation(void)
     printf("  HASH_MLDSA bad hash rc=0x%x\n", rc);
     AssertIntEQ(rc, TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 #endif /* WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
     /* ML-KEM unsupported parameter set. */
     rc = tmp_load_mlkem(&ctx, 0x0099, TPM_ALG_NULL, 0, 8);
     printf("  MLKEM bad ps rc=0x%x\n", rc);
@@ -7436,6 +7473,8 @@ static void test_fwtpm_loadexternal_ml_validation(void)
     printf("  MLKEM bad symmetric rc=0x%x\n", rc);
     /* Field-specific error from FwTestSymDef (bad AES key size). */
     AssertIntEQ(rc, TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_2);
+#endif /* WOLFTPM_MLKEM */
+    (void)rc;
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("LoadExternal ML validation:", 1);
@@ -7451,8 +7490,8 @@ static int AppendPwAuth(byte* buf, int pos, const byte* pw, int pwSz);
  * test_mlkem.c) translated to TPM command-level errors. Every assertion
  * cites Part 3 / Part 2 text that mandates the returned code. */
 
-#if defined(WOLFTPM_MLDSA_SIGN) || defined(WOLFTPM_MLDSA_VERIFY) || \
-    defined(WOLFTPM_MLKEM_DECAP)
+#if defined(WOLFTPM_MLKEM) && (defined(WOLFTPM_MLDSA_SIGN) || \
+    defined(WOLFTPM_MLDSA_VERIFY) || defined(WOLFTPM_MLKEM_DECAP))
 /* Helper: create a valid MLKEM primary and return its handle. */
 static UINT32 fwtpm_neg_mk_mlkem_primary(FWTPM_CTX* ctx)
 {
@@ -7464,8 +7503,9 @@ static UINT32 fwtpm_neg_mk_mlkem_primary(FWTPM_CTX* ctx)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
-#endif /* WOLFTPM_MLDSA_SIGN || WOLFTPM_MLDSA_VERIFY || WOLFTPM_MLKEM_DECAP */
+#endif /* WOLFTPM_MLKEM && (MLDSA_SIGN || MLDSA_VERIFY || MLKEM_DECAP) */
 
+#ifdef WOLFTPM_MLDSA
 /* Helper: create a valid MLDSA-65 primary. */
 static UINT32 fwtpm_neg_mk_mldsa_primary(FWTPM_CTX* ctx)
 {
@@ -7477,6 +7517,7 @@ static UINT32 fwtpm_neg_mk_mldsa_primary(FWTPM_CTX* ctx)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
     return GetU32BE(gRsp + TPM2_HEADER_SIZE);
 }
+#endif /* WOLFTPM_MLDSA */
 
 #ifdef WOLFTPM_MLKEM_ENCAP
 /* Handler 1: TPM2_Encapsulate. Part 3 Sec.14.10. */
@@ -7484,7 +7525,9 @@ static void test_fwtpm_encapsulate_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize;
+#ifdef WOLFTPM_MLDSA
     UINT32 mldsaHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -7497,6 +7540,7 @@ static void test_fwtpm_encapsulate_neg(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_REFERENCE_H0);
 
+#ifdef WOLFTPM_MLDSA
     /* TPM_RC_KEY: key is not an MLKEM object (MLDSA is signing). */
     mldsaHandle = fwtpm_neg_mk_mldsa_primary(&ctx);
     BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_Encapsulate);
@@ -7505,6 +7549,7 @@ static void test_fwtpm_encapsulate_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLDSA */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Encapsulate negatives (HANDLE/KEY):", 1);
@@ -7517,13 +7562,17 @@ static void test_fwtpm_decapsulate_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
-    UINT32 mlkemHandle, mldsaHandle;
+    UINT32 mlkemHandle;
+#ifdef WOLFTPM_MLDSA
+    UINT32 mldsaHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
     /* Helper inline: build Decapsulate with given handle and ciphertext size. */
 
+#ifdef WOLFTPM_MLDSA
     /* TPM_RC_KEY: non-MLKEM key. */
     mldsaHandle = fwtpm_neg_mk_mldsa_primary(&ctx);
     pos = 0;
@@ -7542,6 +7591,7 @@ static void test_fwtpm_decapsulate_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLDSA */
 
     /* TPM_RC_SIZE: oversized ciphertext. */
     mlkemHandle = fwtpm_neg_mk_mlkem_primary(&ctx);
@@ -7574,11 +7624,14 @@ static void test_fwtpm_signseqstart_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
+#ifdef WOLFTPM_MLKEM
     UINT32 mlkemHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
+#ifdef WOLFTPM_MLKEM
     /* TPM_RC_KEY: MLKEM is a decrypt-only KEM key — keyHandle `does not
      * refer to a signing key` per Part 3 Sec.17.5.1. TPM_RC_SCHEME is
      * reserved for signing keys whose scheme is TPM_ALG_NULL (or
@@ -7596,6 +7649,7 @@ static void test_fwtpm_signseqstart_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLKEM */
 
     /* TPM_RC_REFERENCE_H0: invalid handle. */
     pos = 0;
@@ -7622,7 +7676,10 @@ static void test_fwtpm_verifyseqstart_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
-    UINT32 mldsaHandle, mlkemHandle;
+    UINT32 mldsaHandle;
+#ifdef WOLFTPM_MLKEM
+    UINT32 mlkemHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -7647,6 +7704,7 @@ static void test_fwtpm_verifyseqstart_neg(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE);
 
+#ifdef WOLFTPM_MLKEM
     /* TPM_RC_KEY: MLKEM is not a signing key per Part 3 Sec.17.6.1. */
     mlkemHandle = fwtpm_neg_mk_mlkem_primary(&ctx);
     pos = 0;
@@ -7662,6 +7720,7 @@ static void test_fwtpm_verifyseqstart_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLKEM */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("VerifySeqStart negatives (VALUE/KEY):", 1);
@@ -7834,7 +7893,10 @@ static void test_fwtpm_signdigest_neg(void)
 {
     FWTPM_CTX ctx;
     int rc, rspSize, pos;
-    UINT32 mldsaHandle, mlkemHandle;
+    UINT32 mldsaHandle;
+#ifdef WOLFTPM_MLKEM
+    UINT32 mlkemHandle;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
@@ -7866,6 +7928,7 @@ static void test_fwtpm_signdigest_neg(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
 
+#ifdef WOLFTPM_MLKEM
     /* TPM_RC_KEY: MLKEM has TPMA_OBJECT_sign CLEAR (decrypt-only). Per
      * Part 3 Sec.20.7.1, "not a signing key" returns TPM_RC_KEY before any
      * scheme check (TPM_RC_SCHEME is reserved for signing keys whose scheme
@@ -7891,6 +7954,7 @@ static void test_fwtpm_signdigest_neg(void)
     rc = FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_KEY);
+#endif /* WOLFTPM_MLKEM */
 
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("SignDigest negatives (ATTRIBUTES/KEY):", 1);
@@ -8443,6 +8507,7 @@ static void test_fwtpm_verifydigest_sig_hashalg_mismatch_returns_scheme(void)
 #endif /* WOLFTPM_MLDSA_VERIFY */
 #endif /* WOLFTPM_HASH_MLDSA */
 
+#ifdef WOLFTPM_MLDSA
 /* F-6a: CreatePrimary(MLDSA, allowExternalMu=YES) returns TPM_RC_EXT_MU per
  * Part 2 Sec.12.2.3.6 on TPMs that do not implement μ-direct sign. */
 static void test_fwtpm_create_primary_mldsa_extmu_returns_ext_mu(void)
@@ -8519,6 +8584,7 @@ static void test_fwtpm_testparms_mldsa_extmu_returns_ext_mu(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("TestParms MLDSA extMu=YES (EXT_MU):", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
 /* F-7: SignDigest on Hash-ML-DSA with digest size != key's hashAlg digest
  * size returns TPM_RC_SIZE per Part 3 Sec.20.7.1. Key is SHA-256 (32-byte
@@ -11140,7 +11206,7 @@ static void test_fwtpm_signseq_longmsg_streaming(void)
  * FWTPM_NV_Save / Load path end-to-end for a PQC object; verifies the
  * FWTPM_NV_PUBAREA_EST lift (2720 bytes) is large enough for the MLDSA
  * public area. */
-#ifndef FWTPM_NO_NV
+#if defined(WOLFTPM_MLDSA) && !defined(FWTPM_NO_NV)
 static void test_fwtpm_pqc_nv_persistence(void)
 {
     FWTPM_CTX ctx1, ctx2;
@@ -11231,7 +11297,7 @@ static void test_fwtpm_pqc_nv_persistence(void)
 
     fwtpm_pass("MLDSA NV persistence round-trip:", 1);
 }
-#endif /* !FWTPM_NO_NV */
+#endif /* WOLFTPM_MLDSA && !FWTPM_NO_NV */
 
 /* ---- Determinism tests (Gap 7 / DEC-0001) ---------------------------- */
 /* Same hierarchy seed + same template -> same PQC primary key.
@@ -11399,6 +11465,7 @@ static void test_fwtpm_testparms_mlkem(void)
 }
 #endif /* WOLFTPM_MLKEM */
 
+#ifdef WOLFTPM_MLDSA
 static void test_fwtpm_mldsa_primary_determinism(void)
 {
     FWTPM_CTX ctx;
@@ -11462,7 +11529,9 @@ static void test_fwtpm_mldsa_primary_determinism(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("MLDSA Primary Determinism:", 1);
 }
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
 static void test_fwtpm_mlkem_primary_determinism(void)
 {
     FWTPM_CTX ctx;
@@ -11519,6 +11588,7 @@ static void test_fwtpm_mlkem_primary_determinism(void)
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("MLKEM Primary Determinism:", 1);
 }
+#endif /* WOLFTPM_MLKEM */
 #endif /* WOLFTPM_V185 */
 
 #ifdef WOLFTPM_MLDSA
@@ -14348,6 +14418,8 @@ static void test_fwtpm_policy_nv_read_locked(void)
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_NV_LOCKED);
 
     FlushHandle(&ctx, sessH);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+        TPM_RC_SUCCESS);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Policy NV read lock:", 0);
 }
@@ -16290,6 +16362,10 @@ static void test_fwtpm_admin_authorization_requires_policy(void)
     FlushHandle(&ctx, policySessHandle);
     FlushHandle(&ctx, keyHandle);
     FlushHandle(&ctx, parentHandle);
+#ifndef FWTPM_NO_NV
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, nvIdx),
+        TPM_RC_SUCCESS);
+#endif
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("ADMIN authorization requires policy:", 0);
 }
@@ -16526,6 +16602,10 @@ static void test_fwtpm_nv_access_matches_auth_method(void)
         authValue, sizeof(authValue), 0), TPM_RC_SUCCESS);
 
     FlushHandle(&ctx, policySess);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, policyIdx),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, authIdx),
+        TPM_RC_SUCCESS);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("NV access method matches attributes:", 0);
 }
@@ -16897,6 +16977,10 @@ static void test_fwtpm_nv_policy_auth_proof_required(void)
     }
 
     FlushHandle(&ctx, sessH);
+    for (i = 0; i < 4; i++) {
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace,
+            0x01500078 + (UINT32)i), TPM_RC_SUCCESS);
+    }
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("NV policy authValue proof required:", 0);
 }
@@ -16976,6 +17060,7 @@ static void test_fwtpm_createloaded_ml_validation(void)
     srk = make_srk_parent(&ctx);
     AssertIntNE(srk, 0);
 
+#ifdef WOLFTPM_MLDSA
     /* Baseline: valid MLDSA-65 template creates. */
     rc = tmp_cl_ml(&ctx, srk, TPM_ALG_MLDSA, TPM_MLDSA_65, NO, 0,
         TPM_ALG_NULL, 0);
@@ -17000,12 +17085,16 @@ static void test_fwtpm_createloaded_ml_validation(void)
     printf("  HASH_MLDSA bad hash CL rc=0x%x\n", rc);
     AssertIntEQ(rc, TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 #endif /* WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA */
 
+#ifdef WOLFTPM_MLKEM
     /* ML-KEM invalid symmetric (AES bogus keyBits). */
     rc = tmp_cl_ml(&ctx, srk, TPM_ALG_MLKEM, FWTPM_TEST_MLKEM_PS, 0, 0,
         TPM_ALG_AES, 7);
     printf("  MLKEM bad symmetric CL rc=0x%x\n", rc);
     AssertIntNE(rc, TPM_RC_SUCCESS);
+#endif /* WOLFTPM_MLKEM */
+    (void)rc;
 
     FlushHandle(&ctx, srk);
     FWTPM_Cleanup(&ctx);
@@ -18138,6 +18227,7 @@ static void test_fwtpm_certify_decrypt_key_returns_key(void)
 }
 #endif /* HAVE_ECC */
 
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
 /* NV_Certify with size=0 and offset=0 must emit TPMS_NV_DIGEST_CERTIFY_INFO
  * inside a TPM_ST_ATTEST_NV_DIGEST (0x801C) attest, not the regular
  * TPMS_NV_CERTIFY_INFO inside TPM_ST_ATTEST_NV (0x8014). Per TPM 2.0
@@ -18155,13 +18245,15 @@ static void test_fwtpm_nv_certify_digest_mode(void)
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    /* Create primary signing key (use existing helper - the FwTPM signer
-     * does not enforce sign attribute, so a restricted-decrypt key suffices
-     * to exercise the attest-tag path under test). */
+    /* Create primary signing key */
 #ifdef HAVE_ECC
     keyH = CreatePrimaryEccSignHelper(&ctx); /* attestation needs a sign key */
 #else
-    keyH = CreatePrimaryHelper(&ctx, TPM_ALG_RSA);
+    cmdSz = BuildRsa2048SignPrimary(gCmd, TPM_ALG_RSASSA, TPM_ALG_SHA256);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
 #endif
     AssertIntNE(keyH, 0);
 
@@ -18245,6 +18337,7 @@ static void test_fwtpm_nv_certify_digest_mode(void)
     FWTPM_Cleanup(&ctx);
     printf("Test fwTPM:\tNV_Certify (digest mode):\tPassed\n");
 }
+#endif /* HAVE_ECC || (!NO_RSA && WOLFSSL_KEY_GEN) */
 
 #ifdef HAVE_ECC
 /* NV_Certify with password authorization for signHandle and ownerAuth */
@@ -20090,6 +20183,11 @@ static void test_fwtpm_nv_buffer_max(void)
     UINT32 keyH;
 #endif
 
+    if (FWTPM_MAX_NV_DATA < MAX_NV_BUFFER_SIZE + 8) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "NV buffer maximum:");
+        return;
+    }
     memset(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
@@ -20271,6 +20369,7 @@ static void test_fwtpm_nv_define_consistency(void)
         { TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD, 8,
             WC_SHA256_DIGEST_SIZE + 1, TPM_RC_SIZE | TPM_RC_P | TPM_RC_1 },
         { TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD | TPMA_NV_WRITEALL,
+            (FWTPM_MAX_NV_DATA < MAX_NV_BUFFER_SIZE) ? FWTPM_MAX_NV_DATA :
             MAX_NV_BUFFER_SIZE, WC_SHA256_DIGEST_SIZE, TPM_RC_SUCCESS }
     };
     byte auth[WC_SHA256_DIGEST_SIZE + 1];
@@ -20282,6 +20381,10 @@ static void test_fwtpm_nv_define_consistency(void)
     memset(auth, 0x11, sizeof(auth));
 
     for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+        /* An index above FWTPM_MAX_NV_DATA fails before the WRITEALL check */
+        if (cases[i].dataSize > FWTPM_MAX_NV_DATA) {
+            continue;
+        }
         cmdSz = BuildNvDefineCmdEx(gCmd, nvIdx, cases[i].dataSize,
             cases[i].attrs | TPMA_NV_NO_DA, auth, cases[i].authSz, NULL, 0);
         rspSize = 0;
@@ -20319,6 +20422,7 @@ static void test_fwtpm_nv_define_consistency(void)
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_HASH | TPM_RC_P | TPM_RC_2);
 
+#if FWTPM_MAX_NV_DATA > MAX_NV_BUFFER_SIZE
     /* The WRITEALL size is the last check: here the owner asking for a
      * platform index comes first */
     cmdSz = BuildNvDefineCmd(gCmd, nvIdx, MAX_NV_BUFFER_SIZE + 1, base |
@@ -20326,6 +20430,7 @@ static void test_fwtpm_nv_define_consistency(void)
     rspSize = 0;
     FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
     AssertIntEQ(GetRspRC(gRsp), TPM_RC_ATTRIBUTES);
+#endif
 
     /* The auth is stored without its trailing zeros */
     auth[2] = 0;
@@ -31419,6 +31524,10 @@ static void test_fwtpm_privkey_pool(void)
     UINT32 object;
     byte saved[FWTPM_MAX_PRIVKEY_DER];
     int savedSz;
+#ifndef NO_RSA
+    byte prime[MAX_RSA_KEY_BYTES / 2];
+    int primeSz;
+#endif
 #endif
 
     if (FWTPM_MAX_PERSISTENT < 3 || FWTPM_PRIVKEY_POOL_SIZE < 450) {
@@ -31513,12 +31622,25 @@ static void test_fwtpm_privkey_pool(void)
     FwPersistentFree(b);
     AssertIntGT(resource_property(ctx, TPM_PT_HR_PERSISTENT_AVAIL), 0);
     AssertIntEQ(PlEvict(ctx, object, PERSISTENT_FIRST), TPM_RC_SUCCESS);
-    savedSz = TransientObj(ctx, object)->privKeySize;
-    AssertIntGT(savedSz, 0);
-    memcpy(saved, TransientObj(ctx, object)->privKey, (size_t)savedSz);
-    AssertIntEQ(b->privKeySize, savedSz);
     AssertTrue(b->privKey == ctx->privKeyPool + 150);
-    AssertIntEQ(memcmp(b->privKey, saved, (size_t)savedSz), 0);
+    savedSz = b->privKeySize;
+    AssertIntGT(savedSz, 0);
+    memcpy(saved, b->privKey, (size_t)savedSz);
+    if (!b->privKeyPrime) {
+        AssertIntEQ(TransientObj(ctx, object)->privKeySize, savedSz);
+        AssertIntEQ(memcmp(TransientObj(ctx, object)->privKey, saved,
+            (size_t)savedSz), 0);
+    }
+#ifndef NO_RSA
+    else {
+        primeSz = 0;
+        AssertIntEQ(FwRsaDerToPrime(TransientObj(ctx, object)->privKey,
+            TransientObj(ctx, object)->privKeySize, &ctx->rng, prime,
+            &primeSz), TPM_RC_SUCCESS);
+        AssertIntEQ(primeSz, savedSz);
+        AssertIntEQ(memcmp(prime, saved, (size_t)savedSz), 0);
+    }
+#endif
     FwPersistentFree(a);
     FwPersistentFree(c);
     AssertIntEQ(FWTPM_NV_Save(ctx), 0);
@@ -33371,6 +33493,10 @@ static void test_fwtpm_privkey_pool_journal_hal(void)
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
 /* PlFillBase has one persistent object of its own */
 #define PR_KEYS  ((FWTPM_MAX_PERSISTENT < 9) ? FWTPM_MAX_PERSISTENT - 1 : 8)
+/* the tests load under the keys at three handles, and the pool holds the
+ * primes, one whole key and the 32-byte key of PlFillBase */
+#define PR_POOL_FITS  (PR_KEYS >= 3 && FWTPM_PRIVKEY_POOL_SIZE >= \
+    (PR_KEYS - 1) * (MAX_RSA_KEY_BYTES / 2) + FWTPM_MAX_PRIVKEY_DER + 32)
 
 /* An RSA 2048 storage key as two private keys that differ in d: [0] is the
  * one its prime p gives, [1] has d modulo lcm(p-1, q-1). Each has a child. */
@@ -33657,10 +33783,7 @@ static void test_fwtpm_persistent_rsa_prime(void)
     FWTPM_Object* obj;
     word32 avail;
 
-    /* the tests load under the keys at three handles, and the pool holds
-     * the primes, one whole key and the 32-byte key of PlFillBase */
-    if (PR_KEYS < 3 || FWTPM_PRIVKEY_POOL_SIZE < (PR_KEYS - 1) *
-            (MAX_RSA_KEY_BYTES / 2) + FWTPM_MAX_PRIVKEY_DER + 32) {
+    if (!PR_POOL_FITS) {
         printf("Test fwTPM: %-6s %-42s Skipped\n", "",
             "Persistent RSA key as one prime:");
         return;
@@ -33830,6 +33953,15 @@ static void test_fwtpm_persistent_rsa_alloc_failure(void)
     int n, rc;
 
     if (PR_KEYS < 3) {
+        printf("Test fwTPM: %-6s %-42s Skipped\n", "",
+            "Persistent RSA key allocation failure:");
+        return;
+    }
+    PrMakeKeys();
+    /* the primes, one whole key and the 32-byte key of PlFillBase, for the
+     * RSA 2048 keys PrMakeKeys made */
+    if ((int)sizeof(ctx->privKeyPool) < (PR_KEYS - 1) *
+            (gPrObj.pub.unique.rsa.size / 2) + gPrDerSz[1] + 32) {
         printf("Test fwTPM: %-6s %-42s Skipped\n", "",
             "Persistent RSA key allocation failure:");
         return;
@@ -36307,8 +36439,7 @@ static void test_fwtpm_resource_properties(void)
     UINT32 sessions[FWTPM_MAX_SESSIONS];
     UINT32 activeMax = FWTPM_MAX_SESSIONS;
     int i;
-#if !defined(FWTPM_NO_CONTEXT) || !defined(FWTPM_NO_NV) || \
-    defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
+#if !defined(FWTPM_NO_CONTEXT) || !defined(FWTPM_NO_NV)
     int pos, rspSize = 0;
 #endif
 #ifndef FWTPM_NO_CONTEXT
@@ -37488,6 +37619,8 @@ static void test_fwtpm_nv_define_data_size(void)
         rspSize = 0;
         FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
         AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(SendNvLockCmd(&ctx, TPM_CC_NV_UndefineSpace, idx),
+            TPM_RC_SUCCESS);
         idx++;
     }
 
@@ -38712,6 +38845,15 @@ static void test_fwtpm_command_audit(void)
     byte ccList[8];
     byte expected[WC_SHA256_DIGEST_SIZE];
     byte digest[WC_SHA256_DIGEST_SIZE];
+#ifndef NO_SHA
+    UINT16 altHash = TPM_ALG_SHA1;
+#elif defined(WOLFSSL_SHA384)
+    UINT16 altHash = TPM_ALG_SHA384;
+#elif defined(WOLFSSL_SHA512)
+    UINT16 altHash = TPM_ALG_SHA512;
+#else
+    UINT16 altHash = TPM_ALG_NULL;
+#endif
 
     memset(&ctx, 0, sizeof(ctx));
     rc = fwtpm_test_startup(&ctx);
@@ -38745,11 +38887,13 @@ static void test_fwtpm_command_audit(void)
     AssertIntEQ(ccs[1], TPM_CC_GetRandom);
 
     /* The algorithm and the list cannot change together */
-    cmdSz = fwtpm_build_set_cc_audit(TPM_ALG_SHA1, TPM_CC_GetTime, 0);
-    rspSize = 0;
-    rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
-    AssertIntEQ(rc, TPM_RC_SUCCESS);
-    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    if (altHash != TPM_ALG_NULL) {
+        cmdSz = fwtpm_build_set_cc_audit(altHash, TPM_CC_GetTime, 0);
+        rspSize = 0;
+        rc = FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(rc, TPM_RC_SUCCESS);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    }
 
     /* The first audited command started a new digest: counter 1 */
     fwtpm_audit_get_random(&ctx);
@@ -41699,7 +41843,10 @@ static int BuildKeyedHashPublic(byte* pub, UINT32 attributes, int hmac)
  * parameter 2 of both commands. */
 static void test_fwtpm_x509sign_load_import(void)
 {
-    static const UINT32 cc[] = { TPM_CC_LoadExternal, TPM_CC_Import,
+    static const UINT32 cc[] = { TPM_CC_LoadExternal,
+#ifndef FWTPM_NO_KEY_MIGRATION
+        TPM_CC_Import,
+#endif
         TPM_CC_Load };
     FWTPM_CTX ctx;
     UINT32 keyH, parentH;
@@ -44312,6 +44459,7 @@ static void test_fwtpm_nv_persistent_without_public_only_flag(void)
         }
     }
     obj->privKeySize = 0;
+    obj->privKeyPrime = 0;
     recPos = ctx.nvWritePos;
     AssertIntEQ(FWTPM_NV_SavePersistent(&ctx, slot), 0);
     obj = NvReloadPersistentWithoutFlag(&ctx, recPos, persH);
@@ -45168,23 +45316,31 @@ static void AllocFailSweep(FWTPM_CTX* ctx, int cmdSz, int memAllocs)
 static void test_fwtpm_handler_alloc_failure(void)
 {
     FWTPM_CTX ctx;
+#ifndef FWTPM_NO_ATTESTATION
     FWTPM_Session* sess;
-    UINT32 primaryH, keyH, childH, sessH;
-    byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
-    byte saved[MAX_CONTEXT_SIZE];
+    UINT32 sessH;
     byte digest[WC_SHA256_DIGEST_SIZE];
     byte r[32], s[32];
+#endif
+    UINT32 primaryH, keyH, childH;
+    byte blobs[sizeof(TPM2B_PRIVATE) + sizeof(TPM2B_PUBLIC)];
+    byte saved[MAX_CONTEXT_SIZE];
     int cmdSz, pos, blobSz, savedSz, rspSize = 0;
     int i, j, n;
 
     memset(&ctx, 0, sizeof(ctx));
-    memset(digest, 0x3C, sizeof(digest));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
     primaryH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
     AssertIntNE(primaryH, 0);
+#ifndef FWTPM_NO_ATTESTATION
+    memset(digest, 0x3C, sizeof(digest));
     /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|sign */
     keyH = CreateEccSignPrimaryScheme(&ctx, 0x00040472, TPM_ALG_ECDSA,
         TPM_ALG_SHA256);
+#else
+    /* The signing key helpers need attestation: load the primary instead */
+    keyH = primaryH;
+#endif
 
     /* CreatePrimary and Create: up to the creationTicket */
     cmdSz = BuildCreatePrimaryCmd(gCmd, TPM_ALG_ECC);
@@ -45235,6 +45391,7 @@ static void test_fwtpm_handler_alloc_failure(void)
     AllocFailSweep(&ctx, pos, 3);
     FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
 
+#ifndef FWTPM_NO_ATTESTATION
     /* VerifySignature: signature */
     AssertIntEQ(SendEccSign(&ctx, keyH, TPM_ALG_NULL, TPM_ALG_NULL, digest,
         sizeof(digest), r, s), TPM_RC_SUCCESS);
@@ -45287,6 +45444,7 @@ static void test_fwtpm_handler_alloc_failure(void)
     PutU32BE(gCmd + 2, (UINT32)pos);
     AllocFailSweep(&ctx, pos, 2);
     AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE), sessH);
+#endif /* !FWTPM_NO_ATTESTATION */
 
     /* ContextLoad of an object: a load that fails leaves none of the key in
      * the key buffer of the slot it took */
@@ -45322,8 +45480,10 @@ static void test_fwtpm_handler_alloc_failure(void)
     AssertIntGT(n, 1);
     FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
 
+#ifndef FWTPM_NO_ATTESTATION
     FlushHandle(&ctx, sessH);
     FlushHandle(&ctx, keyH);
+#endif
     FlushHandle(&ctx, primaryH);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("Handler allocation failure:", 0);
@@ -48462,16 +48622,24 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #ifdef WOLFTPM_V185
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_create_primary_mlkem();
+#endif /* WOLFTPM_MLKEM */
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_create_primary_mldsa();
-#ifndef WOLFTPM_HASH_MLDSA
+#endif /* WOLFTPM_MLDSA */
+#if defined(WOLFTPM_MLDSA) && !defined(WOLFTPM_HASH_MLDSA)
     test_fwtpm_hash_mldsa_disabled();
-#endif /* !WOLFTPM_HASH_MLDSA */
+#endif /* WOLFTPM_MLDSA && !WOLFTPM_HASH_MLDSA */
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     test_fwtpm_create_limited_attrs();
 #endif
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_create_loaded_mldsa();
+#endif /* WOLFTPM_MLDSA */
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_create_loaded_mlkem();
+#endif /* WOLFTPM_MLKEM */
 #if defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     test_fwtpm_mlkem_roundtrip();
 #endif /* WOLFTPM_MLKEM_ENCAP && WOLFTPM_MLKEM_DECAP */
@@ -48483,7 +48651,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
     test_fwtpm_ecc_dhkem_unsupported();
 #endif
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_encseed_decseed_mlkem_roundtrip();
+#endif /* WOLFTPM_MLKEM */
 #if defined(WOLFTPM_MLKEM) && !defined(FWTPM_NO_CREDENTIAL)
     test_fwtpm_mlkem_credential_roundtrip();
     test_fwtpm_mlkem_activatecredential_tampered_rejected();
@@ -48519,6 +48689,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
     test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECDSA);
 #ifndef FWTPM_NO_ECSCHNORR
     test_fwtpm_signdigest_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
@@ -48527,33 +48698,48 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifndef FWTPM_NO_ECSCHNORR
     test_fwtpm_signsequence_classical_ecc_roundtrip(TPM_ALG_ECSCHNORR);
 #endif
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
     test_fwtpm_signdigest_null_scheme_rejected();
     test_fwtpm_signsequencestart_null_scheme_rejected();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 #ifdef WOLFTPM_MLDSA_VERIFY
+#ifdef HAVE_ECC
     test_fwtpm_verifydigestsig_scheme_mismatch_rejected();
     test_fwtpm_verifydigestsig_digest_size_mismatch();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
     test_fwtpm_signdigest_digest_size_mismatch();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
     test_fwtpm_signdigest_classical_rsa_roundtrip();
     test_fwtpm_signsequence_classical_rsa_roundtrip();
+#endif
     test_fwtpm_signsequence_hmac_roundtrip();
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #ifdef WOLFTPM_MLDSA_SIGN
+#ifdef HAVE_ECC
     test_fwtpm_signsequence_handle_auth_required();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN */
 #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+#ifdef HAVE_ECC
     test_fwtpm_verifysequence_long_message();
+#endif /* HAVE_ECC */
 #endif /* WOLFTPM_MLDSA_SIGN && WOLFTPM_MLDSA_VERIFY */
 #if defined(FWTPM_HAVE_DHKEM) && defined(WOLFTPM_MLKEM_ENCAP) && \
     defined(WOLFTPM_MLKEM_DECAP)
+#ifdef WOLFSSL_SHA384
     test_fwtpm_ecc_dhkem_p384_roundtrip();
-#ifdef FWTPM_HAVE_ECC521
+#endif
+#if defined(FWTPM_HAVE_ECC521) && defined(WOLFSSL_SHA512)
     test_fwtpm_ecc_dhkem_p521_roundtrip();
 #endif
 #endif
@@ -48571,11 +48757,17 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_mlkem_nist_kat_encap();
     test_fwtpm_mlkem_wolfssl_keygen_kat();
 #endif
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_mldsa_loadexternal_verify();
+#endif /* WOLFTPM_MLDSA */
     test_fwtpm_loadexternal_ml_validation();
     test_fwtpm_createloaded_ml_validation();
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_mldsa_primary_determinism();
+#endif /* WOLFTPM_MLDSA */
+#ifdef WOLFTPM_MLKEM
     test_fwtpm_mlkem_primary_determinism();
+#endif /* WOLFTPM_MLKEM */
     test_fwtpm_getcap_pqc();
 #ifdef WOLFTPM_MLKEM
     test_fwtpm_testparms_mlkem();
@@ -48623,8 +48815,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef WOLFTPM_MLDSA_SIGN
     test_fwtpm_sequenceupdate_neg();
 #endif /* WOLFTPM_MLDSA_SIGN */
+#ifdef WOLFTPM_MLDSA
     test_fwtpm_create_primary_mldsa_extmu_returns_ext_mu();
     test_fwtpm_testparms_mldsa_extmu_returns_ext_mu();
+#endif /* WOLFTPM_MLDSA */
 #if defined(WOLFTPM_HASH_MLDSA) && defined(WOLFTPM_MLDSA_SIGN)
     test_fwtpm_signdigest_wrong_digest_size_returns_size();
 #endif /* WOLFTPM_HASH_MLDSA && WOLFTPM_MLDSA_SIGN */
@@ -48680,7 +48874,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_signseqcomplete_wrong_key_frees_slot();
 #endif /* WOLFTPM_MLDSA_SIGN */
 #endif /* WOLFTPM_HASH_MLDSA */
-#ifndef FWTPM_NO_NV
+#if defined(WOLFTPM_MLDSA) && !defined(FWTPM_NO_NV)
     test_fwtpm_pqc_nv_persistence();
 #endif
 #ifdef WOLFTPM_MLDSA_SIGN
@@ -48950,7 +49144,9 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_semantic_entry_skipped();
     test_fwtpm_nv_counter();
 #ifndef FWTPM_NO_ATTESTATION
+#if defined(HAVE_ECC) || (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN))
     test_fwtpm_nv_certify_digest_mode();
+#endif
 #ifdef HAVE_ECC
     test_fwtpm_quote_ecdaa_scheme();
     test_fwtpm_sign_ecdaa_scheme();

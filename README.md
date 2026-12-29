@@ -162,7 +162,7 @@ The full wolfTPM manual is published at
 
 * [Post-Quantum](https://www.wolfssl.com/documentation/manuals/wolftpm/post-quantum.html): ML-DSA, ML-KEM, PQC TLS 1.3, and the SealSQ QVault
 * [SPDM](https://www.wolfssl.com/documentation/manuals/wolftpm/spdm.html): encrypted TPM sessions over the TCG SPDM binding
-* [Firmware TPM](https://www.wolfssl.com/documentation/manuals/wolftpm/fwtpm/overview.html): the wolfCrypt firmware TPM (overview, building, usage, HAL and porting, post-quantum, and SPDM)
+* [Firmware TPM](https://www.wolfssl.com/documentation/manuals/wolftpm/fwtpm/overview.html): the wolfCrypt firmware TPM (overview, building, usage, HAL and porting, security, post-quantum, and SPDM)
 
 **Wrappers and integrations**
 

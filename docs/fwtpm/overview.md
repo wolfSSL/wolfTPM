@@ -428,6 +428,7 @@ Hierarchy seeds are managed by `ChangePPS` (platform) and `ChangeEPS` (endorseme
 - [Building](building.md)
 - [Usage](usage.md)
 - [HAL and Porting](hal-and-porting.md)
+- [Security](security.md)
 - [Post-Quantum Support](post-quantum.md)
 - [SPDM Responder](spdm.md)
 - [Post-Quantum (library-wide)](../post-quantum.md)

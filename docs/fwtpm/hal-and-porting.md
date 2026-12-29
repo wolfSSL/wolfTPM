@@ -367,5 +367,6 @@ See the STM32 port in wolftpm-examples for a complete reference implementation.
 - [Overview](overview.md)
 - [Building](building.md)
 - [Usage](usage.md)
+- [Security](security.md)
 - [Post-Quantum Support](post-quantum.md)
 - [SPDM Responder](spdm.md)
