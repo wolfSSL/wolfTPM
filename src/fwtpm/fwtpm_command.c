@@ -10276,6 +10276,10 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             TPM_RC_P | TPM_RC_2);
     }
 #ifdef HAVE_ECC
+    if (rc == 0 && inPublic->publicArea.type == TPM_ALG_ECC) {
+        rc = FwRcAddIndex(FwTestKeyParms(TPM_ALG_ECC,
+            &inPublic->publicArea.parameters), TPM_RC_P | TPM_RC_2);
+    }
     /* The coordinates of a public-only ECC key are curve sized */
     if (rc == 0 && inPrivSize == 0 &&
             inPublic->publicArea.type == TPM_ALG_ECC) {
