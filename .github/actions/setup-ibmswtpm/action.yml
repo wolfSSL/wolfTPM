@@ -92,3 +92,8 @@ runs:
         else
           make
         fi
+
+    # The cache is saved after the job's tests, so it can hold used TPM state.
+    - name: Remove saved TPM state
+      shell: bash
+      run: rm -f ibmswtpm2/src/NVChip
