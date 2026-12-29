@@ -22651,11 +22651,11 @@ static void test_fwtpm_loadexternal_keyedhash(void)
 }
 
 #ifdef HAVE_ECC
-/* LoadExternal of a P-256 key, public only when d is NULL. sensType is the
+/* LoadExternal of an ECC key, public only when d is NULL. sensType is the
  * sensitiveType sent with d. */
 static TPM_RC SendLoadExternalEccType(FWTPM_CTX* ctx, UINT16 sensType,
-    UINT32 attributes, const byte* x, UINT16 xSz, const byte* y, UINT16 ySz,
-    const byte* d, UINT16 dSz, UINT32* handle)
+    UINT16 curve, UINT32 attributes, const byte* x, UINT16 xSz, const byte* y,
+    UINT16 ySz, const byte* d, UINT16 dSz, UINT32* handle)
 {
     int pos, privStart, pubStart, rspSize = 0;
 
@@ -22678,7 +22678,7 @@ static TPM_RC SendLoadExternalEccType(FWTPM_CTX* ctx, UINT16 sensType,
     PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* symmetric */
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* scheme */
-    PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+    PutU16BE(gCmd + pos, curve); pos += 2;
     PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2; /* kdf */
     PutU16BE(gCmd + pos, xSz); pos += 2;
     memcpy(gCmd + pos, x, xSz); pos += xSz;
@@ -22698,8 +22698,8 @@ static TPM_RC SendLoadExternalEcc(FWTPM_CTX* ctx, UINT32 attributes,
     const byte* x, UINT16 xSz, const byte* y, UINT16 ySz,
     const byte* d, UINT16 dSz, UINT32* handle)
 {
-    return SendLoadExternalEccType(ctx, TPM_ALG_ECC, attributes, x, xSz, y,
-        ySz, d, dSz, handle);
+    return SendLoadExternalEccType(ctx, TPM_ALG_ECC, TPM_ECC_NIST_P256,
+        attributes, x, xSz, y, ySz, d, dSz, handle);
 }
 
 /* Make a P-256 key whose x coordinate (wantX) or private scalar starts with
@@ -22811,9 +22811,9 @@ static void test_fwtpm_loadexternal_sensitive_type(void)
 
     /* userWithAuth | sign */
     for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
-        AssertIntEQ(SendLoadExternalEccType(&ctx, types[i], 0x00040040, x,
-            (UINT16)xSz, y, (UINT16)ySz, d, (UINT16)dSz, &keyH),
-            TPM_RC_TYPE | TPM_RC_P | TPM_RC_1);
+        AssertIntEQ(SendLoadExternalEccType(&ctx, types[i],
+            TPM_ECC_NIST_P256, 0x00040040, x, (UINT16)xSz, y, (UINT16)ySz, d,
+            (UINT16)dSz, &keyH), TPM_RC_TYPE | TPM_RC_P | TPM_RC_1);
     }
     AssertIntEQ(SendLoadExternalEcc(&ctx, 0x00040040, x, (UINT16)xSz, y,
         (UINT16)ySz, d, (UINT16)dSz, &keyH), TPM_RC_SUCCESS);
@@ -22821,6 +22821,38 @@ static void test_fwtpm_loadexternal_sensitive_type(void)
     FlushHandle(&ctx, keyH);
     FWTPM_Cleanup(&ctx);
     fwtpm_pass("LoadExternal sensitive type matches public:", 0);
+}
+
+/* An external key on a curve that is not implemented is refused, with and
+ * without its private part. */
+static void test_fwtpm_loadexternal_curve(void)
+{
+    /* TPM_ECC_NONE, an unassigned value and a curve left out */
+    static const UINT16 curves[] = {
+        TPM_ECC_NONE, 0x7777, TPM_ECC_NIST_P192
+    };
+    FWTPM_CTX ctx;
+    byte x[32], y[32], d[32];
+    size_t i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    memset(x, 1, sizeof(x));
+    memset(y, 2, sizeof(y));
+    memset(d, 3, sizeof(d));
+
+    /* userWithAuth | sign */
+    for (i = 0; i < sizeof(curves) / sizeof(curves[0]); i++) {
+        AssertIntEQ(SendLoadExternalEccType(&ctx, TPM_ALG_ECC, curves[i],
+            0x00040040, x, sizeof(x), y, sizeof(y), NULL, 0, NULL),
+            TPM_RC_CURVE | TPM_RC_P | TPM_RC_2);
+        AssertIntEQ(SendLoadExternalEccType(&ctx, TPM_ALG_ECC, curves[i],
+            0x00040040, x, sizeof(x), y, sizeof(y), d, sizeof(d), NULL),
+            TPM_RC_CURVE | TPM_RC_P | TPM_RC_2);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("LoadExternal unsupported ECC curve (CURVE):", 0);
 }
 
 #ifndef FWTPM_NO_ECDH
@@ -48915,6 +48947,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef HAVE_ECC
     test_fwtpm_ecc_private_binding();
     test_fwtpm_loadexternal_sensitive_type();
+    test_fwtpm_loadexternal_curve();
 #endif
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN) && \
     !defined(FWTPM_NO_CREDENTIAL)
