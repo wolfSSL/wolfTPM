@@ -39855,8 +39855,9 @@ static int mock_nv_write_failnth_commit(void* c, word32 off, const byte* buf,
 
 /* Startup(CLEAR) after Shutdown(STATE) is a TPM Restart, also when it only
  * succeeds on a retry: the commits end the resume, delete the NULL primary,
- * clear platformAuth, clear the PCR authValues and save the counters. A power
- * cycle that keeps the context makes the retry a TPM Reset. */
+ * clear platformAuth, clear the PCR authValues and save the counters. An
+ * orderly NV counter keeps its value. A power cycle that keeps the context
+ * makes the retry a TPM Reset, and not an orderly one. */
 static void test_fwtpm_nv_restart_retry(void)
 {
 #if !defined(FWTPM_NO_NV) && defined(HAVE_ECC)
@@ -39864,6 +39865,7 @@ static void test_fwtpm_nv_restart_retry(void)
     FWTPM_NV_HAL hal;
     static const byte pcrAuth[] = { 'p', 'c', 'r' };
     UINT32 resetCount, restartCount;
+    UINT32 index = 0x01500003;
     int i, pos, rspSize;
 
     for (i = 1; i <= 6; i++) {
@@ -39885,6 +39887,14 @@ static void test_fwtpm_nv_restart_retry(void)
         AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
         AssertIntEQ(SendPcrSetAuthValue(&ctx, FW_TEST_PCR, NULL, 0, pcrAuth,
             (int)sizeof(pcrAuth)), TPM_RC_SUCCESS);
+        pos = BuildNvDefineCmd(gCmd, index, 8, TPMA_NV_OWNERWRITE |
+            TPMA_NV_OWNERREAD | TPMA_NV_NO_DA | TPMA_NV_ORDERLY |
+            ((UINT32)TPM_NT_COUNTER << 4));
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_increment(&ctx, index), TPM_RC_SUCCESS);
+        AssertIntEQ(persistence_counter(&ctx), 2);
         AssertIntEQ(SendShutdown(&ctx, TPM_SU_STATE), TPM_RC_SUCCESS);
 
         test_fwtpm_power_cut(&ctx);
@@ -39914,6 +39924,7 @@ static void test_fwtpm_nv_restart_retry(void)
         AssertIntEQ(ctx.pcrAuth[FW_TEST_PCR].size, 0);
         AssertIntEQ(ctx.resetCount, resetCount);
         AssertIntEQ(ctx.restartCount, (i == 6) ? 0 : restartCount + 1);
+        AssertIntEQ(persistence_counter(&ctx), (i == 6) ? 3 : 2);
 
         /* The next one without a Shutdown is a Reset again */
         test_fwtpm_power_cut(&ctx);
@@ -39923,6 +39934,7 @@ static void test_fwtpm_nv_restart_retry(void)
         AssertIntEQ(SendStartupType(&ctx, TPM_SU_CLEAR), TPM_RC_SUCCESS);
         AssertIntEQ(ctx.resetCount, resetCount + 1);
         AssertIntEQ(ctx.restartCount, 0);
+        AssertIntEQ(persistence_counter(&ctx), 3);
         FWTPM_Cleanup(&ctx);
     }
 

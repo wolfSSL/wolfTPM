@@ -1061,6 +1061,7 @@ typedef struct FWTPM_CTX {
     int shutdownStateSaved;     /* Previous Shutdown(STATE), persisted */
     int restartPending;         /* A failed Startup(CLEAR) consumed the saved
                                  * state: the next one is still a Restart */
+    int restartOrderly;         /* nvOrderly before that Startup */
     int pendingClear;           /* Deferred clear (after response auth) */
     int disableClear;           /* ClearControl: 1 = Clear is disabled */
     int globalNvWriteLock;      /* NV flag of an older image: GLOBALLOCK

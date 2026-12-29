@@ -1679,6 +1679,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         }
         if (ctx->restartPending) {
             stateShutdown = 1;
+            wasOrderly = ctx->restartOrderly;
         }
     }
 
@@ -1738,6 +1739,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 return rc;
             }
             ctx->restartPending = 1;
+            ctx->restartOrderly = wasOrderly;
         }
 
         if (startupType == TPM_SU_CLEAR) {
