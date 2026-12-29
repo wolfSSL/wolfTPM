@@ -41,6 +41,7 @@
 
 #include <wolftpm/fwtpm/fwtpm.h>
 #include <wolftpm/fwtpm/fwtpm_nv.h>
+#include <wolftpm/fwtpm/fwtpm_crypto.h>
 
 #include <wolfssl/wolfcrypt/hmac.h>
 
@@ -1290,6 +1291,11 @@ static int FwNvUnmarshalObject(const byte* buf, word32* pos, word32 maxSz,
         obj->privKeySize = (int)privSz;
         obj->privKey = (byte*)buf + *pos;
         *pos += privSz;
+    #ifdef FWTPM_HAVE_X25519
+        if (!FwX25519StoredOk(&obj->pub, obj->privKeySize)) {
+            skipEntry = 1;
+        }
+    #endif
     }
     if (rc == 0) {
         rc = FwNvUnmarshalName(buf, pos, maxSz, &obj->name);
@@ -1406,6 +1412,13 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
         cache->privKeySize = (int)privSz;
         cache->privKey = (byte*)buf + *pos;
         *pos += privSz;
+    #ifdef FWTPM_HAVE_X25519
+        /* A primary key always has its private key */
+        if (FwIsX25519(&cache->pub) &&
+                cache->privKeySize != CURVE25519_KEYSIZE) {
+            skipEntry = 1;
+        }
+    #endif
     }
     if (rc == 0) {
         if (skipEntry) {

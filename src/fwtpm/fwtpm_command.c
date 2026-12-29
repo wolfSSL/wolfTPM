@@ -674,15 +674,50 @@ static TPM_RC FwPublicSelectorRc(const TPMT_PUBLIC* area, int* pos)
 /* TPMA_OBJECT bits 0, 3, 15:12 and 31:20 are reserved (Part 2 Sec.8.3) */
 #define FWTPM_OBJECT_RESERVED_ATTR_MASK 0xFFF0F009UL
 
+#ifdef FWTPM_HAVE_X25519
+/* The parser cuts x to its buffer and passes over bytes after y, either of
+ * which can leave a valid X25519 public area. pos is the KDF scheme. */
+static TPM_RC FwX25519CheckPublicSize(const TPM2_Packet* cmd,
+    const TPMT_PUBLIC* pub, int pos)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    UINT16 xSz = 0;
+    UINT16 ySz = 0;
+
+    pos += (pub->parameters.eccDetail.kdf.scheme == TPM_ALG_NULL) ? 2 : 4;
+    if (pos + 2 <= cmd->pos) {
+        xSz = FwLoadU16BE(cmd->buf + pos);
+    }
+    pos += 2 + xSz;
+    if (pos + 2 <= cmd->pos) {
+        ySz = FwLoadU16BE(cmd->buf + pos);
+    }
+    if (xSz > sizeof(pub->unique.ecc.x.buffer) ||
+            ySz > sizeof(pub->unique.ecc.y.buffer) ||
+            pos + 2 + ySz != cmd->pos) {
+        rc = TPM_RC_SIZE;
+    }
+    return rc;
+}
+#endif
+
 static TPM_RC FwParsePublic(TPM2_Packet* cmd, TPM2B_PUBLIC* pub,
     TPM_RC index)
 {
     int selPos = cmd->pos + 2;
+    TPM_RC selRc;
     TPM_RC rc;
 
     TPM2_Packet_ParsePublic(cmd, pub);
-    rc = FwPublicSelectorRc(&pub->publicArea, &selPos);
-    rc = FwSelectorRead(cmd, selPos, rc, index);
+    selRc = FwPublicSelectorRc(&pub->publicArea, &selPos);
+    rc = FwSelectorRead(cmd, selPos, selRc, index);
+#ifdef FWTPM_HAVE_X25519
+    /* selPos is the KDF only when every selector is supported */
+    if (rc == 0 && selRc == 0 && FwIsX25519(&pub->publicArea)) {
+        rc = FwRcAddIndex(FwX25519CheckPublicSize(cmd, &pub->publicArea,
+            selPos), TPM_RC_P | index);
+    }
+#endif
     if (rc == 0 && (pub->publicArea.objectAttributes &
             FWTPM_OBJECT_RESERVED_ATTR_MASK) != 0) {
         rc = TPM_RC_RESERVED_BITS | TPM_RC_P | index;
@@ -2353,6 +2388,9 @@ static const FWTPM_ECC_CURVE_INFO gFwEccCurves[] = {
 #ifdef FWTPM_HAVE_ECC521
     { TPM_ECC_NIST_P521, 521 },
 #endif
+#ifdef FWTPM_HAVE_X25519
+    { TPM_ECC_CURVE_25519, 256 },
+#endif
 };
 
 static const FWTPM_ECC_CURVE_INFO* FwGetEccCurveInfo(UINT16 curve)
@@ -2387,6 +2425,16 @@ static const ecc_set_type* FwGetEccCurveParams(UINT16 curve)
         return NULL;
     }
     return wc_ecc_get_curve_params(curveIdx);
+}
+
+static int FwEccCurveSupported(UINT16 curve)
+{
+#ifdef FWTPM_HAVE_X25519
+    if (curve == TPM_ECC_CURVE_25519) {
+        return 1;
+    }
+#endif
+    return FwGetEccCurveParams(curve) != NULL;
 }
 #endif /* HAVE_ECC */
 
@@ -3285,7 +3333,7 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             for (i = 0; i < (UINT32)(sizeof(gFwEccCurves) /
                     sizeof(gFwEccCurves[0])); i++) {
                 if ((UINT32)gFwEccCurves[i].tpmCurve >= property &&
-                    FwGetEccCurveParams(gFwEccCurves[i].tpmCurve) != NULL) {
+                    FwEccCurveSupported(gFwEccCurves[i].tpmCurve)) {
                     if (count < propertyCount) {
                         TPM2_Packet_AppendU16(rsp,
                             gFwEccCurves[i].tpmCurve);
@@ -3563,6 +3611,29 @@ static TPM_RC FwTestKdfScheme(const TPMT_KDF_SCHEME* kdf)
 }
 #endif /* HAVE_ECC */
 
+#ifdef FWTPM_HAVE_X25519
+/* An X25519 key names TPM_ALG_ECDH as its scheme (Part 2 Sec.12.2.3.6), and
+ * has no KDF. A storage key has no scheme, and is not implemented on this
+ * curve. */
+static TPM_RC FwTestX25519Parms(const TPMS_ECC_PARMS* ecc)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+
+    if (ecc->scheme.scheme == TPM_ALG_NULL &&
+            ecc->symmetric.algorithm != TPM_ALG_NULL) {
+        rc = TPM_RC_CURVE;
+    }
+    else if (ecc->scheme.scheme != TPM_ALG_ECDH ||
+            ecc->symmetric.algorithm != TPM_ALG_NULL) {
+        rc = TPM_RC_SCHEME;
+    }
+    else if (ecc->kdf.scheme != TPM_ALG_NULL) {
+        rc = TPM_RC_KDF;
+    }
+    return rc;
+}
+#endif /* FWTPM_HAVE_X25519 */
+
 /* Reject an RSA key size or ECC curve this build cannot generate, and an RSA
  * exponent that is even or below 3. TPMI_RSA_KEY_BITS has no default encoding
  * and must describe a size the public and private buffers can hold. */
@@ -3585,6 +3656,9 @@ static TPM_RC FwTestKeyParms(UINT16 type, const TPMU_PUBLIC_PARMS* params)
 #endif
 #ifdef HAVE_ECC
     if (type == TPM_ALG_ECC &&
+        #ifdef FWTPM_HAVE_X25519
+            params->eccDetail.curveID != TPM_ECC_CURVE_25519 &&
+        #endif
             FwGetWcCurveId(params->eccDetail.curveID) < 0) {
         return TPM_RC_CURVE;
     }
@@ -3688,6 +3762,11 @@ static TPM_RC FwTestPublicParms(TPM2_Packet* cmd, UINT16 algType)
         if (rc == 0) {
             rc = FwTestKdfScheme(&params.eccDetail.kdf);
         }
+    #ifdef FWTPM_HAVE_X25519
+        if (rc == 0 && params.eccDetail.curveID == TPM_ECC_CURVE_25519) {
+            rc = FwTestX25519Parms(&params.eccDetail);
+        }
+    #endif
     }
 #endif
     else {
@@ -3895,6 +3974,11 @@ static TPM_RC FwValidateAsymScheme(const TPMT_PUBLIC* pub)
                 TPM_ALG_NULL)) {
         rc = TPM_RC_SYMMETRIC;
     }
+#ifdef FWTPM_HAVE_X25519
+    if (rc == 0 && FwIsX25519(pub)) {
+        rc = FwTestX25519Parms(&pub->parameters.eccDetail);
+    }
+#endif
     return rc;
 }
 
@@ -6039,6 +6123,15 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #ifdef HAVE_ECC
             case TPM_ALG_ECC: {
                 int derSz = 0;
+            #ifdef FWTPM_HAVE_X25519
+                if (FwIsX25519(&inPublic->publicArea)) {
+                    rc = FwX25519DerivePrimaryKey(&inPublic->publicArea, seed,
+                        sensData, sensDataSize, &ctx->rng,
+                        &obj->pub.unique.ecc, obj->privKey,
+                        FWTPM_MAX_PRIVKEY_DER, &obj->privKeySize);
+                    break;
+                }
+            #endif
                 rc = FwDeriveEccPrimaryKey(inPublic->publicArea.nameAlg,
                     seed, hashUnique, hashUniqueSz,
                     inPublic->publicArea.parameters.eccDetail.curveID,
@@ -7521,6 +7614,11 @@ static TPM_RC FwRestoreObjectContext(FWTPM_CTX* ctx, byte* plain,
             rc = TPM_RC_INTEGRITY;
         }
     }
+#ifdef FWTPM_HAVE_X25519
+    if (rc == 0 && !FwX25519StoredOk(&pub->publicArea, privateSz)) {
+        rc = TPM_RC_KEY_SIZE;
+    }
+#endif
     if (rc == 0) {
         obj = FwAllocObject(ctx, loadedHandle);
         if (obj == NULL) {
@@ -9460,6 +9558,14 @@ static TPM_RC FwCmd_Create(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #endif /* !NO_RSA */
 #ifdef HAVE_ECC
             case TPM_ALG_ECC: {
+            #ifdef FWTPM_HAVE_X25519
+                if (FwIsX25519(&inPublic->publicArea)) {
+                    rc = FwX25519GenerateKey(&ctx->rng,
+                        &inPublic->publicArea.unique.ecc, privKeyDer,
+                        FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz);
+                    break;
+                }
+            #endif
                 rc = FwGenerateEccKey(&ctx->rng,
                     inPublic->publicArea.parameters.eccDetail.curveID,
                     &inPublic->publicArea.unique.ecc,
@@ -9992,6 +10098,21 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             &obj->privKeySize, NULL);
         TPM2_ForceZero(scalar, sizeof(scalar));
     }
+    if (rc == 0 && sensitiveType == TPM_ALG_ECC) {
+        rc = FwRcAddIndex(FwTestKeyParms(TPM_ALG_ECC,
+            &inPublic->publicArea.parameters), TPM_RC_P | TPM_RC_2);
+    }
+#endif
+#ifdef FWTPM_HAVE_X25519
+    if (rc == 0 && FwIsX25519(&inPublic->publicArea)) {
+        rc = FwRcAddIndex(FwTestX25519Parms(
+            &inPublic->publicArea.parameters.eccDetail), TPM_RC_P | TPM_RC_2);
+        if (rc == 0) {
+            rc = FwX25519KeyFromScalar(&inPublic->publicArea, obj->privKey,
+                (word32)obj->privKeySize, &ctx->rng, obj->privKey,
+                FWTPM_MAX_PRIVKEY_DER, &obj->privKeySize);
+        }
+    }
 #endif
 
     /* --- Build response --- */
@@ -10292,6 +10413,12 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwRcAddIndex(FwTestKeyParms(TPM_ALG_ECC,
             &inPublic->publicArea.parameters), TPM_RC_P | TPM_RC_2);
     }
+#ifdef FWTPM_HAVE_X25519
+    if (rc == 0 && FwIsX25519(&inPublic->publicArea)) {
+        rc = FwRcAddIndex(FwX25519CheckPoint(
+            &inPublic->publicArea.unique.ecc), TPM_RC_P | TPM_RC_2);
+    }
+#endif
     /* The coordinates of a public-only ECC key are curve sized */
     if (rc == 0 && inPrivSize == 0 &&
             inPublic->publicArea.type == TPM_ALG_ECC) {
@@ -10349,6 +10476,12 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             privKeyDerSz = (int)qSz;
         }
     }
+#ifdef FWTPM_HAVE_X25519
+    else if (rc == 0 && inPrivSize > 0 && FwIsX25519(&inPublic->publicArea)) {
+        rc = FwX25519KeyFromScalar(&inPublic->publicArea, qBuf, qSz,
+            &ctx->rng, privKeyDer, FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz);
+    }
+#endif
 #ifdef HAVE_ECC
     else if (rc == 0 && inPrivSize > 0 && sensitiveType == TPM_ALG_ECC &&
             qSz > 0) {
@@ -10568,7 +10701,11 @@ static TPM_RC FwDupMarshalSensitive(const FWTPM_Object* obj, byte* buf,
     }
 #endif
 #ifdef HAVE_ECC
-    if (rc == 0 && obj->pub.type == TPM_ALG_ECC) {
+    if (rc == 0 && obj->pub.type == TPM_ALG_ECC
+        #ifdef FWTPM_HAVE_X25519
+            && !FwIsX25519(&obj->pub)
+        #endif
+            ) {
         word32 dSz = (word32)FWTPM_MAX_DER_SIG_BUF;
         FWTPM_DECLARE_VAR(eccKey, ecc_key);
         FWTPM_ALLOC_VAR(eccKey, ecc_key);
@@ -11216,7 +11353,11 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             sensSeed, sensSeedSz, primeBuf, primeSz,
             privKeyDer, (int)FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz);
     }
-    else if (rc == 0 && primeSz > 0) {
+    else if (rc == 0 && (primeSz > 0
+        #ifdef FWTPM_HAVE_X25519
+            || FwIsX25519(&objectPublic->publicArea)
+        #endif
+            )) {
         rc = FwImportReconstructKey(objectPublic, sensType,
             primeBuf, primeSz,
             privKeyDer, (int)FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz, &ctx->rng);
@@ -11871,6 +12012,14 @@ static TPM_RC FwCmd_CreateLoaded(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 #endif /* !NO_RSA */
 #ifdef HAVE_ECC
             case TPM_ALG_ECC: {
+            #ifdef FWTPM_HAVE_X25519
+                if (FwIsX25519(&inPublic->publicArea)) {
+                    rc = FwX25519GenerateKey(&ctx->rng,
+                        &inPublic->publicArea.unique.ecc, privKeyDer,
+                        FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz);
+                    break;
+                }
+            #endif
                 rc = FwGenerateEccKey(&ctx->rng,
                     inPublic->publicArea.parameters.eccDetail.curveID,
                     &inPublic->publicArea.unique.ecc,
@@ -14054,9 +14203,12 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     word32 qxSz, qySz;
     int paramSzPos;
     int markPos;
-
-    FWTPM_ALLOC_VAR(pubKey, ecc_key);
-    FWTPM_ALLOC_VAR(ephKey, ecc_key);
+    int x25519 = 0;
+#ifdef FWTPM_HAVE_X25519
+    TPMS_ECC_POINT ephPub;
+    byte ephPriv[CURVE25519_KEYSIZE];
+    int ephPrivSz = 0;
+#endif
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -14087,15 +14239,41 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         curveId = obj->pub.parameters.eccDetail.curveID;
+    #ifdef FWTPM_HAVE_X25519
+        x25519 = FwIsX25519(&obj->pub);
+    #endif
         wcCurve = FwGetWcCurveId(curveId);
         keySz = FwGetEccKeySize(curveId);
-        if (wcCurve < 0 || keySz == 0) {
+        if (!x25519 && (wcCurve < 0 || keySz == 0)) {
             rc = TPM_RC_CURVE;
         }
     }
 
+#ifdef FWTPM_HAVE_X25519
+    if (rc == 0 && x25519) {
+        rc = FwX25519GenerateKey(&ctx->rng, &ephPub, ephPriv,
+            (int)sizeof(ephPriv), &ephPrivSz);
+        if (rc == 0) {
+            zSz = (word32)sizeof(zBuf);
+            rc = FwX25519SharedSecret(&ctx->rng, ephPriv, ephPrivSz,
+                &obj->pub.unique.ecc, zBuf, &zSz);
+        }
+        if (rc == 0) {
+            XMEMCPY(qxBuf, ephPub.x.buffer, ephPub.x.size);
+            qxSz = ephPub.x.size;
+            qySz = 0;
+        }
+        TPM2_ForceZero(ephPriv, sizeof(ephPriv));
+    }
+#endif
+
+    if (rc == 0 && !x25519) {
+        FWTPM_ALLOC_VAR(pubKey, ecc_key);
+        FWTPM_ALLOC_VAR(ephKey, ecc_key);
+    }
+
     /* Import the TPM key's public point */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = FwImportEccPubFromPublic(&obj->pub, pubKey);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
@@ -14106,7 +14284,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Generate ephemeral key */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = wc_ecc_init(ephKey);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
@@ -14116,7 +14294,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             wc_ecc_set_rng(ephKey, &ctx->rng);
         }
     }
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = wc_ecc_make_key_ex(&ctx->rng, keySz, ephKey, wcCurve);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
@@ -14124,7 +14302,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Compute shared secret Z = ephPriv * pubKey */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         zSz = (word32)sizeof(zBuf);
         PRIVATE_KEY_UNLOCK();
         rc = wc_ecc_shared_secret(ephKey, pubKey, zBuf, &zSz);
@@ -14135,7 +14313,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Export ephemeral public key */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         qxSz = (word32)sizeof(qxBuf);
         qySz = (word32)sizeof(qyBuf);
         rc = wc_ecc_export_public_raw(ephKey, qxBuf, &qxSz, qyBuf, &qySz);
@@ -14196,9 +14374,8 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     word32 zSz;
     int paramSzPos;
     int markPos;
+    int x25519 = 0;
 
-    FWTPM_ALLOC_VAR(privKey, ecc_key);
-    FWTPM_ALLOC_VAR(peerPub, ecc_key);
     FWTPM_CALLOC_VAR(inPoint, TPM2B_ECC_POINT);
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
@@ -14259,15 +14436,37 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         curveId = obj->pub.parameters.eccDetail.curveID;
+    #ifdef FWTPM_HAVE_X25519
+        x25519 = FwIsX25519(&obj->pub);
+    #endif
         wcCurve = FwGetWcCurveId(curveId);
         keySz = FwGetEccKeySize(curveId);
-        if (wcCurve < 0 || keySz == 0) {
+        if (!x25519 && (wcCurve < 0 || keySz == 0)) {
             rc = TPM_RC_CURVE;
         }
     }
 
+#ifdef FWTPM_HAVE_X25519
+    if (rc == 0 && x25519) {
+        if (inPointSize != 4 + inPoint->point.x.size + inPoint->point.y.size) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+        }
+        else {
+            zSz = (word32)sizeof(zBuf);
+            rc = FwRcAddIndex(FwX25519SharedSecret(&ctx->rng, obj->privKey,
+                obj->privKeySize, &inPoint->point, zBuf, &zSz),
+                TPM_RC_P | TPM_RC_1);
+        }
+    }
+#endif
+
+    if (rc == 0 && !x25519) {
+        FWTPM_ALLOC_VAR(privKey, ecc_key);
+        FWTPM_ALLOC_VAR(peerPub, ecc_key);
+    }
+
     /* Import our private key */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = FwImportEccKeyFromDer(obj, privKey);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
@@ -14279,7 +14478,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Import peer's public point */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = wc_ecc_init(peerPub);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
@@ -14288,14 +14487,14 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             peerPubInit = 1;
         }
     }
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = FwEccImportUnsigned(peerPub,
             inPoint->point.x.buffer, inPoint->point.x.size,
             inPoint->point.y.buffer, inPoint->point.y.size,
             NULL, 0, wcCurve);
     }
     /* Validate peer point is on the expected curve (invalid curve attack) */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         rc = wc_ecc_check_key(peerPub);
         if (rc != 0) {
             rc = TPM_RC_ECC_POINT;
@@ -14303,7 +14502,7 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* Compute shared secret */
-    if (rc == 0) {
+    if (rc == 0 && !x25519) {
         zSz = (word32)sizeof(zBuf);
         PRIVATE_KEY_UNLOCK();
         rc = wc_ecc_shared_secret(privKey, peerPub, zBuf, &zSz);
@@ -22425,7 +22624,21 @@ WOLFTPM_TEST_VIS int FwHexToBin(const char* hex, byte* out, int outSz)
 /* --- TPM2_ECC_Parameters (CC 0x0178) ---
  * Returns curve parameters from wolfCrypt's ecc_set_type via
  * wc_ecc_get_curve_params(). Automatically supports P-256, P-384,
- * and P-521 when wolfCrypt and the TPM ECC buffers support it. */
+ * and P-521 when wolfCrypt and the TPM ECC buffers support it. Curve25519
+ * has no ecc_set_type, so its values are here. */
+#ifdef FWTPM_HAVE_X25519
+/* p, a, b, gX, gY and n of the Montgomery form (TCG Algorithm Registry 2.0
+ * Annex C.13) */
+static const char* const gFwCurve25519Params[6] = {
+    "7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFED",
+    "076D06",
+    "01",
+    "09",
+    "5F51E65E475F794B1FE122D388B72EB36DC2B28192839E4DD6163A5D81312C14",
+    "1000000000000000000000000000000014DEF9DEA2F79CD65812631A5CF5D3ED"
+};
+#endif
+
 static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
 {
@@ -22439,6 +22652,8 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int paramSz;
     int padSz;
     const char* fields[6];
+    int curveSz = 0;
+    byte h = 0;
     int paramSzPos = -1;
 
     (void)ctx;
@@ -22451,16 +22666,34 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         curveInfo = FwGetEccCurveInfo(curveID);
         params = FwGetEccCurveParams(curveID);
-        if (curveInfo == NULL || params == NULL) {
+        if (curveInfo == NULL || !FwEccCurveSupported(curveID)) {
             rc = TPM_RC_CURVE | TPM_RC_P | TPM_RC_1;
         }
     }
+    if (rc == 0 && params != NULL) {
+        /* p, a, b, Gx, Gy, n from ecc_set_type (hex strings) */
+        fields[0] = params->prime;
+        fields[1] = params->Af;
+        fields[2] = params->Bf;
+        fields[3] = params->Gx;
+        fields[4] = params->Gy;
+        fields[5] = params->order;
+        curveSz = params->size;
+        h = (byte)params->cofactor;
+    }
+#ifdef FWTPM_HAVE_X25519
+    else if (rc == 0) {
+        XMEMCPY(fields, gFwCurve25519Params, sizeof(fields));
+        curveSz = CURVE25519_KEYSIZE;
+        h = 8;
+    }
+#endif
     keyBits = (curveInfo != NULL) ? curveInfo->keyBits : 0;
 
 #ifdef DEBUG_WOLFTPM
     if (rc == 0) {
         printf("fwTPM: ECC_Parameters(curveID=0x%x, size=%d)\n",
-            curveID, params->size);
+            curveID, curveSz);
     }
 #endif
 
@@ -22468,16 +22701,17 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         paramSzPos = FwRspParamsBegin(rsp, cmdTag);
         TPM2_Packet_AppendU16(rsp, curveID);
         TPM2_Packet_AppendU16(rsp, keyBits);
-        TPM2_Packet_AppendU16(rsp, TPM_ALG_NULL); /* kdf */
+    #ifdef FWTPM_HAVE_X25519
+        if (curveID == TPM_ECC_CURVE_25519) {
+            TPM2_Packet_AppendU16(rsp, TPM_ALG_KDF1_SP800_56A); /* kdf */
+            TPM2_Packet_AppendU16(rsp, TPM_ALG_SHA256);
+        }
+        else
+    #endif
+        {
+            TPM2_Packet_AppendU16(rsp, TPM_ALG_NULL); /* kdf */
+        }
         TPM2_Packet_AppendU16(rsp, TPM_ALG_NULL); /* sign */
-
-        /* p, a, b, Gx, Gy, n from ecc_set_type (hex strings → binary) */
-        fields[0] = params->prime;
-        fields[1] = params->Af;
-        fields[2] = params->Bf;
-        fields[3] = params->Gx;
-        fields[4] = params->Gy;
-        fields[5] = params->order;
 
         for (f = 0; f < 6 && rc == 0; f++) {
             paramSz = FwHexToBin(fields[f], paramBuf,
@@ -22486,11 +22720,11 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                 rc = TPM_RC_FAILURE;
                 break;
             }
-            if (paramSz > params->size) {
+            if (paramSz > curveSz) {
                 rc = TPM_RC_FAILURE;
                 break;
             }
-            padSz = params->size - paramSz;
+            padSz = curveSz - paramSz;
             TPM2_Packet_AppendU16(rsp, (UINT16)(padSz + paramSz));
             while (padSz-- > 0) {
                 TPM2_Packet_AppendU8(rsp, 0);
@@ -22500,7 +22734,6 @@ static TPM_RC FwCmd_ECC_Parameters(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
         /* cofactor h */
         if (rc == 0) {
-            byte h = (byte)params->cofactor;
             TPM2_Packet_AppendU16(rsp, 1);
             TPM2_Packet_AppendU8(rsp, h);
         }

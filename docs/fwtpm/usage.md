@@ -203,6 +203,7 @@ All tests below run in GitHub Actions CI. Run them manually before PR submission
 | fwtpm-macos-socket | `--enable-fwtpm --enable-swtpm --enable-debug` | | macOS runner |
 | fwtpm-small-stack | `--enable-fwtpm --enable-swtpm` | `-DWOLFTPM_SMALL_STACK` | Heap for large locals; allocation failure unit tests |
 | fwtpm-small-stack-client | `--enable-fwtpm --enable-swtpm --enable-smallstack` | | The examples through a client with the 1,350-byte response buffer |
+| fwtpm-x25519 | `--enable-fwtpm --enable-swtpm` | wolfSSL `--enable-curve25519` | X25519 unit tests |
 
 **Runtime tests, gated builds (`fwtpm-gated-runtime` job):**
 

@@ -37,6 +37,9 @@
 #ifdef HAVE_ECC
 #include <wolfssl/wolfcrypt/ecc.h>
 #endif
+#ifdef FWTPM_HAVE_X25519
+#include <wolfssl/wolfcrypt/curve25519.h>
+#endif
 #ifndef NO_AES
 #include <wolfssl/wolfcrypt/aes.h>
 #endif
@@ -107,6 +110,31 @@ int FwGetWcCurveId(UINT16 tpmCurve);
 #endif
 
 int FwGetEccKeySize(UINT16 tpmCurve);
+
+/* --- X25519 --- */
+
+#ifdef FWTPM_HAVE_X25519
+/* The private key of an X25519 object is its scalar, in the little-endian
+ * order of RFC 7748, and not DER as for the other curves. */
+#define FwIsX25519(pub) ((pub)->type == TPM_ALG_ECC && \
+    (pub)->parameters.eccDetail.curveID == TPM_ECC_CURVE_25519)
+
+/* 0 for an X25519 key whose private key is not a 32-byte scalar. For objects
+ * read back from NV or a saved context. */
+#define FwX25519StoredOk(pub, privKeySize) (!FwIsX25519(pub) || \
+    (privKeySize) == 0 || (privKeySize) == CURVE25519_KEYSIZE)
+
+TPM_RC FwX25519CheckPoint(const TPMS_ECC_POINT* point);
+TPM_RC FwX25519GenerateKey(WC_RNG* rng, TPMS_ECC_POINT* pubOut,
+    byte* priv, int privBufSz, int* privSz);
+TPM_RC FwX25519DerivePrimaryKey(TPMT_PUBLIC* tmpl, const byte* seed,
+    const byte* sensData, UINT16 sensDataSz, WC_RNG* rng,
+    TPMS_ECC_POINT* pubOut, byte* priv, int privBufSz, int* privSz);
+TPM_RC FwX25519KeyFromScalar(const TPMT_PUBLIC* pub, const byte* scalar,
+    word32 scalarSz, WC_RNG* rng, byte* priv, int privBufSz, int* privSz);
+TPM_RC FwX25519SharedSecret(WC_RNG* rng, const byte* priv, int privSz,
+    const TPMS_ECC_POINT* peer, byte* z, word32* zSz);
+#endif /* FWTPM_HAVE_X25519 */
 
 /* --- Key generation --- */
 
