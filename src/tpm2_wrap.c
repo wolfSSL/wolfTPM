@@ -12512,28 +12512,24 @@ int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
 {
     int rc;
     int authDigestSz = 0;
-    int setAuth;
     PolicyPassword_In policyPasswordIn;
 
-    if (dev == NULL || tpmSession == NULL) {
+    /* no auth with a size of 0 is an empty password */
+    if (dev == NULL || tpmSession == NULL || authSz < 0 ||
+            (auth == NULL && authSz > 0)) {
         return BAD_FUNC_ARG;
     }
 
-    /* no auth with a size of 0 is an empty password */
-    setAuth = ((auth != NULL && authSz >= 0) || authSz == 0);
-    if (setAuth) {
-        /* the session key stays in front for parameter encryption */
-        if (!tpmSession->handle.noSessionKey) {
-            authDigestSz = TPM2_GetHashDigestSize(tpmSession->authHash);
-            if (authDigestSz <= 0 ||
-                authDigestSz > (int)sizeof(tpmSession->handle.auth.buffer)) {
-                return BUFFER_E;
-            }
-        }
-        if (authSz > (int)sizeof(tpmSession->handle.auth.buffer) -
-                authDigestSz) {
+    /* the session key stays in front for parameter encryption */
+    if (!tpmSession->handle.noSessionKey) {
+        authDigestSz = TPM2_GetHashDigestSize(tpmSession->authHash);
+        if (authDigestSz <= 0 ||
+            authDigestSz > (int)sizeof(tpmSession->handle.auth.buffer)) {
             return BUFFER_E;
         }
+    }
+    if (authSz > (int)sizeof(tpmSession->handle.auth.buffer) - authDigestSz) {
+        return BUFFER_E;
     }
 
     XMEMSET(&policyPasswordIn, 0, sizeof(policyPasswordIn));
@@ -12544,23 +12540,20 @@ int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
         return rc;
     }
 
-    if (setAuth) {
-        if (authSz > 0) {
-            XMEMMOVE(&tpmSession->handle.auth.buffer[authDigestSz], auth,
-                authSz);
-        }
-        tpmSession->handle.auth.size = (UINT16)(authDigestSz + authSz);
-        if (tpmSession->handle.auth.size <
-                sizeof(tpmSession->handle.auth.buffer)) {
-            TPM2_ForceZero(&tpmSession->handle.auth.buffer[
-                    tpmSession->handle.auth.size],
-                (word32)sizeof(tpmSession->handle.auth.buffer) -
-                    tpmSession->handle.auth.size);
-        }
+    if (authSz > 0) {
+        XMEMMOVE(&tpmSession->handle.auth.buffer[authDigestSz], auth, authSz);
+    }
+    tpmSession->handle.auth.size = (UINT16)(authDigestSz + authSz);
+    if (tpmSession->handle.auth.size <
+            sizeof(tpmSession->handle.auth.buffer)) {
+        TPM2_ForceZero(&tpmSession->handle.auth.buffer[
+                tpmSession->handle.auth.size],
+            (word32)sizeof(tpmSession->handle.auth.buffer) -
+                tpmSession->handle.auth.size);
     }
     tpmSession->handle.policyPass = 1;
     tpmSession->handle.policyAuth = 0;
-    wolfTPM2_UpdatePolicyAuth(dev, tpmSession, authDigestSz, setAuth, 1);
+    wolfTPM2_UpdatePolicyAuth(dev, tpmSession, authDigestSz, 1, 1);
 
     return rc;
 }
@@ -12574,11 +12567,13 @@ int wolfTPM2_PolicyAuthValue(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
     int setAuth;
     PolicyAuthValue_In policyAuthValueIn;
 
-    if (dev == NULL || tpmSession == NULL) {
+    if (dev == NULL || tpmSession == NULL || authSz < 0 ||
+            (auth == NULL && authSz > 0)) {
         return BAD_FUNC_ARG;
     }
 
-    setAuth = (auth != NULL && authSz >= 0);
+    /* no auth keeps the value the session already has */
+    setAuth = (auth != NULL);
     if (setAuth) {
         authDigestSz = TPM2_GetHashDigestSize(tpmSession->authHash);
         if (authDigestSz <= 0 ||

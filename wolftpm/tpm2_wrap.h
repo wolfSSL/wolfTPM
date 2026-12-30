@@ -5582,7 +5582,7 @@ WOLFTPM_API int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev,
 
     \param dev pointer to a TPM2_DEV struct
     \param tpmSession pointer to a WOLFTPM2_SESSION struct used with wolfTPM2_StartSession and wolfTPM2_SetAuthSession
-    \param auth pointer to a string constant, specifying the password authorization for the policy session
+    \param auth pointer to a string constant, specifying the password authorization for the policy session, may be NULL with an authSz of 0 to keep the value the session already has
     \param authSz integer value, specifying the size of the password authorization, in bytes
 
     \sa wolfTPM2_PolicyPassword

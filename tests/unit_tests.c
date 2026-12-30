@@ -5281,6 +5281,8 @@ static void test_wolfTPM2_PolicyPassword_Installed(int salted)
     NV_Read_In nvReadCmd;
     NV_Read_Out readOut;
     TPM2B_AUTH before;
+    WOLFTPM2_SESSION sessionBefore;
+    TPM2_AUTH_SESSION slotBefore;
     TPMA_SESSION sessionAttributes = TPMA_SESSION_continueSession;
     const word32 nvIndex = TPM2_DEMO_NV_TEST_CHUNKED_INDEX + 6;
     const word32 nvAuthIndex = TPM2_DEMO_NV_TEST_CHUNKED_INDEX + 7;
@@ -5414,6 +5416,26 @@ static void test_wolfTPM2_PolicyPassword_Installed(int salted)
     AssertIntEQ(dev.session[0].policyPass, 0);
     AssertIntEQ(dev.session[0].policyAuth, 1);
     AssertIntEQ(dev.session[0].auth.size, keySz + authSz);
+
+    /* a size that does not match the pointer leaves the TPM, the session and
+     * the slot in HMAC mode, which the write below needs */
+    XMEMCPY(&sessionBefore, &session, sizeof(sessionBefore));
+    XMEMCPY(&slotBefore, &dev.session[0], sizeof(slotBefore));
+    AssertIntEQ(wolfTPM2_PolicyPassword(&dev, &session, auth, -1),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_PolicyPassword(&dev, &session, NULL, -1),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_PolicyPassword(&dev, &session, NULL, authSz),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_PolicyAuthValue(&dev, &session, auth, -1),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_PolicyAuthValue(&dev, &session, NULL, -1),
+        BAD_FUNC_ARG);
+    AssertIntEQ(wolfTPM2_PolicyAuthValue(&dev, &session, NULL, authSz),
+        BAD_FUNC_ARG);
+    AssertIntEQ(XMEMCMP(&sessionBefore, &session, sizeof(session)), 0);
+    AssertIntEQ(XMEMCMP(&slotBefore, &dev.session[0], sizeof(slotBefore)), 0);
+
     AssertIntEQ(wolfTPM2_SetAuthHandleName(&dev, 0, &nvWithAuth.handle), 0);
     AssertIntEQ(wolfTPM2_SetAuthHandleName(&dev, 1, &nvWithAuth.handle), 0);
     writeIn.authHandle = nvAuthIndex;
@@ -5422,6 +5444,8 @@ static void test_wolfTPM2_PolicyPassword_Installed(int salted)
     AssertIntEQ(TPM2_NV_Write(&writeIn), TPM_RC_SUCCESS);
 
     wc_ForceZero(&before, sizeof(before));
+    wc_ForceZero(&sessionBefore, sizeof(sessionBefore));
+    wc_ForceZero(&slotBefore, sizeof(slotBefore));
     wolfTPM2_SetAuthSession(&dev, 0, NULL, 0);
     wolfTPM2_UnloadHandle(&dev, &session.handle);
     wolfTPM2_SetAuthPassword(&dev, 0, NULL);
