@@ -361,7 +361,11 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
         x509->sigSz = sig_len;
         x509->signature = &input[idx];
         rc = TPM_RC_SUCCESS;
-        }
+    }
+
+    if (rc != TPM_RC_SUCCESS && x509 != NULL) {
+        XMEMSET(x509, 0, sizeof(*x509));
+    }
     return rc;
 }
 

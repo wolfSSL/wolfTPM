@@ -255,18 +255,22 @@ static int nv_unseal(const byte* img, word32 imgLen)
 
 int FWTPM_HVC_NvLoad(const byte* img, word32 imgLen)
 {
+    int rc = FWTPM_HVC_NV_FRESH;
+
     XMEMSET(nvRam, 0xFF, sizeof(nvRam));
     XMEMSET(nvSeedCheck, 0, sizeof(nvSeedCheck));
     if (img != NULL) {
-        if (imgLen < FWTPM_HVC_NV_HDR_SIZE + FWTPM_HVC_NV_TAIL_SIZE)
-            return FWTPM_HVC_NV_E_FORMAT;
-        return nv_unseal(img, imgLen);
+        rc = FWTPM_HVC_NV_E_FORMAT;
+        if (imgLen >= FWTPM_HVC_NV_HDR_SIZE + FWTPM_HVC_NV_TAIL_SIZE)
+            rc = nv_unseal(img, imgLen);
+        if (rc == 0)
+            return 0;
     }
-    /* new seeds: a new lineage */
+    /* new seeds, also after a refused image: a new lineage */
     if (nvKeySource != 0 && wc_RNG_GenerateBlock(&nvRng, nvLineage,
             FWTPM_HVC_NV_LINEAGE_SIZE) != 0)
         return FWTPM_HVC_NV_E_RNG;
-    return FWTPM_HVC_NV_FRESH;
+    return rc;
 }
 
 static int nv_seed_mac(const FWTPM_CTX* ctx, byte* mac)
@@ -300,6 +304,8 @@ int FWTPM_HVC_NvBindSeeds(const FWTPM_CTX* ctx)
     byte zero[FWTPM_HVC_NV_SEEDCHK_SIZE];
     int rc, changed = 0;
 
+    if (ctx == NULL)
+        return BAD_FUNC_ARG;
     nvCtx = ctx;
     rc = nv_seed_mac(ctx, mac);
     XMEMSET(zero, 0, sizeof(zero));

@@ -1055,9 +1055,13 @@ typedef struct FWTPM_CTX {
     byte rspBuf[FWTPM_MAX_COMMAND_SIZE];
 
     /* TPM state */
+    int initDone;               /* FWTPM_Init succeeded */
     int powerOn;
     int wasStarted;             /* Has TPM2_Startup been called */
     int shutdownStateSaved;     /* Previous Shutdown(STATE), persisted */
+    int restartPending;         /* A failed Startup(CLEAR) consumed the saved
+                                 * state: the next one is still a Restart */
+    int restartOrderly;         /* nvOrderly before that Startup */
     int pendingClear;           /* Deferred clear (after response auth) */
     int disableClear;           /* ClearControl: 1 = Clear is disabled */
     int globalNvWriteLock;      /* NV flag of an older image: GLOBALLOCK
@@ -1382,7 +1386,8 @@ word32 FwNvDataPoolAvail(FWTPM_CTX* ctx);
     \ingroup wolfTPM_fwTPM
     \brief Initialize a fwTPM context. Seeds the RNG, clears TPM state,
     and initializes NV storage through a previously registered HAL or the
-    default file backend.
+    default file backend. When it fails, ctx is zeroized except for the HALs
+    that were registered before the call.
 
     \return 0 on success
     \return BAD_FUNC_ARG if ctx is NULL
@@ -1401,7 +1406,8 @@ WOLFTPM_API int FWTPM_Init(FWTPM_CTX* ctx);
     \ingroup wolfTPM_fwTPM
     \brief Release resources held by a fwTPM context. Zeros all
     hierarchy seeds, session keys, and sensitive auth values before
-    freeing. Safe to call on a partially-initialized context.
+    freeing. After a failed FWTPM_Init it only clears the context and does
+    not write to NV.
 
     \return 0 on success
 
@@ -1460,7 +1466,8 @@ WOLFTPM_API UINT64 FWTPM_Clock_GetMs(FWTPM_CTX* ctx);
     FWTPM_CTX. Clock resumes from its last NV checkpoint and powered-off
     time is not counted. After an unclean shutdown, Clock may roll back
     and reports unsafe until the recovery interval has passed. Time
-    restarts at zero. Call it on power-on, before Startup.
+    restarts at zero. If a failed Startup(CLEAR) had already used up the saved
+    state, the next one is a TPM Reset. Call it on power-on, before Startup.
 
     \return TPM_RC_SUCCESS on success
     \return BAD_FUNC_ARG if ctx is NULL

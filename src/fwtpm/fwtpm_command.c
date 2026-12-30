@@ -1677,6 +1677,10 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         if (startupType == TPM_SU_STATE && !stateShutdown) {
             rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
         }
+        if (ctx->restartPending) {
+            stateShutdown = 1;
+            wasOrderly = ctx->restartOrderly;
+        }
     }
 
     if (rc == 0) {
@@ -1727,13 +1731,15 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     #endif
 
         /* End the resume in NV before clearing any state it would restore */
-        if (startupType == TPM_SU_CLEAR && stateShutdown) {
+        if (startupType == TPM_SU_CLEAR && ctx->shutdownStateSaved) {
             ctx->shutdownStateSaved = 0;
             rc = FWTPM_NV_SaveFlags(ctx);
             if (rc != TPM_RC_SUCCESS) {
                 ctx->shutdownStateSaved = stateShutdown;
                 return rc;
             }
+            ctx->restartPending = 1;
+            ctx->restartOrderly = wasOrderly;
         }
 
         if (startupType == TPM_SU_CLEAR) {
@@ -1778,13 +1784,15 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             ctx->ctxProtectKeyValid = 0;
             TPM2_ForceZero(ctx->ctxProtectKey,
                 sizeof(ctx->ctxProtectKey));
-            rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->ctxProtectKey,
-                sizeof(ctx->ctxProtectKey));
             if (rc == 0) {
-                ctx->ctxProtectKeyValid = 1;
-            }
-            else {
-                rc = TPM_RC_FAILURE;
+                rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->ctxProtectKey,
+                    sizeof(ctx->ctxProtectKey));
+                if (rc == 0) {
+                    ctx->ctxProtectKeyValid = 1;
+                }
+                else {
+                    rc = TPM_RC_FAILURE;
+                }
             }
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NO_ZGEN_2PHASE)
@@ -1807,8 +1815,8 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             if (rc == 0) {
                 rc = wc_RNG_GenerateBlock(&ctx->rng, ctx->nullSeed,
                     FWTPM_SEED_SIZE);
+                if (rc != 0) rc = TPM_RC_FAILURE;
             }
-            if (rc != 0) rc = TPM_RC_FAILURE;
 
         #ifndef FWTPM_NO_NV
             /* Reset NV attributes that last only until Startup(CLEAR). */
@@ -1892,36 +1900,6 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         (void)wasOrderly;
     #endif
 
-        if (rc == 0) {
-            oldResetCount = ctx->resetCount;
-            oldRestartCount = ctx->restartCount;
-            /* CLEAR after Shutdown(STATE) is Restart for clock counters. */
-            if (startupType == TPM_SU_CLEAR && !stateShutdown) {
-                ctx->resetCount++;
-                ctx->restartCount = 0;
-            }
-            else {
-                ctx->restartCount++;
-            }
-            ctx->shutdownStateSaved = 0;
-            rc = FWTPM_NV_SaveFlags(ctx);
-            if (rc != TPM_RC_SUCCESS) {
-                ctx->shutdownStateSaved = (startupType == TPM_SU_STATE);
-                ctx->resetCount = oldResetCount;
-                ctx->restartCount = oldRestartCount;
-            }
-        #ifndef FWTPM_NO_AUDIT
-            /* The sessions are gone, and TPM Reset clears the command audit
-             * digest */
-            if (rc == TPM_RC_SUCCESS) {
-                ctx->auditExclusive = 0;
-                if (startupType == TPM_SU_CLEAR && !stateShutdown) {
-                    ctx->auditDigest.size = 0;
-                }
-            }
-        #endif
-        }
-
         if (rc == 0 && startupType == TPM_SU_CLEAR) {
             oldPlatformAuth = ctx->platformAuth;
             oldPlatformPolicy = ctx->platformPolicy;
@@ -1964,6 +1942,38 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             }
         }
 
+        /* Last of the state writes, so that a Startup that fails and is sent
+         * again counts once */
+        if (rc == 0) {
+            oldResetCount = ctx->resetCount;
+            oldRestartCount = ctx->restartCount;
+            /* CLEAR after Shutdown(STATE) is Restart for clock counters. */
+            if (startupType == TPM_SU_CLEAR && !stateShutdown) {
+                ctx->resetCount++;
+                ctx->restartCount = 0;
+            }
+            else {
+                ctx->restartCount++;
+            }
+            ctx->shutdownStateSaved = 0;
+            rc = FWTPM_NV_SaveFlags(ctx);
+            if (rc != TPM_RC_SUCCESS) {
+                ctx->shutdownStateSaved = (startupType == TPM_SU_STATE);
+                ctx->resetCount = oldResetCount;
+                ctx->restartCount = oldRestartCount;
+            }
+        #ifndef FWTPM_NO_AUDIT
+            /* The sessions are gone, and TPM Reset clears the command audit
+             * digest */
+            if (rc == TPM_RC_SUCCESS) {
+                ctx->auditExclusive = 0;
+                if (startupType == TPM_SU_CLEAR && !stateShutdown) {
+                    ctx->auditDigest.size = 0;
+                }
+            }
+        #endif
+        }
+
         /* phEnable is SET on every _TPM_Init/Startup (TPM 2.0 Part 2
          * TPMS_STARTUP_CLEAR), regardless of CLEAR vs STATE. */
         ctx->phDisabled = 0;
@@ -1972,6 +1982,7 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
          * above succeeded; otherwise the non-zero rc yields an error response. */
         if (rc == 0) {
             ctx->wasStarted = 1;
+            ctx->restartPending = 0;
         #ifdef DEBUG_WOLFTPM
             printf("fwTPM: Startup(%s)\n",
                 startupType == TPM_SU_CLEAR ? "CLEAR" : "STATE");
@@ -3552,17 +3563,22 @@ static TPM_RC FwTestKdfScheme(const TPMT_KDF_SCHEME* kdf)
 }
 #endif /* HAVE_ECC */
 
-/* Reject an RSA key size or ECC curve this build cannot generate.
- * TPMI_RSA_KEY_BITS has no default encoding and must describe a size the
- * public and private buffers can hold. */
+/* Reject an RSA key size or ECC curve this build cannot generate, and an RSA
+ * exponent that is even or below 3. TPMI_RSA_KEY_BITS has no default encoding
+ * and must describe a size the public and private buffers can hold. */
 static TPM_RC FwTestKeyParms(UINT16 type, const TPMU_PUBLIC_PARMS* params)
 {
 #ifndef NO_RSA
     if (type == TPM_ALG_RSA) {
         UINT16 keyBits = params->rsaDetail.keyBits;
+        UINT32 exponent = params->rsaDetail.exponent;
         if (keyBits > MAX_RSA_KEY_BITS ||
                 (keyBits != 1024 && keyBits != 2048 &&
                  keyBits != 3072 && keyBits != 4096)) {
+            return TPM_RC_VALUE;
+        }
+        /* exponent 0 selects the default; anything else must be odd > 2. */
+        if (exponent != 0 && (exponent < 3 || (exponent & 1) == 0)) {
             return TPM_RC_VALUE;
         }
     }
@@ -3657,12 +3673,6 @@ static TPM_RC FwTestPublicParms(TPM2_Packet* cmd, UINT16 algType)
         }
         if (rc == 0) {
             rc = FwTestKeyParms(algType, &params);
-        }
-        /* exponent 0 selects the default; anything else must be odd > 2. */
-        if (rc == 0 && params.rsaDetail.exponent != 0 &&
-                (params.rsaDetail.exponent < 3 ||
-                 (params.rsaDetail.exponent & 1) == 0)) {
-            rc = TPM_RC_VALUE;
         }
     }
 #endif
@@ -6280,6 +6290,8 @@ static TPM_RC FwCmd_CreatePrimary(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     TPM2_ForceZero(&userAuth, sizeof(userAuth));
+    TPM2_ForceZero(templateHash, sizeof(templateHash));
+    TPM2_ForceZero(hashUnique, sizeof(hashUnique));
     TPM2_ForceZero(sensData, FWTPM_SIZEOF_BUF(sensData, FWTPM_MAX_DATA_BUF));
     FWTPM_FREE_BUF(sensData);
     FWTPM_FREE_VAR(inPublic);
@@ -26597,6 +26609,17 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 return TPM_RC_SUCCESS;
             }
 
+            /* TPM2_PolicySecret proves knowledge of the authValue, so the
+             * policy has to ask for it (Part 3 Sec.23.4.1). */
+            if (cmdCode == TPM_CC_PolicySecret &&
+                !pSess->isPasswordPolicy && !pSess->isAuthValuePolicy) {
+                *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                    TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_MODE,
+                        TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
+                TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
+                return TPM_RC_SUCCESS;
+            }
+
             /* PCR values changed since PolicyPCR: the session no longer
              * reflects the PCR state it was evaluated against. */
             if (pSess->hasPcrUpdateCounter &&
@@ -26973,6 +26996,22 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             }
         }
     }
+
+#ifndef FWTPM_NO_NV
+    /* The authValue of an NV index is not for TPM2_PolicySecret without
+     * TPMA_NV_AUTHREAD, whatever the session type (Part 3 Sec.23.4.1). */
+    if (cmdCode == TPM_CC_PolicySecret && FW_IS_NV_HANDLE(cmdHandles[0])) {
+        FWTPM_NvIndex* secretNv = FwFindNvIndex(ctx, cmdHandles[0]);
+
+        if (secretNv != NULL &&
+                !(secretNv->nvPublic.attributes & TPMA_NV_AUTHREAD)) {
+            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
+                TPM_ST_NO_SESSIONS, TPM_RC_AUTH_UNAVAILABLE);
+            TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
+            return TPM_RC_SUCCESS;
+        }
+    }
+#endif
 
     /* Password auth validation: for password sessions (TPM_RS_PW),
      * verify the password matches the entity's authValue.

@@ -1573,6 +1573,17 @@ static int FwNvGetIntegrityKey(FWTPM_CTX* ctx, byte* key, word32* keySz)
     return FwNvGetIntegrityKeyEx(ctx, key, keySz, 1);
 }
 
+/* A storage callback may return any non-zero value on failure. The result can
+ * become the response code, so only the codes that describe a storage failure
+ * are kept. */
+static int FwNvHalResult(int rc)
+{
+    if (rc != 0 && rc != TPM_RC_FAILURE && rc != TPM_RC_NV_RATE) {
+        rc = TPM_RC_NV_UNAVAILABLE;
+    }
+    return rc;
+}
+
 /* Write via the HAL. Byte-addressable backends pass through. In append-only
  * mode (writeAlign > 1) writes are forward into erased space; bytes accumulate
  * in a pending program granule, flushed once full so a cell is never rewritten
@@ -1614,10 +1625,10 @@ static int FwNvHalWrite(FWTPM_CTX* ctx, word32 offset, const byte* buf,
             ctx->nvGranuleFill += n;
             src += n;
             if (ctx->nvGranuleFill == align) {
-                rc = hal->write(hal->ctx, ctx->nvGranuleBase,
-                    (const byte*)ctx->nvGranule, align);
+                rc = FwNvHalResult(hal->write(hal->ctx, ctx->nvGranuleBase,
+                    (const byte*)ctx->nvGranule, align));
                 if (rc != 0) {
-                    return TPM_RC_FAILURE;
+                    return rc;
                 }
                 ctx->nvGranuleBase += align;
                 ctx->nvGranuleFill = 0;
@@ -1626,7 +1637,7 @@ static int FwNvHalWrite(FWTPM_CTX* ctx, word32 offset, const byte* buf,
         return TPM_RC_SUCCESS;
     }
 #endif
-    return hal->write(hal->ctx, offset, buf, size);
+    return FwNvHalResult(hal->write(hal->ctx, offset, buf, size));
 }
 
 /* Read via the HAL, overlaying the pending program granule (append-only) so a
@@ -1639,9 +1650,9 @@ static int FwNvHalRead(FWTPM_CTX* ctx, word32 offset, byte* buf, word32 size)
     if (hal->read == NULL) {
         return TPM_RC_FAILURE;
     }
-    rc = hal->read(hal->ctx, offset, buf, size);
+    rc = FwNvHalResult(hal->read(hal->ctx, offset, buf, size));
     if (rc != 0) {
-        return TPM_RC_FAILURE;
+        return rc;
     }
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     if (FW_NV_APPEND_ONLY(hal) && hal->writeAlign > 1 &&
@@ -1666,6 +1677,7 @@ static int FwNvComputeJournalMac(FWTPM_CTX* ctx, const byte* key,
     FWTPM_DECLARE_VAR(hmac, Hmac);
     byte chunk[256];
     word32 off = sizeof(FWTPM_NV_HEADER);
+    int readRc = 0;
     int rc = 0;
 
     FWTPM_ALLOC_VAR(hmac, Hmac);
@@ -1681,7 +1693,8 @@ static int FwNvComputeJournalMac(FWTPM_CTX* ctx, const byte* key,
         if (n > sizeof(chunk)) {
             n = sizeof(chunk);
         }
-        rc = FwNvHalRead(ctx, off, chunk, n);
+        readRc = FwNvHalRead(ctx, off, chunk, n);
+        rc = readRc;
         if (rc == 0) {
             rc = wc_HmacUpdate(hmac, chunk, n);
         }
@@ -1693,6 +1706,9 @@ static int FwNvComputeJournalMac(FWTPM_CTX* ctx, const byte* key,
     wc_ForceZero(chunk, sizeof(chunk));
     wc_HmacFree(hmac);
     FWTPM_FREE_VAR(hmac);
+    if (rc != 0 && readRc == 0 && rc != TPM_RC_MEMORY) {
+        rc = TPM_RC_FAILURE;
+    }
     return rc;
 }
 
@@ -1959,6 +1975,7 @@ static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     FWTPM_DECLARE_VAR(hmac, Hmac);
     byte chunk[64];
     word32 n;
+    int readRc = 0;
     int rc = 0;
 
     FWTPM_ALLOC_VAR(hmac, Hmac);
@@ -1984,7 +2001,8 @@ static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
         if (n > sizeof(chunk)) {
             n = sizeof(chunk);
         }
-        rc = FwNvHalRead(ctx, from, chunk, n);
+        readRc = FwNvHalRead(ctx, from, chunk, n);
+        rc = readRc;
         if (rc == 0) {
             rc = wc_HmacUpdate(hmac, chunk, n);
         }
@@ -1999,7 +2017,7 @@ static int FwNv5Mac(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     wc_ForceZero(chunk, sizeof(chunk));
     wc_HmacFree(hmac);
     FWTPM_FREE_VAR(hmac);
-    if (rc != 0 && rc != TPM_RC_MEMORY) {
+    if (rc != 0 && readRc == 0 && rc != TPM_RC_MEMORY) {
         rc = TPM_RC_FAILURE;
     }
     return rc;
@@ -2236,7 +2254,7 @@ static int FwNv5SaveBegin(FWTPM_CTX* ctx, const byte* key, word32 keySz,
     if (sv->mode == FW_NV5_SAVE_REGION) {
         rc = TPM_RC_FAILURE;
         if (hal->erase != NULL) {
-            rc = hal->erase(hal->ctx, sv->target, half);
+            rc = FwNvHalResult(hal->erase(hal->ctx, sv->target, half));
         }
         if (rc == TPM_RC_SUCCESS) {
             ctx->nvTwo = 1;
@@ -2268,7 +2286,7 @@ static int FwNv5Retire(FWTPM_CTX* ctx, word32 base, int sameAlign)
 #endif
 
     if (!sameAlign) {
-        return hal->erase(hal->ctx, base, hal->maxSize / 2);
+        return FwNvHalResult(hal->erase(hal->ctx, base, hal->maxSize / 2));
     }
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     if (granuleFill != 0) {
@@ -2416,9 +2434,10 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
         return TPM_RC_FAILURE;
     }
     if (FwNvHalHasCommit(hal)) {
-        if (hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+        rc = FwNvHalResult(hal->begin(hal->ctx));
+        if (rc != TPM_RC_SUCCESS) {
             TPM2_ForceZero(key, sizeof(key));
-            return TPM_RC_FAILURE;
+            return rc;
         }
         inCommit = 1;
     }
@@ -2437,7 +2456,7 @@ static int FwNv5AppendEntry(FWTPM_CTX* ctx, UINT16 tag, const byte* value,
     }
     if (rc == TPM_RC_SUCCESS && inCommit) {
         inCommit = 0;
-        rc = hal->commit(hal->ctx, 0);
+        rc = FwNvHalResult(hal->commit(hal->ctx, 0));
     }
     TPM2_ForceZero(key, sizeof(key));
     if (rc != TPM_RC_SUCCESS) {
@@ -2650,9 +2669,10 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
     /* One appended entry is one commit; a compaction is one as a whole */
     hasCommit = FwNvHalHasCommit(hal);
     if (hasCommit && !ctx->nvCompacting) {
-        if (hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+        rc = FwNvHalResult(hal->begin(hal->ctx));
+        if (rc != TPM_RC_SUCCESS) {
             TPM2_ForceZero(key, sizeof(key));
-            return TPM_RC_FAILURE;
+            return rc;
         }
         inCommit = 1;
     }
@@ -2692,7 +2712,7 @@ static int FwNvAppendEntryEx(FWTPM_CTX* ctx, UINT16 tag,
     }
     if (rc == TPM_RC_SUCCESS && inCommit) {
         inCommit = 0;
-        rc = hal->commit(hal->ctx, 0);
+        rc = FwNvHalResult(hal->commit(hal->ctx, 0));
     }
     if (rc != TPM_RC_SUCCESS) {
         /* A failed append must leave no committable remnant. On a byte-
@@ -5204,10 +5224,13 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     }
 
     hasCommit = FwNvHalHasCommit(hal);
-    if (hasCommit && hal->begin(hal->ctx) != TPM_RC_SUCCESS) {
+    if (hasCommit) {
+        rc = FwNvHalResult(hal->begin(hal->ctx));
+    }
+    if (rc != TPM_RC_SUCCESS) {
         TPM2_ForceZero(key, sizeof(key));
         XFREE(buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        return TPM_RC_FAILURE;
+        return rc;
     }
 
     ctx->nvCompacting = 1;
@@ -5221,7 +5244,7 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
 
     /* Erase NV storage */
     if (hal->erase != NULL && !keep) {
-        rc = hal->erase(hal->ctx, 0, hal->maxSize);
+        rc = FwNvHalResult(hal->erase(hal->ctx, 0, hal->maxSize));
     }
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
@@ -5629,7 +5652,7 @@ int FWTPM_NV_Save(FWTPM_CTX* ctx)
     }
 #endif
     if (hasCommit) {
-        commitRc = hal->commit(hal->ctx, rc != 0);
+        commitRc = FwNvHalResult(hal->commit(hal->ctx, rc != 0));
         if (rc == 0) {
             rc = commitRc;
         }

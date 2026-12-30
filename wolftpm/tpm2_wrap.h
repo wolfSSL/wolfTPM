@@ -1333,13 +1333,16 @@ WOLFTPM_API int wolfTPM2_CreatePrimaryKey_ex(WOLFTPM2_DEV* dev, WOLFTPM2_PKEY* p
     \brief Change the authorization secret of a TPM 2.0 key
     \note TPM does not allow the authorization secret of a Primary Key to be changed.
     Instead, use wolfTPM2_CreatePrimary to create the same PrimaryKey with a new auth.
+    \note A persistent key is refused, because its persistent copy would keep the old
+    authorization. Change the loaded key, then store it with wolfTPM2_NVStoreKey. To
+    reuse the persistent handle, remove the old copy with wolfTPM2_NVDeleteKey first.
 
     \return TPM_RC_SUCCESS: successful
     \return TPM_RC_FAILURE: generic failure (check TPM IO and TPM return code)
-    \return BAD_FUNC_ARG: check the provided arguments
+    \return BAD_FUNC_ARG: check the provided arguments, or the key is persistent
 
     \param dev pointer to a TPM2_DEV struct
-    \param key pointer to an empty struct of WOLFTPM2_KEY type
+    \param key pointer to a struct of WOLFTPM2_KEY type, holding the loaded key
     \param parent pointer to a struct of WOLFTPM2_HANDLE type, specifying a TPM 2.0 Primary Key to be used as the parent(Storage Key)
     \param auth pointer to a string constant, specifying the password authorization of the TPM 2.0 key
     \param authSz integer value, specifying the size of the password authorization, in bytes
@@ -5388,11 +5391,11 @@ WOLFTPM_API int wolfTPM2_PolicyAuthorize(WOLFTPM2_DEV* dev, TPM_HANDLE sessionHa
     \return BAD_FUNC_ARG: check the provided arguments
 
     \param dev pointer to a TPM2_DEV struct
-    \param pcrAlg the hash algorithm to use with pcr policy
-    \param pcrArray array of pcr Index to use when creating the policy
+    \param pcrAlg the hash algorithm of the PCR bank and of the digest
+    \param pcrArray array of pcr Index to include in the digest
     \param pcrArraySz the number of Index in the pcrArray
-    \param pcrDigest digest for the PCR(s) collected with wolfTPM2_PCRGetDigest
-    \param pcrDigestSz size of the PCR digest
+    \param pcrDigest output buffer with room for TPM2_GetHashDigestSize(pcrAlg) bytes
+    \param pcrDigestSz set to the size of the digest on return, the size of pcrDigest is not read from it
 
     \sa wolfTPM2_PolicyPCR
     \sa wolfTPM2_PolicyAuthorize
@@ -5564,13 +5567,14 @@ WOLFTPM_API int wolfTPM2_PolicyAuthorizeMake(TPM_ALG_ID pcrAlg,
 
     \brief Wrapper for setting a policy password and calling TPM2_PolicyPassword.
     This will set a password (in clear) for the policy session instead of HMAC.
+    A session already set with wolfTPM2_SetAuthSession is updated too.
 
     \return TPM_RC_SUCCESS: successful
     \return BAD_FUNC_ARG: check the provided arguments
 
     \param dev pointer to a TPM2_DEV struct
     \param tpmSession pointer to a WOLFTPM2_SESSION struct used with wolfTPM2_StartSession and wolfTPM2_SetAuthSession
-    \param auth pointer to a string constant, specifying the password authorization for the policy session
+    \param auth pointer to a string constant, specifying the password authorization for the policy session, may be NULL with an authSz of 0 for an empty password
     \param authSz integer value, specifying the size of the password authorization, in bytes
 
     \sa wolfTPM2_PolicyAuthValue
@@ -5583,13 +5587,14 @@ WOLFTPM_API int wolfTPM2_PolicyPassword(WOLFTPM2_DEV* dev,
     \ingroup wolfTPM2_Wrappers
 
     \brief Wrapper for setting a policy auth value that is added to the HMAC key for a policy session.
+    A session already set with wolfTPM2_SetAuthSession is updated too.
 
     \return TPM_RC_SUCCESS: successful
     \return BAD_FUNC_ARG: check the provided arguments
 
     \param dev pointer to a TPM2_DEV struct
     \param tpmSession pointer to a WOLFTPM2_SESSION struct used with wolfTPM2_StartSession and wolfTPM2_SetAuthSession
-    \param auth pointer to a string constant, specifying the password authorization for the policy session
+    \param auth pointer to a string constant, specifying the password authorization for the policy session, may be NULL with an authSz of 0 to keep the value the session already has
     \param authSz integer value, specifying the size of the password authorization, in bytes
 
     \sa wolfTPM2_PolicyPassword

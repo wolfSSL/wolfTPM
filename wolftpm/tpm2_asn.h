@@ -143,7 +143,7 @@ WOLFTPM_API int TPM2_ASN_RsaDecodeSignature(uint8_t** pInput, int inputSz);
     \brief Decodes an X.509 certificate
     \param input Buffer containing ASN.1 encoded X.509 certificate
     \param inputSz Size of input buffer
-    \param x509 Structure to store decoded certificate data
+    \param x509 Structure to store decoded certificate data, zeroed on error
     \return 0 on success, TPM_RC_ASN_VALUE on invalid input, TPM_RC_ASN_INSUFFICIENT on buffer error
 */
 WOLFTPM_API int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,

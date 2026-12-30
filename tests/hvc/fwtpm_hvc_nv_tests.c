@@ -228,6 +228,18 @@ int main(void)
         FWTPM_HVC_NvExport(img, sizeof(img), &sz, &gen) == 0);
     expect("a fresh TPM gets a new lineage",
         XMEMCMP(img + FWTPM_HVC_NV_LINEAGE, lin, sizeof(lin)) != 0);
+    XMEMCPY(lin, img + FWTPM_HVC_NV_LINEAGE, sizeof(lin));
+    expect("refused image", load_changed(sz, FWTPM_HVC_NV_TAG, 1) ==
+        FWTPM_HVC_NV_E_AUTH &&
+        FWTPM_HVC_NvExport(img, sizeof(img), &sz, &gen) == 0);
+    expect("a refused image gets a new lineage",
+        XMEMCMP(img + FWTPM_HVC_NV_LINEAGE, lin, sizeof(lin)) != 0);
+    XMEMCPY(lin, img + FWTPM_HVC_NV_LINEAGE, sizeof(lin));
+    expect("image too short", FWTPM_HVC_NvLoad(img, FWTPM_HVC_NV_HDR_SIZE) ==
+        FWTPM_HVC_NV_E_FORMAT &&
+        FWTPM_HVC_NvExport(img, sizeof(img), &sz, &gen) == 0);
+    expect("an image too short gets a new lineage",
+        XMEMCMP(img + FWTPM_HVC_NV_LINEAGE, lin, sizeof(lin)) != 0);
     expect("empty journal exports header and tail only",
         sz == FWTPM_HVC_NV_HDR_SIZE + FWTPM_HVC_NV_TAIL_SIZE);
 
@@ -237,6 +249,8 @@ int main(void)
     XMEMSET(tpmB.endorsementSeed, 0xB2, sizeof(tpmB.endorsementSeed));
     expect("fresh, then bound", FWTPM_HVC_NvLoad(NULL, 0) ==
         FWTPM_HVC_NV_FRESH && FWTPM_HVC_NvBindSeeds(&tpmA) == 0);
+    expect("bind: NULL context refused", FWTPM_HVC_NvBindSeeds(NULL) ==
+        BAD_FUNC_ARG);
     expect("export bound", FWTPM_HVC_NvExport(img, sizeof(img), &sz, &gen) ==
         0);
     XMEMCPY(lin, img + FWTPM_HVC_NV_LINEAGE, sizeof(lin));

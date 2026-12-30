@@ -412,6 +412,7 @@ static int HandlePlatformCommand(FWTPM_CTX* ctx, SOCKET_T clientFd)
         case FWTPM_TCP_SIGNAL_POWER_OFF:
             ctx->powerOn = 0;
             ctx->wasStarted = 0;
+            ctx->restartPending = 0;
         #ifdef DEBUG_WOLFTPM
             printf("fwTPM: Platform POWER_OFF\n");
         #endif
@@ -425,6 +426,7 @@ static int HandlePlatformCommand(FWTPM_CTX* ctx, SOCKET_T clientFd)
 
         case FWTPM_TCP_SIGNAL_RESET:
             ctx->wasStarted = 0;
+            ctx->restartPending = 0;
         #ifdef DEBUG_WOLFTPM
             printf("fwTPM: Platform RESET\n");
         #endif

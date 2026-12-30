@@ -21,7 +21,7 @@ Pieces for a fwTPM hosted in a bare-metal Arm hypervisor (EL2) monitor that runs
 The monitor builds `fwtpm_hvc_nv.c` with `WOLFTPM_FWTPM` and `WOLFTPM_FWTPM_HVC`; wolfCrypt needs AES-GCM and HKDF. Before `FWTPM_Init`:
 
 1. `FWTPM_HVC_NvSetRoot(root, source, domain)`: a 32-byte secret only the monitor can obtain (for example derived from a device-unique OTP key), a nonzero key source stored in each image, and a domain string that keeps the derived keys apart from other ports.
-2. Find the image the boot firmware loaded. `FWTPM_HVC_NvLocate` finds one appended to other data (an initramfs, for example) by its 16-byte tail. Then `FWTPM_HVC_NvLoad(img, len)`, or `FWTPM_HVC_NvLoad(NULL, 0)` for a new TPM. An image that does not authenticate, or carries another key source, is refused and the journal is left empty.
+2. Find the image the boot firmware loaded. `FWTPM_HVC_NvLocate` finds one appended to other data (an initramfs, for example) by its 16-byte tail. Then `FWTPM_HVC_NvLoad(img, len)`, or `FWTPM_HVC_NvLoad(NULL, 0)` for a new TPM. An image that does not authenticate, or carries another key source, is refused, the journal is left empty and a new lineage starts. After `FWTPM_HVC_NV_E_RNG` there is no new lineage.
 3. `FWTPM_HVC_NvGetHAL` and `FWTPM_NV_SetHAL`, then `FWTPM_Init`, then `FWTPM_HVC_NvBindSeeds`, which starts a new lineage when the TPM did not keep the image's seeds.
 
 `FWTPM_HVC_NvGeneration` changes with every journal write and is returned with every TPM response; `FWTPM_HVC_NvExport` seals the journal for `FWTPM_HVC_NV_EXPORT`.

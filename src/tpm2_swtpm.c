@@ -744,7 +744,9 @@ int TPM2_SWTPM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
             rc = TPM_RC_FAILURE;
         }
     }
-
+    if (rc == TPM_RC_SUCCESS) {
+        packet->size = (int)rspSz;
+    }
 
 #ifdef WOLFTPM_DEBUG_VERBOSE
     if (rspSz > 0) {

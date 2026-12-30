@@ -240,6 +240,11 @@ static int TestSendOverPty(int behavior, double* elapsed, double* cpu)
     rc = TPM2_SWTPM_SendCommand(&ctx, &packet);
     *elapsed = TestNowSec() - start;
     *cpu = TestCpuSec() - cpuStart;
+    /* the packet is left holding the bytes received, not the buffer size */
+    if (behavior == TEST_RSP_DELAYED && rc == TPM_RC_SUCCESS &&
+            packet.size != TEST_RSP_SZ) {
+        rc = TPM_RC_SIZE;
+    }
 
     TPM2_SwtpmClose(&ctx);
     /* The silent child is still sleeping out its timer */
