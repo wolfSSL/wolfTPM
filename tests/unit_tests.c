@@ -15045,6 +15045,121 @@ static void test_wolfTPM2_RsaNullScheme(void)
 #endif
 }
 
+/* An imported ECC key without a scheme of its own signs the whole digest. A
+ * digest of the SHA-256 size does not need the hash of the curve, and one
+ * between the two sizes is padded. */
+static void test_wolfTPM2_EccImportNullScheme(void)
+{
+#if defined(WOLFTPM2_USE_WOLF_RNG) && defined(WOLFTPM2_PRIVATE_IMPORT) && \
+    defined(HAVE_ECC) && defined(HAVE_ECC_SIGN) && defined(HAVE_ECC_DHE) && \
+    defined(HAVE_ECC_VERIFY) && defined(HAVE_ECC_KEY_EXPORT) && \
+    defined(HAVE_ECC_KEY_IMPORT) && !defined(WOLF_CRYPTO_CB_ONLY_ECC) && \
+    !defined(NO_ASN) && !defined(WOLFTPM2_NO_ASN)
+    static const struct {
+        const char* name;
+        int curveId;
+        int keySz;
+        int digestSz;
+        TPM_ALG_ID hashAlg;
+    } curves[] = {
+        { "ECC P-256 import NULL scheme:", ECC_SECP256R1, 32,
+            TPM_SHA256_DIGEST_SIZE, TPM_ALG_SHA256 },
+        { "ECC P-384 import NULL scheme:", ECC_SECP384R1, 48,
+            TPM_SHA384_DIGEST_SIZE, TPM_ALG_SHA384 },
+        { "ECC P-521 import NULL scheme:", ECC_SECP521R1, 66,
+            TPM_SHA512_DIGEST_SIZE, TPM_ALG_SHA512 }
+    };
+    int rc, i, sigSz, digestSz, verifyRes;
+    word32 derSz;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY srk;
+    WOLFTPM2_KEY key;
+    ecc_key wolfKey;
+    byte digest[TPM_SHA512_DIGEST_SIZE];
+    byte sig[MAX_ECC_BYTES * 2];
+    byte der[ECC_MAX_SIG_SIZE];
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&srk, 0, sizeof(srk));
+    XMEMSET(digest, 0x5A, sizeof(digest));
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "ECC import NULL scheme:");
+        return;
+    }
+    rc = wolfTPM2_CreateSRK(&dev, &srk, TPM_ALG_ECC, NULL, 0);
+    if (rc != 0) {
+        wolfTPM2_Cleanup(&dev);
+        printf("Test TPM Wrapper: %-40s Skipped\n", "ECC import NULL scheme:");
+        return;
+    }
+    for (i = 0; i < (int)(sizeof(curves) / sizeof(curves[0])); i++) {
+        if (curves[i].keySz > MAX_ECC_BYTES ||
+                curves[i].keySz > MAX_ECC_KEY_BYTES ||
+                curves[i].keySz > WOLFTPM2_WRAP_ECC_KEY_BITS / 8 ||
+                wc_ecc_get_curve_idx(curves[i].curveId) < 0) {
+            printf("Test TPM Wrapper: %-40s Skipped\n", curves[i].name);
+            continue;
+        }
+        XMEMSET(&key, 0, sizeof(key));
+        AssertIntEQ(wc_ecc_init_ex(&wolfKey, NULL, INVALID_DEVID), 0);
+        rc = wc_ecc_make_key_ex(wolfTPM2_GetRng(&dev), curves[i].keySz,
+            &wolfKey, curves[i].curveId);
+        AssertIntEQ(rc, 0);
+        rc = wolfTPM2_EccKey_WolfToTpm_ex(&dev, &srk, &wolfKey, &key);
+        if (WOLFTPM_IS_COMMAND_UNAVAILABLE(rc) ||
+                (rc > 0 && (rc & 0xBF) == TPM_RC_CURVE)) {
+            /* import or curve not supported by this TPM */
+            wc_ecc_free(&wolfKey);
+            printf("Test TPM Wrapper: %-40s Skipped\n", curves[i].name);
+            continue;
+        }
+        AssertIntEQ(rc, 0);
+        AssertIntEQ(key.pub.publicArea.parameters.eccDetail.scheme.scheme,
+            TPM_ALG_NULL);
+
+        digestSz = TPM_SHA256_DIGEST_SIZE;
+        while (digestSz != 0) {
+            sigSz = (int)sizeof(sig);
+            rc = wolfTPM2_SignHash(&dev, &key, digest, digestSz, sig, &sigSz);
+            AssertIntEQ(rc, 0);
+            AssertIntEQ(sigSz, curves[i].keySz * 2);
+
+            /* wolfCrypt checks the signature against the whole digest */
+            derSz = (word32)sizeof(der);
+            rc = wc_ecc_rs_raw_to_sig(sig, (word32)curves[i].keySz,
+                &sig[curves[i].keySz], (word32)curves[i].keySz, der, &derSz);
+            AssertIntEQ(rc, 0);
+            verifyRes = 0;
+            rc = wc_ecc_verify_hash(der, derSz, digest, (word32)digestSz,
+                &verifyRes, &wolfKey);
+            AssertIntEQ(rc, 0);
+            AssertIntEQ(verifyRes, 1);
+
+            if (test_tpm_alg_supported(curves[i].hashAlg)) {
+                rc = wolfTPM2_VerifyHash(&dev, &key, sig, sigSz, digest,
+                    digestSz);
+                AssertIntEQ(rc, 0);
+                digestSz += 16;
+                if (digestSz > curves[i].digestSz) {
+                    digestSz = 0;
+                }
+            }
+            else {
+                digestSz = 0;
+            }
+        }
+
+        wolfTPM2_UnloadHandle(&dev, &key.handle);
+        wc_ecc_free(&wolfKey);
+        printf("Test TPM Wrapper: %-40s Passed\n", curves[i].name);
+    }
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+    wolfTPM2_Cleanup(&dev);
+#endif
+}
+
 /* Test NULL parentKey handling in LoadRsaPrivateKey_ex and LoadEccPrivateKey */
 static void test_wolfTPM2_LoadPrivateKey_NullParent(void)
 {
@@ -16920,6 +17035,7 @@ int unit_tests(int argc, char *argv[])
     #endif
     test_wolfTPM2_RsaMaxKeyBits();
     test_wolfTPM2_RsaNullScheme();
+    test_wolfTPM2_EccImportNullScheme();
     test_wolfTPM2_LoadPrivateKey_NullParent();
     test_wolfTPM2_EncryptDecryptBlock();
     #ifdef HAVE_ECC
