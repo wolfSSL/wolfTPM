@@ -3499,7 +3499,8 @@ static void test_wolfTPM2_SetLocality(void)
 
 static void test_wolfTPM2_PolicyAuthValue_AuthOffset(void)
 {
-#if !defined(WOLFTPM2_NO_WOLFCRYPT)
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM_WINAPI)
+    int rc;
     WOLFTPM2_DEV dev;
     WOLFTPM2_SESSION session;
     const byte testAuth[] = {0x11, 0x22, 0x33, 0x44};
@@ -3509,20 +3510,27 @@ static void test_wolfTPM2_PolicyAuthValue_AuthOffset(void)
     XMEMSET(&dev, 0, sizeof(dev));
     XMEMSET(&session, 0, sizeof(session));
 
-    (void)wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "PolicyAuthValue Offset:");
+        return;
+    }
+    rc = wolfTPM2_StartSession(&dev, &session, NULL, NULL, TPM_SE_POLICY,
+        TPM_ALG_NULL);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
 
-    /* Configure session with SHA-256 auth hash */
+    /* Configure session with SHA-256 auth hash and room for a session key */
     session.authHash = TPM_ALG_SHA256;
+    session.handle.noSessionKey = 0;
     authDigestSz = TPM2_GetHashDigestSize(TPM_ALG_SHA256);
     AssertIntEQ(authDigestSz, TPM_SHA256_DIGEST_SIZE);
 
     /* Pre-fill the HMAC key region with a sentinel */
     XMEMSET(session.handle.auth.buffer, 0xFF, authDigestSz);
 
-    /* Call PolicyAuthValue - ignore return (TPM command may fail without
-     * a real session handle, but auth buffer placement happens first) */
-    (void)wolfTPM2_PolicyAuthValue(&dev, &session, testAuth,
+    rc = wolfTPM2_PolicyAuthValue(&dev, &session, testAuth,
         (int)sizeof(testAuth));
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
 
     /* Verify auth.size = authDigestSz + authSz */
     AssertIntEQ(session.handle.auth.size,
@@ -3540,6 +3548,7 @@ static void test_wolfTPM2_PolicyAuthValue_AuthOffset(void)
     /* Verify policyAuth flag is set */
     AssertIntEQ(session.handle.policyAuth, 1);
 
+    wolfTPM2_UnloadHandle(&dev, &session.handle);
     wolfTPM2_Cleanup(&dev);
 
     printf("Test TPM Wrapper: %-40s Passed\n", "PolicyAuthValue Offset:");
@@ -3551,6 +3560,7 @@ static void test_wolfTPM2_PolicyAuthValue_AuthOffset(void)
 static void test_wolfTPM2_PolicyAuthValue_NoSessionKey(void)
 {
 #if !defined(WOLFTPM2_NO_WOLFCRYPT)
+    int rc;
     WOLFTPM2_DEV dev;
     WOLFTPM2_SESSION session;
     byte testAuth[sizeof(session.handle.auth.buffer)];
@@ -3559,26 +3569,33 @@ static void test_wolfTPM2_PolicyAuthValue_NoSessionKey(void)
     XMEMSET(&session, 0, sizeof(session));
     XMEMSET(testAuth, 0x5A, sizeof(testAuth));
 
-    (void)wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
-
+    /* a session key in front leaves that much less room */
     session.authHash = TPM_ALG_SHA256;
-    session.handle.noSessionKey = 1;
+    rc = wolfTPM2_PolicyAuthValue(&dev, &session, testAuth,
+        (int)sizeof(testAuth) - TPM_SHA256_DIGEST_SIZE + 1);
+    AssertIntEQ(rc, BUFFER_E);
+    AssertIntEQ(session.handle.auth.size, 0);
 
-    /* the TPM command may fail without a real session handle */
-    AssertIntNE(wolfTPM2_PolicyAuthValue(&dev, &session, testAuth,
-        (int)sizeof(testAuth)), BUFFER_E);
+#ifndef WOLFTPM_WINAPI
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n", "PolicyAuthValue no key:");
+        return;
+    }
+    rc = wolfTPM2_StartSession(&dev, &session, NULL, NULL, TPM_SE_POLICY,
+        TPM_ALG_NULL);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(session.handle.noSessionKey, 1);
+
+    rc = wolfTPM2_PolicyAuthValue(&dev, &session, testAuth,
+        (int)sizeof(testAuth));
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
     AssertIntEQ(session.handle.auth.size, (int)sizeof(testAuth));
     AssertIntEQ(XMEMCMP(session.handle.auth.buffer, testAuth,
         sizeof(testAuth)), 0);
-
-    /* a session key in front leaves that much less room */
-    XMEMSET(&session, 0, sizeof(session));
-    session.authHash = TPM_ALG_SHA256;
-    AssertIntEQ(wolfTPM2_PolicyAuthValue(&dev, &session, testAuth,
-        (int)sizeof(testAuth) - TPM_SHA256_DIGEST_SIZE + 1), BUFFER_E);
-    AssertIntEQ(session.handle.auth.size, 0);
-
+    wolfTPM2_UnloadHandle(&dev, &session.handle);
     wolfTPM2_Cleanup(&dev);
+#endif
 
     printf("Test TPM Wrapper: %-40s Passed\n", "PolicyAuthValue no key:");
 #endif
@@ -5472,6 +5489,8 @@ static void test_wolfTPM2_PolicyPassword_ModeReset(void)
     WOLFTPM2_DEV dev;
     WOLFTPM2_SESSION session;
     WOLFTPM2_SESSION before;
+    TPM2_AUTH_SESSION slotBefore;
+    FlushContext_In flushCmd;
     TPM_HANDLE sessHndl;
     const byte auth[] = "policyauthvalue";
     const int authSz = (int)sizeof(auth) - 1;
@@ -5554,7 +5573,34 @@ static void test_wolfTPM2_PolicyPassword_ModeReset(void)
     AssertIntNE(wolfTPM2_PolicyPassword(&dev, &session, auth, 4),
         TPM_RC_SUCCESS);
     AssertIntEQ(XMEMCMP(&before, &session, sizeof(before)), 0);
+    AssertIntNE(wolfTPM2_PolicyAuthValue(&dev, &session, auth, 4),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(XMEMCMP(&before, &session, sizeof(before)), 0);
     session.handle.hndl = sessHndl;
+
+    /* the same for the slot, with a handle the TPM no longer has */
+    rc = wolfTPM2_PolicyRestart_ex(&dev, &session);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    rc = wolfTPM2_SetAuthSession(&dev, 0, &session,
+        TPMA_SESSION_continueSession);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    XMEMSET(&flushCmd, 0, sizeof(flushCmd));
+    flushCmd.flushHandle = sessHndl;
+    AssertIntEQ(TPM2_FlushContext(&flushCmd), TPM_RC_SUCCESS);
+    XMEMCPY(&before, &session, sizeof(before));
+    XMEMCPY(&slotBefore, &dev.session[0], sizeof(slotBefore));
+    AssertIntEQ(slotBefore.sessionHandle, sessHndl);
+    AssertIntNE(wolfTPM2_PolicyAuthValue(&dev, &session, NULL, 0),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(session.handle.policyAuth, 0);
+    AssertIntNE(wolfTPM2_PolicyAuthValue(&dev, &session, auth, authSz),
+        TPM_RC_SUCCESS);
+    AssertIntNE(wolfTPM2_PolicyPassword(&dev, &session, NULL, 0),
+        TPM_RC_SUCCESS);
+    AssertIntNE(wolfTPM2_PolicyPassword(&dev, &session, auth, authSz),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(XMEMCMP(&before, &session, sizeof(before)), 0);
+    AssertIntEQ(XMEMCMP(&slotBefore, &dev.session[0], sizeof(slotBefore)), 0);
 
     wolfTPM2_SetAuthSession(&dev, 0, NULL, 0);
     wolfTPM2_UnloadHandle(&dev, &session.handle);

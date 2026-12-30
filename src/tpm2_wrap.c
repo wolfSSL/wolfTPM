@@ -12588,6 +12588,17 @@ int wolfTPM2_PolicyAuthValue(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
                 authDigestSz) {
             return BUFFER_E;
         }
+    }
+
+    XMEMSET(&policyAuthValueIn, 0, sizeof(policyAuthValueIn));
+    policyAuthValueIn.policySession = tpmSession->handle.hndl;
+
+    rc = TPM2_PolicyAuthValue(&policyAuthValueIn);
+    if (rc != TPM_RC_SUCCESS) {
+        return rc;
+    }
+
+    if (setAuth) {
         XMEMMOVE(&tpmSession->handle.auth.buffer[authDigestSz], auth, authSz);
         tpmSession->handle.auth.size = (UINT16)(authDigestSz + authSz);
         if (tpmSession->handle.auth.size <
@@ -12601,14 +12612,8 @@ int wolfTPM2_PolicyAuthValue(WOLFTPM2_DEV* dev, WOLFTPM2_SESSION* tpmSession,
     tpmSession->handle.policyAuth = 1;
     /* the TPM takes an HMAC again after a PolicyPassword */
     tpmSession->handle.policyPass = 0;
+    wolfTPM2_UpdatePolicyAuth(dev, tpmSession, authDigestSz, setAuth, 0);
 
-    XMEMSET(&policyAuthValueIn, 0, sizeof(policyAuthValueIn));
-    policyAuthValueIn.policySession = tpmSession->handle.hndl;
-
-    rc = TPM2_PolicyAuthValue(&policyAuthValueIn);
-    if (rc == TPM_RC_SUCCESS) {
-        wolfTPM2_UpdatePolicyAuth(dev, tpmSession, authDigestSz, setAuth, 0);
-    }
     return rc;
 }
 
