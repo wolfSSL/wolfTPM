@@ -15160,6 +15160,100 @@ static void test_wolfTPM2_EccImportNullScheme(void)
 #endif
 }
 
+#if defined(WOLFTPM_CRYPTOCB) && defined(WOLFTPM2_USE_WOLF_RNG) && \
+    !defined(WOLF_CRYPTO_CB_ONLY_SHA256) && \
+    (defined(WOLFTPM_NONCE_LOCK_CHECK) || defined(WOLFTPM_NO_LOCK) || \
+     defined(SINGLE_THREADED))
+static int gNonceSeedCalls;
+static int gNonceSeedRc;
+
+/* The wolfTPM callback, with the last seed result recorded */
+static int NonceCryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
+{
+    int rc;
+#ifndef HAVE_HASHDRBG
+    word32 i;
+
+    /* No DRBG, so the callback is the only source of random blocks */
+    if (info->algo_type == WC_ALGO_TYPE_RNG) {
+        for (i = 0; i < info->rng.sz; i++) {
+            info->rng.out[i] = (byte)i;
+        }
+        return 0;
+    }
+#endif
+    rc = wolfTPM2_CryptoDevCb(devId, info, ctx);
+    if (info->algo_type == WC_ALGO_TYPE_SEED) {
+        gNonceSeedCalls++;
+        gNonceSeedRc = rc;
+    }
+    return rc;
+}
+#endif
+
+/* The nonce RNG is used with the TPM lock held, so the crypto callback must
+ * not send a command to seed it. A failure here is a hang, as in a threaded
+ * build without thread local storage, where the test is left out. */
+static void test_TPM2_GetNonce_CryptoCb(void)
+{
+#if defined(WOLFTPM_CRYPTOCB) && defined(WOLFTPM2_USE_WOLF_RNG) && \
+    !defined(WOLF_CRYPTO_CB_ONLY_SHA256) && \
+    (defined(WOLFTPM_NONCE_LOCK_CHECK) || defined(WOLFTPM_NO_LOCK) || \
+     defined(SINGLE_THREADED))
+    int rc;
+    WOLFTPM2_DEV dev;
+    TpmCryptoDevCtx tpmCtx;
+    int tpmDevId = INVALID_DEVID;
+    byte nonce[TPM_SHA256_DIGEST_SIZE];
+#ifndef HAVE_HASHDRBG
+    int i;
+#elif !defined(WOLFTPM_NO_LOCK) && !defined(SINGLE_THREADED)
+    WC_RNG localRng;
+#endif
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM2: %-47s Skipped\n", "GetNonce with crypto cb:");
+        return;
+    }
+#if defined(WOLFTPM_USE_SYMMETRIC) && defined(WOLFTPM_NONCE_LOCK_CHECK)
+    tpmCtx.useSymmetricOnTPM = 1; /* DRBG hashes reach the callback too */
+#endif
+    rc = wolfTPM2_SetCryptoDevCb(&dev, NonceCryptoDevCb, &tpmCtx, &tpmDevId);
+    AssertIntEQ(rc, 0);
+
+    gNonceSeedCalls = 0;
+    gNonceSeedRc = 0;
+    rc = TPM2_GetNonce(nonce, (int)sizeof(nonce));
+#ifndef HAVE_HASHDRBG
+    AssertIntEQ(rc, 0);
+    for (i = 0; i < (int)sizeof(nonce); i++) {
+        AssertIntEQ(nonce[i], i);
+    }
+#elif defined(WOLFTPM_NO_LOCK) || defined(SINGLE_THREADED)
+    /* No lock, so the TPM gives the seed */
+    AssertIntEQ(rc, 0);
+    AssertIntEQ(gNonceSeedRc, 0);
+#else
+    /* A custom wolfCrypt seed source does not ask the callback */
+    if (gNonceSeedCalls > 0) {
+        AssertIntEQ(gNonceSeedRc, CRYPTOCB_UNAVAILABLE);
+    }
+    if (rc != 0) {
+        /* Only expected when wolfCrypt has no seed source of its own */
+        AssertIntNE(wc_InitRng_ex(&localRng, NULL, INVALID_DEVID), 0);
+    }
+#endif
+
+    AssertIntEQ(wolfTPM2_ClearCryptoDevCb(&dev, tpmDevId), 0);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM2: %-47s Passed\n", "GetNonce with crypto cb:");
+#endif
+}
+
 /* Test NULL parentKey handling in LoadRsaPrivateKey_ex and LoadEccPrivateKey */
 static void test_wolfTPM2_LoadPrivateKey_NullParent(void)
 {
@@ -17036,6 +17130,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_RsaMaxKeyBits();
     test_wolfTPM2_RsaNullScheme();
     test_wolfTPM2_EccImportNullScheme();
+    test_TPM2_GetNonce_CryptoCb();
     test_wolfTPM2_LoadPrivateKey_NullParent();
     test_wolfTPM2_EncryptDecryptBlock();
     #ifdef HAVE_ECC
