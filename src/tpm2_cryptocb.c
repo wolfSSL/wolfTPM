@@ -498,6 +498,15 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
     wc_CryptoCb_InfoString(info);
 #endif
 
+#ifdef WOLFTPM_NONCE_LOCK_CHECK
+    /* The nonce RNG runs with the TPM lock held, and a command would wait for
+     * that lock forever. Let wolfCrypt do the work. */
+    if (TPM2_IsNonceLocked() && (info->algo_type == WC_ALGO_TYPE_SEED ||
+                                 info->algo_type == WC_ALGO_TYPE_HASH)) {
+        return exit_rc;
+    }
+#endif
+
     if (info->algo_type == WC_ALGO_TYPE_RNG) {
         /* For WOLFTPM2_USE_WOLF_RNG we want to fallback to the wolfCrypt DRBG,
            so return CRYPTOCB_UNAVAILABLE here */

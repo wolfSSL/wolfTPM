@@ -6138,6 +6138,13 @@ int wolfTPM2_SignHash(WOLFTPM2_DEV* dev, WOLFTPM2_KEY* key,
         hashAlg = pub->parameters.eccDetail.scheme.details.any.hashAlg;
         if (sigAlg == 0 || sigAlg == TPM_ALG_NULL) {
             sigAlg = TPM_ALG_ECDSA;
+            /* hashAlg is not defined for a NULL scheme, and a stale one
+             * shorter than the digest would cut it */
+            if ((pub->parameters.eccDetail.curveID == TPM_ECC_NIST_P384 ||
+                 pub->parameters.eccDetail.curveID == TPM_ECC_NIST_P521) &&
+                    digestSz > TPM2_GetHashDigestSize(hashAlg)) {
+                hashAlg = TPM_ALG_NULL;
+            }
         }
         if (hashAlg == 0 || hashAlg == TPM_ALG_NULL) {
             /* determine hash type based on curve */

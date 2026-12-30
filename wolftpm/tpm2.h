@@ -4402,6 +4402,17 @@ WOLFTPM_API int TPM2_GetNonce(byte* nonceBuf, int nonceSz);
 /* Internal API for getting nonce without taking lock */
 WOLFTPM_LOCAL int TPM2_GetNonceNoLock(byte* nonceBuf, int nonceSz);
 
+/* Internal API: not zero while this thread generates a nonce with the lock
+ * held, when the crypto callback must not send a command. It needs thread local
+ * storage: the conditions are those of wolfCrypt's THREAD_LS_T. */
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM_NO_LOCK) && \
+    !defined(SINGLE_THREADED) && \
+    defined(HAVE_THREAD_LS) && !defined(NO_THREAD_LS) && \
+    !defined(FREERTOS) && !defined(FREERTOS_TCP) && !defined(WOLFSSL_ZEPHYR)
+    #define WOLFTPM_NONCE_LOCK_CHECK
+WOLFTPM_LOCAL int TPM2_IsNonceLocked(void);
+#endif
+
 /* Internal API for a library source that builds its own command packet */
 struct TPM2_Packet;
 WOLFTPM_LOCAL TPM_RC TPM2_AcquireLock(TPM2_CTX* ctx);

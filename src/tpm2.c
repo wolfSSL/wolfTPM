@@ -67,6 +67,11 @@ static volatile int gWolfCryptRefCount = 0;
 #define WOLFTPM_NO_ACTIVE_THREAD_LS
 
 static wolfSSL_Mutex gHwLock WOLFSSL_MUTEX_INITIALIZER_CLAUSE(gHwLock);
+
+#ifdef WOLFTPM_NONCE_LOCK_CHECK
+/* set while this thread generates a nonce with gHwLock held */
+static THREAD_LS_T int gNonceLocked;
+#endif
 #endif
 
 #ifdef WOLFTPM_NO_ACTIVE_THREAD_LS
@@ -165,6 +170,29 @@ void TPM2_ReleaseLock(TPM2_CTX* ctx)
     wc_UnLockMutex(&gHwLock);
 #endif
     (void)ctx;
+}
+
+#ifdef WOLFTPM_NONCE_LOCK_CHECK
+int TPM2_IsNonceLocked(void)
+{
+    return gNonceLocked;
+}
+#endif
+
+/* The caller holds the lock from TPM2_AcquireLock */
+static int TPM2_GetNonceLocked(byte* nonceBuf, int nonceSz)
+{
+    int rc;
+
+#ifdef WOLFTPM_NONCE_LOCK_CHECK
+    gNonceLocked = 1;
+#endif
+    rc = TPM2_GetNonceNoLock(nonceBuf, nonceSz);
+#ifdef WOLFTPM_NONCE_LOCK_CHECK
+    gNonceLocked = 0;
+#endif
+
+    return rc;
 }
 
 /* A session adds an authValue to its parameter encryption key only in the
@@ -274,7 +302,7 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
         if (session->sessionHandle == TPM_RS_PW) {
             continue;
         }
-        rc = TPM2_GetNonceNoLock(session->nonceCaller.buffer,
+        rc = TPM2_GetNonceLocked(session->nonceCaller.buffer,
             session->nonceCaller.size);
         if (rc != TPM_RC_SUCCESS) {
             return rc;
@@ -7090,7 +7118,7 @@ int TPM2_GetNonce(byte* nonceBuf, int nonceSz)
 
     rc = TPM2_AcquireLock(ctx);
     if (rc == TPM_RC_SUCCESS) {
-        rc = TPM2_GetNonceNoLock(nonceBuf, nonceSz);
+        rc = TPM2_GetNonceLocked(nonceBuf, nonceSz);
         TPM2_ReleaseLock(ctx);
     }
 
