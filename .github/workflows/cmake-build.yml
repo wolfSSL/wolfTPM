@@ -132,7 +132,8 @@ jobs:
           # fwTPM server with socket transport
           - name: "fwTPM Socket"
             os: ubuntu-latest
-            options: "-DWOLFTPM_FWTPM=yes -DWOLFTPM_INTERFACE=SWTPM"
+            options: "-DWOLFTPM_FWTPM=yes -DWOLFTPM_INTERFACE=SWTPM -DWOLFTPM_FWTPM_NV_KEY_FILE=fwtpm_server_nv.key"
+            key_file: fwtpm_server_nv.key
           # fwTPM server with TIS/shared-memory transport
           - name: "fwTPM TIS"
             os: ubuntu-latest
@@ -215,6 +216,61 @@ jobs:
           LD_LIBRARY_PATH="$GITHUB_WORKSPACE/install/lib" \
             ctest -C Release --output-on-failure
         fi
+
+    # The unit test has a key file of its own
+    - name: Require the server key file at its configured path
+      if: matrix.config.key_file
+      shell: bash
+      env:
+        KEY_FILE: ${{ matrix.config.key_file }}
+      run: |
+        set -euo pipefail
+        mkdir server_run
+        cd server_run
+        LD_LIBRARY_PATH="$GITHUB_WORKSPACE/install/lib" \
+          ../build/bin/fwtpm_server > server.log 2>&1 &
+        server_pid=$!
+        for _ in $(seq 100); do
+          test -f fwtpm_nv.bin && break
+          sleep 0.1
+        done
+        kill "$server_pid" || true
+        wait "$server_pid" || true
+        cat server.log
+        test -f fwtpm_nv.bin
+        test -f "$KEY_FILE"
+        test ! -e fwtpm_nv.bin.key
+
+    - name: Refuse a server key path the build would drop
+      if: matrix.config.key_file
+      shell: bash
+      run: |
+        ! cmake -S . -B build_bad_key -DWOLFTPM_FWTPM=yes \
+            -DWOLFTPM_INTERFACE=SWTPM \
+            -DWITH_WOLFSSL="$GITHUB_WORKSPACE/install" \
+            "-DWOLFTPM_FWTPM_NV_KEY_FILE=site#1.key" > bad_key.log 2>&1
+        grep "WOLFTPM_FWTPM_NV_KEY_FILE takes" bad_key.log
+
+    - name: Refuse to start with the journal's new file as the key file
+      if: matrix.config.key_file
+      shell: bash
+      run: |
+        set -euo pipefail
+        cmake -S . -B build -DWOLFTPM_FWTPM_NV_KEY_FILE=fwtpm_nv.bin.new
+        cmake --build build --config Release --target fwtpm_server
+        mkdir overlap_run
+        cd overlap_run
+        # A valid key, so only the overlap can be refused
+        head -c 32 /dev/urandom > ../overlap.key
+        install -m 600 ../overlap.key fwtpm_nv.bin.new
+        rc=0
+        LD_LIBRARY_PATH="$GITHUB_WORKSPACE/install/lib" timeout 10 \
+          ../build/bin/fwtpm_server > ../overlap.log 2>&1 || rc=$?
+        cat ../overlap.log
+        test "$rc" -eq 1
+        grep "FWTPM_Init failed" ../overlap.log
+        cmp fwtpm_nv.bin.new ../overlap.key
+        test ! -e fwtpm_nv.bin
 
   # Verify that a static-library build can be installed and its exported
   # CMake targets are self-consistent. The TIS build also verifies that an

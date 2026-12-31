@@ -650,9 +650,17 @@ static int HandleRemoteHandshake(FWTPM_CTX* ctx, SOCKET_T clientFd)
     UINT32 flags = FWTPM_TCP_FLAG_PLATFORM_AVAILABLE |
         FWTPM_TCP_FLAG_IN_RAW_MODE | FWTPM_TCP_FLAG_NO_NV_CTL;
 
+#ifdef FWTPM_NO_PLATFORM_PORT
+    /* Without the platform port only a custom IO HAL carries its signals */
+    if (ctx->ioHal.wait == NULL) {
+        flags &= ~FWTPM_TCP_FLAG_PLATFORM_AVAILABLE;
+    }
+#endif
+
 #if !defined(FWTPM_NO_PP) && defined(FWTPM_ALLOW_PLATFORM_PP)
     /* The PP signal is honored only when no PP HAL overrides it */
-    if (ctx->ppHal.get_pp == NULL) {
+    if (ctx->ppHal.get_pp == NULL &&
+            (flags & FWTPM_TCP_FLAG_PLATFORM_AVAILABLE) != 0) {
         flags |= FWTPM_TCP_FLAG_SUPPORTS_PP;
     }
 #endif
@@ -686,6 +694,9 @@ static int HandleCommandConnection(FWTPM_CTX* ctx, SOCKET_T clientFd)
     UINT32 cmdSize;
     UINT32 remaining;
     UINT32 netVal;
+#if FWTPM_SOCKET_MAX_LOCALITY < 255
+    int rspSize;
+#endif
 
     /* Read first 4 bytes to determine protocol */
     rc = TransportRecv(ctx, FWTPM_IO_TYPE_COMMAND, clientFd, &firstWord, 4);
@@ -799,6 +810,15 @@ static int HandleCommandConnection(FWTPM_CTX* ctx, SOCKET_T clientFd)
         TPM2_ForceZero(ctx->cmdBuf, cmdSize);
         return rc;
     }
+
+#if FWTPM_SOCKET_MAX_LOCALITY < 255
+    if (ctx->ioHal.wait == NULL && locality > FWTPM_SOCKET_MAX_LOCALITY) {
+        TPM2_ForceZero(ctx->cmdBuf, cmdSize);
+        rspSize = BuildErrorResponse(ctx->rspBuf, TPM_ST_NO_SESSIONS,
+            TPM_RC_LOCALITY);
+        return SendMssimReply(ctx, clientFd, ctx->rspBuf, rspSize);
+    }
+#endif
 
     return DispatchAndRespond(ctx, cmdSize, (int)locality, clientFd, 0);
 }
@@ -959,6 +979,9 @@ int FWTPM_IO_Init(FWTPM_CTX* ctx)
         return TPM_RC_FAILURE;
     }
 
+#ifdef FWTPM_NO_PLATFORM_PORT
+    printf("fwTPM: Listening on command port %d\n", ctx->cmdPort);
+#else
     /* Create platform port listener */
     ctx->io.platListenFd = CreateListenSocket(ctx->platPort);
     if (ctx->io.platListenFd == FWTPM_INVALID_FD) {
@@ -974,6 +997,7 @@ int FWTPM_IO_Init(FWTPM_CTX* ctx)
 
     printf("fwTPM: Listening on command port %d, platform port %d\n",
         ctx->cmdPort, ctx->platPort);
+#endif
 
     return TPM_RC_SUCCESS;
 #endif /* !WOLFTPM_FWTPM_TIS */
@@ -1077,10 +1101,12 @@ int FWTPM_IO_ServerLoop(FWTPM_CTX* ctx)
         }
         FD_ZERO(&readFds);
         FD_SET(ctx->io.listenFd, &readFds);
-        FD_SET(ctx->io.platListenFd, &readFds);
         maxFd = ctx->io.listenFd;
-        if (ctx->io.platListenFd > maxFd)
-            maxFd = ctx->io.platListenFd;
+        if (ctx->io.platListenFd != FWTPM_INVALID_FD) {
+            FD_SET(ctx->io.platListenFd, &readFds);
+            if (ctx->io.platListenFd > maxFd)
+                maxFd = ctx->io.platListenFd;
+        }
 
         /* Watch active client connections for incoming data */
         for (i = 0; i < FWTPM_MAX_COMMAND_CLIENTS; i++) {
@@ -1118,7 +1144,8 @@ int FWTPM_IO_ServerLoop(FWTPM_CTX* ctx)
         }
 
         /* Accept new platform connection */
-        if (FD_ISSET(ctx->io.platListenFd, &readFds)) {
+        if (ctx->io.platListenFd != FWTPM_INVALID_FD &&
+                FD_ISSET(ctx->io.platListenFd, &readFds)) {
             SOCKET_T newFd = accept(ctx->io.platListenFd, NULL, NULL);
             if (newFd != FWTPM_INVALID_FD) {
                 SetSocketNoDelay(newFd);

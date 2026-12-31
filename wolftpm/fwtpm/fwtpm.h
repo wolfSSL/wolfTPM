@@ -135,6 +135,12 @@
     #ifndef FWTPM_PLAT_PORT
     #define FWTPM_PLAT_PORT    2322
     #endif
+    /* Highest locality an mssim client may send. Any local client picks its
+     * own, so a deployment that does not trust them sets 0. 255 is no cap.
+     * A custom IO HAL is not capped. */
+    #ifndef FWTPM_SOCKET_MAX_LOCALITY
+    #define FWTPM_SOCKET_MAX_LOCALITY  255
+    #endif
 #endif
 
 /* Limits */

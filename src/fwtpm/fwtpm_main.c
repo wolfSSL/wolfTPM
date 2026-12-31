@@ -87,8 +87,12 @@ static void usage(const char* progname)
 #ifndef WOLFTPM_FWTPM_TIS
     printf("  --port <port>          Command port (default: %d)\n",
         FWTPM_CMD_PORT);
+#ifndef FWTPM_NO_PLATFORM_PORT
     printf("  --platform-port <port> Platform port (default: %d)\n",
         FWTPM_PLAT_PORT);
+#endif
+    printf("\nHighest socket locality: %d\n",
+        (int)(FWTPM_SOCKET_MAX_LOCALITY));
 #endif
 #ifdef WOLFTPM_SPDM_RESPONDER
     printf("\nSPDM responder (TCG SPDM Binding v1.0 / DSP0274 1.3):\n");
@@ -345,7 +349,8 @@ int main(int argc, char* argv[])
 #endif
     rc = FWTPM_Init(&ctx);
     if (rc != 0) {
-        fprintf(stderr, "FWTPM_Init failed: %d\n", rc);
+        fprintf(stderr, "FWTPM_Init failed: %d (NV journal %s, "
+            "key file %s)\n", rc, FWTPM_NV_FILE, FWTPM_NV_KEY_FILE);
         return 1;
     }
 
@@ -380,7 +385,9 @@ int main(int argc, char* argv[])
     printf("wolfTPM fwTPM Server v%s\n", FWTPM_GetVersionString());
 #ifndef WOLFTPM_FWTPM_TIS
     printf("  Command port:  %d\n", ctx.cmdPort);
+#ifndef FWTPM_NO_PLATFORM_PORT
     printf("  Platform port: %d\n", ctx.platPort);
+#endif
 #endif
     printf("  Manufacturer:  %s\n", FWTPM_MANUFACTURER);
     printf("  Model:         %s\n", FWTPM_MODEL);

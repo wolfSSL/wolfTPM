@@ -112,7 +112,7 @@ Loaded transient keys hold the whole private key. Persistent and cached RSA keys
 
 ## Transport Modes
 
-### Socket / SWTPM (Default)
+### Socket Transport (SWTPM, Default)
 
 Built with `--enable-fwtpm --enable-swtpm`. The server listens on two TCP ports using the SWTPM wire protocol:
 
@@ -144,6 +144,8 @@ Built with `--enable-fwtpm --enable-swtpm`. The server listens on two TCP ports 
 | `TEST_FAILURE_MODE` | 30 | Acknowledged; fwTPM has no forced failure mode |
 
 wolfTPM clients connect through the standard SWTPM interface, which is compatible with `tpm2-tools` and other SWTPM-aware software.
+
+The socket transport is a simulator interface: any local process can connect, choose the locality of each command and send platform signals. A build that serves clients it does not trust can set `FWTPM_SOCKET_MAX_LOCALITY` (for example `CFLAGS="-DFWTPM_SOCKET_MAX_LOCALITY=0"`), which answers a `SEND_COMMAND` at a higher locality with `TPM_RC_LOCALITY` without running it, and `FWTPM_NO_PLATFORM_PORT`, which leaves out the platform port listener and clears the platform-available and physical-presence flags of `REMOTE_HANDSHAKE`. Clients that drive the platform port, such as the `tpm2-tools` mssim TCTI, do not work in a build without it. The server still accepts `--platform-port` and ignores it. `fwtpm_server --help` shows the highest locality of the build, and lists `--platform-port` only in a build with the platform port. Both macros apply to the socket transport only; a custom IO HAL carries platform events itself.
 
 ### TIS / Shared Memory
 

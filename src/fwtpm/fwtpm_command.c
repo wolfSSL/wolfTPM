@@ -1682,6 +1682,15 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             wasOrderly = ctx->restartOrderly;
         }
     }
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+    /* A saved journal put back on the NV media would resume with its old
+     * PCRs. Without a rollback counter and a key to seal the generation it
+     * checks, require a Startup(CLEAR), which resets the PCRs. */
+    if (rc == 0 && startupType == TPM_SU_STATE &&
+            !FWTPM_NV_HasRollbackCheck(ctx)) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+    }
+#endif
 
     if (rc == 0) {
     #ifndef FWTPM_NO_DA
@@ -1957,6 +1966,15 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             }
             ctx->shutdownStateSaved = 0;
             rc = FWTPM_NV_SaveFlags(ctx);
+        #ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+            /* The journal of the shutdown could be put back and resume again
+             * while the counter has not moved past it */
+            if (rc == TPM_RC_SUCCESS && startupType == TPM_SU_STATE &&
+                    !FWTPM_NV_IsCounted(ctx)) {
+                ctx->nvOrderly = wasOrderly;
+                rc = TPM_RC_NV_UNAVAILABLE;
+            }
+        #endif
             if (rc != TPM_RC_SUCCESS) {
                 ctx->shutdownStateSaved = (startupType == TPM_SU_STATE);
                 ctx->resetCount = oldResetCount;

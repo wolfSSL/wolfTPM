@@ -103,7 +103,8 @@ static int TestSelect(int nfds, fd_set* readFds, fd_set* writeFds,
     /* A short poll limit fails the test rather than hanging it if a client
      * is never accepted. */
     if (++gSelectPolls >= FWTPM_TEST_SELECT_POLLS ||
-            (gCmdNoDelay >= 0 && gPlatNoDelay >= 0)) {
+            (gCmdNoDelay >= 0 && (gPlatNoDelay >= 0 ||
+             gSelectCtx->io.platListenFd == FWTPM_INVALID_FD))) {
         FWTPM_IO_RequestStop();
         return 0;
     }
@@ -216,10 +217,15 @@ int FWTPM_IO_TestAcceptNoDelay(FWTPM_CTX* ctx, int* cmdNoDelay,
     }
 
     ctx->cmdPort = TestSocketPort(ctx->io.listenFd);
-    ctx->platPort = TestSocketPort(ctx->io.platListenFd);
     cmdClient = TestConnectLoopback(ctx->cmdPort);
-    platClient = TestConnectLoopback(ctx->platPort);
-    if (cmdClient < 0 || platClient < 0) {
+    if (ctx->io.platListenFd != FWTPM_INVALID_FD) {
+        ctx->platPort = TestSocketPort(ctx->io.platListenFd);
+        platClient = TestConnectLoopback(ctx->platPort);
+        if (platClient < 0) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    if (cmdClient < 0) {
         rc = TPM_RC_FAILURE;
     }
     if (rc == TPM_RC_SUCCESS) {

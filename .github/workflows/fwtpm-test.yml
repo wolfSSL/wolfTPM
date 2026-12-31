@@ -38,6 +38,18 @@ jobs:
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             build_only: false
 
+          # The socket transport restricted to locality 0 without the
+          # platform port, and the key file of the server away from the
+          # default path. The macros go to make, so options.h does not list
+          # them and fwtpm_check.sh has to ask the server.
+          - name: fwtpm-socket-restricted
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm --with-fwtpm-nv-key-file=/tmp/fwtpm_server_nv.key
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            build_only: false
+            make_cflags: -DFWTPM_SOCKET_MAX_LOCALITY=0 -DFWTPM_NO_PLATFORM_PORT
+            expect_key_file: /tmp/fwtpm_server_nv.key
+
           # fwTPM with TIS/shared-memory transport
           - name: fwtpm-tis
             os: ubuntu-latest
@@ -542,6 +554,26 @@ jobs:
           done
           exit $rc
 
+      - name: Require the restricted socket build
+        if: matrix.name == 'fwtpm-socket-restricted'
+        run: |
+          set -euo pipefail
+          ./src/fwtpm/fwtpm_server --help > server_help.txt
+          grep -x 'Highest socket locality: 0' server_help.txt
+          if grep '^  --platform-port ' server_help.txt; then
+            echo "::error::the server has a platform port"
+            exit 1
+          fi
+
+      - name: Require the server key file at its configured path
+        if: ${{ matrix.expect_key_file }}
+        env:
+          EXPECT_KEY_FILE: ${{ matrix.expect_key_file }}
+        run: |
+          set -euo pipefail
+          test -f "$EXPECT_KEY_FILE"
+          test ! -e fwtpm_nv.bin.key
+
       - name: Require a macro to be left undefined
         if: ${{ matrix.expect_undefined }}
         env:
@@ -755,6 +787,17 @@ jobs:
             wolftpm_config: --enable-fwtpm --enable-swtpm --enable-fwtpm-nv-appendonly
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
             extra_cflags: -O2 -DFWTPM_NV_FORMAT4
+
+          # Startup(STATE) only with an NV rollback counter.
+          - name: state-resume-requires-counter
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -DFWTPM_STATE_RESUME_REQUIRES_COUNTER
+
+          - name: state-resume-requires-counter-format4
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            extra_cflags: -DFWTPM_STATE_RESUME_REQUIRES_COUNTER -DFWTPM_NV_FORMAT4
 
           # Both pools at their largest size: a journal with more NV data
           # than the default pool holds loads.

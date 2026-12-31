@@ -65,6 +65,7 @@ make
 | `--enable-fwtpm-only` | Build only `fwtpm_server` (no client library, examples, or tests) |
 | `--enable-swtpm` | Use SWTPM TCP socket transport (ports 2321 and 2322) |
 | `--enable-fwtpm-nv-appendonly` | Append-only NV journal for write-once flash ports (off by default) |
+| `--with-fwtpm-nv-key-file=PATH` | NV journal integrity key file of `fwtpm_server`, `FWTPM_NV_KEY_FILE` (default `fwtpm_nv.bin.key`, beside the journal; CMake `WOLFTPM_FWTPM_NV_KEY_FILE`). Move an existing key file to the new path before the first start (see [HAL and Porting](hal-and-porting.md#power-loss)) |
 | `--enable-pqc` (the fwTPM build promotes it to `--enable-v185`) | TPM 2.0 v1.85 post-quantum support (see [Post-Quantum Support](post-quantum.md)) |
 | `--enable-spdm` | SPDM responder (with `--enable-tcg` or `--enable-psk`; see [SPDM Responder](spdm.md)) |
 | `--enable-fuzz` | Fuzzing build |
@@ -82,7 +83,9 @@ make
 | `FWTPM_NV_FORMAT4` | Manually (`CFLAGS=-DFWTPM_NV_FORMAT4`); off by default. Keeps the NV journal of a custom NV HAL in format 4 and leaves the format 5 code out (see [HAL and Porting](hal-and-porting.md#journal-format-5)) |
 | `FWTPM_NV_COMPAT_4_2` | `--enable-compat42` (CMake `WOLFTPM_COMPAT_4_2=yes`), or manually; off by default. NV state and private blobs that wolfTPM 4.2.0 reads, see [below](#compatibility-with-wolftpm-420) |
 | `FWTPM_NV_FILE_NO_ATOMIC` | Manually (`CFLAGS=-DFWTPM_NV_FILE_NO_ATOMIC`); off by default. Writes the NV journal file in place instead of replacing it atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
+| `FWTPM_NO_PLATFORM_PORT` | Manually (`CFLAGS=-DFWTPM_NO_PLATFORM_PORT`); off by default. Socket transport without the platform port listener (see [Usage](usage.md#socket-transport-swtpm-default)) |
 | `FWTPM_NV_PATH_MAX` | Manually (`CFLAGS=-DFWTPM_NV_PATH_MAX=n`); default 256. Longest path of the NV journal file with its terminator, when the file is replaced atomically (see [HAL and Porting](hal-and-porting.md#power-loss)) |
+| `FWTPM_STATE_RESUME_REQUIRES_COUNTER` | Manually (`CFLAGS=-DFWTPM_STATE_RESUME_REQUIRES_COUNTER`); off by default. Refuses `TPM2_Startup(TPM_SU_STATE)` unless the NV HAL has a rollback counter and an integrity key (see [HAL and Porting](hal-and-porting.md#rollback-counter)) |
 
 No vendor commands are registered by default. Define `WOLFTPM_FWTPM_TCG_TEST` to compile in the optional `TPM2_Vendor_TCG_Test` (`0x20000000`) echo command.
 
@@ -144,7 +147,9 @@ All macros are compile-time overridable (for example `-DFWTPM_MAX_OBJECTS=8`).
 | `FWTPM_MAX_HMAC_DIGEST_SIZE` | 64 | HMAC output buffer (sized for SHA-512) |
 | `FWTPM_CMD_PORT` | 2321 | Default TCP command port |
 | `FWTPM_PLAT_PORT` | 2322 | Default TCP platform port |
+| `FWTPM_SOCKET_MAX_LOCALITY` | 255 | Highest locality the socket transport accepts in `SEND_COMMAND`; 255 accepts all |
 | `FWTPM_NV_FILE` | `"fwtpm_nv.bin"` | Default NV storage file path |
+| `FWTPM_NV_KEY_FILE` | `FWTPM_NV_FILE ".key"` | Integrity key file of the `FWTPM_NV_FILE` journal (`--with-fwtpm-nv-key-file`) |
 | `FWTPM_NV_MAX_WRITE_ALIGN` | 64 | Max append-only program granule in bytes (upper bound on a HAL's `writeAlign`); sizes the pending-granule buffer when `WOLFTPM_FWTPM_NV_APPEND_ONLY` is set |
 | `FWTPM_PCR_BANKS` | 2 | Number of PCR banks (SHA-256 and SHA-384) |
 | `FWTPM_PCR_SIZE` | 100 | Bytes of one PCR over all banks, each bank at its digest size (not overridable) |
