@@ -81,27 +81,27 @@ int TPM2_ParamEnc_XOR(
 
     if (paramSz > TPM2_XOR_MASK_MAX) {
         rc = BUFFER_E;
-        goto out;
-    }
-
-    XMEMSET(mask, 0, paramSz);
-    rc = TPM2_KDFa_ex(authHash, keyIn, keyInSz, "XOR",
-        nonceA, nonceASz, nonceB, nonceBSz, mask, paramSz);
-    if ((UINT32)rc == paramSz) {
-        for (i = 0; i < paramSz; i++) {
-            paramData[i] ^= mask[i];
-        }
-        rc = TPM_RC_SUCCESS;
     }
     else {
-    #ifdef DEBUG_WOLFTPM
-        printf("KDFa XOR Gen Error %d\n", rc);
-    #endif
-        rc = TPM_RC_FAILURE;
+        (void)XMEMSET(mask, 0, paramSz);
+        rc = TPM2_KDFa_ex(authHash, keyIn, keyInSz, "XOR",
+            nonceA, nonceASz, nonceB, nonceBSz, mask, paramSz);
+        if ((UINT32)rc == paramSz) {
+            for (i = 0; i < paramSz; i++) {
+                paramData[i] ^= mask[i];
+            }
+            rc = TPM_RC_SUCCESS;
+        }
+        else {
+        #ifdef DEBUG_WOLFTPM
+            printf("KDFa XOR Gen Error %d\n", rc);
+        #endif
+            rc = TPM_RC_FAILURE;
+        }
+
+        TPM2_ForceZero(mask, paramSz);
     }
 
-    TPM2_ForceZero(mask, paramSz);
-out:
 #ifdef WOLFTPM_SMALL_STACK
     XFREE(mask, NULL, DYNAMIC_TYPE_TMP_BUFFER);
 #endif
@@ -121,7 +121,7 @@ int TPM2_ParamEnc_AESCFB(
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(WOLFSSL_AES_CFB)
     int rc;
     BYTE symKey[32 + 16]; /* AES key (max 256-bit) + IV (16 bytes) */
-    int symKeySz = keyBits / 8;
+    int symKeySz = (int)keyBits / 8;
     const int symKeyIvSz = 16;
     Aes aes;
 
@@ -129,10 +129,10 @@ int TPM2_ParamEnc_AESCFB(
         return BUFFER_E;
     }
 
-    XMEMSET(symKey, 0, sizeof(symKey));
+    (void)XMEMSET(symKey, 0, sizeof(symKey));
     rc = TPM2_KDFa_ex(authHash, keyIn, keyInSz, "CFB",
         nonceA, nonceASz, nonceB, nonceBSz,
-        symKey, symKeySz + symKeyIvSz);
+        symKey, (UINT32)symKeySz + (UINT32)symKeyIvSz);
     if (rc != symKeySz + symKeyIvSz) {
     #ifdef DEBUG_WOLFTPM
         printf("KDFa CFB Gen Error %d\n", rc);
@@ -142,10 +142,10 @@ int TPM2_ParamEnc_AESCFB(
     else {
         rc = wc_AesInit(&aes, NULL, INVALID_DEVID);
         if (rc == 0) {
-            rc = wc_AesSetKey(&aes, symKey, symKeySz, &symKey[symKeySz],
+            rc = wc_AesSetKey(&aes, symKey, (word32)symKeySz, &symKey[symKeySz],
                 AES_ENCRYPTION);
             if (rc == 0) {
-                if (doEncrypt) {
+                if (doEncrypt != 0) {
                     rc = wc_AesCfbEncrypt(&aes, paramData, paramData, paramSz);
                 }
                 else {
@@ -184,12 +184,12 @@ int TPM2_ParamEnc_AESCFB(
 static TPM2B_AUTH* TPM2_ParamEncBindKey(TPM2_AUTH_SESSION* session)
 {
     int digestSz = TPM2_GetHashDigestSize(session->authHash);
-    int sizeMismatch;
-    int diff;
+    word32 sizeMismatch;
+    word32 diff;
     UINT16 cmpLen;
 
     if (session->bind == NULL || digestSz <= 0 ||
-            session->name.size == 0 ||
+            session->name.size == 0U ||
             session->auth.size > (UINT16)digestSz) {
         return NULL;
     }
@@ -198,10 +198,10 @@ static TPM2B_AUTH* TPM2_ParamEncBindKey(TPM2_AUTH_SESSION* session)
     if (cmpLen > (UINT16)sizeof(session->bindName.name)) {
         cmpLen = (UINT16)sizeof(session->bindName.name);
     }
-    sizeMismatch = (session->name.size != session->bindName.size);
-    diff = TPM2_ConstantCompare(session->name.name, session->bindName.name,
-        cmpLen);
-    if (sizeMismatch | diff) {
+    sizeMismatch = (word32)session->name.size ^ (word32)session->bindName.size;
+    diff = (word32)TPM2_ConstantCompare(session->name.name,
+        session->bindName.name, cmpLen);
+    if ((sizeMismatch | diff) != 0U) {
         return NULL;
     }
     return session->bind;
@@ -214,26 +214,26 @@ static int TPM2_BuildParamKey(TPM2B_AUTH* sessKey, UINT16 authPos,
     TPM2B_AUTH* bindKey, BYTE* keyBuf, UINT32* keyBufSz)
 {
     UINT16 sessKeySz = sessKey->size;
-    UINT16 bindKeySz = (bindKey != NULL) ? bindKey->size : 0;
+    UINT16 bindKeySz = (bindKey != NULL) ? bindKey->size : 0U;
     if (sessKey->size > sizeof(sessKey->buffer)) {
         return BUFFER_E;
     }
     if (bindKey != NULL && bindKey->size > sizeof(bindKey->buffer)) {
         return BUFFER_E;
     }
-    while (sessKeySz > authPos && sessKey->buffer[sessKeySz - 1] == 0) {
+    while (sessKeySz > authPos && sessKey->buffer[sessKeySz - 1U] == 0U) {
         sessKeySz--;
     }
-    while (bindKeySz > 0 && bindKey->buffer[bindKeySz - 1] == 0) {
+    while (bindKeySz > 0U && bindKey->buffer[bindKeySz - 1U] == 0U) {
         bindKeySz--;
     }
-    if (sessKeySz + bindKeySz > MAX_SYM_DATA) {
+    if ((UINT32)sessKeySz + bindKeySz > (UINT32)MAX_SYM_DATA) {
         return BUFFER_E;
     }
-    XMEMCPY(keyBuf, sessKey->buffer, sessKeySz);
+    (void)XMEMCPY(keyBuf, sessKey->buffer, sessKeySz);
     *keyBufSz = sessKeySz;
-    if (bindKeySz > 0) {
-        XMEMCPY(keyBuf + *keyBufSz, bindKey->buffer, bindKeySz);
+    if (bindKeySz > 0U) {
+        (void)XMEMCPY(keyBuf + *keyBufSz, bindKey->buffer, bindKeySz);
         *keyBufSz += bindKeySz;
     }
     return 0;
@@ -257,8 +257,8 @@ TPM_RC TPM2_ParamEnc_CmdRequest(TPM2_AUTH_SESSION *session,
     TPM2_PrintBin(session->nonceTPM.buffer, session->nonceTPM.size);
 #endif
 
-    rc = TPM2_BuildParamKey(&session->auth, session->noSessionKey ? 0 :
-        (UINT16)TPM2_GetHashDigestSize(session->authHash),
+    rc = TPM2_BuildParamKey(&session->auth, (session->noSessionKey != 0U) ?
+        (UINT16)0 : (UINT16)TPM2_GetHashDigestSize(session->authHash),
         TPM2_ParamEncBindKey(session), keyBuf, &keyBufSz);
     if (rc != 0) {
         return rc;
@@ -304,8 +304,8 @@ TPM_RC TPM2_ParamDec_CmdResponse(TPM2_AUTH_SESSION *session,
     TPM2_PrintBin(session->nonceTPM.buffer, session->nonceTPM.size);
 #endif
 
-    rc = TPM2_BuildParamKey(&session->auth, session->noSessionKey ? 0 :
-        (UINT16)TPM2_GetHashDigestSize(session->authHash),
+    rc = TPM2_BuildParamKey(&session->auth, (session->noSessionKey != 0U) ?
+        (UINT16)0 : (UINT16)TPM2_GetHashDigestSize(session->authHash),
         TPM2_ParamEncBindKey(session), keyBuf, &keyBufSz);
     if (rc != 0) {
         return rc;
@@ -355,37 +355,38 @@ int TPM2_CalcCpHash(TPMI_ALG_HASH authHash, TPM_CC cmdCode,
     wc_HashAlg hash_ctx;
     enum wc_HashType hashType;
 
-    rc = TPM2_GetHashType(authHash);
-    hashType = (enum wc_HashType)rc;
+    hashType = TPM2_GetWcHashType(authHash);
     rc = wc_HashGetDigestSize(hashType);
-    if (rc < 0)
+    if (rc < 0) {
         return rc;
-    hash->size = rc;
+    }
+    hash->size = (UINT16)rc;
 
     rc = wc_HashInit(&hash_ctx, hashType);
     if (rc == 0) {
         UINT32 ccSwap = TPM2_Packet_SwapU32(cmdCode);
-        rc = wc_HashUpdate(&hash_ctx, hashType, (byte*)&ccSwap, sizeof(ccSwap));
+        rc = wc_HashUpdate(&hash_ctx, hashType, (byte*)&ccSwap,
+            (word32)sizeof(ccSwap));
     #ifdef WOLFTPM_DEBUG_VERBOSE
         printf("cpHash: cmdcode size %d\n", (int)sizeof(TPM_CC));
         TPM2_PrintBin((unsigned char*)&cmdCode, sizeof(TPM_CC));
     #endif
 
-        if (rc == 0 && name1 && name1->size > 0) {
+        if (rc == 0 && name1 != NULL && name1->size > 0U) {
         #ifdef WOLFTPM_DEBUG_VERBOSE
             printf("Name 0: %d\n", name1->size);
             TPM2_PrintBin(name1->name, name1->size);
         #endif
             rc = wc_HashUpdate(&hash_ctx, hashType, name1->name, name1->size);
         }
-        if (rc == 0 && name2 && name2->size > 0) {
+        if (rc == 0 && name2 != NULL && name2->size > 0U) {
         #ifdef WOLFTPM_DEBUG_VERBOSE
             printf("Name 1: %d\n", name2->size);
             TPM2_PrintBin(name2->name, name2->size);
         #endif
             rc = wc_HashUpdate(&hash_ctx, hashType, name2->name, name2->size);
         }
-        if (rc == 0 && name3 && name3->size > 0) {
+        if (rc == 0 && name3 != NULL && name3->size > 0U) {
         #ifdef WOLFTPM_DEBUG_VERBOSE
             printf("Name 2: %d\n", name3->size);
             TPM2_PrintBin(name3->name, name3->size);
@@ -401,10 +402,11 @@ int TPM2_CalcCpHash(TPMI_ALG_HASH authHash, TPM_CC cmdCode,
             rc = wc_HashUpdate(&hash_ctx, hashType, param, paramSz);
         }
 
-        if (rc == 0)
+        if (rc == 0) {
             rc = wc_HashFinal(&hash_ctx, hashType, hash->buffer);
+        }
 
-        wc_HashFree(&hash_ctx, hashType);
+        (void)wc_HashFree(&hash_ctx, hashType);
         TPM2_ForceZero(&hash_ctx, sizeof(hash_ctx));
     }
 
@@ -425,33 +427,36 @@ int TPM2_CalcRpHash(TPMI_ALG_HASH authHash,
     wc_HashAlg hash_ctx;
     enum wc_HashType hashType;
 
-    rc = TPM2_GetHashType(authHash);
-    hashType = (enum wc_HashType)rc;
+    hashType = TPM2_GetWcHashType(authHash);
     rc = wc_HashGetDigestSize(hashType);
-    if (rc < 0)
+    if (rc < 0) {
         return rc;
-    hash->size = rc;
+    }
+    hash->size = (UINT16)rc;
 
     rc = wc_HashInit(&hash_ctx, hashType);
     if (rc == 0) {
         UINT32 ccSwap;
 
         ccSwap = 0;
-        rc = wc_HashUpdate(&hash_ctx, hashType, (byte*)&ccSwap, sizeof(ccSwap));
+        rc = wc_HashUpdate(&hash_ctx, hashType, (byte*)&ccSwap,
+            (word32)sizeof(ccSwap));
 
         if (rc == 0) {
             ccSwap = TPM2_Packet_SwapU32(cmdCode);
             rc = wc_HashUpdate(&hash_ctx, hashType, (byte*)&ccSwap,
-                sizeof(ccSwap));
+                (word32)sizeof(ccSwap));
         }
 
-        if (rc == 0)
+        if (rc == 0) {
             rc = wc_HashUpdate(&hash_ctx, hashType, param, paramSz);
+        }
 
-        if (rc == 0)
+        if (rc == 0) {
             rc = wc_HashFinal(&hash_ctx, hashType, hash->buffer);
+        }
 
-        wc_HashFree(&hash_ctx, hashType);
+        (void)wc_HashFree(&hash_ctx, hashType);
         TPM2_ForceZero(&hash_ctx, sizeof(hash_ctx));
     }
 
@@ -475,46 +480,54 @@ int TPM2_CalcHmac_ex(TPMI_ALG_HASH authHash, TPM2B_AUTH* auth,
     Hmac hmac_ctx;
     enum wc_HashType hashType;
 
-    rc = TPM2_GetHashType(authHash);
-    hashType = (enum wc_HashType)rc;
-    hmac->size = TPM2_GetHashDigestSize(authHash);
-    if (hmac->size <= 0)
+    hashType = TPM2_GetWcHashType(authHash);
+    hmac->size = (UINT16)TPM2_GetHashDigestSize(authHash);
+    if (hmac->size <= 0U) {
         return BAD_FUNC_ARG;
+    }
 
     rc = wc_HmacInit(&hmac_ctx, NULL, INVALID_DEVID);
-    if (rc != 0)
+    if (rc != 0) {
         return rc;
+    }
 
-    if (auth) {
+    if (auth != NULL) {
     #ifdef WOLFTPM_DEBUG_VERBOSE
         printf("HMAC Key: %d\n", auth->size);
         #ifdef WOLFTPM_DEBUG_SECRETS
             TPM2_PrintBin(auth->buffer, auth->size);
         #endif
     #endif
-        rc = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, auth->buffer,
+        rc = WOLFTPM_HMAC_SETKEY(&hmac_ctx, (int)hashType, auth->buffer,
             auth->size);
     }
     else {
-        rc = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, NULL, 0);
+        rc = WOLFTPM_HMAC_SETKEY(&hmac_ctx, (int)hashType, NULL, 0);
     }
 
-    if (rc == 0)
+    if (rc == 0) {
         rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, hash->buffer, hash->size);
-    if (rc == 0)
+    }
+    if (rc == 0) {
         rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceNew->buffer, nonceNew->size);
-    if (rc == 0)
+    }
+    if (rc == 0) {
         rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceOld->buffer, nonceOld->size);
-    if (rc == 0 && nonceDecrypt != NULL)
+    }
+    if (rc == 0 && nonceDecrypt != NULL) {
         rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceDecrypt->buffer,
             nonceDecrypt->size);
-    if (rc == 0 && nonceEncrypt != NULL)
+    }
+    if (rc == 0 && nonceEncrypt != NULL) {
         rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, nonceEncrypt->buffer,
             nonceEncrypt->size);
-    if (rc == 0)
+    }
+    if (rc == 0) {
         rc = WOLFTPM_HMAC_UPDATE(&hmac_ctx, &sessionAttributes, 1);
-    if (rc == 0)
+    }
+    if (rc == 0) {
         rc = WOLFTPM_HMAC_FINAL(&hmac_ctx, hmac->buffer);
+    }
     wc_HmacFree(&hmac_ctx);
     TPM2_ForceZero(&hmac_ctx, sizeof(hmac_ctx));
 

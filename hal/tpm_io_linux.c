@@ -153,7 +153,7 @@
 
         msgs[1].flags = I2C_M_RD;
         msgs[1].buf =  data;
-        msgs[1].len =  len;
+        msgs[1].len =  (__u16)len;
         msgs[1].addr = TPM2_I2C_ADDR;
 
         /* The I2C device may hold clock low to indicate busy, which results in
@@ -184,11 +184,11 @@
         rdwr.msgs = msgs;
         rdwr.nmsgs = 1;
         buf[0] = (reg & 0xFF); /* address */
-        XMEMCPY(buf + 1, data, len);
+        XMEMCPY(buf + 1, data, (size_t)len);
 
         msgs[0].flags = 0;
         msgs[0].buf = buf;
-        msgs[0].len = len + 1;
+        msgs[0].len = (__u16)(len + 1);
         msgs[0].addr = TPM2_I2C_ADDR;
 
         /* The I2C device may hold clock low to indicate busy, which results in
@@ -321,7 +321,7 @@
 
             XMEMSET(&spi, 0, sizeof(spi));
             spi.speed_hz = maxSpeed;
-            spi.bits_per_word = bits_per_word;
+            spi.bits_per_word = (__u8)bits_per_word;
 
     #ifdef WOLFTPM_CHECK_WAIT_STATE
             /* Keep CS asserted for header and flow control transfers */
@@ -331,7 +331,7 @@
             spi.tx_buf   = (unsigned long)txBuf;
             spi.rx_buf   = (unsigned long)rxBuf;
             spi.len      = TPM_TIS_HEADER_SZ;
-            size = ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
+            size = (size_t)ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
             if (size != TPM_TIS_HEADER_SZ) {
                 ret =  TPM_RC_FAILURE;
             }
@@ -344,7 +344,7 @@
                 spi.len = 1;
                 do {
                     /* Check for SPI ready */
-                    size = ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
+                    size = (size_t)ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
                 } while (
                     (size == 1) &&
                     ((rxBuf[TPM_TIS_HEADER_SZ-1] & TPM_TIS_READY_MASK) == 0) &&
@@ -364,7 +364,7 @@
                 spi.tx_buf   = (unsigned long)&txBuf[TPM_TIS_HEADER_SZ];
                 spi.rx_buf   = (unsigned long)&rxBuf[TPM_TIS_HEADER_SZ];
                 spi.len      = xferSz - TPM_TIS_HEADER_SZ;
-                size = ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
+                size = (size_t)ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
                 if (size != (size_t)xferSz - TPM_TIS_HEADER_SZ)
                     ret = TPM_RC_FAILURE;
             }
@@ -373,7 +373,7 @@
             if (spi.cs_change == 1) {
                 spi.cs_change = 0;
                 spi.len = 1;
-                size = ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
+                size = (size_t)ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
                 (void)size;  /* Ignore result */
             }
     #else
@@ -381,7 +381,7 @@
             spi.tx_buf   = (unsigned long)txBuf;
             spi.rx_buf   = (unsigned long)rxBuf;
             spi.len      = xferSz;
-            size = ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
+            size = (size_t)ioctl(spiDevFd, SPI_IOC_MESSAGE(1), &spi);
             if (size != (size_t)xferSz)
                 ret = TPM_RC_FAILURE;
     #endif /* WOLFTPM_CHECK_WAIT_STATE */

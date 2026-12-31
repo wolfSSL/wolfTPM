@@ -45,7 +45,7 @@ int TPM2_PIKEOS_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
         return BAD_FUNC_ARG;
     }
 
-    if (!ctx->pikeosCtx.isOpen) {
+    if (ctx->pikeosCtx.isOpen == 0) {
         e = vm_open(TPM2_PIKEOS_DEV, VM_O_RD_WR, &ctx->pikeosCtx.fd);
         if (e != P4_E_OK) {
         #ifdef DEBUG_WOLFTPM
@@ -72,7 +72,7 @@ int TPM2_PIKEOS_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 
     e = vm_read(&ctx->pikeosCtx.fd, packet->buf, (P4_size_t)packet->size,
         &readSz);
-    if (e != P4_E_OK || readSz < TPM2_HEADER_SIZE ||
+    if (e != P4_E_OK || readSz < (P4_size_t)TPM2_HEADER_SIZE ||
             readSz > (P4_size_t)packet->size) {
     #ifdef DEBUG_WOLFTPM
         printf("Failed read from %s: %d (size %d)\n", TPM2_PIKEOS_DEV,
@@ -95,7 +95,7 @@ int TPM2_PIKEOS_Cleanup(TPM2_CTX* ctx)
 {
     int rc = TPM_RC_SUCCESS;
 
-    if (ctx != NULL && ctx->pikeosCtx.isOpen) {
+    if (ctx != NULL && ctx->pikeosCtx.isOpen != 0) {
         if (vm_close(&ctx->pikeosCtx.fd) != P4_E_OK) {
             rc = TPM_RC_FAILURE;
         }

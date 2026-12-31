@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM2_PARAM_ENC_H_
-#define _TPM2_PARAM_ENC_H_
+#ifndef WOLFTPM_TPM2_PARAM_ENC_H
+#define WOLFTPM_TPM2_PARAM_ENC_H
 
 #include <wolftpm/tpm2.h>
 #include <wolftpm/tpm2_packet.h>
@@ -42,8 +42,8 @@
 #endif
 /* The sensitive area, and so that blob, scales with the RSA key size. */
 #define TPM2_XOR_MASK_MAX \
-    ((UINT32)(sizeof(TPM2B_PRIVATE) > TPM2_XOR_MASK_MIN ? \
-        sizeof(TPM2B_PRIVATE) : TPM2_XOR_MASK_MIN))
+    ((UINT32)(sizeof(TPM2B_PRIVATE) > (size_t)TPM2_XOR_MASK_MIN ? \
+        sizeof(TPM2B_PRIVATE) : (size_t)TPM2_XOR_MASK_MIN))
 #endif
 
 /* XOR parameter encryption/decryption (raw pointer interface).
@@ -91,4 +91,4 @@ WOLFTPM_TEST_API TPM_RC TPM2_ParamDec_CmdResponse(TPM2_AUTH_SESSION *session,
     }  /* extern "C" */
 #endif
 
-#endif /* _TPM2_PARAM_ENC_H_ */
+#endif /* WOLFTPM_TPM2_PARAM_ENC_H */

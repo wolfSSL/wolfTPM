@@ -23,8 +23,8 @@
  * 10 byte header as TPM 2.0 (tag, size, ordinal), so the TPM2_Packet helpers
  * and the TPM 2.0 transport carry it unchanged. */
 
-#ifndef _TPM12_H_
-#define _TPM12_H_
+#ifndef WOLFTPM_TPM12_H
+#define WOLFTPM_TPM12_H
 
 #include <wolftpm/tpm2.h>
 
@@ -71,4 +71,4 @@ WOLFTPM_LOCAL int TPM12_Packet_Send(TPM2_CTX* ctx, struct TPM2_Packet* packet,
     }  /* extern "C" */
 #endif
 
-#endif /* _TPM12_H_ */
+#endif /* WOLFTPM_TPM12_H */

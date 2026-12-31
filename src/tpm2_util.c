@@ -40,87 +40,130 @@
 
 int TPM2_GetHashDigestSize(TPMI_ALG_HASH hashAlg)
 {
+    int digestSz = 0;
+
     switch (hashAlg) {
         case TPM_ALG_SHA1:
-            return TPM_SHA_DIGEST_SIZE;
+            digestSz = TPM_SHA_DIGEST_SIZE;
+            break;
         case TPM_ALG_SHA256:
         case TPM_ALG_SM3_256:
         case TPM_ALG_SHA3_256:
-            return TPM_SHA256_DIGEST_SIZE;
+            digestSz = TPM_SHA256_DIGEST_SIZE;
+            break;
         case TPM_ALG_SHA384:
         case TPM_ALG_SHA3_384:
-            return TPM_SHA384_DIGEST_SIZE;
+            digestSz = TPM_SHA384_DIGEST_SIZE;
+            break;
         case TPM_ALG_SHA512:
         case TPM_ALG_SHA3_512:
-            return TPM_SHA512_DIGEST_SIZE;
+            digestSz = TPM_SHA512_DIGEST_SIZE;
+            break;
         default:
+            /* no other value is handled */
             break;
     }
-    return 0;
+    return digestSz;
 }
 
 TPMI_ALG_HASH TPM2_GetTpmHashType(int hashType)
 {
+    TPMI_ALG_HASH hashAlg = TPM_ALG_ERROR;
+
 #ifndef WOLFTPM2_NO_WOLFCRYPT
     switch (hashType) {
         case (int)WC_HASH_TYPE_SHA:
-            return TPM_ALG_SHA1;
+            hashAlg = TPM_ALG_SHA1;
+            break;
         case (int)WC_HASH_TYPE_SHA256:
-            return TPM_ALG_SHA256;
+            hashAlg = TPM_ALG_SHA256;
+            break;
         case (int)WC_HASH_TYPE_SHA384:
-            return TPM_ALG_SHA384;
+            hashAlg = TPM_ALG_SHA384;
+            break;
         case (int)WC_HASH_TYPE_SHA512:
-            return TPM_ALG_SHA512;
+            hashAlg = TPM_ALG_SHA512;
+            break;
     #ifdef WOLFSSL_SHA3
         case (int)WC_HASH_TYPE_SHA3_256:
-            return TPM_ALG_SHA3_256;
+            hashAlg = TPM_ALG_SHA3_256;
+            break;
         case (int)WC_HASH_TYPE_SHA3_384:
-            return TPM_ALG_SHA3_384;
+            hashAlg = TPM_ALG_SHA3_384;
+            break;
         case (int)WC_HASH_TYPE_SHA3_512:
-            return TPM_ALG_SHA3_512;
+            hashAlg = TPM_ALG_SHA3_512;
+            break;
     #endif
     #ifdef WOLFSSL_SM3
         case (int)WC_HASH_TYPE_SM3:
-            return TPM_ALG_SM3_256;
+            hashAlg = TPM_ALG_SM3_256;
+            break;
     #endif
         default:
+            /* no other value is handled */
             break;
     }
 #endif
     (void)hashType;
-    return TPM_ALG_ERROR;
+    return hashAlg;
 }
 
-int TPM2_GetHashType(TPMI_ALG_HASH hashAlg)
-{
 #ifndef WOLFTPM2_NO_WOLFCRYPT
+enum wc_HashType TPM2_GetWcHashType(TPMI_ALG_HASH hashAlg)
+{
+    enum wc_HashType hashType = WC_HASH_TYPE_NONE;
+
     switch (hashAlg) {
         case TPM_ALG_SHA1:
-            return (int)WC_HASH_TYPE_SHA;
+            hashType = WC_HASH_TYPE_SHA;
+            break;
         case TPM_ALG_SHA256:
-            return (int)WC_HASH_TYPE_SHA256;
+            hashType = WC_HASH_TYPE_SHA256;
+            break;
         case TPM_ALG_SHA384:
-            return (int)WC_HASH_TYPE_SHA384;
+            hashType = WC_HASH_TYPE_SHA384;
+            break;
         case TPM_ALG_SHA512:
-            return (int)WC_HASH_TYPE_SHA512;
+            hashType = WC_HASH_TYPE_SHA512;
+            break;
     #ifdef WOLFSSL_SHA3
         case TPM_ALG_SHA3_256:
-            return (int)WC_HASH_TYPE_SHA3_256;
+            hashType = WC_HASH_TYPE_SHA3_256;
+            break;
         case TPM_ALG_SHA3_384:
-            return (int)WC_HASH_TYPE_SHA3_384;
+            hashType = WC_HASH_TYPE_SHA3_384;
+            break;
         case TPM_ALG_SHA3_512:
-            return (int)WC_HASH_TYPE_SHA3_512;
+            hashType = WC_HASH_TYPE_SHA3_512;
+            break;
     #endif
     #ifdef WOLFSSL_SM3
         case TPM_ALG_SM3_256:
-            return (int)WC_HASH_TYPE_SM3;
+            hashType = WC_HASH_TYPE_SM3;
+            break;
     #endif
         default:
+            /* no other value is handled */
             break;
+    }
+    return hashType;
+}
+#endif /* !WOLFTPM2_NO_WOLFCRYPT */
+
+int TPM2_GetHashType(TPMI_ALG_HASH hashAlg)
+{
+    int hashType = 0;
+
+#ifndef WOLFTPM2_NO_WOLFCRYPT
+    enum wc_HashType wcHashType = TPM2_GetWcHashType(hashAlg);
+
+    if (wcHashType != WC_HASH_TYPE_NONE) {
+        hashType = (int)wcHashType;
     }
 #endif
     (void)hashAlg;
-    return 0;
+    return hashType;
 }
 
 /* Constant time memory comparison. Returns 0 if equal, non-zero if different.
@@ -130,21 +173,22 @@ int TPM2_ConstantCompare(const byte* a, const byte* b, word32 len)
     word32 i;
     volatile word32 result = 0;
     for (i = 0; i < len; i++) {
-        result |= (word32)(a[i] ^ b[i]);
+        result |= (word32)a[i] ^ (word32)b[i];
     }
-    return (result != 0) ? 1 : 0;
+    return (result != 0U) ? 1 : 0;
 }
 
 /* This routine fills the first len bytes of the memory area pointed by mem
    with zeros. It ensures compiler optimizations doesn't skip it  */
-void TPM2_ForceZero(void* mem, word32 len)
+void TPM2_ForceZero(void* mem, size_t len)
 {
     volatile byte* z = (volatile byte*)mem;
     if (mem == NULL) {
         return;
     }
-    while (len--) {
-        *z++ = 0;
+    while (len-- != 0U) {
+        *z = 0;
+        z++;
     }
 }
 
@@ -161,22 +205,27 @@ void TPM2_PrintBin(const byte* buffer, word32 length)
 
     while (length > 0) {
         sz = length;
-        if (sz > LINE_LEN)
+        if (sz > LINE_LEN) {
             sz = LINE_LEN;
+        }
 
         printf("\t");
         for (i = 0; i < LINE_LEN; i++) {
-            if (i < length)
+            if (i < length) {
                 printf("%02x ", buffer[i]);
-            else
+            }
+            else {
                 printf("   ");
+            }
         }
         printf("| ");
         for (i = 0; i < sz; i++) {
-            if (buffer[i] > 31 && buffer[i] < 127)
+            if (buffer[i] > 31 && buffer[i] < 127) {
                 printf("%c", buffer[i]);
-            else
+            }
+            else {
                 printf(".");
+            }
         }
         printf("\r\n");
 
@@ -187,8 +236,9 @@ void TPM2_PrintBin(const byte* buffer, word32 length)
 
 void TPM2_PrintAuth(const TPMS_AUTH_COMMAND* authCmd)
 {
-    if (authCmd == NULL)
+    if (authCmd == NULL) {
         return;
+    }
 
     printf("authCmd:\n");
     printf("sessionHandle=0x%08X\n", (unsigned int)authCmd->sessionHandle);
@@ -202,9 +252,11 @@ void TPM2_PrintAuth(const TPMS_AUTH_COMMAND* authCmd)
 
 const char* TPM2_GetCapsFipsStr(int fips140_3, int fips140_2)
 {
-    if (fips140_3)
+    if (fips140_3 != 0) {
         return "140-3";
-    if (fips140_2)
+    }
+    if (fips140_2 != 0) {
         return "140-2";
+    }
     return "none";
 }

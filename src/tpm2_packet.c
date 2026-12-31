@@ -32,14 +32,14 @@
 /* Big-endian byte-array store helpers */
 void TPM2_Packet_U16ToByteArray(UINT16 val, BYTE* b)
 {
-    if (b) {
+    if (b != NULL) {
         b[0] = (byte)(val >> 8);
         b[1] = (byte)(val);
     }
 }
 void TPM2_Packet_U32ToByteArray(UINT32 val, BYTE* b)
 {
-    if (b) {
+    if (b != NULL) {
         b[0] = (byte)(val >> 24);
         b[1] = (byte)(val >> 16);
         b[2] = (byte)(val >> 8);
@@ -48,7 +48,7 @@ void TPM2_Packet_U32ToByteArray(UINT32 val, BYTE* b)
 }
 void TPM2_Packet_U64ToByteArray(UINT64 val, BYTE* b)
 {
-    if (b) {
+    if (b != NULL) {
         b[0] = (byte)(val >> 56);
         b[1] = (byte)(val >> 48);
         b[2] = (byte)(val >> 40);
@@ -65,21 +65,24 @@ void TPM2_Packet_U64ToByteArray(UINT64 val, BYTE* b)
  * than a crash. */
 UINT16 TPM2_Packet_ByteArrayToU16(const BYTE* b)
 {
-    if (b == NULL)
+    if (b == NULL) {
         return 0;
+    }
     return (UINT16)(((UINT16)b[0] << 8) | b[1]);
 }
 UINT32 TPM2_Packet_ByteArrayToU32(const BYTE* b)
 {
-    if (b == NULL)
+    if (b == NULL) {
         return 0;
+    }
     return ((UINT32)b[0] << 24) | ((UINT32)b[1] << 16) |
            ((UINT32)b[2] << 8)  | b[3];
 }
 UINT64 TPM2_Packet_ByteArrayToU64(const BYTE* b)
 {
-    if (b == NULL)
+    if (b == NULL) {
         return 0;
+    }
     return ((UINT64)b[0] << 56) | ((UINT64)b[1] << 48) |
            ((UINT64)b[2] << 40) | ((UINT64)b[3] << 32) |
            ((UINT64)b[4] << 24) | ((UINT64)b[5] << 16) |
@@ -90,14 +93,14 @@ UINT64 TPM2_Packet_ByteArrayToU64(const BYTE* b)
 #ifdef WOLFTPM_FWTPM
 void TPM2_Packet_U16ToByteArrayLE(UINT16 val, BYTE* b)
 {
-    if (b) {
+    if (b != NULL) {
         b[0] = (byte)(val);
         b[1] = (byte)(val >> 8);
     }
 }
 void TPM2_Packet_U32ToByteArrayLE(UINT32 val, BYTE* b)
 {
-    if (b) {
+    if (b != NULL) {
         b[0] = (byte)(val);
         b[1] = (byte)(val >> 8);
         b[2] = (byte)(val >> 16);
@@ -130,7 +133,7 @@ UINT64 TPM2_Packet_SwapU64(UINT64 data)
 
 void TPM2_Packet_InitBuf(TPM2_Packet* packet, byte* buf, int size)
 {
-    if (packet) {
+    if (packet != NULL) {
         packet->buf  = buf;
         packet->pos = TPM2_HEADER_SIZE; /* skip header (fill during finalize) */
         packet->size = size;
@@ -140,139 +143,176 @@ void TPM2_Packet_InitBuf(TPM2_Packet* packet, byte* buf, int size)
 
 void TPM2_Packet_Init(TPM2_CTX* ctx, TPM2_Packet* packet)
 {
-    if (ctx) {
+    if (ctx != NULL) {
         TPM2_Packet_InitBuf(packet, ctx->cmdBuf, (int)sizeof(ctx->cmdBuf));
     }
 }
 
 void TPM2_Packet_AppendU8(TPM2_Packet* packet, UINT8 data)
 {
-    if (packet && (packet->pos + (int)sizeof(UINT8) <= packet->size)) {
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT8) <= packet->size)) {
         packet->buf[packet->pos] = data;
-        packet->pos += sizeof(UINT8);
+        packet->pos += (int)sizeof(UINT8);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
+    }
+    else {
+        /* nothing to do */
     }
 }
 void TPM2_Packet_ParseU8(TPM2_Packet* packet, UINT8* data)
 {
     UINT8 value = 0;
-    if (packet && (packet->pos + (int)sizeof(UINT8) <= packet->size)) {
-        if (data)
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT8) <= packet->size)) {
+        if (data != NULL) {
             value = packet->buf[packet->pos];
-        packet->pos += sizeof(UINT8);
+        }
+        packet->pos += (int)sizeof(UINT8);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
     }
-    if (data)
+    else {
+        /* nothing to do */
+    }
+    if (data != NULL) {
         *data = value;
+    }
 }
 
 void TPM2_Packet_AppendU16(TPM2_Packet* packet, UINT16 data)
 {
-    if (packet && (packet->pos + (int)sizeof(UINT16) <= packet->size)) {
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT16) <= packet->size)) {
         data = cpu_to_be16(data);
-        XMEMCPY(&packet->buf[packet->pos], &data, sizeof(UINT16));
-        packet->pos += sizeof(UINT16);
+        (void)XMEMCPY(&packet->buf[packet->pos], &data, sizeof(UINT16));
+        packet->pos += (int)sizeof(UINT16);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
+    }
+    else {
+        /* nothing to do */
     }
 }
 void TPM2_Packet_ParseU16(TPM2_Packet* packet, UINT16* data)
 {
     UINT16 value = 0;
-    if (packet && (packet->pos + (int)sizeof(UINT16) <= packet->size)) {
-        XMEMCPY(&value, &packet->buf[packet->pos], sizeof(UINT16));
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT16) <= packet->size)) {
+        (void)XMEMCPY(&value, &packet->buf[packet->pos], sizeof(UINT16));
         value = be16_to_cpu(value);
-        packet->pos += sizeof(UINT16);
+        packet->pos += (int)sizeof(UINT16);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
     }
-    if (data)
+    else {
+        /* nothing to do */
+    }
+    if (data != NULL) {
         *data = value;
+    }
 }
 
 void TPM2_Packet_AppendU32(TPM2_Packet* packet, UINT32 data)
 {
-    if (packet && (packet->pos + (int)sizeof(UINT32) <= packet->size)) {
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT32) <= packet->size)) {
         data = cpu_to_be32(data);
-        XMEMCPY(&packet->buf[packet->pos], &data, sizeof(UINT32));
-        packet->pos += sizeof(UINT32);
+        (void)XMEMCPY(&packet->buf[packet->pos], &data, sizeof(UINT32));
+        packet->pos += (int)sizeof(UINT32);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
+    }
+    else {
+        /* nothing to do */
     }
 }
 void TPM2_Packet_ParseU32(TPM2_Packet* packet, UINT32* data)
 {
     UINT32 value = 0;
-    if (packet && (packet->pos + (int)sizeof(UINT32) <= packet->size)) {
-        if (data) {
-            XMEMCPY(&value, &packet->buf[packet->pos], sizeof(UINT32));
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT32) <= packet->size)) {
+        if (data != NULL) {
+            (void)XMEMCPY(&value, &packet->buf[packet->pos], sizeof(UINT32));
             value = be32_to_cpu(value);
         }
-        packet->pos += sizeof(UINT32);
+        packet->pos += (int)sizeof(UINT32);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
     }
-    if (data)
+    else {
+        /* nothing to do */
+    }
+    if (data != NULL) {
         *data = value;
+    }
 }
 
 void TPM2_Packet_AppendU64(TPM2_Packet* packet, UINT64 data)
 {
-    if (packet && (packet->pos + (int)sizeof(UINT64) <= packet->size)) {
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT64) <= packet->size)) {
         data = cpu_to_be64(data);
-        XMEMCPY(&packet->buf[packet->pos], &data, sizeof(UINT64));
-        packet->pos += sizeof(UINT64);
+        (void)XMEMCPY(&packet->buf[packet->pos], &data, sizeof(UINT64));
+        packet->pos += (int)sizeof(UINT64);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
+    }
+    else {
+        /* nothing to do */
     }
 }
 void TPM2_Packet_ParseU64(TPM2_Packet* packet, UINT64* data)
 {
     UINT64 value = 0;
-    if (packet && (packet->pos + (int)sizeof(UINT64) <= packet->size)) {
-        if (data) {
-            XMEMCPY(&value, &packet->buf[packet->pos], sizeof(UINT64));
+    if (packet != NULL && (packet->pos + (int)sizeof(UINT64) <= packet->size)) {
+        if (data != NULL) {
+            (void)XMEMCPY(&value, &packet->buf[packet->pos], sizeof(UINT64));
             value = be64_to_cpu(value);
         }
-        packet->pos += sizeof(UINT64);
+        packet->pos += (int)sizeof(UINT64);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
     }
-    if (data)
+    else {
+        /* nothing to do */
+    }
+    if (data != NULL) {
         *data = value;
+    }
 }
 
 void TPM2_Packet_AppendS32(TPM2_Packet* packet, INT32 data)
 {
-    if (packet && (packet->pos + (int)sizeof(INT32) <= packet->size)) {
-        data = cpu_to_be32(data);
-        XMEMCPY(&packet->buf[packet->pos], &data, sizeof(INT32));
-        packet->pos += sizeof(INT32);
+    if (packet != NULL && (packet->pos + (int)sizeof(INT32) <= packet->size)) {
+        UINT32 value = cpu_to_be32((UINT32)data);
+        (void)XMEMCPY(&packet->buf[packet->pos], &value, sizeof(INT32));
+        packet->pos += (int)sizeof(INT32);
     }
     else if (packet != NULL) {
         packet->overflow = 1;
+    }
+    else {
+        /* nothing to do */
     }
 }
 
-void TPM2_Packet_AppendBytes(TPM2_Packet* packet, byte* buf, int size)
+void TPM2_Packet_AppendBytes(TPM2_Packet* packet, const byte* buf, UINT32 size)
 {
-    if (packet && size >= 0 && size <= packet->size - packet->pos) {
-        if (buf)
-            XMEMCPY(&packet->buf[packet->pos], buf, size);
-        packet->pos += size;
+    if (packet != NULL && packet->pos <= packet->size &&
+            size <= (UINT32)packet->size - (UINT32)packet->pos) {
+        if (buf != NULL) {
+            (void)XMEMCPY(&packet->buf[packet->pos], buf, size);
+        }
+        packet->pos += (int)size;
     }
     else if (packet != NULL) {
         packet->overflow = 1;
+    }
+    else {
+        /* nothing to do */
     }
 }
 #ifdef WOLFTPM_MLDSA_VERIFY
@@ -290,26 +330,26 @@ void TPM2_Packet_AppendVerifiedTicket(TPM2_Packet* packet,
         ticket->digest.size);
 }
 #endif
-void TPM2_Packet_ParseBytes(TPM2_Packet* packet, byte* buf, int size)
+void TPM2_Packet_ParseBytes(TPM2_Packet* packet, byte* buf, UINT32 size)
 {
-    if (packet) {
-        if (buf) {
-            /* truncate result */
-            int sizeToCopy = size;
-            if (packet->pos + sizeToCopy > packet->size)
-                sizeToCopy = packet->size - packet->pos;
-            /* Guard against negative sizeToCopy (when pos > size) */
-            if (sizeToCopy > 0) {
-                XMEMCPY(buf, &packet->buf[packet->pos], sizeToCopy);
-            }
+    UINT32 remaining = 0;
+
+    if (packet != NULL) {
+        if (packet->pos < packet->size) {
+            remaining = (UINT32)packet->size - (UINT32)packet->pos;
         }
-        if (size > 0 && packet->pos + size > packet->size) {
+        if (buf != NULL && remaining > 0U) {
+            /* truncate result */
+            (void)XMEMCPY(buf, &packet->buf[packet->pos],
+                (size < remaining) ? size : remaining);
+        }
+        if (size > remaining) {
             /* Clamp pos on truncated read */
             packet->overflow = 1;
             packet->pos = packet->size;
         }
         else {
-            packet->pos += size;
+            packet->pos += (int)size;
         }
     }
 }
@@ -333,24 +373,27 @@ void TPM2_Packet_ParseU16Buf(TPM2_Packet* packet, UINT16* size, byte* buf,
     /* Clamp to remaining packet bytes to prevent pos from going past size.
      * Compare in int: a cast of the difference to UINT16 would truncate a
      * count above 65535 and clamp to the wrong size. */
-    if (packet && packet->pos == startPos) {
+    if (packet != NULL && packet->pos == startPos) {
         wireSize = 0;
     }
-    else if (packet && (int)wireSize > remaining) {
+    else if (packet != NULL && (int)wireSize > remaining) {
         packet->overflow = 1;
         wireSize = (remaining > 0) ? (UINT16)remaining : (UINT16)0;
+    }
+    else {
+        /* nothing to do */
     }
     copySz = wireSize;
     if (copySz > maxBufSz) {
         copySz = maxBufSz;
     }
-    if (size) {
+    if (size != NULL) {
         *size = copySz;
     }
     TPM2_Packet_ParseBytes(packet, buf, copySz);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > copySz) {
-        TPM2_Packet_ParseBytes(packet, NULL, (int)wireSize - (int)copySz);
+        TPM2_Packet_ParseBytes(packet, NULL, (UINT32)wireSize - copySz);
     }
 }
 
@@ -361,12 +404,13 @@ int TPM2_Packet_ParseU16BufStrict(TPM2_Packet* packet, UINT16* size,
 {
     UINT16 wireSize = 0;
 
-    if (packet == NULL || size == NULL || buf == NULL)
+    if (packet == NULL || size == NULL || buf == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     *size = 0;
     TPM2_Packet_ParseU16(packet, &wireSize);
-    if (packet->overflow || wireSize > maxBufSz ||
+    if (packet->overflow != 0U || wireSize > maxBufSz ||
             (int)wireSize > packet->size - packet->pos) {
         packet->overflow = 1;
         return TPM_RC_SIZE;
@@ -378,10 +422,11 @@ int TPM2_Packet_ParseU16BufStrict(TPM2_Packet* packet, UINT16* size,
 
 void TPM2_Packet_MarkU16(TPM2_Packet* packet, int* markSz)
 {
-    if (packet) {
+    if (packet != NULL) {
         /* mark placeholder for final size */
-        if (markSz)
+        if (markSz != NULL) {
             *markSz = packet->pos;
+        }
         TPM2_Packet_AppendU16(packet, 0);
     }
 }
@@ -389,15 +434,15 @@ int TPM2_Packet_PlaceU16(TPM2_Packet* packet, int markSz)
 {
     int rc = 0;
     /* update with actual size */
-    if (packet) {
+    if (packet != NULL) {
         UINT16 data;
         byte* sizePtr = &packet->buf[markSz];
-        markSz += sizeof(UINT16); /* skip marker */
+        markSz += (int)sizeof(UINT16); /* skip marker */
         if (markSz <= packet->pos) {
             rc = packet->pos - markSz;
 
-            data = cpu_to_be16(rc);
-            XMEMCPY(sizePtr, &data, sizeof(UINT16));
+            data = cpu_to_be16((UINT16)rc);
+            (void)XMEMCPY(sizePtr, &data, sizeof(UINT16));
         }
     }
     return rc;
@@ -405,10 +450,11 @@ int TPM2_Packet_PlaceU16(TPM2_Packet* packet, int markSz)
 
 void TPM2_Packet_MarkU32(TPM2_Packet* packet, int* markSz)
 {
-    if (packet) {
+    if (packet != NULL) {
         /* mark placeholder for final size */
-        if (markSz)
+        if (markSz != NULL) {
             *markSz = packet->pos;
+        }
         TPM2_Packet_AppendU32(packet, 0);
     }
 }
@@ -416,15 +462,15 @@ int TPM2_Packet_PlaceU32(TPM2_Packet* packet, int markSz)
 {
     int actSz = 0;
     /* update with actual size */
-    if (packet) {
+    if (packet != NULL) {
         UINT32 data;
         byte* sizePtr = &packet->buf[markSz];
-        markSz += sizeof(UINT32); /* skip marker */
+        markSz += (int)sizeof(UINT32); /* skip marker */
         if (markSz <= packet->pos) {
             actSz = packet->pos - markSz;
 
-            data = cpu_to_be32(actSz);
-            XMEMCPY(sizePtr, &data, sizeof(UINT32));
+            data = cpu_to_be32((UINT32)actSz);
+            (void)XMEMCPY(sizePtr, &data, sizeof(UINT32));
         }
     }
     return actSz;
@@ -459,11 +505,12 @@ int TPM2_GetCmdAuthSlots(TPM2_CTX* ctx, const CmdInfo_t* info, byte* slots)
     int authSessCount = 0, sessionCount;
     TPMI_SH_AUTH_SESSION sessionHandle;
     TPMA_SESSION sessionAttributes;
-    unsigned char flags = 0xFF;
+    unsigned char flags = 0xFFU;
     int use;
 
-    if (info != NULL)
+    if (info != NULL) {
         flags = info->flags;
+    }
 
     for (sessionCount = 0; sessionCount < MAX_SESSION_NUM; sessionCount++) {
         int authReq = 0;
@@ -483,22 +530,24 @@ int TPM2_GetCmdAuthSlots(TPM2_CTX* ctx, const CmdInfo_t* info, byte* slots)
         else if ((sessionCount == 0 && (flags &
                 (CMD_FLAG_AUTH_USER1 |
                  CMD_FLAG_AUTH_ADMIN |
-                 CMD_FLAG_AUTH_DUP))) ||
-             (sessionCount == 1 && (flags &
-                (CMD_FLAG_AUTH_USER2)))) {
+                 CMD_FLAG_AUTH_DUP)) != 0U) ||
+             (sessionCount == 1 && (flags & CMD_FLAG_AUTH_USER2) != 0U)) {
             authReq = 1;
         }
+        else {
+            /* nothing to do */
+        }
 
-        if (use) {
+        if (use != 0) {
             /* counted above */
         }
         /* A required authorization is a password, HMAC or policy session */
-        else if (authReq && (sessionHandle == TPM_RS_PW ||
+        else if (authReq != 0 && (sessionHandle == TPM_RS_PW ||
                 TPM2_IS_HMAC_SESSION(sessionHandle) ||
                 TPM2_IS_POLICY_SESSION(sessionHandle))) {
             use = 1;
         }
-        else if (authReq) {
+        else if (authReq != 0) {
             /* This will result in a TPM_RC_AUTH_MISSING auth error from the TPM
              * Make sure the wolfTPM2_SetAuth* API is called for the index! */
         #ifdef DEBUG_WOLFTPM
@@ -511,17 +560,21 @@ int TPM2_GetCmdAuthSlots(TPM2_CTX* ctx, const CmdInfo_t* info, byte* slots)
         else if (TPM2_IS_HMAC_SESSION(sessionHandle) &&
                 (authSessCount > 0 || (flags & (CMD_FLAG_AUTH_USER1 |
                     CMD_FLAG_AUTH_USER2 | CMD_FLAG_AUTH_ADMIN |
-                    CMD_FLAG_AUTH_DUP)) == 0)) {
-            if (((sessionAttributes & TPMA_SESSION_decrypt) && (flags &
-                    (CMD_FLAG_ENC2 | CMD_FLAG_ENC4))) ||
-                ((sessionAttributes & TPMA_SESSION_encrypt) && (flags &
-                    (CMD_FLAG_DEC2 | CMD_FLAG_DEC4))) ||
+                    CMD_FLAG_AUTH_DUP)) == 0U)) {
+            if ((((sessionAttributes & TPMA_SESSION_decrypt) != 0) && (flags &
+                    (CMD_FLAG_ENC2 | CMD_FLAG_ENC4)) != 0U) ||
+                (((sessionAttributes & TPMA_SESSION_encrypt) != 0) && (flags &
+                    (CMD_FLAG_DEC2 | CMD_FLAG_DEC4)) != 0U) ||
                  (authSessCount > 0 &&
-                    (sessionAttributes & TPMA_SESSION_audit)))
+                    ((sessionAttributes & TPMA_SESSION_audit) != 0))) {
                 use = 1;
+            }
+        }
+        else {
+            /* nothing to do */
         }
 
-        if (use) {
+        if (use != 0) {
             if (slots != NULL) {
                 slots[authSessCount] = (byte)sessionCount;
             }
@@ -559,16 +612,18 @@ TPM_ST TPM2_Packet_AppendAuth(TPM2_Packet* packet, TPM2_CTX* ctx, CmdInfo_t* inf
     byte slots[MAX_SESSION_NUM];
 
     /* the return type is a wire tag, so a negative error cannot be encoded */
-    if (ctx == NULL || info == NULL)
+    if (ctx == NULL || info == NULL) {
         return st;
-    if (ctx->session == NULL)
+    }
+    if (ctx->session == NULL) {
         return st;
+    }
 
     info->authCnt = (unsigned char)TPM2_GetCmdAuthSlots(ctx, info, slots);
-    if (info->authCnt > 0) {
+    if (info->authCnt > 0U) {
         int i, authTotalSzPos = 0;
         TPM2_Packet_MarkU32(packet, &authTotalSzPos);
-        for (i=0; i<info->authCnt; i++) {
+        for (i=0; i<(int)info->authCnt; i++) {
             TPM2_AUTH_SESSION* session = &ctx->session[slots[i]];
 
             /* TPM2_CommandProcess refuses an auth larger than its buffer */
@@ -579,30 +634,30 @@ TPM_ST TPM2_Packet_AppendAuth(TPM2_Packet* packet, TPM2_CTX* ctx, CmdInfo_t* inf
             /* Determine auth size - appended later in TPM2_CommandProcess */
 
             /* sessionHandle */
-            packet->pos += sizeof(UINT32);
+            packet->pos += (int)sizeof(UINT32);
 
             /* Nonce size:
              * Determined by us and TPM matches it on reply
              * Typically use SHA2-256 digest size (16 bytes). The random nonce
              * is populated in TPM2_CommandProcess */
-            packet->pos += sizeof(UINT16); /* nonceSz */
+            packet->pos += (int)sizeof(UINT16); /* nonceSz */
             if (session->sessionHandle != TPM_RS_PW) {
                 session->nonceCaller.size =
-                    TPM2_GetHashDigestSize(WOLFTPM2_WRAP_DIGEST);
-                packet->pos += session->nonceCaller.size;
+                    (UINT16)TPM2_GetHashDigestSize(WOLFTPM2_WRAP_DIGEST);
+                packet->pos += (int)session->nonceCaller.size;
             }
 
             /* sessionAttributes */
-            packet->pos += sizeof(UINT8);
+            packet->pos += (int)sizeof(UINT8);
             if (session->sessionHandle == TPM_RS_PW) {
                 /* make sure continueSession is set for TPM_RS_PW */
                 session->sessionAttributes |= TPMA_SESSION_continueSession;
             }
 
             /* Password Auth */
-            packet->pos += sizeof(UINT16); /* hmac.size */
+            packet->pos += (int)sizeof(UINT16); /* hmac.size */
             if (session->sessionHandle == TPM_RS_PW) {
-                packet->pos += session->auth.size;
+                packet->pos += (int)session->auth.size;
             }
             /* HMAC size follows its hash, not the authorization key size. */
             else if (TPM2_IS_HMAC_SESSION(session->sessionHandle)) {
@@ -610,21 +665,24 @@ TPM_ST TPM2_Packet_AppendAuth(TPM2_Packet* packet, TPM2_CTX* ctx, CmdInfo_t* inf
             }
             /* Policy Session */
             else if (TPM2_IS_POLICY_SESSION(session->sessionHandle)) {
-                if (session->policyPass) {
+                if (session->policyPass != 0U) {
                     /* the password follows the session key */
-                    int keySz = session->noSessionKey ? 0 :
+                    int keySz = (session->noSessionKey != 0U) ? 0 :
                         TPM2_GetHashDigestSize(session->authHash);
-                    if (session->auth.size > keySz) {
-                        packet->pos += session->auth.size - keySz;
+                    if ((int)session->auth.size > keySz) {
+                        packet->pos += (int)session->auth.size - keySz;
                     }
                 }
-                else if (!session->policyAuth && session->auth.size > 0) {
-                    packet->pos += session->auth.size;
+                else if (session->policyAuth == 0U && session->auth.size > 0U) {
+                    packet->pos += (int)session->auth.size;
                 }
                 else {
                     /* auth is always HMAC result */
                     packet->pos += TPM2_GetHashDigestSize(session->authHash);
                 }
+            }
+            else {
+                /* nothing to do */
             }
         }
         /* based on position difference places calculated size at marked U32 above */
@@ -638,31 +696,32 @@ void TPM2_Packet_ParseAuth(TPM2_Packet* packet, TPMS_AUTH_RESPONSE* authRsp)
 {
     UINT16 wireSize;
 
-    if (authRsp == NULL)
+    if (authRsp == NULL) {
         return;
+    }
 
     TPM2_Packet_ParseU16(packet, &wireSize);
     authRsp->nonce.size = wireSize;
     if (authRsp->nonce.size > sizeof(authRsp->nonce.buffer)) {
-        authRsp->nonce.size = sizeof(authRsp->nonce.buffer);
+        authRsp->nonce.size = (UINT16)sizeof(authRsp->nonce.buffer);
     }
     TPM2_Packet_ParseBytes(packet, authRsp->nonce.buffer, authRsp->nonce.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > authRsp->nonce.size) {
         TPM2_Packet_ParseBytes(packet, NULL,
-            (int)wireSize - (int)authRsp->nonce.size);
+            (UINT32)wireSize - authRsp->nonce.size);
     }
     TPM2_Packet_ParseU8(packet, &authRsp->sessionAttributes);
     TPM2_Packet_ParseU16(packet, &wireSize);
     authRsp->hmac.size = wireSize;
     if (authRsp->hmac.size > sizeof(authRsp->hmac.buffer)) {
-        authRsp->hmac.size = sizeof(authRsp->hmac.buffer);
+        authRsp->hmac.size = (UINT16)sizeof(authRsp->hmac.buffer);
     }
     TPM2_Packet_ParseBytes(packet, authRsp->hmac.buffer, authRsp->hmac.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > authRsp->hmac.size) {
         TPM2_Packet_ParseBytes(packet, NULL,
-            (int)wireSize - (int)authRsp->hmac.size);
+            (UINT32)wireSize - authRsp->hmac.size);
     }
 }
 
@@ -670,13 +729,16 @@ void TPM2_Packet_AppendPCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
 {
     int i;
     UINT32 count = pcr->count;
-    if (count > HASH_COUNT)
+    const UINT32 maxCount = HASH_COUNT;
+    if (count > maxCount) {
         count = HASH_COUNT;
+    }
     TPM2_Packet_AppendU32(packet, count);
     for (i=0; i<(int)count; i++) {
         UINT8 selectSz = pcr->pcrSelections[i].sizeofSelect;
-        if (selectSz > PCR_SELECT_MAX)
+        if (selectSz > sizeof(pcr->pcrSelections[i].pcrSelect)) {
             selectSz = PCR_SELECT_MAX;
+        }
         TPM2_Packet_AppendU16(packet, pcr->pcrSelections[i].hash);
         TPM2_Packet_AppendU8(packet, selectSz);
         TPM2_Packet_AppendBytes(packet,
@@ -688,26 +750,30 @@ void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
     int i;
     UINT32 wireCount;
     UINT32 loopCount;
+    const UINT32 maxCount = HASH_COUNT;
     UINT32 parsedCount;
     UINT16 hash;
     UINT8 wireSizeofSelect;
     TPM2_Packet_ParseU32(packet, &wireCount);
     pcr->count = wireCount;
-    if (pcr->count > HASH_COUNT)
+    if (pcr->count > maxCount) {
         pcr->count = HASH_COUNT;
+    }
     /* Cap loop iterations against an attacker-controlled wireCount: bound by
      * HASH_COUNT (max legitimate selections) AND remaining packet bytes
      * (each entry is at least 3 bytes: U16 hash + U8 sizeofSelect). Without
      * this, a crafted wireCount of e.g. 0x7FFFFFFF would spin in no-op
      * Parse* calls and trigger fuzzer timeouts. */
     loopCount = wireCount;
-    if (loopCount > (UINT32)HASH_COUNT)
-        loopCount = (UINT32)HASH_COUNT;
+    if (loopCount > maxCount) {
+        loopCount = maxCount;
+    }
     if (packet != NULL && packet->pos < packet->size) {
         int remaining = packet->size - packet->pos;
-        UINT32 maxByRemaining = (UINT32)remaining / 3;
-        if (loopCount > maxByRemaining)
+        UINT32 maxByRemaining = (UINT32)remaining / 3U;
+        if (loopCount > maxByRemaining) {
             loopCount = maxByRemaining;
+        }
     }
     else {
         loopCount = 0;
@@ -716,23 +782,25 @@ void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
      * many entries the wire actually carries; count what is really parsed */
     parsedCount = 0;
     for (i = 0; i < (int)loopCount; i++) {
-        if (packet == NULL || packet->pos + 3 > packet->size)
+        if (packet == NULL || packet->pos + 3 > packet->size) {
             break;
+        }
         TPM2_Packet_ParseU16(packet, &hash);
         TPM2_Packet_ParseU8(packet, &wireSizeofSelect);
         if (i < (int)pcr->count) {
             pcr->pcrSelections[i].hash = hash;
             pcr->pcrSelections[i].sizeofSelect = wireSizeofSelect;
-            if (pcr->pcrSelections[i].sizeofSelect > PCR_SELECT_MAX)
+            if (wireSizeofSelect > sizeof(pcr->pcrSelections[i].pcrSelect)) {
                 pcr->pcrSelections[i].sizeofSelect = PCR_SELECT_MAX;
+            }
             TPM2_Packet_ParseBytes(packet,
                 pcr->pcrSelections[i].pcrSelect,
                 pcr->pcrSelections[i].sizeofSelect);
             /* Skip excess select bytes */
             if (wireSizeofSelect > pcr->pcrSelections[i].sizeofSelect) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    (int)wireSizeofSelect -
-                    (int)pcr->pcrSelections[i].sizeofSelect);
+                    (UINT32)wireSizeofSelect -
+                    pcr->pcrSelections[i].sizeofSelect);
             }
         }
         else {
@@ -741,15 +809,17 @@ void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
         }
         parsedCount++;
     }
-    if (pcr->count > parsedCount)
+    if (pcr->count > parsedCount) {
         pcr->count = parsedCount;
+    }
     /* Skip remaining wire entries beyond the capped loop so packet->pos
      * stays synchronized with the wire format for subsequent parsing.
      * Break when the packet is exhausted to avoid spinning on an
      * attacker-controlled wireCount (same threat as the first loop). */
     for (; i < (int)wireCount; i++) {
-        if (packet == NULL || packet->pos >= packet->size)
+        if (packet == NULL || packet->pos >= packet->size) {
             break;
+        }
         TPM2_Packet_ParseU16(packet, &hash);
         TPM2_Packet_ParseU8(packet, &wireSizeofSelect);
         TPM2_Packet_ParseBytes(packet, NULL, wireSizeofSelect);
@@ -759,7 +829,8 @@ void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr)
     }
 }
 
-void TPM2_Packet_AppendSymmetric(TPM2_Packet* packet, TPMT_SYM_DEF* symmetric)
+void TPM2_Packet_AppendSymmetric(TPM2_Packet* packet,
+    const TPMT_SYM_DEF* symmetric)
 {
     TPM2_Packet_AppendU16(packet, symmetric->algorithm);
     switch (symmetric->algorithm) {
@@ -780,7 +851,7 @@ void TPM2_Packet_AppendSymmetric(TPM2_Packet* packet, TPMT_SYM_DEF* symmetric)
 }
 void TPM2_Packet_ParseSymmetric(TPM2_Packet* packet, TPMT_SYM_DEF* symmetric)
 {
-    XMEMSET(symmetric, 0, sizeof(TPMT_SYM_DEF));
+    (void)XMEMSET(symmetric, 0, sizeof(TPMT_SYM_DEF));
     TPM2_Packet_ParseU16(packet, &symmetric->algorithm);
     switch (symmetric->algorithm) {
         case TPM_ALG_XOR:
@@ -799,7 +870,8 @@ void TPM2_Packet_ParseSymmetric(TPM2_Packet* packet, TPMT_SYM_DEF* symmetric)
     }
 }
 
-void TPM2_Packet_AppendEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme)
+void TPM2_Packet_AppendEccScheme(TPM2_Packet* packet,
+    const TPMT_SIG_SCHEME* scheme)
 {
     TPM2_Packet_AppendU16(packet, scheme->scheme);
     if (scheme->scheme == TPM_ALG_ECDAA) {
@@ -815,6 +887,9 @@ void TPM2_Packet_AppendEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme)
 #endif
     else if (scheme->scheme != TPM_ALG_NULL) {
         TPM2_Packet_AppendU16(packet, scheme->details.any.hashAlg);
+    }
+    else {
+        /* nothing to do */
     }
 }
 void TPM2_Packet_ParseEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme)
@@ -832,24 +907,31 @@ void TPM2_Packet_ParseEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme)
     else if (scheme->scheme != TPM_ALG_NULL) {
         TPM2_Packet_ParseU16(packet, &scheme->details.any.hashAlg);
     }
+    else {
+        /* nothing to do */
+    }
 }
 
-void TPM2_Packet_AppendRsaScheme(TPM2_Packet* packet, TPMT_RSA_SCHEME* scheme)
+void TPM2_Packet_AppendRsaScheme(TPM2_Packet* packet,
+    const TPMT_RSA_SCHEME* scheme)
 {
     TPM2_Packet_AppendU16(packet, scheme->scheme);
     if (scheme->scheme != TPM_ALG_NULL &&
-        scheme->scheme != TPM_ALG_RSAES)
+        scheme->scheme != TPM_ALG_RSAES) {
         TPM2_Packet_AppendU16(packet, scheme->details.anySig.hashAlg);
+    }
 }
 void TPM2_Packet_ParseRsaScheme(TPM2_Packet* packet, TPMT_RSA_SCHEME* scheme)
 {
     TPM2_Packet_ParseU16(packet, &scheme->scheme);
     if (scheme->scheme != TPM_ALG_NULL &&
-        scheme->scheme != TPM_ALG_RSAES)
+        scheme->scheme != TPM_ALG_RSAES) {
         TPM2_Packet_ParseU16(packet, &scheme->details.anySig.hashAlg);
+    }
 }
 
-void TPM2_Packet_AppendKeyedHashScheme(TPM2_Packet* packet, TPMT_KEYEDHASH_SCHEME* scheme)
+void TPM2_Packet_AppendKeyedHashScheme(TPM2_Packet* packet,
+    const TPMT_KEYEDHASH_SCHEME* scheme)
 {
     TPM2_Packet_AppendU16(packet, scheme->scheme);
     if (scheme->scheme == TPM_ALG_HMAC) {
@@ -858,6 +940,9 @@ void TPM2_Packet_AppendKeyedHashScheme(TPM2_Packet* packet, TPMT_KEYEDHASH_SCHEM
     else if (scheme->scheme == TPM_ALG_XOR) {
         TPM2_Packet_AppendU16(packet, scheme->details.xorr.hashAlg);
         TPM2_Packet_AppendU16(packet, scheme->details.xorr.kdf);
+    }
+    else {
+        /* nothing to do */
     }
 }
 void TPM2_Packet_ParseKeyedHashScheme(TPM2_Packet* packet, TPMT_KEYEDHASH_SCHEME* scheme)
@@ -870,44 +955,55 @@ void TPM2_Packet_ParseKeyedHashScheme(TPM2_Packet* packet, TPMT_KEYEDHASH_SCHEME
         TPM2_Packet_ParseU16(packet, &scheme->details.xorr.hashAlg);
         TPM2_Packet_ParseU16(packet, &scheme->details.xorr.kdf);
     }
+    else {
+        /* nothing to do */
+    }
 }
 
-void TPM2_Packet_AppendKdfScheme(TPM2_Packet* packet, TPMT_KDF_SCHEME* scheme)
+void TPM2_Packet_AppendKdfScheme(TPM2_Packet* packet,
+    const TPMT_KDF_SCHEME* scheme)
 {
     TPM2_Packet_AppendU16(packet, scheme->scheme);
-    if (scheme->scheme != TPM_ALG_NULL)
+    if (scheme->scheme != TPM_ALG_NULL) {
         TPM2_Packet_AppendU16(packet, scheme->details.any.hashAlg);
+    }
 }
 void TPM2_Packet_ParseKdfScheme(TPM2_Packet* packet, TPMT_KDF_SCHEME* scheme)
 {
     TPM2_Packet_ParseU16(packet, &scheme->scheme);
-    if (scheme->scheme != TPM_ALG_NULL)
+    if (scheme->scheme != TPM_ALG_NULL) {
         TPM2_Packet_ParseU16(packet, &scheme->details.any.hashAlg);
+    }
 }
 
-void TPM2_Packet_AppendAsymScheme(TPM2_Packet* packet, TPMT_ASYM_SCHEME* scheme)
+void TPM2_Packet_AppendAsymScheme(TPM2_Packet* packet,
+    const TPMT_ASYM_SCHEME* scheme)
 {
     TPM2_Packet_AppendU16(packet, scheme->scheme);
     if (scheme->scheme != TPM_ALG_NULL &&
-        scheme->scheme != TPM_ALG_RSAES)
+        scheme->scheme != TPM_ALG_RSAES) {
         TPM2_Packet_AppendU16(packet, scheme->details.anySig.hashAlg);
+    }
 }
 void TPM2_Packet_ParseAsymScheme(TPM2_Packet* packet, TPMT_ASYM_SCHEME* scheme)
 {
     TPM2_Packet_ParseU16(packet, &scheme->scheme);
     if (scheme->scheme != TPM_ALG_NULL &&
-        scheme->scheme != TPM_ALG_RSAES)
+        scheme->scheme != TPM_ALG_RSAES) {
         TPM2_Packet_ParseU16(packet, &scheme->details.anySig.hashAlg);
+    }
 }
 
 void TPM2_Packet_AppendEccPoint(TPM2_Packet* packet, TPMS_ECC_POINT* point)
 {
-    if (point->x.size > sizeof(point->x.buffer))
-        point->x.size = sizeof(point->x.buffer);
+    if (point->x.size > sizeof(point->x.buffer)) {
+        point->x.size = (UINT16)sizeof(point->x.buffer);
+    }
     TPM2_Packet_AppendU16(packet, point->x.size);
     TPM2_Packet_AppendBytes(packet, point->x.buffer, point->x.size);
-    if (point->y.size > sizeof(point->y.buffer))
-        point->y.size = sizeof(point->y.buffer);
+    if (point->y.size > sizeof(point->y.buffer)) {
+        point->y.size = (UINT16)sizeof(point->y.buffer);
+    }
     TPM2_Packet_AppendU16(packet, point->y.size);
     TPM2_Packet_AppendBytes(packet, point->y.buffer, point->y.size);
 }
@@ -925,24 +1021,24 @@ void TPM2_Packet_ParseEccPoint(TPM2_Packet* packet, TPMS_ECC_POINT* point)
     TPM2_Packet_ParseU16(packet, &wireSize);
     point->x.size = wireSize;
     if (point->x.size > sizeof(point->x.buffer)) {
-        point->x.size = sizeof(point->x.buffer);
+        point->x.size = (UINT16)sizeof(point->x.buffer);
     }
     TPM2_Packet_ParseBytes(packet, point->x.buffer, point->x.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > point->x.size) {
         TPM2_Packet_ParseBytes(packet, NULL,
-            (int)wireSize - (int)point->x.size);
+            (UINT32)wireSize - point->x.size);
     }
     TPM2_Packet_ParseU16(packet, &wireSize);
     point->y.size = wireSize;
     if (point->y.size > sizeof(point->y.buffer)) {
-        point->y.size = sizeof(point->y.buffer);
+        point->y.size = (UINT16)sizeof(point->y.buffer);
     }
     TPM2_Packet_ParseBytes(packet, point->y.buffer, point->y.size);
     /* Skip any remaining bytes to keep packet position synchronized */
     if (wireSize > point->y.size) {
         TPM2_Packet_ParseBytes(packet, NULL,
-            (int)wireSize - (int)point->y.size);
+            (UINT32)wireSize - point->y.size);
     }
 }
 
@@ -952,7 +1048,7 @@ void TPM2_Packet_AppendPoint(TPM2_Packet* packet, TPM2B_ECC_POINT* point)
 
     TPM2_Packet_MarkU16(packet, &tmpSz);
     TPM2_Packet_AppendEccPoint(packet, &point->point);
-    TPM2_Packet_PlaceU16(packet, tmpSz);
+    (void)TPM2_Packet_PlaceU16(packet, tmpSz);
 }
 void TPM2_Packet_ParsePoint(TPM2_Packet* packet, TPM2B_ECC_POINT* point)
 {
@@ -963,11 +1059,11 @@ void TPM2_Packet_ParsePoint(TPM2_Packet* packet, TPM2B_ECC_POINT* point)
     /* Skip the inner ECC point parse when the outer size is zero. A
      * malformed blob with size=0 but nonzero inner x.size/y.size would
      * otherwise advance packet->pos and desync subsequent fields. */
-    if (point->size > 0) {
+    if (point->size > 0U) {
         TPM2_Packet_ParseEccPoint(packet, &point->point);
     }
     else {
-        XMEMSET(&point->point, 0, sizeof(point->point));
+        (void)XMEMSET(&point->point, 0, sizeof(point->point));
     }
 
     /* Resync packet position to end of declared outer size so inner
@@ -976,8 +1072,8 @@ void TPM2_Packet_ParsePoint(TPM2_Packet* packet, TPM2B_ECC_POINT* point)
      * so subsequent reads return an out-of-bounds sentinel rather than
      * leaving the position wherever the inner parses landed. */
     if (packet != NULL) {
-        if (pointStartPos + point->size <= packet->size) {
-            packet->pos = pointStartPos + point->size;
+        if (pointStartPos + (int)point->size <= packet->size) {
+            packet->pos = pointStartPos + (int)point->size;
         }
         else {
             packet->pos = packet->size;
@@ -1013,8 +1109,9 @@ void TPM2_Packet_AppendNvPublic2(TPM2_Packet* packet,
         else {
             TPM2_Packet_AppendU32(packet, pub->attributes);
         }
-        if (authPolicy->size > sizeof(authPolicy->buffer))
-            authPolicy->size = sizeof(authPolicy->buffer);
+        if (authPolicy->size > sizeof(authPolicy->buffer)) {
+            authPolicy->size = (UINT16)sizeof(authPolicy->buffer);
+        }
         TPM2_Packet_AppendU16(packet, authPolicy->size);
         TPM2_Packet_AppendBytes(packet, authPolicy->buffer, authPolicy->size);
         TPM2_Packet_AppendU16(packet, dataSize);
@@ -1034,8 +1131,9 @@ int TPM2_Packet_ParseNvPublic2(TPM2_Packet* packet,
     UINT16* dataSize;
     TPM_HT handleType = 0;
 
-    if (packet == NULL || nvPublic == NULL)
+    if (packet == NULL || nvPublic == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     pub = &nvPublic->nvPublic.publicArea.nvIndex;
     ext = &nvPublic->nvPublic.publicArea.externalNV;
@@ -1043,20 +1141,20 @@ int TPM2_Packet_ParseNvPublic2(TPM2_Packet* packet,
     dataSize = &pub->dataSize;
 
     nvPublic->size = 0;
-    XMEMSET(&nvPublic->nvPublic, 0, sizeof(nvPublic->nvPublic));
+    (void)XMEMSET(&nvPublic->nvPublic, 0, sizeof(nvPublic->nvPublic));
     TPM2_Packet_ParseU16(packet, &nvPublic->size);
-    if (packet->overflow ||
+    if (packet->overflow != 0U ||
             (int)nvPublic->size > packet->size - packet->pos) {
         packet->overflow = 1;
         nvPublic->size = 0;
         return TPM_RC_SIZE;
     }
-    endPos = packet->pos + nvPublic->size;
+    endPos = packet->pos + (int)nvPublic->size;
     /* the fields are read from the declared size only */
     packetSz = packet->size;
     packet->size = endPos;
 
-    if (nvPublic->size > 0) {
+    if (nvPublic->size > 0U) {
         TPM2_Packet_ParseU8(packet, &handleType);
         nvPublic->nvPublic.handleType = handleType;
     }
@@ -1076,7 +1174,7 @@ int TPM2_Packet_ParseNvPublic2(TPM2_Packet* packet,
             authPolicy->buffer, (UINT16)sizeof(authPolicy->buffer));
         TPM2_Packet_ParseU16(packet, dataSize);
         if (rc == TPM_RC_SUCCESS &&
-                (packet->overflow || packet->pos != endPos)) {
+                (packet->overflow != 0U || packet->pos != endPos)) {
             rc = TPM_RC_SIZE;
         }
     }
@@ -1087,7 +1185,7 @@ int TPM2_Packet_ParseNvPublic2(TPM2_Packet* packet,
     if (rc != TPM_RC_SUCCESS) {
         packet->overflow = 1;
         nvPublic->size = 0;
-        XMEMSET(&nvPublic->nvPublic, 0, sizeof(nvPublic->nvPublic));
+        (void)XMEMSET(&nvPublic->nvPublic, 0, sizeof(nvPublic->nvPublic));
     }
     return rc;
 }
@@ -1112,49 +1210,58 @@ void TPM2_Packet_AppendSensitive(TPM2_Packet* packet, TPM2B_SENSITIVE* sensitive
 
     switch (sensitive->sensitiveArea.sensitiveType) {
     case TPM_ALG_RSA:
-        if (sens->rsa.size > sizeof(sens->rsa.buffer))
-            sens->rsa.size = sizeof(sens->rsa.buffer);
+        if (sens->rsa.size > sizeof(sens->rsa.buffer)) {
+            sens->rsa.size = (UINT16)sizeof(sens->rsa.buffer);
+        }
         TPM2_Packet_AppendU16(packet, sens->rsa.size);
         TPM2_Packet_AppendBytes(packet, sens->rsa.buffer, sens->rsa.size);
         break;
     case TPM_ALG_ECC:
-        if (sens->ecc.size > sizeof(sens->ecc.buffer))
-            sens->ecc.size = sizeof(sens->ecc.buffer);
+        if (sens->ecc.size > sizeof(sens->ecc.buffer)) {
+            sens->ecc.size = (UINT16)sizeof(sens->ecc.buffer);
+        }
         TPM2_Packet_AppendU16(packet, sens->ecc.size);
         TPM2_Packet_AppendBytes(packet, sens->ecc.buffer, sens->ecc.size);
         break;
     case TPM_ALG_KEYEDHASH:
-        if (sens->bits.size > sizeof(sens->bits.buffer))
-            sens->bits.size = sizeof(sens->bits.buffer);
+        if (sens->bits.size > sizeof(sens->bits.buffer)) {
+            sens->bits.size = (UINT16)sizeof(sens->bits.buffer);
+        }
         TPM2_Packet_AppendU16(packet, sens->bits.size);
         TPM2_Packet_AppendBytes(packet, sens->bits.buffer, sens->bits.size);
         break;
     case TPM_ALG_SYMCIPHER:
-        if (sens->sym.size > sizeof(sens->sym.buffer))
-            sens->sym.size = sizeof(sens->sym.buffer);
+        if (sens->sym.size > sizeof(sens->sym.buffer)) {
+            sens->sym.size = (UINT16)sizeof(sens->sym.buffer);
+        }
         TPM2_Packet_AppendU16(packet, sens->sym.size);
         TPM2_Packet_AppendBytes(packet, sens->sym.buffer, sens->sym.size);
         break;
 #ifdef WOLFTPM_MLDSA
     case TPM_ALG_MLDSA:
     case TPM_ALG_HASH_MLDSA:
-        if (sens->mldsa.size > sizeof(sens->mldsa.buffer))
-            sens->mldsa.size = sizeof(sens->mldsa.buffer);
+        if (sens->mldsa.size > sizeof(sens->mldsa.buffer)) {
+            sens->mldsa.size = (UINT16)sizeof(sens->mldsa.buffer);
+        }
         TPM2_Packet_AppendU16(packet, sens->mldsa.size);
         TPM2_Packet_AppendBytes(packet, sens->mldsa.buffer, sens->mldsa.size);
         break;
 #endif /* WOLFTPM_MLDSA */
 #ifdef WOLFTPM_MLKEM
     case TPM_ALG_MLKEM:
-        if (sens->mlkem.size > sizeof(sens->mlkem.buffer))
-            sens->mlkem.size = sizeof(sens->mlkem.buffer);
+        if (sens->mlkem.size > sizeof(sens->mlkem.buffer)) {
+            sens->mlkem.size = (UINT16)sizeof(sens->mlkem.buffer);
+        }
         TPM2_Packet_AppendU16(packet, sens->mlkem.size);
         TPM2_Packet_AppendBytes(packet, sens->mlkem.buffer, sens->mlkem.size);
         break;
 #endif /* WOLFTPM_MLKEM */
+    default:
+        /* no other value is handled */
+        break;
     }
 
-    TPM2_Packet_PlaceU16(packet, tmpSz);
+    (void)TPM2_Packet_PlaceU16(packet, tmpSz);
 }
 
 void TPM2_Packet_ParseSensitive(TPM2_Packet* packet, TPM2B_SENSITIVE* sensitive)
@@ -1165,8 +1272,9 @@ void TPM2_Packet_ParseSensitive(TPM2_Packet* packet, TPM2B_SENSITIVE* sensitive)
     int packetSize = 0;
 
     TPM2_Packet_ParseU16(packet, &sensitive->size);
-    if (sensitive->size == 0) {
-        XMEMSET(&sensitive->sensitiveArea, 0, sizeof(sensitive->sensitiveArea));
+    if (sensitive->size == 0U) {
+        (void)XMEMSET(&sensitive->sensitiveArea, 0,
+            sizeof(sensitive->sensitiveArea));
         return;
     }
     sensStartPos = (packet != NULL) ? packet->pos : 0;
@@ -1175,7 +1283,7 @@ void TPM2_Packet_ParseSensitive(TPM2_Packet* packet, TPM2B_SENSITIVE* sensitive)
         sensEndPos = packetSize;
         if (sensStartPos <= packetSize &&
                 (int)sensitive->size <= packetSize - sensStartPos) {
-            sensEndPos = sensStartPos + sensitive->size;
+            sensEndPos = sensStartPos + (int)sensitive->size;
         }
         else {
             packet->overflow = 1;
@@ -1253,7 +1361,7 @@ void TPM2_Packet_AppendSensitiveCreate(TPM2_Packet* packet, TPM2B_SENSITIVE_CREA
     TPM2_Packet_AppendBytes(packet, sensitive->sensitive.data.buffer,
         sensitive->sensitive.data.size);
 
-    TPM2_Packet_PlaceU16(packet, tmpSz);
+    (void)TPM2_Packet_PlaceU16(packet, tmpSz);
 }
 
 /* Parse TPM2B_SENSITIVE_CREATE (userAuth + optional data).
@@ -1283,7 +1391,7 @@ TPM_RC TPM2_Packet_ParseSensitiveCreate(TPM2_Packet* packet, int maxSize,
             packet->pos + inSensSize > maxSize) {
             rc = TPM_RC_COMMAND_SIZE;
         }
-        XMEMSET(userAuth, 0, sizeof(*userAuth));
+        (void)XMEMSET(userAuth, 0, sizeof(*userAuth));
         if (rc == 0 && packet->pos + 2 > maxSize) {
             rc = TPM_RC_COMMAND_SIZE;
         }
@@ -1344,13 +1452,16 @@ TPM_RC TPM2_Packet_ParseSensitiveCreate(TPM2_Packet* packet, int maxSize,
         else if (packet->pos < expectedEnd && expectedEnd <= maxSize) {
             packet->pos = expectedEnd;
         }
+        else {
+            /* nothing to do */
+        }
     }
     return rc;
 }
 #endif /* WOLFTPM_FWTPM */
 
 void TPM2_Packet_AppendPublicParms(TPM2_Packet* packet, TPMI_ALG_PUBLIC type,
-    TPMU_PUBLIC_PARMS* parameters)
+    const TPMU_PUBLIC_PARMS* parameters)
 {
     switch (type) {
         case TPM_ALG_KEYEDHASH:
@@ -1358,7 +1469,7 @@ void TPM2_Packet_AppendPublicParms(TPM2_Packet* packet, TPMI_ALG_PUBLIC type,
             break;
         case TPM_ALG_SYMCIPHER:
             TPM2_Packet_AppendSymmetric(packet,
-                (TPMT_SYM_DEF*)&parameters->symDetail.sym);
+                (const TPMT_SYM_DEF*)&parameters->symDetail.sym);
             break;
         case TPM_ALG_RSA:
             TPM2_Packet_AppendSymmetric(packet, &parameters->rsaDetail.symmetric);
@@ -1445,8 +1556,10 @@ void TPM2_Packet_AppendPublicArea(TPM2_Packet* packet, TPMT_PUBLIC* publicArea)
     TPM2_Packet_AppendU16(packet, publicArea->type);
     TPM2_Packet_AppendU16(packet, publicArea->nameAlg);
     TPM2_Packet_AppendU32(packet, publicArea->objectAttributes);
-    if (publicArea->authPolicy.size > sizeof(publicArea->authPolicy.buffer))
-        publicArea->authPolicy.size = sizeof(publicArea->authPolicy.buffer);
+    if (publicArea->authPolicy.size > sizeof(publicArea->authPolicy.buffer)) {
+        publicArea->authPolicy.size =
+            (UINT16)sizeof(publicArea->authPolicy.buffer);
+    }
     TPM2_Packet_AppendU16(packet, publicArea->authPolicy.size);
     TPM2_Packet_AppendBytes(packet, publicArea->authPolicy.buffer,
         publicArea->authPolicy.size);
@@ -1457,27 +1570,30 @@ void TPM2_Packet_AppendPublicArea(TPM2_Packet* packet, TPMT_PUBLIC* publicArea)
     switch (publicArea->type) {
     case TPM_ALG_KEYEDHASH:
         if (publicArea->unique.keyedHash.size >
-                sizeof(publicArea->unique.keyedHash.buffer))
+                sizeof(publicArea->unique.keyedHash.buffer)) {
             publicArea->unique.keyedHash.size =
-                sizeof(publicArea->unique.keyedHash.buffer);
+                (UINT16)sizeof(publicArea->unique.keyedHash.buffer);
+        }
         TPM2_Packet_AppendU16(packet, publicArea->unique.keyedHash.size);
         TPM2_Packet_AppendBytes(packet, publicArea->unique.keyedHash.buffer,
             publicArea->unique.keyedHash.size);
         break;
     case TPM_ALG_SYMCIPHER:
         if (publicArea->unique.sym.size >
-                sizeof(publicArea->unique.sym.buffer))
+                sizeof(publicArea->unique.sym.buffer)) {
             publicArea->unique.sym.size =
-                sizeof(publicArea->unique.sym.buffer);
+                (UINT16)sizeof(publicArea->unique.sym.buffer);
+        }
         TPM2_Packet_AppendU16(packet, publicArea->unique.sym.size);
         TPM2_Packet_AppendBytes(packet, publicArea->unique.sym.buffer,
             publicArea->unique.sym.size);
         break;
     case TPM_ALG_RSA:
         if (publicArea->unique.rsa.size >
-                sizeof(publicArea->unique.rsa.buffer))
+                sizeof(publicArea->unique.rsa.buffer)) {
             publicArea->unique.rsa.size =
-                sizeof(publicArea->unique.rsa.buffer);
+                (UINT16)sizeof(publicArea->unique.rsa.buffer);
+        }
         TPM2_Packet_AppendU16(packet, publicArea->unique.rsa.size);
         TPM2_Packet_AppendBytes(packet, publicArea->unique.rsa.buffer,
             publicArea->unique.rsa.size);
@@ -1489,9 +1605,10 @@ void TPM2_Packet_AppendPublicArea(TPM2_Packet* packet, TPMT_PUBLIC* publicArea)
     case TPM_ALG_MLDSA:
     case TPM_ALG_HASH_MLDSA:
         if (publicArea->unique.mldsa.size >
-                sizeof(publicArea->unique.mldsa.buffer))
+                sizeof(publicArea->unique.mldsa.buffer)) {
             publicArea->unique.mldsa.size =
-                sizeof(publicArea->unique.mldsa.buffer);
+                (UINT16)sizeof(publicArea->unique.mldsa.buffer);
+        }
         TPM2_Packet_AppendU16(packet, publicArea->unique.mldsa.size);
         TPM2_Packet_AppendBytes(packet, publicArea->unique.mldsa.buffer,
             publicArea->unique.mldsa.size);
@@ -1500,9 +1617,10 @@ void TPM2_Packet_AppendPublicArea(TPM2_Packet* packet, TPMT_PUBLIC* publicArea)
 #ifdef WOLFTPM_MLKEM
     case TPM_ALG_MLKEM:
         if (publicArea->unique.mlkem.size >
-                sizeof(publicArea->unique.mlkem.buffer))
+                sizeof(publicArea->unique.mlkem.buffer)) {
             publicArea->unique.mlkem.size =
-                sizeof(publicArea->unique.mlkem.buffer);
+                (UINT16)sizeof(publicArea->unique.mlkem.buffer);
+        }
         TPM2_Packet_AppendU16(packet, publicArea->unique.mlkem.size);
         TPM2_Packet_AppendBytes(packet, publicArea->unique.mlkem.buffer,
             publicArea->unique.mlkem.size);
@@ -1522,7 +1640,7 @@ void TPM2_Packet_AppendPublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
 
     TPM2_Packet_MarkU16(packet, &tmpSz);
     TPM2_Packet_AppendPublicArea(packet, &pub->publicArea);
-    pub->size = TPM2_Packet_PlaceU16(packet, tmpSz);
+    pub->size = (UINT16)TPM2_Packet_PlaceU16(packet, tmpSz);
 }
 void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
 {
@@ -1530,10 +1648,10 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
 
     TPM2_Packet_ParseU16(packet, &pub->size);
     pubStartPos = (packet != NULL) ? packet->pos : 0;
-    if (pub->size == 0) {
-        XMEMSET(&pub->publicArea, 0, sizeof(pub->publicArea));
+    if (pub->size == 0U) {
+        (void)XMEMSET(&pub->publicArea, 0, sizeof(pub->publicArea));
     }
-    if (pub->size > 0) {
+    if (pub->size > 0U) {
         TPM2_Packet_ParseU16(packet, &pub->publicArea.type);
         TPM2_Packet_ParseU16(packet, &pub->publicArea.nameAlg);
         TPM2_Packet_ParseU32(packet, &pub->publicArea.objectAttributes);
@@ -1573,7 +1691,8 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
             UINT16 wireSize;
             TPM2_Packet_ParseU16(packet, &wireSize);
             pub->publicArea.unique.mldsa.size = wireSize;
-            if (pub->publicArea.unique.mldsa.size > MAX_MLDSA_PUB_SIZE) {
+            if (pub->publicArea.unique.mldsa.size >
+                    (UINT16)MAX_MLDSA_PUB_SIZE) {
                 pub->publicArea.unique.mldsa.size = MAX_MLDSA_PUB_SIZE;
             }
             TPM2_Packet_ParseBytes(packet, pub->publicArea.unique.mldsa.buffer,
@@ -1581,7 +1700,7 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
             /* Skip remaining bytes to keep packet position synchronized */
             if (wireSize > pub->publicArea.unique.mldsa.size) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    (int)wireSize - (int)pub->publicArea.unique.mldsa.size);
+                    (UINT32)wireSize - pub->publicArea.unique.mldsa.size);
             }
             break;
         }
@@ -1592,7 +1711,8 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
             UINT16 wireSize;
             TPM2_Packet_ParseU16(packet, &wireSize);
             pub->publicArea.unique.mlkem.size = wireSize;
-            if (pub->publicArea.unique.mlkem.size > MAX_MLKEM_PUB_SIZE) {
+            if (pub->publicArea.unique.mlkem.size >
+                    (UINT16)MAX_MLKEM_PUB_SIZE) {
                 pub->publicArea.unique.mlkem.size = MAX_MLKEM_PUB_SIZE;
             }
             TPM2_Packet_ParseBytes(packet, pub->publicArea.unique.mlkem.buffer,
@@ -1600,7 +1720,7 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
             /* Skip remaining bytes to keep packet position synchronized */
             if (wireSize > pub->publicArea.unique.mlkem.size) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    (int)wireSize - (int)pub->publicArea.unique.mlkem.size);
+                    (UINT32)wireSize - pub->publicArea.unique.mlkem.size);
             }
             break;
         }
@@ -1616,8 +1736,8 @@ void TPM2_Packet_ParsePublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub)
          * past the buffer, clamp to packet end so subsequent reads
          * return an out-of-bounds sentinel. */
         if (packet != NULL) {
-            if (pubStartPos + pub->size <= packet->size) {
-                packet->pos = pubStartPos + pub->size;
+            if (pubStartPos + (int)pub->size <= packet->size) {
+                packet->pos = pubStartPos + (int)pub->size;
             }
             else {
                 packet->pos = packet->size;
@@ -1659,7 +1779,8 @@ void TPM2_Packet_AppendSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
     case TPM_ALG_HMAC:
         TPM2_Packet_AppendU16(packet, sig->signature.hmac.hashAlg);
         digestSz = TPM2_GetHashDigestSize(sig->signature.hmac.hashAlg);
-        TPM2_Packet_AppendBytes(packet, sig->signature.hmac.digest.H, digestSz);
+        TPM2_Packet_AppendBytes(packet, sig->signature.hmac.digest.H,
+            (UINT32)digestSz);
         break;
     case TPM_ALG_NULL:
         /* Legitimate zero-payload signature - nothing to append. */
@@ -1686,6 +1807,7 @@ void TPM2_Packet_AppendSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
     #ifdef DEBUG_WOLFTPM
         printf("AppendSignature: unrecognized sigAlg 0x%x\n", sig->sigAlg);
     #endif
+        /* an unknown algorithm appends nothing */
         break;
     }
 }
@@ -1708,14 +1830,14 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         if (sig->signature.ecdsa.signatureR.size >
                 sizeof(sig->signature.ecdsa.signatureR.buffer)) {
             sig->signature.ecdsa.signatureR.size =
-                sizeof(sig->signature.ecdsa.signatureR.buffer);
+                (UINT16)sizeof(sig->signature.ecdsa.signatureR.buffer);
         }
         TPM2_Packet_ParseBytes(packet, sig->signature.ecdsa.signatureR.buffer,
             sig->signature.ecdsa.signatureR.size);
         /* Skip any remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.ecdsa.signatureR.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                (int)wireSize - (int)sig->signature.ecdsa.signatureR.size);
+                (UINT32)wireSize - sig->signature.ecdsa.signatureR.size);
         }
 
         TPM2_Packet_ParseU16(packet, &wireSize);
@@ -1723,14 +1845,14 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         if (sig->signature.ecdsa.signatureS.size >
                 sizeof(sig->signature.ecdsa.signatureS.buffer)) {
             sig->signature.ecdsa.signatureS.size =
-                sizeof(sig->signature.ecdsa.signatureS.buffer);
+                (UINT16)sizeof(sig->signature.ecdsa.signatureS.buffer);
         }
         TPM2_Packet_ParseBytes(packet, sig->signature.ecdsa.signatureS.buffer,
             sig->signature.ecdsa.signatureS.size);
         /* Skip any remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.ecdsa.signatureS.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                (int)wireSize - (int)sig->signature.ecdsa.signatureS.size);
+                (UINT32)wireSize - sig->signature.ecdsa.signatureS.size);
         }
         break;
     case TPM_ALG_RSASSA:
@@ -1742,20 +1864,21 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         if (sig->signature.rsassa.sig.size >
                 sizeof(sig->signature.rsassa.sig.buffer)) {
             sig->signature.rsassa.sig.size =
-                sizeof(sig->signature.rsassa.sig.buffer);
+                (UINT16)sizeof(sig->signature.rsassa.sig.buffer);
         }
         TPM2_Packet_ParseBytes(packet, sig->signature.rsassa.sig.buffer,
             sig->signature.rsassa.sig.size);
         /* Skip any remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.rsassa.sig.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                (int)wireSize - (int)sig->signature.rsassa.sig.size);
+                (UINT32)wireSize - sig->signature.rsassa.sig.size);
         }
         break;
     case TPM_ALG_HMAC:
         TPM2_Packet_ParseU16(packet, &sig->signature.hmac.hashAlg);
         digestSz = TPM2_GetHashDigestSize(sig->signature.hmac.hashAlg);
-        TPM2_Packet_ParseBytes(packet, sig->signature.hmac.digest.H, digestSz);
+        TPM2_Packet_ParseBytes(packet, sig->signature.hmac.digest.H,
+            (UINT32)digestSz);
         break;
     case TPM_ALG_NULL:
         /* Legitimate zero-payload signature - nothing to consume. */
@@ -1768,14 +1891,14 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         if (sig->signature.mldsa.size >
                 sizeof(sig->signature.mldsa.buffer)) {
             sig->signature.mldsa.size =
-                sizeof(sig->signature.mldsa.buffer);
+                (UINT16)sizeof(sig->signature.mldsa.buffer);
         }
         TPM2_Packet_ParseBytes(packet, sig->signature.mldsa.buffer,
             sig->signature.mldsa.size);
         /* Skip remaining bytes to keep packet position synchronized */
         if (wireSize > sig->signature.mldsa.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                (int)wireSize - (int)sig->signature.mldsa.size);
+                (UINT32)wireSize - sig->signature.mldsa.size);
         }
         break;
     case TPM_ALG_HASH_MLDSA:
@@ -1786,14 +1909,14 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
         if (sig->signature.hash_mldsa.signature.size >
                 sizeof(sig->signature.hash_mldsa.signature.buffer)) {
             sig->signature.hash_mldsa.signature.size =
-                sizeof(sig->signature.hash_mldsa.signature.buffer);
+                (UINT16)sizeof(sig->signature.hash_mldsa.signature.buffer);
         }
         TPM2_Packet_ParseBytes(packet,
             sig->signature.hash_mldsa.signature.buffer,
             sig->signature.hash_mldsa.signature.size);
         if (wireSize > sig->signature.hash_mldsa.signature.size) {
             TPM2_Packet_ParseBytes(packet, NULL,
-                (int)wireSize - (int)sig->signature.hash_mldsa.signature.size);
+                (UINT32)wireSize - sig->signature.hash_mldsa.signature.size);
         }
         break;
 #endif /* WOLFTPM_MLDSA */
@@ -1801,21 +1924,24 @@ void TPM2_Packet_ParseSignature(TPM2_Packet* packet, TPMT_SIGNATURE* sig)
     #ifdef DEBUG_WOLFTPM
         printf("ParseSignature: unrecognized sigAlg 0x%x\n", sig->sigAlg);
     #endif
+        /* an unknown algorithm is not parsed */
         break;
     }
 }
 
 int TPM2_Packet_ParseAttest(TPM2_Packet* packet, TPMS_ATTEST* out)
 {
+    int rc = TPM_RC_SUCCESS;
+
     if (packet == NULL || out == NULL || packet->buf == NULL ||
         packet->pos < 0 || packet->size < 0 || packet->pos > packet->size) {
         return BAD_FUNC_ARG;
     }
 
-    XMEMSET(out, 0, sizeof(TPMS_ATTEST));
+    (void)XMEMSET(out, 0, sizeof(TPMS_ATTEST));
 
     TPM2_Packet_ParseU32(packet, &out->magic);
-    if (packet->overflow) {
+    if (packet->overflow != 0U) {
         return TPM_RC_SIZE;
     }
     if (out->magic != TPM_GENERATED_VALUE) {
@@ -1841,7 +1967,7 @@ int TPM2_Packet_ParseAttest(TPM2_Packet* packet, TPMS_ATTEST* out)
     TPM2_Packet_ParseU8(packet, &out->clockInfo.safe);
 
     TPM2_Packet_ParseU64(packet, &out->firmwareVersion);
-    if (packet->overflow) {
+    if (packet->overflow != 0U) {
         return TPM_RC_SIZE;
     }
 
@@ -1926,10 +2052,14 @@ int TPM2_Packet_ParseAttest(TPM2_Packet* packet, TPMS_ATTEST* out)
         #ifdef DEBUG_WOLFTPM
             printf("Unknown attestation type: 0x%x\n", out->type);
         #endif
-            return TPM_RC_VALUE;
+            rc = TPM_RC_VALUE;
+            break;
+    }
+    if (rc != TPM_RC_SUCCESS) {
+        return rc;
     }
 
-    if (packet->overflow || packet->pos != packet->size) {
+    if (packet->overflow != 0U || packet->pos != packet->size) {
         return TPM_RC_SIZE;
     }
     return TPM_RC_SUCCESS;
@@ -1937,7 +2067,7 @@ int TPM2_Packet_ParseAttest(TPM2_Packet* packet, TPMS_ATTEST* out)
 
 TPM_RC TPM2_Packet_Parse(TPM_RC rc, TPM2_Packet* packet)
 {
-    if (rc == TPM_RC_SUCCESS && packet) {
+    if (rc == TPM_RC_SUCCESS && packet != NULL) {
         UINT32 tmpRc;
         UINT32 respSz;
         packet->pos = 0; /* reset position */
@@ -1949,11 +2079,12 @@ TPM_RC TPM2_Packet_Parse(TPM_RC rc, TPM2_Packet* packet)
          * malicious or MITM responder could inflate respSz and cause
          * downstream parsers (bounded only by packet->size) to read
          * past the physical allocation. */
-        if (respSz < TPM2_HEADER_SIZE || respSz > (UINT32)packet->size) {
+        if (respSz < (UINT32)TPM2_HEADER_SIZE ||
+                respSz > (UINT32)packet->size) {
             return TPM_RC_SIZE;
         }
-        packet->size = respSz;
-        rc = tmpRc;
+        packet->size = (int)respSz;
+        rc = (TPM_RC)tmpRc;
     }
     return rc;
 }
@@ -1969,7 +2100,7 @@ int TPM2_Packet_RetryRestore(TPM_RC rc, int* retries, TPM2_Packet* packet,
     (*retries)--;
     /* A TPM_RC_RETRY response is header-only, so the command body survives;
      * restore the clobbered header and the buffer size for an identical resend */
-    XMEMCPY(packet->buf, cmdHdr, TPM2_HEADER_SIZE);
+    (void)XMEMCPY(packet->buf, cmdHdr, TPM2_HEADER_SIZE);
     packet->size = origSize;
     /* The command body is intact again, so any overflow flagged while parsing
      * the truncated retry response does not belong to the resend */
@@ -1980,13 +2111,13 @@ int TPM2_Packet_RetryRestore(TPM_RC rc, int* retries, TPM2_Packet* packet,
 
 int TPM2_Packet_Finalize(TPM2_Packet* packet, TPM_ST tag, TPM_CC cc)
 {
-    word32 cmdSz = packet->pos; /* get total packet size */
+    word32 cmdSz = (word32)packet->pos; /* get total packet size */
     packet->pos = 0; /* reset position to front */
     TPM2_Packet_AppendU16(packet, tag);    /* tag */
     TPM2_Packet_AppendU32(packet, cmdSz);  /* command size */
     TPM2_Packet_AppendU32(packet, cc);     /* command code */
-    packet->pos = cmdSz; /* restore total size */
-    return cmdSz;
+    packet->pos = (int)cmdSz; /* restore total size */
+    return (int)cmdSz;
 }
 
 

@@ -67,7 +67,7 @@
  * Derive every form from these rather than restating the digits. */
 #ifndef WOLFTPM_OPTEE_TA_UUID_STR
 #define WOLFTPM_OPTEE_TA_UUID_STR "9013be0e-39b0-4ed4-80e0-1242c0daf382"
-#define WOLFTPM_OPTEE_TA_UUID_P1  0x9013be0e
+#define WOLFTPM_OPTEE_TA_UUID_P1  0x9013be0eU
 #define WOLFTPM_OPTEE_TA_UUID_P2  0x39b0
 #define WOLFTPM_OPTEE_TA_UUID_P3  0x4ed4
 #define WOLFTPM_OPTEE_TA_UUID_P4  { 0x80, 0xe0, 0x12, 0x42, \
@@ -102,7 +102,7 @@
 #define FWTPM_OPTEE_CMD_GET_INFO    2
 
 /* Bumped when the command IDs or their parameter layout change. */
-#define FWTPM_OPTEE_ABI_VERSION     1
+#define FWTPM_OPTEE_ABI_VERSION     1U
 
 /* The TA is the TPM, so the client passes no locality and the TA reports a
  * fixed one. Locality is stored verbatim into the command context, so it must

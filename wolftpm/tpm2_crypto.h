@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM2_CRYPTO_H_
-#define _TPM2_CRYPTO_H_
+#ifndef WOLFTPM_TPM2_CRYPTO_H
+#define WOLFTPM_TPM2_CRYPTO_H
 
 #include <wolftpm/tpm2.h>
 
@@ -273,4 +273,4 @@ WOLFTPM_API int TPM2_HashCompute(
     }  /* extern "C" */
 #endif
 
-#endif /* _TPM2_CRYPTO_H_ */
+#endif /* WOLFTPM_TPM2_CRYPTO_H */

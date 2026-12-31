@@ -124,7 +124,7 @@ int FWTPM_ProcessCommand(FWTPM_CTX* ctx, const byte* cmdBuf, int cmdSize,
     return TPM_RC_SUCCESS;
 }
 
-void TPM2_ForceZero(void* mem, word32 len)
+void TPM2_ForceZero(void* mem, size_t len)
 {
     volatile byte* p = (volatile byte*)mem;
 

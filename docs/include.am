@@ -9,6 +9,9 @@ dist_doc_DATA+= docs/FWTPM.md
 dist_doc_DATA+= docs/WindowTBS.md
 dist_doc_DATA+= docs/Doxyfile
 
+EXTRA_DIST+= docs/misra-compliance.md
+EXTRA_DIST+= docs/ja/misra-compliance.md
+
 
 dox:
 	echo "Generating HTML"

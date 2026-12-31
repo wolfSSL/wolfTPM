@@ -112,6 +112,13 @@
     #endif
 #endif
 
+#ifndef NO_GETENV
+    /* Longest TPM2_SWTPM_HOST value accepted, including the terminator */
+    #ifndef SWTPM_HOST_MAX_SZ
+        #define SWTPM_HOST_MAX_SZ 256
+    #endif
+#endif
+
 /* How the transport reaches its descriptor. Everywhere except Windows a
  * socket is a file descriptor and the ordinary calls work on it. A Winsock
  * SOCKET is not a CRT descriptor: read(), write() and close() do not accept
@@ -159,35 +166,34 @@ static TPM_RC SwTpmTransmit(TPM2_CTX* ctx, const void* buffer, ssize_t bufSz)
 
     ptr = (const char*)buffer;
     remaining = bufSz;
-    while (remaining > 0) {
+    while (rc == TPM_RC_SUCCESS && remaining > 0) {
     #if !defined(WOLFTPM_SWTPM_UART) && !defined(WOLFTPM_ZEPHYR) && \
         defined(MSG_NOSIGNAL)
         /* a dead peer must return an error, not raise SIGPIPE */
-        wrc = send(ctx->tcpCtx.fd, ptr, remaining, MSG_NOSIGNAL);
+        wrc = send(ctx->tcpCtx.fd, ptr, (size_t)remaining, MSG_NOSIGNAL);
     #else
         wrc = SWTPM_WRITE(ctx->tcpCtx.fd, ptr, remaining);
     #endif
         if (wrc < 0) {
             /* Retry a signal, and the transient would-block cases that a
              * blocking descriptor should not produce but sometimes does. */
-            if (SWTPM_SHOULD_RETRY()) {
-                continue;
+            if (!SWTPM_SHOULD_RETRY()) {
+            #ifdef WOLFTPM_DEBUG_VERBOSE
+                printf("Failed to send the TPM command to fd %d, got errno %d ="
+                       "%s\n", (int)ctx->tcpCtx.fd, errno, strerror(errno));
+            #endif
+                rc = TPM_RC_FAILURE;
             }
-        #ifdef WOLFTPM_DEBUG_VERBOSE
-            printf("Failed to send the TPM command to fd %d, got errno %d ="
-                   "%s\n", (int)ctx->tcpCtx.fd, errno, strerror(errno));
-        #endif
-            rc = TPM_RC_FAILURE;
-            break;
         }
-        if (wrc == 0) {
-            /* Defensive: write() returning 0 on a regular fd is unspecified —
-             * treat as failure rather than spinning. */
+        else if (wrc == 0) {
+            /* write() returning 0 on a regular fd is unspecified: fail rather
+             * than spin */
             rc = TPM_RC_FAILURE;
-            break;
         }
-        remaining -= wrc;
-        ptr += wrc;
+        else {
+            remaining -= wrc;
+            ptr = &ptr[wrc];
+        }
     }
 
     return rc;
@@ -289,11 +295,11 @@ static TPM_RC SwTpmReceive(TPM2_CTX* ctx, void* buffer, size_t rxSz)
     }
 #endif
 
-    while (bytes_remaining > 0) {
+    while (rc == TPM_RC_SUCCESS && bytes_remaining > 0U) {
 #if defined(WOLFTPM_SWTPM_UART) && defined(CLOCK_MONOTONIC)
         /* Wait within the cumulative deadline, so a response that takes
          * longer than one VTIME period is not treated as EOF */
-        if (haveDeadline) {
+        if (haveDeadline != 0) {
             rc = SwTpmUartWait(ctx->tcpCtx.fd, deadlineMs);
             if (rc != TPM_RC_SUCCESS) {
                 break;
@@ -302,32 +308,29 @@ static TPM_RC SwTpmReceive(TPM2_CTX* ctx, void* buffer, size_t rxSz)
 #endif
         wrc = SWTPM_READ(ctx->tcpCtx.fd, ptr, bytes_remaining);
         if (wrc < 0) {
-            if (SWTPM_SHOULD_RETRY()) {
-                continue;
+            if (!SWTPM_SHOULD_RETRY()) {
+            #ifdef DEBUG_WOLFTPM
+                printf("Failed to read from TPM socket %d, got errno %d"
+                       " = %s\n", (int)ctx->tcpCtx.fd, errno, strerror(errno));
+            #endif
+                rc = TPM_RC_FAILURE;
             }
-            #ifdef DEBUG_WOLFTPM
-            printf("Failed to read from TPM socket %d, got errno %d"
-                   " = %s\n", (int)ctx->tcpCtx.fd, errno, strerror(errno));
-            #endif
-            rc = TPM_RC_FAILURE;
-            break;
         }
-        if (wrc == 0) {
-            #ifdef DEBUG_WOLFTPM
+        else if (wrc == 0) {
+        #ifdef DEBUG_WOLFTPM
             printf("Failed to read from TPM socket: EOF\n");
-            #endif
+        #endif
             rc = TPM_RC_FAILURE;
-            break;
         }
-
-        bytes_remaining -= wrc;
-        ptr += wrc;
+        else {
+            bytes_remaining -= (size_t)wrc;
+            ptr = &ptr[wrc];
 
         #ifdef WOLFTPM_DEBUG_VERBOSE
-        printf("TPM socket received %zd waiting for %zu more\n",
-               wrc, bytes_remaining);
+            printf("TPM socket received %zd waiting for %zu more\n",
+                   wrc, bytes_remaining);
         #endif
-
+        }
     }
 
     return rc;
@@ -387,7 +390,7 @@ static TPM_RC SwTpmConnect(TPM2_CTX* ctx, const char* host, const char* port)
     }
 
     /* Configure serial port: 8N1, raw mode, no flow control */
-    XMEMSET(&tty, 0, sizeof(tty));
+    (void)XMEMSET(&tty, 0, sizeof(tty));
     if (tcgetattr(fd, &tty) != 0) {
         close(fd);
         return TPM_RC_FAILURE;
@@ -486,8 +489,9 @@ static TPM_RC SwTpmConnect(TPM2_CTX* ctx, const char* host, const char* port)
 
     for (rp = result; rp != NULL; rp = rp->ai_next) {
         fd = zsock_socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0)
+        if (fd < 0) {
             continue;
+        }
         if (zsock_connect(fd, rp->ai_addr, rp->ai_addrlen) < 0) {
         #ifdef DEBUG_WOLFTPM
             printf("zsock_connect attempt failed for %s %s\n", host, port);
@@ -542,34 +546,41 @@ static TPM_RC SwTpmConnect(TPM2_CTX* ctx, const char* host, const char* port)
     }
 #endif
 
-    XMEMSET(&hints, 0, sizeof(struct addrinfo));
+    (void)XMEMSET(&hints, 0, sizeof(struct addrinfo));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
     s = getaddrinfo(host, port, &hints, &result);
     if (s != 0) {
-        fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(s));
+        (void)fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(s));
         return rc;
     }
 
-    for (rp = result; rp != NULL; rp = rp->ai_next) {
+    rp = result;
+    while (rp != NULL) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (!SWTPM_FD_IS_VALID(fd))
-            continue;
-
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == -1) {
-            SWTPM_CLOSE(fd);
+        if (SWTPM_FD_IS_VALID(fd)) {
+            if (connect(fd, rp->ai_addr, rp->ai_addrlen) != -1) {
+                break;
+            }
+            if (SWTPM_CLOSE(fd) != 0) {
+            #ifdef DEBUG_WOLFTPM
+                printf("Failed to close the TPM socket\n");
+            #endif
+            }
         }
-        else {
-            break;
-        }
+        rp = rp->ai_next;
     }
     freeaddrinfo(result);
 
     if (rp != NULL) {
         (void)sockOpt;
     #ifdef FD_CLOEXEC
-        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Failed to set close-on-exec on the TPM socket\n");
+        #endif
+        }
     #endif
     #ifdef SO_NOSIGPIPE
         (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE,
@@ -578,7 +589,7 @@ static TPM_RC SwTpmConnect(TPM2_CTX* ctx, const char* host, const char* port)
     #ifdef TCP_NODELAY
         /* Winsock takes a char* here where POSIX takes a void*. */
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
-            (const char*)&sockOpt, sizeof(sockOpt));
+            (const char*)&sockOpt, (word32)sizeof(sockOpt));
     #endif
         ctx->tcpCtx.fd = fd;
         rc = TPM_RC_SUCCESS;
@@ -604,7 +615,7 @@ static TPM_RC SwTpmDisconnect(TPM2_CTX* ctx)
 
     /* end swtpm session */
     tss_cmd = TPM2_Packet_SwapU32(TPM_SESSION_END);
-    rc = SwTpmTransmit(ctx, &tss_cmd, sizeof(uint32_t));
+    rc = SwTpmTransmit(ctx, &tss_cmd, (int)sizeof(uint32_t));
     #ifdef WOLFTPM_DEBUG_VERBOSE
     if (rc != TPM_RC_SUCCESS) {
         printf("Failed to transmit SESSION_END\n");
@@ -639,7 +650,7 @@ static TPM_RC SwTpmDisconnect(TPM2_CTX* ctx)
 int TPM2_SwtpmValidateRspSz(int packetSize, uint32_t rspSz)
 {
     int rc = TPM_RC_SUCCESS;
-    if (rspSz < TPM2_HEADER_SIZE || rspSz > (uint32_t)packetSize) {
+    if (rspSz < (uint32_t)TPM2_HEADER_SIZE || rspSz > (uint32_t)packetSize) {
         rc = TPM_RC_FAILURE;
     }
     return rc;
@@ -660,6 +671,7 @@ int TPM2_SWTPM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     const char* swtpmPort = XSTRINGIFY(TPM2_SWTPM_PORT);
 #ifndef NO_GETENV
     const char* envVal;
+    char hostBuf[SWTPM_HOST_MAX_SZ];
 #endif
 
     if (ctx == NULL) {
@@ -669,11 +681,18 @@ int TPM2_SWTPM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     if (!SWTPM_FD_IS_VALID(ctx->tcpCtx.fd)) {
     #ifndef NO_GETENV
         envVal = getenv("TPM2_SWTPM_HOST");
-        if (envVal != NULL && envVal[0] != '\0')
-            swtpmHost = envVal;
+        if (envVal != NULL && envVal[0] != '\0') {
+            /* the next getenv() call may overwrite the string at envVal */
+            if (XSTRLEN(envVal) >= sizeof(hostBuf)) {
+                return BAD_FUNC_ARG;
+            }
+            (void)XMEMCPY(hostBuf, envVal, XSTRLEN(envVal) + 1U);
+            swtpmHost = hostBuf;
+        }
         envVal = getenv("TPM2_SWTPM_PORT");
-        if (envVal != NULL && envVal[0] != '\0')
+        if (envVal != NULL && envVal[0] != '\0') {
             swtpmPort = envVal;
+        }
     #endif
         rc = SwTpmConnect(ctx, swtpmHost, swtpmPort);
     }
@@ -689,7 +708,7 @@ int TPM2_SWTPM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     /* send start */
     tss_word = TPM2_Packet_SwapU32(TPM_SEND_COMMAND);
     if (rc == TPM_RC_SUCCESS) {
-        rc = SwTpmTransmit(ctx, &tss_word, sizeof(uint32_t));
+        rc = SwTpmTransmit(ctx, &tss_word, (int)sizeof(uint32_t));
     }
 
     /* locality (single byte; copy through a byte so the value - not the
@@ -697,13 +716,13 @@ int TPM2_SWTPM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
      * wire, otherwise localities 1-4 serialize as 0 on big-endian hosts) */
     if (rc == TPM_RC_SUCCESS) {
         localityByte = (byte)ctx->locality;
-        rc = SwTpmTransmit(ctx, &localityByte, sizeof(localityByte));
+        rc = SwTpmTransmit(ctx, &localityByte, (int)sizeof(localityByte));
     }
 
     /* buffer size */
-    tss_word = TPM2_Packet_SwapU32(packet->pos);
+    tss_word = TPM2_Packet_SwapU32((UINT32)packet->pos);
     if (rc == TPM_RC_SUCCESS) {
-        rc = SwTpmTransmit(ctx, &tss_word, sizeof(uint32_t));
+        rc = SwTpmTransmit(ctx, &tss_word, (int)sizeof(uint32_t));
     }
 
     /* Send the TPM command buffer */
@@ -737,7 +756,7 @@ int TPM2_SWTPM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     if (rc == TPM_RC_SUCCESS) {
         rc = SwTpmReceive(ctx, &tss_word, sizeof(uint32_t));
         tss_word = TPM2_Packet_SwapU32(tss_word);
-        if (rc == TPM_RC_SUCCESS && tss_word != 0) {
+        if (rc == TPM_RC_SUCCESS && tss_word != 0U) {
             #ifdef WOLFTPM_DEBUG
             printf("SWTPM ack %d\n", tss_word);
             #endif

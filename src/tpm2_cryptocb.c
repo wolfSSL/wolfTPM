@@ -74,10 +74,10 @@ static void wolfTPM2_HashCtxRelease(WOLFTPM2_DEV* dev,
     if (--hashCtx->refCount > 0) {
         return;
     }
-    XMEMSET(&handle, 0, sizeof(handle));
+    (void)XMEMSET(&handle, 0, sizeof(handle));
     handle.hndl = hashCtx->handle;
     wolfTPM2_UnloadHandle(dev, &handle);
-    if (hashCtx->cacheBuf) {
+    if (hashCtx->cacheBuf != NULL) {
         TPM2_ForceZero(hashCtx->cacheBuf, hashCtx->cacheBufSz);
         XFREE(hashCtx->cacheBuf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     }
@@ -96,7 +96,7 @@ static int wolfTPM2_HashCtxUnshare(WOLFTPM2_HASHCTX** hashCtx)
     if (dst == NULL) {
         return MEMORY_E;
     }
-    XMEMSET(dst, 0, sizeof(*dst));
+    (void)XMEMSET(dst, 0, sizeof(*dst));
     dst->refCount = 1;
     if (src->cacheBuf != NULL) {
         dst->cacheBuf = (byte*)XMALLOC(src->cacheBufSz, NULL,
@@ -105,7 +105,7 @@ static int wolfTPM2_HashCtxUnshare(WOLFTPM2_HASHCTX** hashCtx)
             XFREE(dst, NULL, DYNAMIC_TYPE_TMP_BUFFER);
             return MEMORY_E;
         }
-        XMEMCPY(dst->cacheBuf, src->cacheBuf, src->cacheSz);
+        (void)XMEMCPY(dst->cacheBuf, src->cacheBuf, src->cacheSz);
         dst->cacheBufSz = src->cacheBufSz;
         dst->cacheSz = src->cacheSz;
     }
@@ -124,21 +124,23 @@ static TPM_HANDLE wolfTPM2_KeyIdHandle(const byte* id, int idLen)
 {
     TPM_HANDLE handle;
 
-    if (id == NULL || idLen != (int)sizeof(TPM_HANDLE))
+    if (id == NULL || idLen != (int)sizeof(TPM_HANDLE)) {
         return 0;
+    }
     handle = TPM2_Packet_ByteArrayToU32(id);
     if ((handle >> HR_SHIFT) != TPM_HT_PERSISTENT &&
-            (handle >> HR_SHIFT) != TPM_HT_TRANSIENT)
+            (handle >> HR_SHIFT) != TPM_HT_TRANSIENT) {
         return 0;
+    }
     return handle;
 }
 
 /* A handle written in host byte order on a little-endian machine */
 static int wolfTPM2_KeyIdSwapped(const byte* id, int idLen)
 {
-    return id != NULL && idLen == (int)sizeof(TPM_HANDLE) &&
-        wolfTPM2_KeyIdHandle(id, idLen) == 0 &&
-        (id[3] == TPM_HT_PERSISTENT || id[3] == TPM_HT_TRANSIENT);
+    return (id != NULL && idLen == (int)sizeof(TPM_HANDLE) &&
+        wolfTPM2_KeyIdHandle(id, idLen) == 0U &&
+        (id[3] == TPM_HT_PERSISTENT || id[3] == TPM_HT_TRANSIENT)) ? 1 : 0;
 }
 
 /* Points *key at idKey when the key id names a TPM key of type */
@@ -148,31 +150,37 @@ static int wolfTPM2_KeyIdRead(WOLFTPM2_DEV* dev, const byte* id, int idLen,
     int rc = 0;
     TPM_HANDLE handle = wolfTPM2_KeyIdHandle(id, idLen);
 
-    if (wolfTPM2_KeyIdSwapped(id, idLen))
+    if (wolfTPM2_KeyIdSwapped(id, idLen) != 0) {
         return BAD_FUNC_ARG;
-    if (handle != 0) {
-        XMEMSET(idKey, 0, sizeof(*idKey));
+    }
+    if (handle != 0U) {
+        (void)XMEMSET(idKey, 0, sizeof(*idKey));
         rc = wolfTPM2_ReadPublicKey(dev, idKey, handle);
-        if (rc == 0 && idKey->pub.publicArea.type != type)
+        if (rc == 0 && idKey->pub.publicArea.type != type) {
             rc = TPM_RC_TYPE;
+        }
         if (rc == 0 && (idKey->pub.publicArea.objectAttributes &
-                TPMA_OBJECT_restricted) != 0)
+                TPMA_OBJECT_restricted) != 0U) {
             rc = TPM_RC_ATTRIBUTES;
+        }
         /* The callback runs raw RSA and plain ECDSA with the key */
         if (rc == 0 && type == TPM_ALG_RSA &&
                 (idKey->pub.publicArea.parameters.rsaDetail.scheme.scheme !=
                     TPM_ALG_NULL ||
                  (idKey->pub.publicArea.objectAttributes &
-                    TPMA_OBJECT_decrypt) == 0))
+                    TPMA_OBJECT_decrypt) == 0U)) {
             rc = TPM_RC_SCHEME;
+        }
         if (rc == 0 && type == TPM_ALG_ECC &&
                 idKey->pub.publicArea.parameters.eccDetail.scheme.scheme !=
                     TPM_ALG_NULL &&
                 idKey->pub.publicArea.parameters.eccDetail.scheme.scheme !=
-                    TPM_ALG_ECDSA)
+                    TPM_ALG_ECDSA) {
             rc = TPM_RC_SCHEME;
-        if (rc == 0)
+        }
+        if (rc == 0) {
             *key = idKey;
+        }
     }
     return rc;
 }
@@ -182,15 +190,15 @@ static int wolfTPM2_KeyIdRead(WOLFTPM2_DEV* dev, const byte* id, int idLen,
 static int wolfTPM2_KeyIdIntEq(const byte* a, word32 aSz, const byte* b,
     word32 bSz)
 {
-    while (aSz > 0 && *a == 0) {
+    while (aSz > 0U && *a == 0U) {
         a++;
         aSz--;
     }
-    while (bSz > 0 && *b == 0) {
+    while (bSz > 0U && *b == 0U) {
         b++;
         bSz--;
     }
-    return aSz == bSz && XMEMCMP(a, b, aSz) == 0;
+    return (aSz == bSz && XMEMCMP(a, b, aSz) == 0) ? 1 : 0;
 }
 #endif
 
@@ -206,15 +214,22 @@ static int wolfTPM2_KeyIdEccMatch(ecc_key* wcKey, const WOLFTPM2_KEY* idKey)
     const TPMS_ECC_POINT* p = &idKey->pub.publicArea.unique.ecc;
 #endif
 
-    if (wcKey->type == ECC_PRIVATEKEY_ONLY)
+    if (wcKey->type == ECC_PRIVATEKEY_ONLY) {
         return TPM_RC_KEY;
-    if (wcKey->type != ECC_PUBLICKEY && wcKey->type != ECC_PRIVATEKEY)
+    }
+    if (wcKey->type != ECC_PUBLICKEY && wcKey->type != ECC_PRIVATEKEY) {
         return 0;
+    }
 #ifdef HAVE_ECC_KEY_EXPORT
-    if (wc_ecc_export_public_raw(wcKey, x, &xSz, y, &ySz) != 0 ||
-            !wolfTPM2_KeyIdIntEq(x, xSz, p->x.buffer, p->x.size) ||
-            !wolfTPM2_KeyIdIntEq(y, ySz, p->y.buffer, p->y.size))
+    if (wc_ecc_export_public_raw(wcKey, x, &xSz, y, &ySz) != 0) {
         return TPM_RC_KEY;
+    }
+    if (wolfTPM2_KeyIdIntEq(x, xSz, p->x.buffer, p->x.size) == 0) {
+        return TPM_RC_KEY;
+    }
+    if (wolfTPM2_KeyIdIntEq(y, ySz, p->y.buffer, p->y.size) == 0) {
+        return TPM_RC_KEY;
+    }
     return 0;
 #else
     (void)idKey;
@@ -228,23 +243,30 @@ static int wolfTPM2_KeyIdEccMatch(ecc_key* wcKey, const WOLFTPM2_KEY* idKey)
 static int wolfTPM2_KeyIdRsaMatch(RsaKey* wcKey, const WOLFTPM2_KEY* idKey)
 {
     byte n[WOLFTPM2_WRAP_RSA_KEY_BITS / 8];
-    byte e[sizeof(word32) * 2];
+    byte e[sizeof(word32) * 2U];
     byte tpmE[sizeof(word32)];
     word32 nSz = (word32)sizeof(n);
     word32 eSz = (word32)sizeof(e);
     word32 exponent = idKey->pub.publicArea.parameters.rsaDetail.exponent;
 
-    if (mp_iszero(&wcKey->n))
+    if ((mp_iszero(&wcKey->n)) != 0) {
         return 0;
-    if (exponent == 0)
+    }
+    if (exponent == 0U) {
         exponent = RSA_DEFAULT_PUBLIC_EXPONENT;
+    }
     TPM2_Packet_U32ToByteArray(exponent, tpmE);
-    if (wc_RsaFlattenPublicKey(wcKey, e, &eSz, n, &nSz) != 0 ||
-            !wolfTPM2_KeyIdIntEq(n, nSz,
-                idKey->pub.publicArea.unique.rsa.buffer,
-                idKey->pub.publicArea.unique.rsa.size) ||
-            !wolfTPM2_KeyIdIntEq(e, eSz, tpmE, (word32)sizeof(tpmE)))
+    if (wc_RsaFlattenPublicKey(wcKey, e, &eSz, n, &nSz) != 0) {
         return TPM_RC_KEY;
+    }
+    if (wolfTPM2_KeyIdIntEq(n, nSz,
+            idKey->pub.publicArea.unique.rsa.buffer,
+            idKey->pub.publicArea.unique.rsa.size) == 0) {
+        return TPM_RC_KEY;
+    }
+    if (wolfTPM2_KeyIdIntEq(e, eSz, tpmE, (word32)sizeof(tpmE)) == 0) {
+        return TPM_RC_KEY;
+    }
     return 0;
 }
 #endif
@@ -252,16 +274,23 @@ static int wolfTPM2_KeyIdRsaMatch(RsaKey* wcKey, const WOLFTPM2_KEY* idKey)
 #ifdef WOLFTPM_MLDSA_SIGN
 static TPMI_MLDSA_PARAMETER_SET wolfTPM2_MlDsaParamSet(int level)
 {
+    TPMI_MLDSA_PARAMETER_SET ps = TPM_MLDSA_NONE;
+
     switch (level) {
         case WC_ML_DSA_44:
-            return TPM_MLDSA_44;
+            ps = TPM_MLDSA_44;
+            break;
         case WC_ML_DSA_65:
-            return TPM_MLDSA_65;
+            ps = TPM_MLDSA_65;
+            break;
         case WC_ML_DSA_87:
-            return TPM_MLDSA_87;
+            ps = TPM_MLDSA_87;
+            break;
         default:
-            return TPM_MLDSA_NONE;
+            /* no other value is handled */
+            break;
     }
+    return ps;
 }
 
 /* Refuses a wolfCrypt key whose public key is not the TPM key's */
@@ -270,24 +299,40 @@ static int wolfTPM2_KeyIdMlDsaMatch(wc_MlDsaKey* wcKey,
 {
 #ifdef WOLFSSL_MLDSA_PUBLIC_KEY
     int rc = 0;
+#ifdef WOLFTPM2_NO_HEAP
+    byte pub[MAX_MLDSA_PUB_SIZE];
+#else
     byte* pub;
+#endif
     word32 pubSz = idKey->pub.publicArea.unique.mldsa.size;
 #endif
 
-    if (wcKey->prvKeySet && !wcKey->pubKeySet)
+    if (wcKey->prvKeySet != 0U && wcKey->pubKeySet == 0U) {
         return TPM_RC_KEY;
-    if (!wcKey->pubKeySet)
+    }
+    if (wcKey->pubKeySet == 0U) {
         return 0;
+    }
 #ifdef WOLFSSL_MLDSA_PUBLIC_KEY
+#ifdef WOLFTPM2_NO_HEAP
+    if (pubSz > (word32)sizeof(pub)) {
+        return TPM_RC_KEY;
+    }
+#else
     pub = (byte*)XMALLOC(pubSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (pub == NULL)
+    if (pub == NULL) {
         return MEMORY_E;
+    }
+#endif
     if (wc_MlDsaKey_ExportPubRaw(wcKey, pub, &pubSz) != 0 ||
             pubSz != idKey->pub.publicArea.unique.mldsa.size ||
             XMEMCMP(pub, idKey->pub.publicArea.unique.mldsa.buffer,
-                pubSz) != 0)
+                pubSz) != 0) {
         rc = TPM_RC_KEY;
+    }
+#ifndef WOLFTPM2_NO_HEAP
     XFREE(pub, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+#endif
     return rc;
 #else
     (void)idKey;
@@ -305,24 +350,32 @@ static int wolfTPM2_KeyIdCreate(TpmCryptoDevCtx* tlsCtx,
     WOLFTPM2_KEY* key)
 {
     int rc;
-    int persist = (handle >> HR_SHIFT) == TPM_HT_PERSISTENT;
+    int persist = 0;
 
+    if ((handle >> HR_SHIFT) == TPM_HT_PERSISTENT) {
+        persist = 1;
+    }
     /* generating into a key that holds one would orphan its TPM key */
-    if (tlsCtx->storageKey == NULL || hasKey ||
-            (!persist && handle != WOLFTPM2_KEYID_TRANSIENT))
+    if (tlsCtx->storageKey == NULL || hasKey != 0 ||
+            (persist == 0 && handle != WOLFTPM2_KEYID_TRANSIENT)) {
         return BAD_FUNC_ARG;
+    }
 
-    XMEMSET(key, 0, sizeof(*key));
-    if (persist && wolfTPM2_ReadPublicKey(tlsCtx->dev, key, handle) == 0)
-        return TPM_RC_NV_DEFINED;
+    (void)XMEMSET(key, 0, sizeof(*key));
+    if (persist != 0) {
+        if (wolfTPM2_ReadPublicKey(tlsCtx->dev, key, handle) == 0) {
+            return TPM_RC_NV_DEFINED;
+        }
+    }
 
-    XMEMSET(key, 0, sizeof(*key));
+    (void)XMEMSET(key, 0, sizeof(*key));
     rc = wolfTPM2_CreateAndLoadKey(tlsCtx->dev, key,
         &tlsCtx->storageKey->handle, publicTemplate, NULL, 0);
-    if (rc == 0 && persist) {
+    if (rc == 0 && persist != 0) {
         rc = wolfTPM2_NVStoreKey(tlsCtx->dev, TPM_RH_OWNER, key, handle);
-        if (rc != 0)
-            wolfTPM2_UnloadHandle(tlsCtx->dev, &key->handle);
+        if (rc != 0) {
+            (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &key->handle);
+        }
     }
     return rc;
 }
@@ -330,10 +383,12 @@ static int wolfTPM2_KeyIdCreate(TpmCryptoDevCtx* tlsCtx,
 /* Undoes wolfTPM2_KeyIdCreate */
 static void wolfTPM2_KeyIdDiscard(TpmCryptoDevCtx* tlsCtx, WOLFTPM2_KEY* key)
 {
-    if ((key->handle.hndl >> HR_SHIFT) == TPM_HT_PERSISTENT)
-        wolfTPM2_NVDeleteKey(tlsCtx->dev, TPM_RH_OWNER, key);
-    else
-        wolfTPM2_UnloadHandle(tlsCtx->dev, &key->handle);
+    if ((key->handle.hndl >> HR_SHIFT) == TPM_HT_PERSISTENT) {
+        (void)wolfTPM2_NVDeleteKey(tlsCtx->dev, TPM_RH_OWNER, key);
+    }
+    else {
+        (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &key->handle);
+    }
 }
 #endif
 
@@ -347,10 +402,11 @@ static int wolfTPM2_KeyIdRsaKeyGen(TpmCryptoDevCtx* tlsCtx,
     TPMT_PUBLIC publicTemplate;
     WOLFTPM2_KEY key;
 
-    if (info->pk.rsakg.size > WOLFTPM2_WRAP_RSA_KEY_BITS)
+    if (info->pk.rsakg.size > WOLFTPM2_WRAP_RSA_KEY_BITS) {
         return BAD_FUNC_ARG;
+    }
 
-    XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
+    (void)XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
     rc = GetKeyTemplateRSA(&publicTemplate, WOLFTPM2_WRAP_DIGEST,
         TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent |
         TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
@@ -359,15 +415,17 @@ static int wolfTPM2_KeyIdRsaKeyGen(TpmCryptoDevCtx* tlsCtx,
         WOLFTPM2_WRAP_DIGEST);
     if (rc == 0) {
         rc = wolfTPM2_KeyIdCreate(tlsCtx, &publicTemplate, handle,
-            !mp_iszero(&info->pk.rsakg.key->n), &key);
+            (mp_iszero(&info->pk.rsakg.key->n) != 0) ? 0 : 1, &key);
     }
     if (rc == 0) {
         rc = wolfTPM2_RsaKey_TpmToWolf(tlsCtx->dev, &key,
             info->pk.rsakg.key);
-        if (rc == 0)
+        if (rc == 0) {
             TPM2_Packet_U32ToByteArray(key.handle.hndl, info->pk.rsakg.key->id);
-        else
+        }
+        else {
             wolfTPM2_KeyIdDiscard(tlsCtx, &key);
+        }
     }
     return rc;
 }
@@ -390,31 +448,36 @@ static int wolfTPM2_KeyIdEccKeyGen(TpmCryptoDevCtx* tlsCtx,
         curveId = info->pk.eckg.key->dp->id;
     }
     rc = TPM2_GetTpmCurve(curveId);
-    if (rc < 0)
+    if (rc < 0) {
         return rc;
+    }
     curveId = rc;
-    hashAlg = TPM2_GetCurveHashAlg(curveId);
+    hashAlg = TPM2_GetCurveHashAlg((TPM_ECC_CURVE)curveId);
     /* the signing path refuses a hash longer than the curve */
-    if (TPM2_GetHashDigestSize(hashAlg) > TPM2_GetCurveSize(curveId))
+    if (TPM2_GetHashDigestSize(hashAlg) >
+            TPM2_GetCurveSize((TPM_ECC_CURVE)curveId)) {
         return BAD_FUNC_ARG;
+    }
 
-    XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
+    (void)XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
     rc = wolfTPM2_GetKeyTemplate_ECC_ex(&publicTemplate, hashAlg,
         TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent |
         TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
         TPMA_OBJECT_sign | TPMA_OBJECT_noDA,
-        curveId, TPM_ALG_ECDSA, hashAlg);
+        (TPM_ECC_CURVE)curveId, TPM_ALG_ECDSA, hashAlg);
     if (rc == 0) {
         rc = wolfTPM2_KeyIdCreate(tlsCtx, &publicTemplate, handle,
-            info->pk.eckg.key->type != 0, &key);
+            (info->pk.eckg.key->type != 0) ? 1 : 0, &key);
     }
     if (rc == 0) {
         rc = wolfTPM2_EccKey_TpmToWolf(tlsCtx->dev, &key, info->pk.eckg.key);
-        if (rc == 0)
+        if (rc == 0) {
             TPM2_Packet_U32ToByteArray(key.handle.hndl,
                 info->pk.eckg.key->id);
-        else
+        }
+        else {
             wolfTPM2_KeyIdDiscard(tlsCtx, &key);
+        }
     }
     return rc;
 }
@@ -432,26 +495,29 @@ static int wolfTPM2_KeyIdMlDsaKeyGen(TpmCryptoDevCtx* tlsCtx,
     TPM_HANDLE handle = wolfTPM2_KeyIdHandle(wcKey->id, wcKey->idLen);
 
     paramSet = wolfTPM2_MlDsaParamSet(info->pk.pqc_sig_kg.size);
-    if (paramSet == TPM_MLDSA_NONE)
+    if (paramSet == (TPMI_MLDSA_PARAMETER_SET)TPM_MLDSA_NONE) {
         return BAD_FUNC_ARG;
+    }
 
-    XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
+    (void)XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
     rc = wolfTPM2_GetKeyTemplate_MLDSA(&publicTemplate,
         TPMA_OBJECT_sign | TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent |
         TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
         TPMA_OBJECT_noDA, paramSet, 0);
     if (rc == 0) {
         rc = wolfTPM2_KeyIdCreate(tlsCtx, &publicTemplate, handle,
-            wcKey->pubKeySet || wcKey->prvKeySet, &key);
+            (wcKey->pubKeySet != 0U || wcKey->prvKeySet != 0U) ? 1 : 0, &key);
     }
     if (rc == 0) {
         rc = wc_MlDsaKey_ImportPubRaw(wcKey,
             key.pub.publicArea.unique.mldsa.buffer,
             key.pub.publicArea.unique.mldsa.size);
-        if (rc == 0)
+        if (rc == 0) {
             TPM2_Packet_U32ToByteArray(key.handle.hndl, wcKey->id);
-        else
+        }
+        else {
             wolfTPM2_KeyIdDiscard(tlsCtx, &key);
+        }
     }
     return rc;
 }
@@ -485,12 +551,14 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
     int exit_rc;
     TpmCryptoDevCtx* tlsCtx = (TpmCryptoDevCtx*)ctx;
 
-    if (info == NULL || ctx == NULL || tlsCtx->dev == NULL)
+    if (info == NULL || ctx == NULL || tlsCtx->dev == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     /* for FIPS mode default error is not allowed, otherwise try and fallback
         to software crypto */
-    exit_rc = tlsCtx->useFIPSMode ? FIPS_NOT_ALLOWED_E : CRYPTOCB_UNAVAILABLE;
+    exit_rc =
+        tlsCtx->useFIPSMode != 0U ? FIPS_NOT_ALLOWED_E : CRYPTOCB_UNAVAILABLE;
 
     (void)devId;
 
@@ -501,7 +569,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 #ifdef WOLFTPM_NONCE_LOCK_CHECK
     /* The nonce RNG runs with the TPM lock held, and a command would wait for
      * that lock forever. Let wolfCrypt do the work. */
-    if (TPM2_IsNonceLocked() && (info->algo_type == WC_ALGO_TYPE_SEED ||
+    if (TPM2_IsNonceLocked() != 0 && (info->algo_type == WC_ALGO_TYPE_SEED ||
                                  info->algo_type == WC_ALGO_TYPE_HASH)) {
         return exit_rc;
     }
@@ -535,7 +603,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             if (tlsCtx->rsaKeyGen != NULL && tlsCtx->storageKey != NULL) {
                 /* create a new RSA key */
                 TPMT_PUBLIC publicTemplate;
-                XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
+                (void)XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
                 rc = GetKeyTemplateRSA(&publicTemplate,
                     WOLFTPM2_WRAP_DIGEST,   /* name algorithm */
                     (                       /* objectAttributes */
@@ -563,9 +631,12 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                         (WOLFTPM2_KEY*)tlsCtx->rsaKeyGen, info->pk.rsakg.key);
                 }
             }
-            else
-        #endif
+            else {
                 rc = exit_rc;
+            }
+        #else
+            rc = exit_rc;
+        #endif
         }
     #if defined(LIBWOLFSSL_VERSION_HEX) && LIBWOLFSSL_VERSION_HEX > 0x05006000
         else if (info->pk.type == WC_PK_TYPE_RSA_GET_SIZE) {
@@ -575,17 +646,20 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 
             if (wolfTPM2_KeyIdRead(tlsCtx->dev, info->pk.rsa_get_size.key->id,
                     info->pk.rsa_get_size.key->idLen, TPM_ALG_RSA, &idKey,
-                    &key) != 0)
+                    &key) != 0) {
                 return WC_HW_E;
+            }
         #endif
             if (key != NULL) {
                 *info->pk.rsa_get_size.keySize =
-                    key->pub.publicArea.parameters.rsaDetail.keyBits / 8;
+                    (int)key->pub.publicArea.parameters.rsaDetail.keyBits / 8;
                 rc = 0;
             }
         }
     #endif
         else if (info->pk.type == WC_PK_TYPE_RSA) {
+            int outSz;
+
             switch (info->pk.rsa.type) {
                 case RSA_PUBLIC_ENCRYPT:
                 case RSA_PUBLIC_DECRYPT:
@@ -596,23 +670,26 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     WOLFTPM2_KEY* idKey = NULL;
 
                     /* an RsaKey named by key id carries no modulus */
-                    if (mp_iszero(&info->pk.rsa.key->n)) {
+                    if ((mp_iszero(&info->pk.rsa.key->n)) != 0) {
                         rc = wolfTPM2_KeyIdRead(tlsCtx->dev,
                             info->pk.rsa.key->id, info->pk.rsa.key->idLen,
                             TPM_ALG_RSA, &rsaPub, &idKey);
                         if (rc == 0 && idKey != NULL) {
+                            outSz = (int)*info->pk.rsa.outLen;
                             rc = wolfTPM2_RsaEncrypt(tlsCtx->dev, idKey,
                                 TPM_ALG_NULL, info->pk.rsa.in,
-                                info->pk.rsa.inLen, info->pk.rsa.out,
-                                (int*)info->pk.rsa.outLen);
+                                (int)info->pk.rsa.inLen, info->pk.rsa.out,
+                                &outSz);
+                            *info->pk.rsa.outLen = (word32)outSz;
                         }
-                        if (rc != 0 || idKey != NULL)
+                        if (rc != 0 || idKey != NULL) {
                             break;
+                        }
                     }
                 #endif
 
                     /* load public key into TPM */
-                    XMEMSET(&rsaPub, 0, sizeof(rsaPub));
+                    (void)XMEMSET(&rsaPub, 0, sizeof(rsaPub));
                     rc = wolfTPM2_RsaKey_WolfToTpm(tlsCtx->dev,
                         info->pk.rsa.key, &rsaPub);
                     if (rc != 0) {
@@ -624,12 +701,14 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     }
 
                     /* public operations */
+                    outSz = (int)*info->pk.rsa.outLen;
                     rc = wolfTPM2_RsaEncrypt(tlsCtx->dev, &rsaPub,
                         TPM_ALG_NULL, /* no padding */
-                        info->pk.rsa.in, info->pk.rsa.inLen,
-                        info->pk.rsa.out, (int*)info->pk.rsa.outLen);
+                        info->pk.rsa.in, (int)info->pk.rsa.inLen,
+                        info->pk.rsa.out, &outSz);
+                    *info->pk.rsa.outLen = (word32)outSz;
 
-                    wolfTPM2_UnloadHandle(tlsCtx->dev, &rsaPub.handle);
+                    (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &rsaPub.handle);
                     break;
                 }
                 case RSA_PRIVATE_ENCRYPT:
@@ -642,23 +721,33 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 
                     rc = wolfTPM2_KeyIdRead(tlsCtx->dev, info->pk.rsa.key->id,
                         info->pk.rsa.key->idLen, TPM_ALG_RSA, &idKey, &key);
-                    if (rc == 0 && key == &idKey)
+                    if (rc == 0 && key == &idKey) {
                         rc = wolfTPM2_KeyIdRsaMatch(info->pk.rsa.key, &idKey);
-                    if (rc != 0)
+                    }
+                    if (rc != 0) {
                         break;
+                    }
                 #endif
                     if (key == NULL) {
                         /* TPM key not setup, fallback to software */
                         rc = exit_rc;
                         break;
                     }
+                    outSz = (int)*info->pk.rsa.outLen;
                     rc = wolfTPM2_RsaDecrypt(tlsCtx->dev, key,
                         TPM_ALG_NULL, /* no padding */
-                        info->pk.rsa.in, info->pk.rsa.inLen,
-                        info->pk.rsa.out, (int*)info->pk.rsa.outLen);
+                        info->pk.rsa.in, (int)info->pk.rsa.inLen,
+                        info->pk.rsa.out, &outSz);
+                    *info->pk.rsa.outLen = (word32)outSz;
                     break;
                 }
+                default:
+                    /* no other value is handled */
+                    break;
             }
+        }
+        else {
+            /* nothing to do */
         }
     #endif /* !NO_RSA */
     #ifdef HAVE_ECC
@@ -716,7 +805,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 }
 
                 /* Create an ECC key for ECDSA - if one isn't already created */
-                if (key->handle.hndl == 0 ||
+                if (key->handle.hndl == 0U ||
                     key->handle.hndl == TPM_RH_NULL
                 ) {
                     TPMT_PUBLIC publicTemplate;
@@ -728,22 +817,23 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                         return wolfTPM2_EccKeyGenFallback(info, exit_rc);
                     }
 
-                    hashAlg = TPM2_GetCurveHashAlg(curve_id);
+                    hashAlg = TPM2_GetCurveHashAlg((TPM_ECC_CURVE)curve_id);
 
-                    XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
+                    (void)XMEMSET(&publicTemplate, 0, sizeof(publicTemplate));
                     /* Explicit curve negotiated by wolfCrypt; honored exactly. */
                     rc = wolfTPM2_GetKeyTemplate_ECC_ex(&publicTemplate, hashAlg,
                         TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
                         TPMA_OBJECT_sign | TPMA_OBJECT_noDA,
-                        curve_id, TPM_ALG_ECDSA, hashAlg);
+                        (TPM_ECC_CURVE)curve_id, TPM_ALG_ECDSA, hashAlg);
                     if (rc == 0) {
-                        XMEMCPY(&keyAuth, &key->handle.auth, sizeof(keyAuth));
+                        (void)XMEMCPY(&keyAuth, &key->handle.auth,
+                            sizeof(keyAuth));
                         if (tlsCtx->ecdsaKey != NULL) {
                             /* Use create key and load key directly instead to make
                              * sure the private portion is populated */
                             rc = wolfTPM2_CreateKey(tlsCtx->dev, tlsCtx->ecdsaKey,
                                 &tlsCtx->storageKey->handle, &publicTemplate,
-                                keyAuth.buffer, keyAuth.size);
+                                keyAuth.buffer, (int)keyAuth.size);
                             if (rc == TPM_RC_SUCCESS) {
                                 rc = wolfTPM2_LoadKey(tlsCtx->dev, tlsCtx->ecdsaKey,
                                     &tlsCtx->storageKey->handle);
@@ -753,7 +843,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                             /* Create and load key - encrypted private is not exported */
                             rc = wolfTPM2_CreateAndLoadKey(tlsCtx->dev, tlsCtx->eccKey,
                                 &tlsCtx->storageKey->handle, &publicTemplate,
-                                keyAuth.buffer, keyAuth.size);
+                                keyAuth.buffer, (int)keyAuth.size);
                         }
                         TPM2_ForceZero(&keyAuth, sizeof(keyAuth));
                     }
@@ -766,7 +856,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                  * negotiation may generate a key for one curve, then
                  * fall back to a different curve) */
                 key = tlsCtx->ecdhKey;
-                if (key->handle.hndl != 0 &&
+                if (key->handle.hndl != 0U &&
                     key->handle.hndl != TPM_RH_NULL &&
                     (int)key->pub.publicArea.parameters.eccDetail.curveID
                         != curve_id) {
@@ -777,7 +867,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                         return rc;
                     }
                 }
-                if (key->handle.hndl == 0 ||
+                if (key->handle.hndl == 0U ||
                     key->handle.hndl == TPM_RH_NULL) {
                     rc = wolfTPM2_ECDHGenKey(tlsCtx->dev, tlsCtx->ecdhKey,
                         curve_id, NULL, 0 /* no auth for ephemeral key */
@@ -792,19 +882,23 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     info->pk.eckg.key);
                 if (rc != 0) {
                     /* if failure, release key */
-                    wolfTPM2_UnloadHandle(tlsCtx->dev, &key->handle);
+                    (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &key->handle);
                 }
             }
-            else if ((rc & RC_MAX_FMT1) == TPM_RC_CURVE) {
+            else if (((word32)rc & RC_MAX_FMT1) == TPM_RC_CURVE) {
                 /* if the curve is not supported on TPM, then fall-back to software */
                 rc = wolfTPM2_EccKeyGenFallback(info, exit_rc);
                 /* Make sure key indicates nothing loaded */
                 key->handle.hndl = TPM_RH_NULL;
             }
+            else {
+                /* nothing to do */
+            }
         }
         else if (info->pk.type == WC_PK_TYPE_ECDSA_SIGN) {
             byte sigRS[MAX_ECC_BYTES*2];
-            word32 rsLen = sizeof(sigRS), keySz;
+            int rsLen = (int)sizeof(sigRS);
+            word32 keySz;
             word32 inlen = info->pk.eccsign.inlen;
             WOLFTPM2_KEY* key = (tlsCtx->ecdsaKey != NULL) ?
                     (WOLFTPM2_KEY*)tlsCtx->ecdsaKey : tlsCtx->eccKey;
@@ -815,33 +909,38 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 
             if (wolfTPM2_KeyIdRead(tlsCtx->dev, info->pk.eccsign.key->id,
                     info->pk.eccsign.key->idLen, TPM_ALG_ECC, &idKey,
-                    &key) != 0)
+                    &key) != 0) {
                 return WC_HW_E;
+            }
             if (key == &idKey && info->pk.eccsign.key->dp != NULL &&
                     TPM2_GetTpmCurve(info->pk.eccsign.key->dp->id) !=
-                    (int)idKey.pub.publicArea.parameters.eccDetail.curveID)
+                    (int)idKey.pub.publicArea.parameters.eccDetail.curveID) {
                 return WC_HW_E;
-            if (key == &idKey &&
-                    wolfTPM2_KeyIdEccMatch(info->pk.eccsign.key, &idKey) != 0)
-                return WC_HW_E;
+            }
+            if (key == &idKey) {
+                if (wolfTPM2_KeyIdEccMatch(info->pk.eccsign.key, &idKey) != 0) {
+                    return WC_HW_E;
+                }
+            }
         #endif
 
-            if (key == NULL || key->handle.hndl == 0 ||
+            if (key == NULL || key->handle.hndl == 0U ||
                     key->handle.hndl == TPM_RH_NULL) {
                 /* TPM key not setup, fallback to software */
                 return exit_rc;
             }
 
             /* get key size from wolf signing key */
-            keySz = wc_ecc_size(info->pk.eccsign.key);
-            if (keySz == 0) {
+            keySz = (word32)wc_ecc_size(info->pk.eccsign.key);
+            if (keySz == 0U) {
                 /* if not populated fallback to key size for TPM key */
-                keySz = TPM2_GetCurveSize(
+                keySz = (word32)TPM2_GetCurveSize(
                     key->pub.publicArea.parameters.eccDetail.curveID);
             }
             /* truncate input to match key size */
-            if (inlen > keySz)
+            if (inlen > keySz) {
                 inlen = keySz;
+            }
         #ifdef WOLF_PRIVATE_KEY_ID
             /* a NULL scheme signs with the curve hash; the input is fitted
              * to the hash, then cut to the key */
@@ -854,19 +953,21 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 }
                 hashSz = (word32)TPM2_GetHashDigestSize(
                     scheme->details.any.hashAlg);
-                if (inlen > hashSz || hashSz > keySz)
+                if (inlen > hashSz || hashSz > keySz) {
                     return WC_HW_E;
+                }
             }
         #endif
 
             rc = wolfTPM2_SignHash(tlsCtx->dev, key,
-                info->pk.eccsign.in, inlen, sigRS, (int*)&rsLen);
+                info->pk.eccsign.in, (int)inlen, sigRS, &rsLen);
             if (rc == 0) {
                 byte *r, *s;
                 word32 rLen, sLen;
 
                 /* Make sure leading zero's not required are trimmed */
-                rLen = sLen = rsLen / 2;
+                rLen = (word32)rsLen / 2U;
+                sLen = rLen;
                 r = &sigRS[0];
                 s = &sigRS[rLen];
 
@@ -882,16 +983,16 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             word32 rLen = MAX_ECC_BYTES, sLen = MAX_ECC_BYTES;
             word32 keySz = 0;
 
-            XMEMSET(&eccPub, 0, sizeof(eccPub));
-            XMEMSET(sigRS, 0, sizeof(sigRS));
+            (void)XMEMSET(&eccPub, 0, sizeof(eccPub));
+            (void)XMEMSET(sigRS, 0, sizeof(sigRS));
 
             /* Decode ECDSA Header */
             rc = wc_ecc_sig_to_rs(info->pk.eccverify.sig,
                 info->pk.eccverify.siglen, r, &rLen, s, &sLen);
             if (rc == 0) {
                 /* R/S larger than key size underflows the pad offset */
-                keySz = wc_ecc_size(info->pk.eccverify.key);
-                if (keySz == 0 || keySz > MAX_ECC_BYTES ||
+                keySz = (word32)wc_ecc_size(info->pk.eccverify.key);
+                if (keySz == 0U || keySz > sizeof(sigRS) / 2U ||
                         rLen > keySz || sLen > keySz) {
                     rc = exit_rc;
                 }
@@ -902,15 +1003,16 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     info->pk.eccverify.key, &eccPub);
                 if (rc == 0) {
                     /* combine R and S at key size (zero pad leading) */
-                    XMEMMOVE(&sigRS[keySz-rLen], r, rLen);
-                    XMEMSET(&sigRS[0], 0, keySz-rLen);
-                    XMEMMOVE(&sigRS[keySz + (keySz-sLen)], s, sLen);
-                    XMEMSET(&sigRS[keySz], 0, keySz-sLen);
+                    (void)XMEMMOVE(&sigRS[keySz-rLen], r, rLen);
+                    (void)XMEMSET(&sigRS[0], 0, (size_t)keySz - rLen);
+                    (void)XMEMMOVE(&sigRS[keySz + (keySz-sLen)], s, sLen);
+                    (void)XMEMSET(&sigRS[keySz], 0, (size_t)keySz - sLen);
                     rc = wolfTPM2_VerifyHash(tlsCtx->dev, &eccPub,
-                        sigRS, keySz*2,
-                        info->pk.eccverify.hash, info->pk.eccverify.hashlen);
-                    if (info->pk.eccverify.res) {
-                        if ((rc & RC_MAX_FMT1) == TPM_RC_SIGNATURE) {
+                        sigRS, (int)keySz * 2,
+                        info->pk.eccverify.hash,
+                        (int)info->pk.eccverify.hashlen);
+                    if (info->pk.eccverify.res != NULL) {
+                        if (((word32)rc & RC_MAX_FMT1) == TPM_RC_SIGNATURE) {
                             /* mark invalid signature */
                             *info->pk.eccverify.res = 0;
                             rc = 0;
@@ -918,12 +1020,18 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                         else if (rc == 0) {
                             *info->pk.eccverify.res = 1;
                         }
+                        else {
+                            /* nothing to do */
+                        }
                     }
-                    wolfTPM2_UnloadHandle(tlsCtx->dev, &eccPub.handle);
+                    (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &eccPub.handle);
                 }
-                else if ((rc & RC_MAX_FMT1) == TPM_RC_CURVE) {
+                else if (((word32)rc & RC_MAX_FMT1) == TPM_RC_CURVE) {
                     /* if the curve is not supported on TPM, then fall-back to software */
                     rc = exit_rc;
+                }
+                else {
+                    /* nothing to do */
                 }
             }
         }
@@ -936,7 +1044,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             /* Make sure an ECDH key has been set */
             if (tlsCtx->ecdhKey == NULL ||
                 tlsCtx->ecdhKey->handle.hndl == TPM_RH_NULL ||
-                tlsCtx->ecdhKey->handle.hndl == 0) {
+                tlsCtx->ecdhKey->handle.hndl == 0U) {
                 return exit_rc;
             }
 
@@ -944,13 +1052,18 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 info->pk.ecdh.public_key, &pubPoint);
             if (rc == 0) {
                 /* Compute shared secret and compare results */
+                int outSz = (int)*info->pk.ecdh.outlen;
                 rc = wolfTPM2_ECDHGenZ(tlsCtx->dev, tlsCtx->ecdhKey,
-                    &pubPoint, info->pk.ecdh.out, (int*)info->pk.ecdh.outlen);
+                    &pubPoint, info->pk.ecdh.out, &outSz);
+                *info->pk.ecdh.outlen = (word32)outSz;
             }
 
             /* done with ephemeral key */
-            wolfTPM2_UnloadHandle(tlsCtx->dev, &tlsCtx->ecdhKey->handle);
+            (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &tlsCtx->ecdhKey->handle);
         #endif /* !WOLFTPM2_USE_SW_ECDHE */
+        }
+        else {
+            /* nothing to do */
         }
     #endif /* HAVE_ECC */
     #ifdef WOLFTPM_MLDSA_SIGN
@@ -971,17 +1084,20 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 return exit_rc;
             }
         #ifdef WOLF_PRIVATE_KEY_ID
-            if (wcKey != NULL && wolfTPM2_KeyIdRead(tlsCtx->dev, wcKey->id,
-                    wcKey->idLen, TPM_ALG_MLDSA, &idKey, &key) != 0) {
-                return WC_HW_E;
+            if (wcKey != NULL) {
+                if (wolfTPM2_KeyIdRead(tlsCtx->dev, wcKey->id, wcKey->idLen,
+                        TPM_ALG_MLDSA, &idKey, &key) != 0) {
+                    return WC_HW_E;
+                }
             }
             if (key == &idKey &&
                     idKey.pub.publicArea.parameters.mldsaDetail.parameterSet !=
-                    wolfTPM2_MlDsaParamSet(wcKey->level)) {
+                    wolfTPM2_MlDsaParamSet((int)wcKey->level)) {
                 return WC_HW_E;
             }
-            if (key == &idKey && wolfTPM2_KeyIdMlDsaMatch(wcKey, &idKey) != 0)
+            if (key == &idKey && wolfTPM2_KeyIdMlDsaMatch(wcKey, &idKey) != 0) {
                 return WC_HW_E;
+            }
         #endif
             if (key == NULL) {
                 return exit_rc;
@@ -991,7 +1107,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             if (info->pk.pqc_sign.preHashType != WC_HASH_TYPE_NONE ||
                     info->pk.pqc_sign.out == NULL ||
                     info->pk.pqc_sign.outlen == NULL ||
-                    (msg == NULL && msgSz > 0)) {
+                    (msg == NULL && msgSz > 0U)) {
                 return BAD_FUNC_ARG;
             }
             sigSz = (int)*info->pk.pqc_sign.outlen;
@@ -1000,11 +1116,11 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 info->pk.pqc_sign.context, (int)info->pk.pqc_sign.contextLen,
                 &seqHandle);
             /* Complete carries one TPM2B_MAX_BUFFER; stream the rest first */
-            while (rc == 0 && msgSz > MAX_DIGEST_BUFFER) {
+            while (rc == 0 && msgSz > (word32)MAX_DIGEST_BUFFER) {
                 rc = wolfTPM2_SignSequenceUpdate(tlsCtx->dev, seqHandle, msg,
                     MAX_DIGEST_BUFFER);
-                msg += MAX_DIGEST_BUFFER;
-                msgSz -= MAX_DIGEST_BUFFER;
+                msg = &msg[MAX_DIGEST_BUFFER];
+                msgSz -= (word32)MAX_DIGEST_BUFFER;
             }
             if (rc == 0) {
                 rc = wolfTPM2_SignSequenceComplete(tlsCtx->dev, seqHandle,
@@ -1013,11 +1129,11 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                     *info->pk.pqc_sign.outlen = (word32)sigSz;
                 }
             }
-            if (rc != 0 && seqHandle != 0) {
+            if (rc != 0 && seqHandle != 0U) {
                 /* free seq on failure */
-                XMEMSET(&seqHandleObj, 0, sizeof(seqHandleObj));
+                (void)XMEMSET(&seqHandleObj, 0, sizeof(seqHandleObj));
                 seqHandleObj.hndl = seqHandle;
-                wolfTPM2_UnloadHandle(tlsCtx->dev, &seqHandleObj);
+                (void)wolfTPM2_UnloadHandle(tlsCtx->dev, &seqHandleObj);
             }
             if (rc == BUFFER_E) {
                 /* preserve caller size-error; don't mask it as WC_HW_E */
@@ -1032,6 +1148,9 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             rc = wolfTPM2_KeyIdMlDsaKeyGen(tlsCtx, info);
         }
     #endif
+        else {
+            /* nothing to do */
+        }
     #endif /* WOLFTPM_MLDSA_SIGN */
     }
 #endif /* !NO_RSA || HAVE_ECC || WOLFTPM_MLDSA_SIGN */
@@ -1042,7 +1161,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
         }
 
     #ifdef WOLFTPM_USE_SYMMETRIC
-        if (info->cipher.aescbc.aes) {
+        if (info->cipher.aescbc.aes != NULL) {
             WOLFTPM2_KEY symKey;
             Aes* aes = info->cipher.aescbc.aes;
 
@@ -1055,7 +1174,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             }
 
             /* load key */
-            XMEMSET(&symKey, 0, sizeof(symKey));
+            (void)XMEMSET(&symKey, 0, sizeof(symKey));
             rc = wolfTPM2_LoadSymmetricKey(tlsCtx->dev, &symKey,
                 TPM_ALG_CBC, (byte*)aes->devKey, aes->keylen);
             if (rc == 0) {
@@ -1096,7 +1215,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
     #ifndef NO_SHA
         if (info->hash.type == WC_HASH_TYPE_SHA) {
             hashAlg = TPM_ALG_SHA1;
-            if (info->hash.sha1) {
+            if (info->hash.sha1 != NULL) {
                 hashCtx = (WOLFTPM2_HASHCTX*)info->hash.sha1->devCtx;
                 hashFlags = info->hash.sha1->flags;
             }
@@ -1105,7 +1224,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
     #ifndef NO_SHA256
         if (info->hash.type == WC_HASH_TYPE_SHA256) {
             hashAlg = TPM_ALG_SHA256;
-            if (info->hash.sha256) {
+            if (info->hash.sha256 != NULL) {
                 hashCtx = (WOLFTPM2_HASHCTX*)info->hash.sha256->devCtx;
                 hashFlags = info->hash.sha256->flags;
             }
@@ -1115,9 +1234,10 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
             return exit_rc;
         }
 
-        XMEMSET(&hash, 0, sizeof(hash));
-        if (hashCtx)
+        (void)XMEMSET(&hash, 0, sizeof(hash));
+        if (hashCtx != NULL) {
             hash.handle.hndl = hashCtx->handle;
+        }
 
         rc = 0; /* initialize return code */
     #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
@@ -1135,7 +1255,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 if (hashCtx == NULL) {
                     return MEMORY_E;
                 }
-                XMEMSET(hashCtx, 0, sizeof(*hashCtx));
+                (void)XMEMSET(hashCtx, 0, sizeof(*hashCtx));
                 hashCtx->refCount = 1;
             }
         #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
@@ -1144,6 +1264,9 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 rc = wolfTPM2_HashCtxUnshare(&hashCtx);
             }
         #endif
+            else {
+                /* nothing to do */
+            }
             if (rc == 0) {
                 if (hashCtx && (hashFlags & WC_HASH_FLAG_WILLCOPY)) {
                     rc = wolfTPM2_HashUpdateCache(hashCtx,
@@ -1155,8 +1278,9 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                             NULL, 0);
                         if (rc == 0) {
                             /* save new handle to hash context */
-                            if (hashCtx)
+                            if (hashCtx != NULL) {
                                 hashCtx->handle = hash.handle.hndl;
+                            }
                         }
                     }
                     if (rc == 0) {
@@ -1197,13 +1321,13 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
         }
         /* if final or failure cleanup */
         if (info->hash.digest != NULL || rc != 0) {
-            if (hashCtx) {
+            if (hashCtx != NULL) {
                 hashCtx->handle = 0; /* clear hash handle */
             #ifdef WOLFTPM_CRYPTOCB_REFCOUNT
                 wolfTPM2_HashCtxRelease(tlsCtx->dev, hashCtx);
             #else
                 if ((hashFlags & WC_HASH_FLAG_ISCOPY) == 0) {
-                    if (hashCtx->cacheBuf) {
+                    if (hashCtx->cacheBuf != NULL) {
                         TPM2_ForceZero(hashCtx->cacheBuf,
                             hashCtx->cacheBufSz);
                         XFREE(hashCtx->cacheBuf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
@@ -1220,12 +1344,14 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 
         /* save hashCtx to hash structure */
     #ifndef NO_SHA
-        if (info->hash.type == WC_HASH_TYPE_SHA && info->hash.sha1)
+        if (info->hash.type == WC_HASH_TYPE_SHA && info->hash.sha1) {
             info->hash.sha1->devCtx = hashCtx;
+        }
     #endif
     #ifndef NO_SHA256
-        if (info->hash.type == WC_HASH_TYPE_SHA256 && info->hash.sha256)
+        if (info->hash.type == WC_HASH_TYPE_SHA256 && info->hash.sha256) {
             info->hash.sha256->devCtx = hashCtx;
+        }
     #endif
     #endif /* WOLFTPM_USE_SYMMETRIC */
     }
@@ -1291,7 +1417,7 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                 if (hmacCtx == NULL) {
                     return MEMORY_E;
                 }
-                XMEMSET(hmacCtx, 0, sizeof(WOLFTPM2_HMACCTX));
+                (void)XMEMSET(hmacCtx, 0, sizeof(WOLFTPM2_HMACCTX));
                 ((WOLFTPM2_HMACCTX*)hmacCtx)->refCount = 1;
 
                 rc = wolfTPM2_HmacStart(tlsCtx->dev, hmacCtx,
@@ -1440,6 +1566,9 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
         return CRYPTOCB_UNAVAILABLE;
     }
 #endif /* WOLFTPM_USE_SYMMETRIC && WOLFTPM_CRYPTOCB_REFCOUNT */
+    else {
+        /* nothing to do */
+    }
 
     /* need to return negative here for error */
     if (rc != TPM_RC_SUCCESS && rc != exit_rc) {
@@ -1471,7 +1600,7 @@ int wolfTPM2_SetCryptoDevCb(WOLFTPM2_DEV* dev, CryptoDevCallbackFunc cb,
         rc = wc_CryptoCb_RegisterDevice(devId, cb, tpmCtx);
     }
 
-    if (pDevId) {
+    if (pDevId != NULL) {
         *pDevId = devId;
     }
 
@@ -1516,8 +1645,9 @@ static int wolfTPM2_HashUpdateCache(WOLFTPM2_HASHCTX* hashCtx,
         }
         hashCtx->cacheBufSz = (inSz + WOLFTPM2_HASH_BLOCK_SZ - 1)
             & ~(WOLFTPM2_HASH_BLOCK_SZ - 1);
-        if (hashCtx->cacheBufSz == 0)
+        if (hashCtx->cacheBufSz == 0) {
             hashCtx->cacheBufSz = WOLFTPM2_HASH_BLOCK_SZ;
+        }
         hashCtx->cacheBuf = (byte*)XMALLOC(hashCtx->cacheBufSz,
             NULL, DYNAMIC_TYPE_TMP_BUFFER);
         if (hashCtx->cacheBuf == NULL) {
@@ -1550,13 +1680,16 @@ static int wolfTPM2_HashUpdateCache(WOLFTPM2_HASHCTX* hashCtx,
             hashCtx->cacheBufSz = oldBufSz;
             return MEMORY_E;
         }
-        XMEMCPY(hashCtx->cacheBuf, oldIn, hashCtx->cacheSz);
+        (void)XMEMCPY(hashCtx->cacheBuf, oldIn, hashCtx->cacheSz);
         TPM2_ForceZero(oldIn, oldBufSz);
         XFREE(oldIn, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     }
+    else {
+        /* nothing to do */
+    }
 
     /* copy input to new buffer */
-    XMEMCPY(&hashCtx->cacheBuf[hashCtx->cacheSz], in, inSz);
+    (void)XMEMCPY(&hashCtx->cacheBuf[hashCtx->cacheSz], in, inSz);
     hashCtx->cacheSz += inSz;
 
     return ret;
@@ -1577,15 +1710,17 @@ static int wolfTPM2_HashUpdateCache(WOLFTPM2_HASHCTX* hashCtx,
 static int RsaPadPkcsv15Type1(const byte* input, word32 inputLen,
     byte* pkcsBlock, word32 pkcsBlockLen)
 {
-    if (input == NULL || inputLen == 0 || pkcsBlock == NULL ||
-         pkcsBlockLen == 0) {
+    const word32 maxLen = RSA_MAX_SIZE / 8;
+
+    if (input == NULL || inputLen == 0U || pkcsBlock == NULL ||
+         pkcsBlockLen == 0U) {
         return BAD_FUNC_ARG;
     }
-    if (pkcsBlockLen > RSA_MAX_SIZE/8) {
+    if (pkcsBlockLen > maxLen) {
         return RSA_BUFFER_E;
     }
-    if (pkcsBlockLen < RSA_MIN_PAD_SZ ||
-            pkcsBlockLen - RSA_MIN_PAD_SZ < inputLen) {
+    if (pkcsBlockLen < (word32)RSA_MIN_PAD_SZ ||
+            pkcsBlockLen - (word32)RSA_MIN_PAD_SZ < inputLen) {
     #ifdef DEBUG_WOLFTPM
         printf("RsaPad error, invalid length\n");
     #endif
@@ -1597,10 +1732,10 @@ static int RsaPadPkcsv15Type1(const byte* input, word32 inputLen,
     pkcsBlock[0] = RSA_BLOCK_TYPE_1; /* insert padValue */
 
     /* pad with 0xff bytes */
-    XMEMSET(&pkcsBlock[1], 0xFF, pkcsBlockLen - inputLen - 2);
+    (void)XMEMSET(&pkcsBlock[1], 0xFF, (size_t)pkcsBlockLen - inputLen - 2U);
 
-    pkcsBlock[pkcsBlockLen-inputLen-1] = 0; /* separator */
-    XMEMCPY(pkcsBlock+pkcsBlockLen-inputLen, input, inputLen);
+    pkcsBlock[pkcsBlockLen-inputLen-1U] = 0; /* separator */
+    (void)XMEMCPY(pkcsBlock+pkcsBlockLen-inputLen, input, inputLen);
 
     return 0;
 }
@@ -1628,19 +1763,21 @@ int wolfTPM2_PK_RsaSign(WOLFSSL* ssl,
         ret = wc_RsaPublicKeyDecode(keyDer, &keyIdx, &rsapub, (word32)keySz);
         if (ret == 0) {
             byte   inPad[RSA_MAX_SIZE/8];
-            word32 inPadSz = wc_RsaEncryptSize(&rsapub);
+            word32 inPadSz = (word32)wc_RsaEncryptSize(&rsapub);
             /* Pad with PKCSv1.5 type 1 */
             ret = RsaPadPkcsv15Type1(in, inSz, inPad, inPadSz);
             if (ret == 0) {
                 /* private operations */
+                int decSz = (int)*outSz;
                 ret = wolfTPM2_RsaDecrypt(tlsCtx->dev, tlsCtx->rsaKey,
                     TPM_ALG_NULL, /* no padding */
-                    inPad, inPadSz,
-                    out, (int*)outSz);
+                    inPad, (int)inPadSz,
+                    out, &decSz);
+                *outSz = (word32)decSz;
             }
             TPM2_ForceZero(inPad, sizeof(inPad));
         }
-        wc_FreeRsaKey(&rsapub);
+        (void)wc_FreeRsaKey(&rsapub);
     }
 
     if (ret > 0) {
@@ -1690,8 +1827,8 @@ static int RsaMGF1(wc_HashAlg* hash, enum wc_HashType hType,
     int ret;
     /* needs to be large enough for seed size plus counter(4) */
     byte tmp[WC_MAX_DIGEST_SIZE + 4];
-    word32 tmpSz = 0, counter = 0, idx = 0;
-    int hLen, i = 0;
+    word32 tmpSz = 0, counter = 0, idx = 0, copySz;
+    int hLen;
 
     hLen = wc_HashGetDigestSize(hType);
     if (hLen < 0) {
@@ -1700,28 +1837,31 @@ static int RsaMGF1(wc_HashAlg* hash, enum wc_HashType hType,
 
     /* find largest amount of memory needed, which will be the max of
      * hLen and (seedSz + 4) */
-    tmpSz = ((seedSz + 4) > (word32)hLen) ? seedSz + 4: (word32)hLen;
+    tmpSz = ((seedSz + 4U) > (word32)hLen) ? seedSz + 4U: (word32)hLen;
     if (tmpSz > sizeof(tmp)) {
         return BAD_FUNC_ARG;
     }
 
-    XMEMSET(tmp, 0, sizeof(tmp));
+    (void)XMEMSET(tmp, 0, sizeof(tmp));
 
     do {
-        XMEMCPY(tmp, seed, seedSz);
+        (void)XMEMCPY(tmp, seed, seedSz);
 
         /* counter to byte array appended to tmp */
         TPM2_Packet_U32ToByteArray(counter, tmp + seedSz);
 
         /* hash and append to existing output */
-        ret = wc_HashUpdate(hash, hType, tmp, (seedSz + 4));
+        ret = wc_HashUpdate(hash, hType, tmp, (seedSz + 4U));
         if (ret == 0) {
             ret = wc_HashFinal(hash, hType, tmp);
         }
         if (ret == 0) {
-            for (i = 0; i < hLen && idx < outSz; i++) {
-                out[idx++] = tmp[i];
+            copySz = outSz - idx;
+            if (copySz > (word32)hLen) {
+                copySz = (word32)hLen;
             }
+            (void)XMEMCPY(&out[idx], tmp, copySz);
+            idx += copySz;
         }
         counter++;
     } while (ret == 0 && idx < outSz);
@@ -1762,13 +1902,15 @@ static int RsaPadPss(const byte* input, word32 inputLen, byte* pkcsBlock,
     word32 pkcsBlockLen, WC_RNG* rng, int hash, int mgf,
     int saltLen, int bits)
 {
-    int ret = 0, hLen, o, maskLen, hiBits;
-    byte *m, *s;
+    int ret = 0, hLen, o, maskLen;
+    byte *m;
+    word32 mLen, hiBits;
+    const word32 maxLen = RSA_MAX_SIZE / 8;
     byte salt[WC_MAX_DIGEST_SIZE];
     enum wc_HashType hType;
     wc_HashAlg hashCtx; /* big stack consumer */
 
-    if (pkcsBlockLen > RSA_MAX_SIZE/8) {
+    if (pkcsBlockLen > maxLen) {
         return RSA_BUFFER_E;
     }
 
@@ -1789,7 +1931,11 @@ static int RsaPadPss(const byte* input, word32 inputLen, byte* pkcsBlock,
             break;
     #endif
         default:
-            return NOT_COMPILED_IN;
+            hType = WC_HASH_TYPE_NONE;
+            break;
+    }
+    if (hType == WC_HASH_TYPE_NONE) {
+        return NOT_COMPILED_IN;
     }
 
     ret = wc_HashGetDigestSize(hType);
@@ -1802,11 +1948,12 @@ static int RsaPadPss(const byte* input, word32 inputLen, byte* pkcsBlock,
         return BAD_FUNC_ARG;
     }
 
-    hiBits = (bits - 1) & 0x7;
-    if (hiBits == 0) {
+    hiBits = ((word32)bits - 1U) & 0x7U;
+    if (hiBits == 0U) {
         /* Per RFC8017, set the leftmost 8emLen - emBits bits of the
          * leftmost octet in DB to zero. */
-        *(pkcsBlock++) = 0;
+        *pkcsBlock = 0;
+        pkcsBlock++;
         pkcsBlockLen--;
     }
 
@@ -1834,29 +1981,30 @@ static int RsaPadPss(const byte* input, word32 inputLen, byte* pkcsBlock,
 
     maskLen = (int)pkcsBlockLen - 1 - hLen;
 
-    s = m = pkcsBlock;
-    XMEMSET(m, 0, RSA_PSS_PAD_SZ);
+    m = pkcsBlock;
+    (void)XMEMSET(m, 0, RSA_PSS_PAD_SZ);
     m += RSA_PSS_PAD_SZ;
-    XMEMCPY(m, input, inputLen);
-    m += inputLen;
+    (void)XMEMCPY(m, input, inputLen);
+    m = &m[inputLen];
+    mLen = (word32)RSA_PSS_PAD_SZ + inputLen;
     o = 0;
     if (saltLen > 0) {
         ret = wc_RNG_GenerateBlock(rng, salt, (word32)saltLen);
         if (ret == 0) {
-            XMEMCPY(m, salt, (size_t)saltLen);
-            m += saltLen;
+            (void)XMEMCPY(m, salt, (size_t)saltLen);
+            mLen += (word32)saltLen;
         }
     }
     if (ret == 0) {
         /* Put Hash at end of pkcsBlock - 1 */
-        ret = wc_HashUpdate(&hashCtx, hType, s, (word32)(m - s));
+        ret = wc_HashUpdate(&hashCtx, hType, pkcsBlock, mLen);
         if (ret == 0) {
             ret = wc_HashFinal(&hashCtx, hType, pkcsBlock + maskLen);
         }
     }
     if (ret == 0) {
         /* Set the last eight bits or trailer field to the octet 0xbc */
-        pkcsBlock[pkcsBlockLen - 1] = RSA_PSS_PAD_TERM;
+        pkcsBlock[pkcsBlockLen - 1U] = RSA_PSS_PAD_TERM;
 
         ret = RsaMGF1(&hashCtx, hType, pkcsBlock + maskLen, (word32)hLen,
             pkcsBlock, (word32)maskLen);
@@ -1865,14 +2013,15 @@ static int RsaPadPss(const byte* input, word32 inputLen, byte* pkcsBlock,
     if (ret == 0) {
         /* Clear the first high bit when "8emLen - emBits" is non-zero,
          * where emBits = n modBits - 1 */
-        if (hiBits) {
-            pkcsBlock[0] &= (byte)((1 << hiBits) - 1);
+        if (hiBits != 0U) {
+            word32 hiMask = ((word32)1 << (hiBits & 0x7U)) - 1U;
+            pkcsBlock[0] &= (byte)hiMask;
         }
         m = pkcsBlock + maskLen - saltLen - 1;
-        *(m++) ^= 0x01;
+        *(m++) ^= 0x01U;
         xorbuf(m, salt + o, (word32)saltLen);
     }
-    wc_HashFree(&hashCtx, hType);
+    (void)wc_HashFree(&hashCtx, hType);
     TPM2_ForceZero(&hashCtx, sizeof(hashCtx));
     TPM2_ForceZero(salt, sizeof(salt));
     return ret;
@@ -1903,14 +2052,14 @@ int wolfTPM2_PK_RsaPssSign(WOLFSSL* ssl,
         if (ret == 0) {
             byte   inPad[RSA_MAX_SIZE/8];
             word32 inPadSz = (word32)wc_RsaEncryptSize(&rsapub);
-            XMEMSET(inPad, 0, sizeof(inPad));
+            (void)XMEMSET(inPad, 0, sizeof(inPad));
         #if 1
             /* Use local PSS padding function */
             ret = RsaPadPss(
                 in, inSz,
                 inPad, inPadSz,
                 wolfTPM2_GetRng(tlsCtx->dev), hash, mgf,
-                RSA_PSS_SALT_LEN_DEFAULT, inPadSz*8);
+                RSA_PSS_SALT_LEN_DEFAULT, (int)inPadSz * 8);
         #else
             /* Pad with PSS using internal wolfSSL API, if available */
             ret = wc_RsaPad_ex(in, inSz, inPad, inPadSz, RSA_BLOCK_TYPE_1,
@@ -1919,14 +2068,16 @@ int wolfTPM2_PK_RsaPssSign(WOLFSSL* ssl,
         #endif
             if (ret == 0) {
                 /* private operations */
+                int decSz = (int)*outSz;
                 ret = wolfTPM2_RsaDecrypt(tlsCtx->dev, tlsCtx->rsaKey,
                     TPM_ALG_NULL, /* no padding */
-                    inPad, inPadSz,
-                    out, (int*)outSz);
+                    inPad, (int)inPadSz,
+                    out, &decSz);
+                *outSz = (word32)decSz;
             }
             TPM2_ForceZero(inPad, sizeof(inPad));
         }
-        wc_FreeRsaKey(&rsapub);
+        (void)wc_FreeRsaKey(&rsapub);
     }
 
     if (ret > 0) {
@@ -1994,21 +2145,24 @@ int wolfTPM2_PK_EccSign(WOLFSSL* ssl,
         ret = wc_EccPublicKeyDecode(keyDer, &keyIdx, &eccpub, (word32)keyDerSz);
         if (ret == 0) {
             byte sigRS[MAX_ECC_BYTES*2];
-            word32 rsLen = sizeof(sigRS), keySz;
+            int rsLen = (int)sizeof(sigRS);
+            word32 keySz;
 
             /* truncate input to match key size */
-            keySz = wc_ecc_size(&eccpub);
-            if (inSz > keySz)
+            keySz = (word32)wc_ecc_size(&eccpub);
+            if (inSz > keySz) {
                 inSz = keySz;
+            }
 
             ret = wolfTPM2_SignHash(tlsCtx->dev, tlsCtx->eccKey,
-                in, inSz, sigRS, (int*)&rsLen);
+                in, (int)inSz, sigRS, &rsLen);
             if (ret == 0) {
                 byte *r, *s;
                 word32 rLen, sLen;
 
                 /* Make sure leading zero's not required are trimmed */
-                rLen = sLen = rsLen / 2;
+                rLen = (word32)rsLen / 2U;
+                sLen = rLen;
                 r = &sigRS[0];
                 s = &sigRS[rLen];
                 r = TPM2_ASN_TrimZeros(r, &rLen);
@@ -2018,7 +2172,7 @@ int wolfTPM2_PK_EccSign(WOLFSSL* ssl,
                 ret = wc_ecc_rs_raw_to_sig(r, rLen, s, sLen, out, outSz);
             }
         }
-        wc_ecc_free(&eccpub);
+        (void)wc_ecc_free(&eccpub);
     }
 
     if (ret > 0) {
@@ -2039,8 +2193,9 @@ int wolfTPM2_PK_EccSign(WOLFSSL* ssl,
 /* Setup PK callbacks */
 int wolfTPM_PK_SetCb(WOLFSSL_CTX* ctx)
 {
-    if (ctx == NULL)
+    if (ctx == NULL) {
         return BAD_FUNC_ARG;
+    }
 
 #ifndef NO_RSA
     wolfSSL_CTX_SetRsaSignCb(ctx, wolfTPM2_PK_RsaSign);
@@ -2059,8 +2214,9 @@ int wolfTPM_PK_SetCb(WOLFSSL_CTX* ctx)
 /* Setup PK Callback context */
 int wolfTPM_PK_SetCbCtx(WOLFSSL* ssl, void* userCtx)
 {
-    if (ssl == NULL)
+    if (ssl == NULL) {
         return BAD_FUNC_ARG;
+    }
 
 #ifndef NO_RSA
     wolfSSL_SetRsaSignCtx(ssl, userCtx);

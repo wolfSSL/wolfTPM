@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM2_OPTEE_H_
-#define _TPM2_OPTEE_H_
+#ifndef WOLFTPM_TPM2_OPTEE_H
+#define WOLFTPM_TPM2_OPTEE_H
 
 #ifdef WOLFTPM_OPTEE
 
@@ -60,4 +60,4 @@ WOLFTPM_LOCAL void TPM2_OpteeClose(TPM2_CTX* ctx);
 
 #endif /* WOLFTPM_OPTEE */
 
-#endif /* _TPM2_OPTEE_H_ */
+#endif /* WOLFTPM_TPM2_OPTEE_H */

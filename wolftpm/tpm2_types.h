@@ -19,13 +19,14 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef __TPM2_TYPES_H__
-#define __TPM2_TYPES_H__
+#ifndef WOLFTPM_TPM2_TYPES_H
+#define WOLFTPM_TPM2_TYPES_H
 
 /* Freestanding targets with no hosted C library define WOLFTPM_NO_STD_HEADERS
  * and provide the fixed-width integer types (and the mem/str functions used via
  * the X* wrappers) through user_settings.h instead of the standard headers. */
 #ifndef WOLFTPM_NO_STD_HEADERS
+#include <stddef.h>
 #include <stdint.h>
 #endif
 
@@ -273,7 +274,11 @@ typedef int64_t  INT64;
         static WC_INLINE void wc_ForceZero(void* mem, size_t len)
         {
             volatile byte* z = (volatile byte*)mem;
-            while (len--) *z++ = 0;
+            while (len != 0U) {
+                *z = 0;
+                z++;
+                len--;
+            }
         }
     #endif
     #if defined(LIBWOLFSSL_VERSION_HEX) && LIBWOLFSSL_VERSION_HEX < 0x05008002
@@ -313,15 +318,15 @@ typedef int64_t  INT64;
     #if defined(HAVE_FIPS) && defined(HAVE_FIPS_VERSION) && \
         HAVE_FIPS_VERSION >= 6
         #define WOLFTPM_HMAC_SETKEY(hmac, type, key, keySz) \
-            wolfTPM_HmacRc(wc_HmacSetKey_ex(hmac, type, key, keySz, 1))
+            wolfTPM_HmacRc(wc_HmacSetKey_ex((hmac), (type), (key), (keySz), 1))
     #else
         #define WOLFTPM_HMAC_SETKEY(hmac, type, key, keySz) \
-            wc_HmacSetKey(hmac, type, key, keySz)
+            wc_HmacSetKey((hmac), (type), (key), (keySz))
     #endif
     #define WOLFTPM_HMAC_UPDATE(hmac, in, sz) \
-        wolfTPM_HmacRc(wc_HmacUpdate(hmac, in, sz))
+        wolfTPM_HmacRc(wc_HmacUpdate((hmac), (in), (sz)))
     #define WOLFTPM_HMAC_FINAL(hmac, out) \
-        wolfTPM_HmacRc(wc_HmacFinal(hmac, out))
+        wolfTPM_HmacRc(wc_HmacFinal((hmac), (out)))
 #else
 
     #ifndef WOLFTPM_NO_STD_HEADERS
@@ -350,7 +355,11 @@ typedef int64_t  INT64;
     static inline void wc_ForceZero(void* mem, size_t len)
     {
         volatile byte* z = (volatile byte*)mem;
-        while (len--) *z++ = 0;
+        while (len != 0U) {
+            *z = 0;
+            z++;
+            len--;
+        }
     }
 
     #define ENCODING_TYPE_PEM  CTC_FILETYPE_PEM
@@ -394,16 +403,6 @@ typedef int64_t  INT64;
         #define LITTLE_ENDIAN_ORDER
     #endif
 
-    /* GCC Version */
-    #ifndef __GNUC_PREREQ
-        #if defined(__GNUC__) && defined(__GNUC_MINOR__)
-            #define __GNUC_PREREQ(maj, min) \
-                ((__GNUC__ << 16) + __GNUC_MINOR__ >= ((maj) << 16) + (min))
-        #else
-            #define __GNUC_PREREQ(maj, min) (0) /* not GNUC */
-        #endif
-    #endif
-
 #if !defined(WOLFTPM_CUSTOM_STDIO) && !defined(NO_FILESYSTEM)
     /* stdio, default case */
     #define XFILE      FILE*
@@ -442,7 +441,9 @@ typedef int64_t  INT64;
 #endif
 
 #ifndef OFFSETOF
-    #if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 4))
+    #ifndef WOLFTPM_NO_STD_HEADERS
+        #define OFFSETOF(type, field) offsetof(type, field)
+    #elif defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 4))
         #define OFFSETOF(type, field) __builtin_offsetof(type, field)
     #else
         #define OFFSETOF(type, field) ((size_t)&(((type *)0)->field))
@@ -506,22 +507,19 @@ typedef int64_t  INT64;
 /* TPM HARDWARE TYPE */
 /* ---------------------------------------------------------------------------*/
 /* Microchip ATTPM20 */
-/* #define WOLFTPM_MICROCHIP */
-/* #define WOLFTPM_MCHP (old) - for backwards compatibility */
+/* Selected with WOLFTPM_MICROCHIP. WOLFTPM_MCHP is an older name for it. */
 #if defined(WOLFTPM_MCHP) && !defined(WOLFTPM_MICROCHIP)
     #define WOLFTPM_MICROCHIP
 #endif
 
 /* ST ST33TP TPM 2.0 */
-/* #define WOLFTPM_ST33 */
+/* Selected with WOLFTPM_ST33 */
 
 /* Nuvoton NPCT75x TPM 2.0 module */
-/* #define WOLFTPM_NUVOTON */
+/* Selected with WOLFTPM_NUVOTON */
 
 /* Infineon OPTIGA SLB9672 (SPI) / SLB9673 (I2C) TPM 2.0 (default);
- * define WOLFTPM_SLB9670 for the SLB9670 */
-/* #define WOLFTPM_SLB9670 */
-/* #define WOLFTPM_SLB9672 */
+ * selected with WOLFTPM_SLB9672, or with WOLFTPM_SLB9670 for the SLB9670 */
 
 
 /* Chip Specific Settings */
@@ -821,7 +819,7 @@ typedef int64_t  INT64;
         #define XTPM_WAIT_POLLING_US 10 /* 0.01ms */
     #endif
     #include <unistd.h>
-    #define XTPM_WAIT() usleep(XTPM_WAIT_POLLING_US);
+    #define XTPM_WAIT() (void)usleep(XTPM_WAIT_POLLING_US);
 #elif defined(WOLFSSL_ESPIDF)
     #define XTPM_WAIT() vTaskDelay(pdMS_TO_TICKS(1))
 #endif
@@ -845,9 +843,10 @@ typedef int64_t  INT64;
         #include <unistd.h>
         #define XSLEEP_MS(ms) do {                       \
             unsigned int xsleepMs = (unsigned int)(ms);  \
-            if (xsleepMs >= 1000)                        \
-                sleep(xsleepMs / 1000);                  \
-            usleep((xsleepMs % 1000) * 1000);            \
+            if (xsleepMs >= 1000U) {                     \
+                (void)sleep(xsleepMs / 1000U);           \
+            }                                            \
+            (void)usleep((xsleepMs % 1000U) * 1000U);    \
         } while (0)
     #elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L
         #include <time.h>
@@ -855,7 +854,7 @@ typedef int64_t  INT64;
             struct timespec ts;
             ts.tv_sec = ms / 1000;
             ts.tv_nsec = (ms % 1000) * 1000000;
-            nanosleep(&ts, NULL);
+            (void)nanosleep(&ts, NULL);
         }
     #elif defined(WIN32)
         #include <windows.h>
@@ -866,9 +865,10 @@ typedef int64_t  INT64;
         #include <unistd.h>
         #define XSLEEP_MS(ms) do {                       \
             unsigned int xsleepMs = (unsigned int)(ms);  \
-            if (xsleepMs >= 1000)                        \
-                sleep(xsleepMs / 1000);                  \
-            usleep((xsleepMs % 1000) * 1000);            \
+            if (xsleepMs >= 1000U) {                     \
+                (void)sleep(xsleepMs / 1000U);           \
+            }                                            \
+            (void)usleep((xsleepMs % 1000U) * 1000U);    \
         } while (0)
     #endif
 #endif
@@ -924,11 +924,12 @@ typedef int64_t  INT64;
             static inline word32 XTPM_GET_TIMEMS(void)
             {
                 struct timespec ts;
+                long nsecMs;
                 if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
                     return 0;
                 }
-                return (word32)((word32)ts.tv_sec * 1000u +
-                    (word32)(ts.tv_nsec / 1000000L));
+                nsecMs = ts.tv_nsec / 1000000L;
+                return (word32)ts.tv_sec * 1000u + (word32)nsecMs;
             }
             #define WOLFTPM_HAVE_MONOTONIC_MS
         #endif
@@ -1133,7 +1134,8 @@ typedef int64_t  INT64;
 #define MAX_CAP_CC ((TPM_CC_LAST - TPM_CC_FIRST) + 1)
 #endif
 #ifndef MAX_CAP_DATA
-#define MAX_CAP_DATA (MAX_CAP_BUFFER - sizeof(TPM_CAP) - sizeof(UINT32))
+#define MAX_CAP_DATA \
+    ((UINT32)MAX_CAP_BUFFER - sizeof(TPM_CAP) - sizeof(UINT32))
 #endif
 #ifndef MAX_CAP_HANDLES
 #define MAX_CAP_HANDLES (MAX_CAP_DATA / sizeof(TPM_HANDLE))
@@ -1383,13 +1385,21 @@ typedef int64_t  INT64;
 #else /* generic */
     /* This routine performs a left circular arithmetic shift of <x> by <y> value. */
     static inline word32 rotlFixed(word32 x, word32 y) {
-        return (x << y) | (x >> (sizeof(y) * 8 - y));
+        return (x << (y & 31U)) | (x >> ((32U - y) & 31U));
     }
     /* This routine performs a right circular arithmetic shift of <x> by <y> value. */
     static inline word32 rotrFixed(word32 x, word32 y)
     {
-        return (x >> y) | (x << (sizeof(y) * 8 - y));
+        return (x >> (y & 31U)) | (x << ((32U - y) & 31U));
     }
+#endif
+
+/* GCC version */
+#if defined(__GNUC__) && defined(__GNUC_MINOR__)
+    #define WOLFTPM_GNUC_PREREQ(maj, min) \
+        ((__GNUC__ << 16) + __GNUC_MINOR__ >= ((maj) << 16) + (min))
+#else
+    #define WOLFTPM_GNUC_PREREQ(maj, min) (0) /* not GNUC */
 #endif
 
 static inline word16 ByteReverseWord16(word16 value)
@@ -1398,7 +1408,7 @@ static inline word16 ByteReverseWord16(word16 value)
     return (word16)__REV16(value);
 #elif defined(KEIL_INTRINSICS)
     return (word16)__rev16(value);
-#elif defined(__GNUC_PREREQ) && __GNUC_PREREQ(4, 3)
+#elif WOLFTPM_GNUC_PREREQ(4, 3)
     return (word16)__builtin_bswap16(value);
 #else
     return (value >> 8) | (value << 8);
@@ -1407,7 +1417,7 @@ static inline word16 ByteReverseWord16(word16 value)
 
 static inline word32 ByteReverseWord32(word32 value)
 {
-#if defined(WOLF_ALLOW_BUILTIN) && defined(__GNUC_PREREQ) && __GNUC_PREREQ(4, 3)
+#if defined(WOLF_ALLOW_BUILTIN) && WOLFTPM_GNUC_PREREQ(4, 3)
     return (word32)__builtin_bswap32(value);
 #elif defined(PPC_INTRINSICS)
     /* PPC: load reverse indexed instruction */
@@ -1436,18 +1446,18 @@ static inline word32 ByteReverseWord32(word32 value)
     return value;
 #elif defined(FAST_ROTATE)
     /* 5 instructions with rotate instruction, 9 without */
-    return (rotrFixed(value, 8U) & 0xff00ff00) |
-           (rotlFixed(value, 8U) & 0x00ff00ff);
+    return (rotrFixed(value, 8U) & 0xff00ff00U) |
+           (rotlFixed(value, 8U) & 0x00ff00ffU);
 #else
     /* 6 instructions with rotate instruction, 8 without */
-    value = ((value & 0xFF00FF00) >> 8) | ((value & 0x00FF00FF) << 8);
+    value = ((value & 0xFF00FF00U) >> 8) | ((value & 0x00FF00FFU) << 8);
     return rotlFixed(value, 16U);
 #endif
 }
 
 static inline word64 ByteReverseWord64(word64 value)
 {
-#if defined(WOLF_ALLOW_BUILTIN) && defined(__GNUC_PREREQ) && __GNUC_PREREQ(4, 3)
+#if defined(WOLF_ALLOW_BUILTIN) && WOLFTPM_GNUC_PREREQ(4, 3)
     return (word64)__builtin_bswap64(value);
 #else
     return (word64)((word64)ByteReverseWord32((word32)value)) << 32 |
@@ -1465,4 +1475,4 @@ typedef uintptr_t wordptr;
     }  /* extern "C" */
 #endif
 
-#endif /* __TPM2_TYPES_H__ */
+#endif /* WOLFTPM_TPM2_TYPES_H */

@@ -120,7 +120,7 @@ static int TPM2_IoCb_SPI(TPM2_CTX* ctx, const byte* txBuf, byte* rxBuf,
 #else
 
     /* TODO: Add your platform here for HW SPI interface */
-    printf("Add your platform here for HW SPI interface\n");
+    (void)printf("Add your platform here for HW SPI interface\n");
     (void)txBuf;
     (void)rxBuf;
     (void)xferSz;
@@ -181,7 +181,7 @@ int TPM2_IoCb(TPM2_CTX* ctx, INT32 isRead, UINT32 addr,
         ret = TPM2_IoCb_Wolfhal_I2C(ctx, isRead, addr, buf, size, userCtx);
     #else
         /* TODO: Add your platform here for HW I2C interface */
-        printf("Add your platform here for HW I2C interface\n");
+        (void)printf("Add your platform here for HW I2C interface\n");
         (void)isRead;
         (void)addr;
         (void)buf;
@@ -189,38 +189,39 @@ int TPM2_IoCb(TPM2_CTX* ctx, INT32 isRead, UINT32 addr,
         (void)userCtx;
     #endif
 #else
-    if (buf == NULL || size == 0 ||
-            size > (UINT16)(sizeof(txBuf) - TPM_TIS_HEADER_SZ)) {
+    if (buf == NULL || size == 0U ||
+            size > (UINT16)(sizeof(txBuf) - (size_t)TPM_TIS_HEADER_SZ)) {
         ret = BAD_FUNC_ARG;
     }
     else {
         /* Build TPM header */
-        txBuf[1] = (addr>>16) & 0xFF;
-        txBuf[2] = (addr>>8)  & 0xFF;
-        txBuf[3] = (addr)     & 0xFF;
-        if (isRead) {
-            txBuf[0] = TPM_TIS_READ | ((size & 0xFF) - 1);
-            XMEMSET(&txBuf[TPM_TIS_HEADER_SZ], 0,
-                sizeof(txBuf) - TPM_TIS_HEADER_SZ);
+        txBuf[1] = (byte)((addr>>16) & 0xFFU);
+        txBuf[2] = (byte)((addr>>8) & 0xFFU);
+        txBuf[3] = (byte)(addr & 0xFFU);
+        if (isRead != 0) {
+            txBuf[0] = (byte)(TPM_TIS_READ | ((size & 0xFFU) - 1U));
+            (void)XMEMSET(&txBuf[TPM_TIS_HEADER_SZ], 0,
+                sizeof(txBuf) - (size_t)TPM_TIS_HEADER_SZ);
         }
         else {
-            txBuf[0] = TPM_TIS_WRITE | ((size & 0xFF) - 1);
-            XMEMCPY(&txBuf[TPM_TIS_HEADER_SZ], buf, size);
-            XMEMSET(&txBuf[TPM_TIS_HEADER_SZ + size], 0,
-                sizeof(txBuf) - TPM_TIS_HEADER_SZ - size);
+            txBuf[0] = (byte)(TPM_TIS_WRITE | ((size & 0xFFU) - 1U));
+            (void)XMEMCPY(&txBuf[TPM_TIS_HEADER_SZ], buf, size);
+            (void)XMEMSET(&txBuf[(size_t)TPM_TIS_HEADER_SZ + size], 0,
+                sizeof(txBuf) - (size_t)TPM_TIS_HEADER_SZ - size);
         }
-        XMEMSET(rxBuf, 0, sizeof(rxBuf));
+        (void)XMEMSET(rxBuf, 0, sizeof(rxBuf));
 
-        ret = TPM2_IoCb_SPI(ctx, txBuf, rxBuf, size + TPM_TIS_HEADER_SZ, userCtx);
+        ret = TPM2_IoCb_SPI(ctx, txBuf, rxBuf,
+            (UINT16)(size + (UINT16)TPM_TIS_HEADER_SZ), userCtx);
 
-        if (isRead) {
-            XMEMCPY(buf, &rxBuf[TPM_TIS_HEADER_SZ], size);
+        if (isRead != 0) {
+            (void)XMEMCPY(buf, &rxBuf[TPM_TIS_HEADER_SZ], size);
         }
     }
 #endif
 
 #ifdef WOLFTPM_DEBUG_IO
-    if (isRead) {
+    if (isRead != 0) {
         printf("Read Size %d\n", size);
         TPM2_PrintBin(buf, size);
     }

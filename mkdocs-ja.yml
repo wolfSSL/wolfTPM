@@ -57,6 +57,7 @@ nav:
       - TPM2 ラッパーヘッダーファイル: tpm2__wrap_8h.md
       - TPM2 HAL IO: tpm__io_8h.md
       - テスト: testing.md
+      - MISRA C 準拠: misra-compliance.md
       - ベンチマーク: benchmarks.md
       - SBOM とコンプライアンス: sbom-and-compliance.md
       - リリースノート: release-notes.md

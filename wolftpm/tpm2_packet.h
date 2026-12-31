@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef __TPM2_PACKET_H__
-#define __TPM2_PACKET_H__
+#ifndef WOLFTPM_TPM2_PACKET_H
+#define WOLFTPM_TPM2_PACKET_H
 
 #include <wolftpm/tpm2.h>
 
@@ -103,17 +103,16 @@ typedef struct TPM2_Packet {
 
 
 /* Send Command Wrapper */
-typedef enum CmdFlags {
-    CMD_FLAG_NONE = 0x00,
-    CMD_FLAG_ENC2 = 0x01, /* 16-bit size of first command parameter */
-    CMD_FLAG_ENC4 = 0x02, /* 32-bit size (not used) */
-    CMD_FLAG_DEC2 = 0x04, /* 16-bit size of first response parameter */
-    CMD_FLAG_DEC4 = 0x08, /* 32-bit size (not used) */
-    CMD_FLAG_AUTH_USER1 = 0x10,
-    CMD_FLAG_AUTH_USER2 = 0x20,
-    CMD_FLAG_AUTH_ADMIN = 0x40,
-    CMD_FLAG_AUTH_DUP   = 0x80,
-} CmdFlags_t;
+#define CMD_FLAG_NONE       0x00U
+#define CMD_FLAG_ENC2       0x01U /* 16-bit size of first command parameter */
+#define CMD_FLAG_ENC4       0x02U /* 32-bit size (not used) */
+#define CMD_FLAG_DEC2       0x04U /* 16-bit size of first response parameter */
+#define CMD_FLAG_DEC4       0x08U /* 32-bit size (not used) */
+#define CMD_FLAG_AUTH_USER1 0x10U
+#define CMD_FLAG_AUTH_USER2 0x20U
+#define CMD_FLAG_AUTH_ADMIN 0x40U
+#define CMD_FLAG_AUTH_DUP   0x80U
+typedef unsigned char CmdFlags_t;
 
 
 /* Command Details */
@@ -121,7 +120,7 @@ typedef struct {
     unsigned char authCnt;      /* number of authentication handles - determined at run-time */
     unsigned char inHandleCnt;  /* number of input handles - fixed */
     unsigned char outHandleCnt; /* number of output handles - fixed */
-    unsigned char flags;        /* see CmdFlags_t - fixed */
+    CmdFlags_t flags;           /* CMD_FLAG_ values - fixed */
 } CmdInfo_t;
 
 
@@ -160,8 +159,10 @@ WOLFTPM_LOCAL void TPM2_Packet_ParseU32(TPM2_Packet* packet, UINT32* data);
 WOLFTPM_LOCAL void TPM2_Packet_AppendU64(TPM2_Packet* packet, UINT64 data);
 WOLFTPM_LOCAL void TPM2_Packet_ParseU64(TPM2_Packet* packet, UINT64* data);
 WOLFTPM_LOCAL void TPM2_Packet_AppendS32(TPM2_Packet* packet, INT32 data);
-WOLFTPM_LOCAL void TPM2_Packet_AppendBytes(TPM2_Packet* packet, byte* buf, int size);
-WOLFTPM_LOCAL void TPM2_Packet_ParseBytes(TPM2_Packet* packet, byte* buf, int size);
+WOLFTPM_LOCAL void TPM2_Packet_AppendBytes(TPM2_Packet* packet,
+    const byte* buf, UINT32 size);
+WOLFTPM_LOCAL void TPM2_Packet_ParseBytes(TPM2_Packet* packet, byte* buf,
+    UINT32 size);
 #ifdef WOLFTPM_SPDM
 WOLFTPM_TEST_API int TPM2_ParseSpdmSessionInfo(TPM2_Packet* packet,
     TPML_SPDM_SESSION_INFO* sessInfo);
@@ -187,24 +188,30 @@ WOLFTPM_LOCAL void TPM2_Packet_MarkU32(TPM2_Packet* packet, int* markSz);
 WOLFTPM_LOCAL int  TPM2_Packet_PlaceU32(TPM2_Packet* packet, int markSz);
 WOLFTPM_LOCAL TPM_ST TPM2_Packet_AppendAuth(TPM2_Packet* packet, TPM2_CTX* ctx, CmdInfo_t* info);
 WOLFTPM_LOCAL void TPM2_Packet_AppendAuthCmd(TPM2_Packet* packet, TPMS_AUTH_COMMAND* authCmd);
-WOLFTPM_LOCAL void TPM2_Packet_ParseAuth(TPM2_Packet* packet, TPMS_AUTH_RESPONSE* auth);
+WOLFTPM_LOCAL void TPM2_Packet_ParseAuth(TPM2_Packet* packet, TPMS_AUTH_RESPONSE* authRsp);
 #ifdef WOLFTPM_MLDSA_VERIFY
 WOLFTPM_TEST_API void TPM2_Packet_AppendVerifiedTicket(TPM2_Packet* packet,
     TPMT_TK_VERIFIED* ticket);
 #endif
 WOLFTPM_LOCAL void TPM2_Packet_AppendPCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr);
 WOLFTPM_LOCAL void TPM2_Packet_ParsePCR(TPM2_Packet* packet, TPML_PCR_SELECTION* pcr);
-WOLFTPM_LOCAL void TPM2_Packet_AppendSymmetric(TPM2_Packet* packet, TPMT_SYM_DEF* symmetric);
+WOLFTPM_LOCAL void TPM2_Packet_AppendSymmetric(TPM2_Packet* packet,
+    const TPMT_SYM_DEF* symmetric);
 WOLFTPM_LOCAL void TPM2_Packet_ParseSymmetric(TPM2_Packet* packet, TPMT_SYM_DEF* symmetric);
-WOLFTPM_TEST_API void TPM2_Packet_AppendEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme);
+WOLFTPM_TEST_API void TPM2_Packet_AppendEccScheme(TPM2_Packet* packet,
+    const TPMT_SIG_SCHEME* scheme);
 WOLFTPM_TEST_API void TPM2_Packet_ParseEccScheme(TPM2_Packet* packet, TPMT_SIG_SCHEME* scheme);
-WOLFTPM_TEST_API void TPM2_Packet_AppendRsaScheme(TPM2_Packet* packet, TPMT_RSA_SCHEME* scheme);
+WOLFTPM_TEST_API void TPM2_Packet_AppendRsaScheme(TPM2_Packet* packet,
+    const TPMT_RSA_SCHEME* scheme);
 WOLFTPM_TEST_API void TPM2_Packet_ParseRsaScheme(TPM2_Packet* packet, TPMT_RSA_SCHEME* scheme);
-WOLFTPM_TEST_API void TPM2_Packet_AppendKeyedHashScheme(TPM2_Packet* packet, TPMT_KEYEDHASH_SCHEME* scheme);
+WOLFTPM_TEST_API void TPM2_Packet_AppendKeyedHashScheme(TPM2_Packet* packet,
+    const TPMT_KEYEDHASH_SCHEME* scheme);
 WOLFTPM_TEST_API void TPM2_Packet_ParseKeyedHashScheme(TPM2_Packet* packet, TPMT_KEYEDHASH_SCHEME* scheme);
-WOLFTPM_LOCAL void TPM2_Packet_AppendKdfScheme(TPM2_Packet* packet, TPMT_KDF_SCHEME* scheme);
+WOLFTPM_LOCAL void TPM2_Packet_AppendKdfScheme(TPM2_Packet* packet,
+    const TPMT_KDF_SCHEME* scheme);
 WOLFTPM_LOCAL void TPM2_Packet_ParseKdfScheme(TPM2_Packet* packet, TPMT_KDF_SCHEME* scheme);
-WOLFTPM_LOCAL void TPM2_Packet_AppendAsymScheme(TPM2_Packet* packet, TPMT_ASYM_SCHEME* scheme);
+WOLFTPM_LOCAL void TPM2_Packet_AppendAsymScheme(TPM2_Packet* packet,
+    const TPMT_ASYM_SCHEME* scheme);
 WOLFTPM_LOCAL void TPM2_Packet_ParseAsymScheme(TPM2_Packet* packet, TPMT_ASYM_SCHEME* scheme);
 WOLFTPM_LOCAL void TPM2_Packet_AppendEccPoint(TPM2_Packet* packet, TPMS_ECC_POINT* point);
 WOLFTPM_LOCAL void TPM2_Packet_ParseEccPoint(TPM2_Packet* packet, TPMS_ECC_POINT* point);
@@ -246,7 +253,8 @@ WOLFTPM_LOCAL TPM_RC TPM2_Packet_ParseSensitiveCreate(TPM2_Packet* packet,
     int maxSize, TPM2B_AUTH* userAuth, byte* sensData, int sensDataBufSz,
     UINT16* sensDataSize);
 #endif
-WOLFTPM_LOCAL void TPM2_Packet_AppendPublicParms(TPM2_Packet* packet, TPMI_ALG_PUBLIC type, TPMU_PUBLIC_PARMS* parameters);
+WOLFTPM_LOCAL void TPM2_Packet_AppendPublicParms(TPM2_Packet* packet,
+    TPMI_ALG_PUBLIC type, const TPMU_PUBLIC_PARMS* parameters);
 WOLFTPM_LOCAL void TPM2_Packet_ParsePublicParms(TPM2_Packet* packet, TPMI_ALG_PUBLIC type, TPMU_PUBLIC_PARMS* parameters);
 WOLFTPM_LOCAL void TPM2_Packet_AppendPublicArea(TPM2_Packet* packet, TPMT_PUBLIC* publicArea);
 WOLFTPM_TEST_API void TPM2_Packet_AppendPublic(TPM2_Packet* packet, TPM2B_PUBLIC* pub);
@@ -277,4 +285,4 @@ WOLFTPM_TEST_API int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     }  /* extern "C" */
 #endif
 
-#endif /* __TPM2_PACKET_H__ */
+#endif /* WOLFTPM_TPM2_PACKET_H */

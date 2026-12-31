@@ -88,6 +88,26 @@
 
 static int gFailures = 0;
 
+extern char** environ;
+
+/* Replaces the libc getenv() with one that returns the same buffer every
+ * time, as ISO C allows, so a caller that keeps an old result is caught. */
+char* getenv(const char* name)
+{
+    static char shared[512];
+    size_t nameSz = strlen(name);
+    char** env;
+
+    for (env = environ; env != NULL && *env != NULL; env++) {
+        if (strncmp(*env, name, nameSz) == 0 && (*env)[nameSz] == '=') {
+            strncpy(shared, *env + nameSz + 1, sizeof(shared) - 1);
+            shared[sizeof(shared) - 1] = '\0';
+            return shared;
+        }
+    }
+    return NULL;
+}
+
 static double TestNowSec(void)
 {
     struct timespec ts;
@@ -310,6 +330,42 @@ static void test_SwTpmUart_Hangup(void)
         elapsed, cpu);
 }
 
+/* Reading TPM2_SWTPM_PORT must not disturb the host already read */
+static void test_SwTpmUart_HostAndPortEnv(void)
+{
+    double elapsed = 0;
+    double cpu = 0;
+    int rc;
+
+    setenv("TPM2_SWTPM_PORT", "115200", 1);
+    rc = TestSendOverPty(TEST_RSP_DELAYED, &elapsed, &cpu);
+    unsetenv("TPM2_SWTPM_PORT");
+
+    TestCheck("host and port both set in environment", rc == TPM_RC_SUCCESS,
+        elapsed, cpu);
+}
+
+/* A host too long for the local copy is refused, not truncated */
+static void test_SwTpmUart_HostTooLong(void)
+{
+    TPM2_CTX ctx;
+    TPM2_Packet packet;
+    char longHost[300];
+    int rc;
+
+    XMEMSET(longHost, 'a', sizeof(longHost));
+    longHost[sizeof(longHost) - 1] = '\0';
+    setenv("TPM2_SWTPM_HOST", longHost, 1);
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    ctx.tcpCtx.fd = -1;
+    XMEMSET(&packet, 0, sizeof(packet));
+
+    rc = TPM2_SWTPM_SendCommand(&ctx, &packet);
+    unsetenv("TPM2_SWTPM_HOST");
+
+    TestCheck("oversized host rejected", rc == BAD_FUNC_ARG, 0, 0);
+}
+
 int main(void)
 {
     printf("SWTPM UART tests, deadline %d secs, VTIME %d\n",
@@ -318,6 +374,8 @@ int main(void)
     test_SwTpmUart_LateResponse();
     test_SwTpmUart_Timeout();
     test_SwTpmUart_Hangup();
+    test_SwTpmUart_HostAndPortEnv();
+    test_SwTpmUart_HostTooLong();
 
     if (gFailures != 0) {
         printf("SWTPM UART tests: %d failed\n", gFailures);
