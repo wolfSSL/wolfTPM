@@ -1107,6 +1107,7 @@ run_test "changeeps produced different key" \
     bash -c '! cmp -s "$TEST_TMPDIR/ek_pre.pub" "$TEST_TMPDIR/ek_post.pub"'
 
 # Owner hierarchy should be unaffected
+flush_transient
 run_test "createprimary under owner (still works after seed changes)" \
     tpm2_createprimary -C o -g sha256 -G rsa \
         -c "$TEST_TMPDIR/owner_after_change.ctx"
@@ -1142,8 +1143,13 @@ fi
 # ----------------------------------------------------------------
 hdr "PCR Allocate"
 if check_tool tpm2_pcrallocate; then
-    run_test "pcrallocate sha256+sha384" \
-        tpm2_pcrallocate sha256:all+sha384:all
+    # A bank of a hash that the TPM does not have is refused
+    PCR_BANKS="sha256:all"
+    if tpm2_getcap pcrs 2>/dev/null | grep -q sha384; then
+        PCR_BANKS="$PCR_BANKS+sha384:all"
+    fi
+    run_test "pcrallocate $PCR_BANKS" \
+        tpm2_pcrallocate "$PCR_BANKS"
 else
     skip_test "PCR_Allocate" "tpm2_pcrallocate not available"
 fi

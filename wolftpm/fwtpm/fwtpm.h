@@ -879,6 +879,7 @@ typedef struct FWTPM_Session {
     int checkTpmKey;                /* PolicyTransportSPDM bound tpmKeyName */
     TPM2B_DIGEST scKeyNameHash;     /* PolicyTransportSPDM key name hash */
 #endif
+    UINT32 timeEpochCount;          /* Time epoch of timeout, or of startTime */
 } FWTPM_Session;
 
 /* NV index slot (user NV RAM) */
@@ -1062,7 +1063,7 @@ typedef struct FWTPM_CTX {
     int restartPending;         /* A failed Startup(CLEAR) consumed the saved
                                  * state: the next one is still a Restart */
     int restartOrderly;         /* nvOrderly before that Startup */
-    int pendingClear;           /* Deferred clear (after response auth) */
+    int pendingClear;           /* Hierarchies to flush after response auth */
     int disableClear;           /* ClearControl: 1 = Clear is disabled */
     int globalNvWriteLock;      /* NV flag of an older image: GLOBALLOCK
                                  * indexes are write locked on load */
@@ -1317,6 +1318,7 @@ typedef struct FWTPM_CTX {
     UINT64 timeBaseMs;          /* Clock HAL value at the last power-on */
     int clockSafe;              /* Clock cannot repeat a reported value */
     int nvOrderly;              /* Final clean snapshot marker was committed */
+    UINT32 timeEpochCount;      /* Power-ons since FWTPM_Init: Time restarts */
 } FWTPM_CTX;
 
 /* fwTPM SPDM mode bits - used with FWTPM_CTX.spdmMode. */

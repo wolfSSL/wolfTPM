@@ -341,7 +341,7 @@ Version 184 では、`CreateLoaded`、`AC_GetCapability`、`AC_Send`、`Policy_A
 | Version 184 | 126 | 115 | 11 | 91% |
 | Version 185 | 134 | 123 | 11 | 92% |
 
-実装済みの数は、RSA、ECC、AES、およびすべての機能グループが有効 (`FWTPM_NO_ECDAA` に記載の wolfSSL オプションと `HAVE_X963_KDF` を含む) で、SPDM、PQC (Version 185 の行を除く)、およびベンダーテストコマンドが無効であることを前提としています。`WOLFSSL_PUBLIC_ECC_ADD_DBL` のない wolfSSL では、`Commit`、`EC_Ephemeral`、`ZGen_2Phase`、`ECC_Encrypt`、`ECC_Decrypt` の 5 個のコマンドが除外されます。`WOLFTPM_SPDM` を有効にすると `PolicyTransportSPDM` が加わります (実装済みのコードが 1 個増えます)。Version 185 の行には 8 個の PQC コマンドが含まれます。
+実装済みの数は、RSA、ECC、AES、およびすべての機能グループが有効 (`FWTPM_NO_ECDAA` に記載の wolfSSL オプションと `HAVE_X963_KDF` を含む) で、SPDM、PQC (Version 185 の行を除く)、およびベンダーテストコマンドが無効であることを前提としています。`WOLFSSL_PUBLIC_ECC_ADD_DBL` のない wolfSSL では、`Commit`、`EC_Ephemeral`、`ZGen_2Phase`、`ECC_Encrypt`、`ECC_Decrypt` の 5 個のコマンドが除外されます。このマクロがない場合、または `FWTPM_NO_ZGEN_2PHASE` と `FWTPM_NO_ECC_ENCRYPT` の両方を設定した場合、`ECDH_KeyGen` と `ECDH_ZGen` は同じ乗算を使用するため、共有点の x 座標のみを返し、y は空になります。`WOLFTPM_SPDM` を有効にすると `PolicyTransportSPDM` が加わります (実装済みのコードが 1 個増えます)。Version 185 の行には 8 個の PQC コマンドが含まれます。
 
 既知の制限: `TPM2_SelfTest` は最小限のスモークテストで、`TPM2_IncrementalSelfTest` はスタブです (前述のとおり)。また、保存したコンテキストは fwTPM の再起動後には使用できません (ライフサイクルのセクションを参照)。上記のコマンドカバレッジを、TCG 仕様への完全な準拠を示すものと解釈しないでください。
 

@@ -391,7 +391,8 @@ Counts are for a default build, which has neither SPDM nor the vendor test
 command, with a wolfSSL that defines `WOLFSSL_PUBLIC_ECC_ADD_DBL`,
 `WOLFSSL_PUBLIC_MP` and `HAVE_X963_KDF`. Without `WOLFSSL_PUBLIC_ECC_ADD_DBL`,
 Commit, EC\_Ephemeral, ZGen\_2Phase, ECC\_Encrypt and ECC\_Decrypt are left
-out. The v1.85 row adds the eight PQC commands. `TPM2_PolicyTransportSPDM` is
+out, and ECDH\_KeyGen and ECDH\_ZGen return only the x coordinate of the
+shared point. The v1.85 row adds the eight PQC commands. `TPM2_PolicyTransportSPDM` is
 implemented whenever `WOLFTPM_SPDM` is enabled, so that build has one more
 implemented command than the v1.84 row shows; it is not an unimplemented gap.
 
