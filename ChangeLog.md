@@ -1,61 +1,125 @@
 # Release Notes
 
-## Unreleased
+## wolfTPM Release 5.0.0 (Dec 31, 2026)
 
-* ABI change for builds that raise `MAX_RSA_KEY_BITS`: `TPM2B_PUBLIC_KEY_RSA` is sized at the RSA modulus.
-  - Added `MAX_RSA_PUB_KEY_BITS`, the largest RSA public key, signature or
-    ciphertext the structures carry. It defaults to 4096, or to
-    `MAX_RSA_KEY_BITS` when that is larger. `MAX_RSA_KEY_BITS` keeps its
-    meaning as the largest key that is created, loaded or stored.
-  - `MAX_RSA_KEY_BYTES` is the modulus size of `MAX_RSA_PUB_KEY_BITS`, no
-    longer twice the modulus of `MAX_RSA_KEY_BITS`. A buffer an application
-    sizes with it for more than one modulus (a PEM or DER encoding, for
-    example) needs its own size.
-  - The default build (`MAX_RSA_KEY_BITS` 2048) keeps every structure size.
-  - A build with `MAX_RSA_KEY_BITS` 4096 (the SLB9672, SLB9673 and SLB9678
-    options) gets smaller `TPMT_PUBLIC`, `TPM2B_PUBLIC`, `WOLFTPM2_KEY`,
-    `WOLFTPM2_KEYBLOB`, `TPMT_SIGNATURE` and `TPM2B_ENCRYPTED_SECRET`
-    structures, so applications and language bindings of such a build must be
-    rebuilt. `MAX_RSA_PUB_KEY_BITS` 2048 gives the smallest structures.
-  - A build with `MAX_RSA_KEY_BITS` below 2048 gets larger structures.
-  - Added `wolfTPM2_CheckAbi()`, which an application calls to check that it
-    was built with the structure sizes of the library.
-  - The TPM wire format is unchanged.
-* fwTPM NV state written by this release does not load in an older release.
-  - Custom NV HALs convert a format 4 journal to format 5 at the first start.
-  - RSA private keys are stored as one prime; whole keys convert at load.
-  - A build with `FWTPM_NV_FORMAT4` fails the start over a format 5 journal
-    instead of replacing it.
-* Added `--enable-compat42` (CMake `WOLFTPM_COMPAT_4_2`), off by default, which keeps the RSA structure sizes of wolfTPM 4.2.0 and writes fwTPM state that 4.2.0 can read. Select it before upgrading a fwTPM that may have to go back.
-* Reduced client code size and stack use.
-  - Shared the command prologue and the finalize-and-send code of the native
-    API in `src/tpm2.c`.
-  - `WOLFTPM_SMALL_STACK` (`--enable-smallstack`) now heap allocates the large
-    command structures and key objects of the wrapper functions.
-  - Added `WOLFTPM_NO_STRINGS` to compile out the response code and algorithm
-    name tables; see the build options.
-* Fixed `--enable-smallstack` in a build that stores RSA keys above 2048 bits or PQC keys: the packet buffers stay at their full size there, since the 1350 byte response limit made creating an RSA 4096 key fail with `TPM_RC_FAILURE`. The limits are now applied in `wolftpm/tpm2_types.h` through `WOLFTPM_SMALL_BUFFERS`.
-* Added firmware update support for the Infineon SLB9670, SLI9670 and SLM9670 (`--enable-infineon=slb9670`).
-  - `wolfTPM2_FirmwareUpgrade` sends the signed policy parameter block with
-    `TPM2_FieldUpgradeStartVendor`, then the firmware with the TPM 1.2 framed
-    `TPM_FieldUpgrade` command the boot loader requires. An update found in
-    the boot loader is resumed.
-  - `ifx_fw_extract` splits an SLB9670 `.BIN` into the manifest and data files.
-  - An SLI9670 or SLM9670 image names its part, and the update is refused when
-    that differs from the vendor string the TPM reports.
+**Summary**
 
-* Added `wolfTPM2_AllocatePCRBanks` for changing which PCR banks a TPM allocates.
-  - Added `examples/pcr/allocate` to report and re-provision the banks.
-  - Fixed the fwTPM applying the allocation immediately instead of at the next
-    `Startup(CLEAR)` per TPM 2.0 Part 3 22.5, accepting a selection that would
-    leave it with no PCR banks, ignoring the `pcrSelect` bitmap, and reporting
-    no allocated banks after a restart against an existing NV file.
-* Added native API functions for TPM 2.0 Library v1.83 and v1.84 commands:
-  `TPM2_ReadOnlyControl`, `TPM2_ECC_Encrypt`, `TPM2_ECC_Decrypt`,
-  `TPM2_PolicyCapability`, `TPM2_PolicyParameters`, `TPM2_NV_DefineSpace2` and
-  `TPM2_NV_ReadPublic2`, with the `TPM2B_NV_PUBLIC_2` structures. They are
-  built with `WOLFTPM_V185` (`--enable-v185`), each group with its own
-  `WOLFTPM_NO_*` opt-out; see the build options.
+Major release with support for more TPMs and platforms, new TPM 2.0 commands,
+lower memory use and many fixes. Most applications need no source changes.
+
+New in this release:
+
+* Client library: Infineon SLB9678 support, firmware update for the SLB9670
+  family, PikeOS and application-supplied transports, TPM 2.0 v1.83 and v1.84
+  commands, a Rust crate, and fixes for sessions and parameter encryption.
+* Firmware TPM (fwTPM): behavior much closer to the TPM 2.0 reference, file
+  storage that survives a power loss, and new ports for OP-TEE and an Arm EL2
+  monitor.
+* SPDM: the code now comes from the wolfSPDM library.
+* FIPS: support for FIPS 140-3 wolfCrypt.
+* Memory, measured on Cortex-M33 with `-Os`:
+  - fwTPM context: 64,480 bytes, was 97,208 (34% less). With ML-DSA and ML-KEM:
+    120,352 bytes, was 144,024 (16% less).
+  - Largest client stack frame with small stack: 4,192 bytes, was 10,552.
+  - New commands and checks add code: about 5% in the client library and 19% in
+    the STM32H5 fwTPM example.
+
+Upgrading the client library from 4.2.0:
+
+* If you build wolfTPM from source together with your application, a normal
+  build is all you need.
+* An installed shared library has a new version and installs next to 4.2.0.
+  Existing applications keep using the installed 4.2.0 until you rebuild them. A
+  CMake library has no version in its name, so rebuild your applications with
+  it.
+* The version is new because some structures changed size:
+  - RSA structures are smaller in builds for RSA keys above 2048 bits, to save
+    memory. `WOLFTPM2_KEY` for the SLB9672 and SLB9673 is 764 bytes, was 1,276.
+    `--enable-compat42` restores only these RSA sizes, so applications built
+    with 4.2.0 still need a rebuild to use 5.0.0.
+  - `DecodedX509`, and in some builds saved contexts and command lists, are
+    larger, for new features.
+* ECDH shared secrets are now padded to the curve size.
+
+Upgrading the firmware TPM (fwTPM) from 4.2.0, if you run `fwtpm_server` or
+build the fwTPM into a product:
+
+* 5.0.0 loads the keys and data that 4.2.0 saved, and saves them in a new,
+  smaller format. 4.2.0 cannot read all of it, so going back can lose keys.
+* If you may want to go back, build the fwTPM with `--enable-compat42` before
+  you upgrade (`-DWOLFTPM_COMPAT_4_2=yes` with CMake):
+  - It keeps the 4.2.0 format, but uses more memory, and custom NV storage has
+    no power-loss protection.
+  - External NV indexes and Read-Only mode are lost in 4.2.0 even so.
+* A damaged state file or a missing key file now stops the start, instead of
+  creating a new TPM identity.
+
+**Detail: client library and fwTPM**
+
+* SPDM from wolfSPDM. For `--enable-spdm` in a git checkout, run
+  `git submodule update --init` (PRs #617, #670, #708)
+* FIPS 140-3: use salted sessions or auth values of at least 112 bits (PRs #700,
+  #712, #721)
+* Smaller stack use and optional name tables, `WOLFTPM_NO_STRINGS` (PR #610)
+* Examples: `-aes` and `-xor` now encrypt, and `seal_nv` enforces its PCR policy
+  for the owner too (PRs #607, #614, #633, #662, #665, #679, #707)
+* Manual in `docs/`, CMake options for v1.85 and PQC, SBOM targets, Coverity and
+  MISRA C fixes, and CI (PRs #612, #615, #616, #626, #635, #636, #637, #639,
+  #645, #658, #681, #683, #701, #705, #711, #719, #720, #726, #727, #730)
+* Not tested on hardware for this release: SLB9672, SLB9673 and TPMs over I2C
+
+**Detail: client library**
+
+* TPMs, platforms and commands (PRs #442, #594, #602, #607, #611, #623, #628,
+  #638, #657, #680, #684, #690, #694, #719)
+* Structure sizes, and `wolfTPM2_CheckAbi()` to compare them (PRs #646, #656,
+  #693, #726)
+* Changed behavior
+  - `wolfTPM2_PCRGetDigest` hashes each PCR once in ascending order, and
+    `wolfTPM2_StartSession` keeps a session set in slot 0 (PR #678)
+  - Direct `TPM2_` calls that use a key without authorization, such as
+    `TPM2_RSA_Encrypt`, need the key Name in slot 0 when a session encrypts
+    (PR #678)
+  - `wolfTPM2_ChangeAuthKey` refuses a persistent key, and more invalid
+    arguments return `BAD_FUNC_ARG` (PRs #666, #672, #682, #725)
+  - `wolfTPM2_Cleanup` sends no `TPM2_Shutdown` through the Linux kernel driver
+    (PR #698), and the wolfHAL header is now `wolfHAL_board.h` (PR #587)
+* Fixes
+  - Some secrets were sent or returned in the clear although an encrypting
+    session was set (PRs #642, #678)
+  - Password and authValue policies had no effect on a session already set
+    (PR #725)
+  - `wolfTPM2_SignHash` signed only 32 bytes of the digest with an imported
+    P-384 or P-521 key without a scheme (PR #731)
+  - `TPM2_GetNonce` could deadlock with the crypto callback. Builds with threads
+    but without thread-local storage still can (PR #731)
+  - Other fixes (PRs #607, #618, #619, #620, #621, #630, #631, #634, #644, #660,
+    #689, #704, #707, #718, #722)
+
+**Detail: firmware TPM (fwTPM)**
+
+* Ports, commands and storage (PRs #594, #623, #659, #669, #674, #682, #687,
+  #692, #693, #696, #697, #698, #703, #706)
+* Changed behavior
+  - The server needs permission to create files next to the state file
+    (PRs #685, #687)
+  - Custom integrations: `get_integrity_key` gets the buffer size in `keySz` and
+    its errors stop the start. Call `FWTPM_Clock_Update` every second if you do
+    not use the server loop. More than four NV indexes of 2048 bytes need
+    `FWTPM_FULL_POOLS` (PRs #656, #677, #691, #693)
+  - Malformed commands, unsuitable key templates and weak Hash-ML-DSA pre-hashes
+    are refused, and `TPM2_PCR_Allocate` takes effect at the next reset
+    (PRs #607, #627, #677, #699, #717)
+  - Error codes can carry a handle, parameter or session number, and the
+    simulator cancel signals changed (PRs #677, #685, #686, #688, #696)
+* Fixes that affect the fwTPM in 4.0.0 to 4.2.0
+  - RSASSA with SHA-512 had a stack buffer overrun of 10 bytes (PR #655)
+  - Policy sessions with an empty HMAC were accepted without the authValue, or
+    when bound or salted (PRs #641, #724)
+  - `TPM2_LoadExternal` accepted private keys marked `fixedTPM`, `fixedParent`
+    or `restricted` (PR #723)
+* Other fixes and alignment with the TPM 2.0 reference (PRs #613, #622, #629,
+  #632, #640, #643, #661, #664, #665, #668, #676, #715, #725, #729)
 
 ## wolfTPM Release 4.2.0 (Sep 14, 2026)
 
