@@ -9930,6 +9930,8 @@ static void test_TPM2_BrainpoolCurveMapping(void)
     AssertIntEQ(TPM2_GetCurveSize(TPM_ECC_BP_P256_R1), 32);
     AssertIntEQ(TPM2_GetCurveSize(TPM_ECC_BP_P384_R1), 48);
     AssertIntEQ(TPM2_GetCurveSize(TPM_ECC_BP_P512_R1), 64);
+    AssertIntEQ(TPM2_GetCurveSize(TPM_ECC_CURVE_25519), 32);
+    AssertIntEQ(TPM2_GetCurveSize(TPM_ECC_CURVE_448), 56);
 
     /* TPM2_GetCurveHashAlg pairs the digest strength to the curve size,
      * per TCG recommended combinations. */

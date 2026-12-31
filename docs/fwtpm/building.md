@@ -273,6 +273,7 @@ These macros use wolfCrypt's existing compile-time options to control which cryp
 | `HAVE_ECC384` | defined | Enables P-384 curve support |
 | `HAVE_ECC521` or `HAVE_ALL_CURVES` | build-dependent | Enables P-521 when `MAX_ECC_KEY_BITS >= 521` provides 66-byte TPM ECC fields |
 | `ECC_MIN_KEY_SZ` | wolfCrypt-defined | Excludes smaller curves from `ECC_Parameters` and `TPM_CAP_ECC_CURVES` |
+| `HAVE_CURVE25519` | not defined | Enables X25519 key exchange on `TPM_ECC_CURVE_25519`. Set by the wolfSSL option `--enable-curve25519`. Not used in a FIPS build |
 | `NO_AES` | not defined | Excludes `EncryptDecrypt`, `EncryptDecrypt2`, AES parameter encryption |
 | `WOLFSSL_SHA384` | defined | Enables SHA-384 PCR bank |
 
@@ -293,6 +294,7 @@ These fwTPM-specific macros disable entire groups of TPM 2.0 functionality to re
 | `FWTPM_NO_PARAM_ENC` | not defined | Command and response parameter (XOR and AES-CFB) encryption support in sessions |
 | `FWTPM_NO_KEY_MIGRATION` | not defined | `Import`, `Duplicate`, `Rewrap` |
 | `FWTPM_NO_ECDH` | not defined | `ECDH_KeyGen`, `ECDH_ZGen`, `EC_Ephemeral`, `ZGen_2Phase`, `ECC_Parameters` (ECDSA sign and verify retained), plus the `ecEphemeral*` commit state in `FWTPM_CTX` |
+| `FWTPM_NO_X25519` | not defined | Keys on `TPM_ECC_CURVE_25519`. Removes no command. `FWTPM_NO_ECDH` removes them too |
 | `FWTPM_NO_HASH_CMDS` | not defined | `Hash`, `HMAC`, `HMAC_Start`, `HashSequenceStart`, `SequenceUpdate`, `SequenceComplete`, `EventSequenceComplete`, and the `FWTPM_CTX` hash-sequence slots |
 | `FWTPM_NO_CONTEXT` | not defined | `ContextSave`, `ContextLoad` (`FlushContext` retained), plus the per-boot context protection key and saved-context replay list in `FWTPM_CTX` |
 | `FWTPM_NO_SYM_ENCRYPT` | not defined | `EncryptDecrypt`, `EncryptDecrypt2` |

@@ -1726,6 +1726,8 @@ static UINT16 test_ecc_curve_bits(UINT16 curve)
             return 384;
         case TPM_ECC_NIST_P521:
             return 521;
+        case TPM_ECC_CURVE_25519:
+            return 256;
         default:
             return 0;
     }
@@ -1756,8 +1758,16 @@ static void check_ecc_parameters(FWTPM_CTX* ctx, UINT16 curve)
     pos += 2;
     keyBytes = (keyBits + 7) / 8;
 
-    AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_NULL); /* kdf */
-    pos += 2;
+    if (curve == TPM_ECC_CURVE_25519) {
+        AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_KDF1_SP800_56A);
+        pos += 2;
+        AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_SHA256);
+        pos += 2;
+    }
+    else {
+        AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_NULL); /* kdf */
+        pos += 2;
+    }
     AssertIntEQ(GetU16BE(gRsp + pos), TPM_ALG_NULL); /* sign */
     pos += 2;
 
@@ -1798,8 +1808,8 @@ static void check_ecc_parameters(FWTPM_CTX* ctx, UINT16 curve)
 static void test_fwtpm_getcap_ecc_curves(void)
 {
     FWTPM_CTX ctx;
-    UINT16 expected[3];
-    UINT16 actual[3];
+    UINT16 expected[4];
+    UINT16 actual[4];
     UINT32 property;
     byte moreData;
     int expectedCount = 0;
@@ -1836,15 +1846,18 @@ static void test_fwtpm_getcap_ecc_curves(void)
         }
     }
 #endif
+#ifdef FWTPM_HAVE_X25519
+    expected[expectedCount++] = TPM_ECC_CURVE_25519;
+#endif
 
     XMEMSET(&ctx, 0, sizeof(ctx));
     AssertIntEQ(fwtpm_test_startup(&ctx), 0);
 
-    count = getcap_ecc_curves(&ctx, 0, 0, actual, 3, &moreData);
+    count = getcap_ecc_curves(&ctx, 0, 0, actual, 4, &moreData);
     AssertIntEQ(count, 0);
     AssertIntEQ(moreData, expectedCount > 0);
 
-    count = getcap_ecc_curves(&ctx, 0, 3, actual, 3, &moreData);
+    count = getcap_ecc_curves(&ctx, 0, 4, actual, 4, &moreData);
     AssertIntEQ(count, expectedCount);
     AssertIntEQ(moreData, 0);
     for (i = 0; i < expectedCount; i++) {
@@ -1856,14 +1869,14 @@ static void test_fwtpm_getcap_ecc_curves(void)
 
     property = 0;
     for (i = 0; i < expectedCount; i++) {
-        count = getcap_ecc_curves(&ctx, property, 1, actual, 3,
+        count = getcap_ecc_curves(&ctx, property, 1, actual, 4,
             &moreData);
         AssertIntEQ(count, 1);
         AssertIntEQ(actual[0], expected[i]);
         AssertIntEQ(moreData, i + 1 < expectedCount);
         property = (UINT32)actual[0] + 1u;
     }
-    count = getcap_ecc_curves(&ctx, property, 1, actual, 3, &moreData);
+    count = getcap_ecc_curves(&ctx, property, 1, actual, 4, &moreData);
     AssertIntEQ(count, 0);
     AssertIntEQ(moreData, 0);
 
@@ -23432,6 +23445,25 @@ static void test_fwtpm_wrap_private_auth_padding(void)
     fwtpm_pass("Private blob authValue padding:", 0);
 }
 
+#if defined(FWTPM_HAVE_X25519) || \
+    (!defined(FWTPM_NO_KEY_MIGRATION) && !defined(FWTPM_NO_POLICY))
+/* objectPublic with its size prefix and the Duplicate / Import outputs */
+typedef struct DupBlob {
+    byte pub[640];
+    UINT16 pubSz;
+    byte encKey[32];
+    UINT16 encKeySz;
+    byte dup[1024];
+    UINT16 dupSz;
+    byte seed[640];
+    UINT16 seedSz;
+    byte priv[sizeof(TPM2B_PRIVATE)];
+    UINT16 privSz;
+} DupBlob;
+static DupBlob gDup;
+
+#endif
+
 #if !defined(FWTPM_NO_KEY_MIGRATION) && !defined(FWTPM_NO_POLICY)
 static TPM_RC SendDuplicateCmd(FWTPM_CTX* ctx, UINT32 objH,
     UINT32 newParentH, UINT32 sessH, UINT16 symAlg)
@@ -23590,21 +23622,6 @@ static const byte gDupInnerKey[32] = {
     0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
     0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f
 };
-
-/* objectPublic with its size prefix and the Duplicate / Import outputs */
-typedef struct DupBlob {
-    byte pub[640];
-    UINT16 pubSz;
-    byte encKey[32];
-    UINT16 encKeySz;
-    byte dup[1024];
-    UINT16 dupSz;
-    byte seed[640];
-    UINT16 seedSz;
-    byte priv[sizeof(TPM2B_PRIVATE)];
-    UINT16 privSz;
-} DupBlob;
-static DupBlob gDup;
 
 /* An object that may be duplicated: fixedTPM and fixedParent clear,
  * authValue gDupAuth and authPolicy PolicyCommandCode(TPM_CC_Duplicate).
@@ -48768,6 +48785,789 @@ static void test_fwtpm_unknown_name_alg_load(void)
 }
 #endif /* HAVE_ECC */
 
+#ifdef FWTPM_HAVE_X25519
+/* userWithAuth | decrypt, with sensitiveDataOrigin for a generated key */
+#define X25519_ATTR_EXT  0x00020040
+#define X25519_ATTR_GEN  0x00020060
+
+/* RFC 7748 Section 6.1 */
+static const byte gX25519PrivA[32] = {
+    0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d,
+    0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
+    0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a,
+    0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a
+};
+static const byte gX25519PubA[32] = {
+    0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54,
+    0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a,
+    0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4,
+    0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a
+};
+static const byte gX25519PubB[32] = {
+    0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4,
+    0xd3, 0x5b, 0x61, 0xc2, 0xec, 0xe4, 0x35, 0x37,
+    0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78, 0x67, 0x4d,
+    0xad, 0xfc, 0x7e, 0x14, 0x6f, 0x88, 0x2b, 0x4f
+};
+static const byte gX25519Z[32] = {
+    0x4a, 0x5d, 0x9d, 0x5b, 0xa4, 0xce, 0x2d, 0xe1,
+    0x72, 0x8e, 0x3b, 0xf4, 0x80, 0x35, 0x0f, 0x25,
+    0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33,
+    0x76, 0xf0, 0x9b, 0x3c, 0x1e, 0x16, 0x17, 0x42
+};
+
+typedef struct X25519Template {
+    UINT32 attributes;
+    UINT16 symmetric;
+    UINT16 scheme;
+    UINT16 kdf;
+    const byte* data;       /* inSensitive.data */
+    UINT16 dataSz;
+    const byte* x;          /* unique.x */
+    UINT16 xSz;
+    UINT16 ySz;             /* unique.y, all zero */
+    UINT16 extra;           /* zero bytes after unique.y */
+} X25519Template;
+
+static void X25519DefaultTemplate(X25519Template* t)
+{
+    memset(t, 0, sizeof(*t));
+    t->attributes = X25519_ATTR_GEN;
+    t->symmetric = TPM_ALG_NULL;
+    t->scheme = TPM_ALG_ECDH;
+    t->kdf = TPM_ALG_NULL;
+}
+
+/* Append a TPM2B_PUBLIC whose authPolicy allows TPM2_Duplicate */
+static int X25519AppendPublic(int pos, const X25519Template* t)
+{
+    byte policyIn[WC_SHA256_DIGEST_SIZE + 8];
+    int pubStart = pos;
+
+    memset(policyIn, 0, sizeof(policyIn));
+    PutU32BE(policyIn + WC_SHA256_DIGEST_SIZE, TPM_CC_PolicyCommandCode);
+    PutU32BE(policyIn + WC_SHA256_DIGEST_SIZE + 4, TPM_CC_Duplicate);
+
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_ECC); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, t->attributes); pos += 4;
+    PutU16BE(gCmd + pos, WC_SHA256_DIGEST_SIZE); pos += 2;
+    AssertIntEQ(wc_Sha256Hash(policyIn, sizeof(policyIn), gCmd + pos), 0);
+    pos += WC_SHA256_DIGEST_SIZE;
+    PutU16BE(gCmd + pos, t->symmetric); pos += 2;
+    if (t->symmetric != TPM_ALG_NULL) {
+        PutU16BE(gCmd + pos, 128); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_CFB); pos += 2;
+    }
+    PutU16BE(gCmd + pos, t->scheme); pos += 2;
+    if (t->scheme != TPM_ALG_NULL) {
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    }
+    PutU16BE(gCmd + pos, TPM_ECC_CURVE_25519); pos += 2;
+    PutU16BE(gCmd + pos, t->kdf); pos += 2;
+    if (t->kdf != TPM_ALG_NULL) {
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    }
+    PutU16BE(gCmd + pos, t->xSz); pos += 2;
+    if (t->xSz > 0) {
+        memcpy(gCmd + pos, t->x, t->xSz); pos += t->xSz;
+    }
+    PutU16BE(gCmd + pos, t->ySz); pos += 2;
+    memset(gCmd + pos, 0, t->ySz + t->extra); pos += t->ySz + t->extra;
+    PutU16BE(gCmd + pubStart, (UINT16)(pos - pubStart - 2));
+    return pos;
+}
+
+/* CreatePrimary, Create or CreateLoaded. outPublic and outPrivate go to blob
+ * and the handle, for the commands that return one, to *handle. */
+static TPM_RC X25519Create(FWTPM_CTX* ctx, UINT32 cc, UINT32 parentH,
+    const X25519Template* t, DupBlob* blob, UINT32* handle)
+{
+    int pos, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, cc);
+    PutU32BE(gCmd + pos, parentH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, (UINT16)(4 + t->dataSz)); pos += 2;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* userAuth */
+    PutU16BE(gCmd + pos, t->dataSz); pos += 2;
+    if (t->dataSz > 0) {
+        memcpy(gCmd + pos, t->data, t->dataSz); pos += t->dataSz;
+    }
+    pos = X25519AppendPublic(pos, t);
+    if (cc != TPM_CC_CreateLoaded) {
+        PutU16BE(gCmd + pos, 0); pos += 2; /* outsideInfo */
+        PutU32BE(gCmd + pos, 0); pos += 4; /* creationPCR */
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) != TPM_RC_SUCCESS) {
+        return GetRspRC(gRsp);
+    }
+    pos = TPM2_HEADER_SIZE + 4;
+    if (cc != TPM_CC_Create) {
+        *handle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+        pos += 4;
+    }
+    if (cc != TPM_CC_CreatePrimary) {
+        blob->privSz = GetU16BE(gRsp + pos); pos += 2;
+        AssertTrue(blob->privSz <= sizeof(blob->priv));
+        memcpy(blob->priv, gRsp + pos, blob->privSz); pos += blob->privSz;
+    }
+    blob->pubSz = (UINT16)(2 + GetU16BE(gRsp + pos));
+    AssertTrue(blob->pubSz <= sizeof(blob->pub));
+    memcpy(blob->pub, gRsp + pos, blob->pubSz);
+    return TPM_RC_SUCCESS;
+}
+
+/* LoadExternal, public only when d is NULL */
+static TPM_RC X25519LoadExternal(FWTPM_CTX* ctx, const X25519Template* t,
+    const byte* d, UINT16 dSz, UINT32* handle)
+{
+    int pos, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    if (d == NULL) {
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    else {
+        PutU16BE(gCmd + pos, (UINT16)(8 + dSz)); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_ECC); pos += 2;
+        PutU16BE(gCmd + pos, 0); pos += 2; /* authValue */
+        PutU16BE(gCmd + pos, 0); pos += 2; /* seedValue */
+        PutU16BE(gCmd + pos, dSz); pos += 2;
+        memcpy(gCmd + pos, d, dSz); pos += dSz;
+    }
+    pos = X25519AppendPublic(pos, t);
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        *handle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    }
+    return GetRspRC(gRsp);
+}
+
+/* Read a TPM2B_ECC_POINT with a 32-byte x and an empty y */
+static int X25519ReadPoint(int pos, byte* x)
+{
+    AssertIntEQ(GetU16BE(gRsp + pos), 36); pos += 2;
+    AssertIntEQ(GetU16BE(gRsp + pos), 32); pos += 2;
+    memcpy(x, gRsp + pos, 32); pos += 32;
+    AssertIntEQ(GetU16BE(gRsp + pos), 0); pos += 2;
+    return pos;
+}
+
+static TPM_RC X25519KeyGen(FWTPM_CTX* ctx, UINT32 keyH, byte* z, byte* eph)
+{
+    int pos, rspSize = 0;
+
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ECDH_KeyGen);
+    PutU32BE(gCmd + 10, keyH);
+    FWTPM_ProcessCommand(ctx, gCmd, 14, gRsp, &rspSize, 0);
+    if (GetRspRC(gRsp) == TPM_RC_SUCCESS) {
+        pos = X25519ReadPoint(TPM2_HEADER_SIZE, z);
+        pos = X25519ReadPoint(pos, eph);
+        AssertIntEQ(pos, rspSize);
+    }
+    return GetRspRC(gRsp);
+}
+
+/* The TPM agrees with itself, and with wolfCrypt holding the peer key */
+static void X25519CheckUse(FWTPM_CTX* ctx, UINT32 keyH, const byte* pubX)
+{
+    curve25519_key peer, ours;
+    byte z[32], z2[32], eph[32], peerX[32];
+    word32 sz = sizeof(peerX);
+
+    AssertIntEQ(X25519KeyGen(ctx, keyH, z, eph), TPM_RC_SUCCESS);
+    AssertIntEQ(SendEcdhZGen(ctx, keyH, eph, 32, eph, 0), TPM_RC_SUCCESS);
+    X25519ReadPoint(TPM2_HEADER_SIZE + 4, z2);
+    AssertIntEQ(memcmp(z, z2, sizeof(z)), 0);
+
+    AssertIntEQ(wc_curve25519_init(&peer), 0);
+    AssertIntEQ(wc_curve25519_init(&ours), 0);
+#ifdef WOLFSSL_CURVE25519_BLINDING
+    AssertIntEQ(wc_curve25519_set_rng(&peer, &ctx->rng), 0);
+#endif
+    AssertIntEQ(wc_curve25519_make_key(&ctx->rng, 32, &peer), 0);
+    AssertIntEQ(wc_curve25519_export_public_ex(&peer, peerX, &sz,
+        EC25519_LITTLE_ENDIAN), 0);
+    AssertIntEQ(wc_curve25519_import_public_ex(pubX, 32, &ours,
+        EC25519_LITTLE_ENDIAN), 0);
+    sz = sizeof(z);
+    AssertIntEQ(wc_curve25519_shared_secret_ex(&peer, &ours, z, &sz,
+        EC25519_LITTLE_ENDIAN), 0);
+    AssertIntEQ(SendEcdhZGen(ctx, keyH, peerX, 32, peerX, 0),
+        TPM_RC_SUCCESS);
+    X25519ReadPoint(TPM2_HEADER_SIZE + 4, z2);
+    AssertIntEQ(memcmp(z, z2, sizeof(z)), 0);
+    wc_curve25519_free(&peer);
+    wc_curve25519_free(&ours);
+}
+
+/* unique.x of a TPM2B_PUBLIC, which ends in x and an empty y */
+static const byte* X25519BlobX(const DupBlob* blob)
+{
+    AssertTrue(blob->pubSz > 36 && blob->pubSz <= sizeof(blob->pub));
+    AssertIntEQ(GetU16BE(blob->pub + blob->pubSz - 36), 32);
+    AssertIntEQ(GetU16BE(blob->pub + blob->pubSz - 2), 0);
+    return blob->pub + blob->pubSz - 34;
+}
+
+/* RFC 7748 Section 6.1 through LoadExternal and ECDH_ZGen, and the peers and
+ * keys that are refused */
+static void test_fwtpm_x25519_vectors(void)
+{
+    FWTPM_CTX ctx;
+    X25519Template t;
+    UINT32 keyH = 0;
+    byte z[32], x[33];
+    byte big[MAX_ECC_KEY_BYTES + 1];
+    int pos, rspSize = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    X25519DefaultTemplate(&t);
+    t.attributes = X25519_ATTR_EXT;
+    t.x = gX25519PubA;
+    t.xSz = 32;
+
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, gX25519PrivA, 32, &keyH),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, gX25519PubB, 32, x, 0),
+        TPM_RC_SUCCESS);
+    X25519ReadPoint(TPM2_HEADER_SIZE + 4, z);
+    AssertIntEQ(memcmp(z, gX25519Z, sizeof(z)), 0);
+
+    /* The top bit of the peer is ignored */
+    memcpy(x, gX25519PubB, 32);
+    x[31] |= 0x80;
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 32, x, 0), TPM_RC_SUCCESS);
+    X25519ReadPoint(TPM2_HEADER_SIZE + 4, z);
+    AssertIntEQ(memcmp(z, gX25519Z, sizeof(z)), 0);
+
+    /* 9 and p + 9 are the same peer, the base point */
+    memset(x, 0, sizeof(x));
+    x[0] = 9;
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 32, x, 0), TPM_RC_SUCCESS);
+    X25519ReadPoint(TPM2_HEADER_SIZE + 4, z);
+    AssertIntEQ(memcmp(z, gX25519PubA, sizeof(z)), 0);
+    memset(x, 0xFF, sizeof(x));
+    x[0] = 0xED + 9;
+    x[31] = 0x7F;
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 32, x, 0), TPM_RC_SUCCESS);
+    X25519ReadPoint(TPM2_HEADER_SIZE + 4, z);
+    AssertIntEQ(memcmp(z, gX25519PubA, sizeof(z)), 0);
+    /* p + 1 is the low order point 1 */
+    x[0] = 0xED + 1;
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 32, x, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+
+    /* Low order points 0 and 1, wrong sizes and a y coordinate */
+    memset(x, 0, sizeof(x));
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 32, x, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+    x[0] = 1;
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 32, x, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, gX25519PubB, 31, x, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, gX25519PubB, 32, x, 1),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendEcdhZGen(&ctx, keyH, x, 0, x, 0),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_1);
+
+    /* The size of the TPM2B_ECC_POINT does not match its contents */
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ECDH_ZGen);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 35); pos += 2;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, gX25519PubB, 32); pos += 32;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp) & 0xBF, TPM_RC_SIZE);
+    FlushHandle(&ctx, keyH);
+
+    /* The private key belongs to the public one with its top bit set too */
+    memcpy(x, gX25519PubA, 32);
+    x[31] |= 0x80;
+    t.x = x;
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, gX25519PrivA, 32, &keyH),
+        TPM_RC_SUCCESS);
+    FlushHandle(&ctx, keyH);
+    t.x = gX25519PubA;
+
+    /* A scalar of another key, or one that is not 32 bytes */
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, gX25519Z, 32, &keyH),
+        TPM_RC_BINDING);
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, gX25519PrivA, 31, &keyH),
+        TPM_RC_KEY_SIZE);
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, gX25519PrivA, 0, &keyH),
+        TPM_RC_KEY_SIZE);
+
+    /* A public key alone: KeyGen works and ZGen has no private key */
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(X25519KeyGen(&ctx, keyH, z, x), TPM_RC_SUCCESS);
+    AssertIntNE(SendEcdhZGen(&ctx, keyH, gX25519PubB, 32, x, 0),
+        TPM_RC_SUCCESS);
+    FlushHandle(&ctx, keyH);
+    t.xSz = 31;
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_2);
+    /* So is a public area with a byte after y */
+    t.xSz = 32;
+    t.extra = 1;
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+    t.extra = 0;
+
+    /* unique.y one byte over its buffer */
+    t.ySz = (UINT16)(MAX_ECC_KEY_BYTES + 1);
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+    t.ySz = 0;
+
+    /* A complete area with an unsupported cipher is not a size error */
+    t.symmetric = 0x0013; /* TPM_ALG_SM4 */
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2);
+    t.symmetric = TPM_ALG_NULL;
+
+    /* An x too long for its buffer is refused and not cut to size */
+    memset(big, 0, sizeof(big));
+    memcpy(big, gX25519PubA, 32);
+    t.x = big;
+    t.xSz = sizeof(big);
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_SIZE | TPM_RC_P | TPM_RC_2);
+    memset(x, 0, sizeof(x));
+    t.x = x;
+    t.xSz = 32;
+    AssertIntEQ(X25519LoadExternal(&ctx, &t, NULL, 0, &keyH),
+        TPM_RC_ECC_POINT | TPM_RC_P | TPM_RC_2);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("X25519 RFC 7748 vectors:", 0);
+}
+
+#if !defined(FWTPM_NO_KEY_MIGRATION) && !defined(FWTPM_NO_POLICY)
+/* A key is usable after each way of creating, saving and moving it */
+static void test_fwtpm_x25519_roundtrips(void)
+{
+    static const int modes[] = {
+        0, DUP_INNER_CALLER, DUP_OUTER, DUP_INNER_TPM | DUP_OUTER
+    };
+#ifndef FWTPM_NO_NV
+    const UINT32 persistH = PERSISTENT_FIRST + 0x25;
+#endif
+    FWTPM_CTX ctx;
+    X25519Template t;
+    UINT32 parentH, keyH = 0, newH = 0;
+    byte x[32], handles[8];
+    int i, authRspSz = 0;
+#ifndef FWTPM_NO_CONTEXT
+    static byte saved[MAX_CONTEXT_SIZE];
+    int pos, savedSz, rspSize = 0;
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    X25519DefaultTemplate(&t);
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(parentH, 0);
+
+    /* Create and Load */
+    AssertIntEQ(X25519Create(&ctx, TPM_CC_Create, parentH, &t, &gDup, NULL),
+        TPM_RC_SUCCESS);
+    keyH = DupLoad(&ctx, parentH, &gDup);
+    X25519CheckUse(&ctx, keyH, X25519BlobX(&gDup));
+    FlushHandle(&ctx, keyH);
+
+    /* CreateLoaded, and its outPrivate */
+    AssertIntEQ(X25519Create(&ctx, TPM_CC_CreateLoaded, parentH, &t, &gDup,
+        &keyH), TPM_RC_SUCCESS);
+    memcpy(x, X25519BlobX(&gDup), sizeof(x));
+    X25519CheckUse(&ctx, keyH, x);
+    newH = DupLoad(&ctx, parentH, &gDup);
+    X25519CheckUse(&ctx, newH, x);
+    FlushHandle(&ctx, newH);
+
+    /* ObjectChangeAuth: the new private area holds the same key */
+    PutU32BE(handles, keyH);
+    PutU32BE(handles + 4, parentH);
+    i = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ObjectChangeAuth);
+    memcpy(gCmd + i, handles, sizeof(handles)); i += (int)sizeof(handles);
+    i = AppendPwAuth(gCmd, i, NULL, 0);
+    PutU16BE(gCmd + i, 0); i += 2; /* newAuth */
+    PutU32BE(gCmd + 2, (UINT32)i);
+    FWTPM_ProcessCommand(&ctx, gCmd, i, gRsp, &authRspSz, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    gDup.privSz = GetU16BE(gRsp + TPM2_HEADER_SIZE + 4);
+    AssertTrue(gDup.privSz <= sizeof(gDup.priv));
+    memcpy(gDup.priv, gRsp + TPM2_HEADER_SIZE + 6, gDup.privSz);
+    newH = DupLoad(&ctx, parentH, &gDup);
+    X25519CheckUse(&ctx, newH, x);
+    FlushHandle(&ctx, newH);
+
+    /* Duplicate, Import and Load */
+    for (i = 0; i < (int)(sizeof(modes) / sizeof(modes[0])); i++) {
+        const byte* key = gDupInnerKey;
+        UINT16 keySz = (modes[i] & DUP_INNER_CALLER) ? 16 : 0;
+        UINT16 sym = (modes[i] & (DUP_INNER_CALLER | DUP_INNER_TPM)) ?
+            TPM_ALG_AES : TPM_ALG_NULL;
+
+        AssertIntEQ(DupSend(&ctx, keyH, (modes[i] & DUP_OUTER) ? parentH :
+            (TPM_HANDLE)TPM_RH_NULL, key, keySz, sym, 128, &gDup),
+            TPM_RC_SUCCESS);
+        if (modes[i] & DUP_INNER_TPM) {
+            key = gDup.encKey;
+            keySz = gDup.encKeySz;
+        }
+        AssertIntEQ(DupImport(&ctx, parentH, key, keySz, sym, 128, &gDup),
+            TPM_RC_SUCCESS);
+        newH = DupLoad(&ctx, parentH, &gDup);
+        X25519CheckUse(&ctx, newH, x);
+        FlushHandle(&ctx, newH);
+    }
+
+    /* A duplicate with another scalar is refused */
+    AssertIntEQ(DupSend(&ctx, keyH, TPM_RH_NULL, NULL, 0, TPM_ALG_NULL, 0,
+        &gDup), TPM_RC_SUCCESS);
+    gDup.dup[gDup.dupSz - 16] ^= 1;
+    AssertIntEQ(DupImport(&ctx, parentH, NULL, 0, TPM_ALG_NULL, 0, &gDup) &
+        0xBF, TPM_RC_BINDING);
+
+#ifndef FWTPM_NO_CONTEXT
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, keyH);
+    FWTPM_ProcessCommand(&ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    savedSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(savedSz, (int)sizeof(saved));
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, savedSz);
+    FlushHandle(&ctx, keyH);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+    memcpy(gCmd + pos, saved, savedSz); pos += savedSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    X25519CheckUse(&ctx, keyH, x);
+#endif
+
+#ifndef FWTPM_NO_NV
+    /* A persistent key comes back after a restart */
+    AssertIntEQ(SendEvictControl(&ctx, TPM_RH_OWNER, keyH, persistH),
+        TPM_RC_SUCCESS);
+    X25519CheckUse(&ctx, persistH, x);
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    X25519CheckUse(&ctx, persistH, x);
+
+    /* A record on another curve the build does not have is kept, and an X25519
+     * record without a 32-byte scalar is skipped at startup */
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx.persistent[i].used && ctx.persistent[i].handle == persistH) {
+            break;
+        }
+    }
+    AssertTrue(i < FWTPM_MAX_PERSISTENT);
+    ctx.persistent[i].pub.parameters.eccDetail.curveID = TPM_ECC_CURVE_448;
+    AssertIntEQ(FWTPM_NV_SavePersistent(&ctx, i), TPM_RC_SUCCESS);
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_ReadPublic, &persistH, 1, 0,
+        NULL, 0, NULL, 0), TPM_RC_SUCCESS);
+    for (i = 0; i < FWTPM_MAX_PERSISTENT; i++) {
+        if (ctx.persistent[i].used && ctx.persistent[i].handle == persistH) {
+            break;
+        }
+    }
+    AssertTrue(i < FWTPM_MAX_PERSISTENT);
+    ctx.persistent[i].pub.parameters.eccDetail.curveID = TPM_ECC_CURVE_25519;
+    ctx.persistent[i].privKeySize = 31;
+    AssertIntEQ(FWTPM_NV_SavePersistent(&ctx, i), TPM_RC_SUCCESS);
+    FWTPM_Cleanup(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_ReadPublic, &persistH, 1, 0,
+        NULL, 0, NULL, 0) & 0xBF, TPM_RC_HANDLE);
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("X25519 create, load, move and persist:", 0);
+}
+#endif /* !FWTPM_NO_KEY_MIGRATION && !FWTPM_NO_POLICY */
+
+/* The template and the sensitive data select the primary key, which the
+ * vector keeps from changing between releases */
+static void test_fwtpm_x25519_primary(void)
+{
+    static const byte vector[32] = {
+        0xdd, 0x26, 0x82, 0xb7, 0x1b, 0xda, 0x5d, 0x24,
+        0x69, 0x85, 0xbc, 0x1a, 0x79, 0x54, 0x2a, 0x7e,
+        0x6c, 0x23, 0xa2, 0x4d, 0xb2, 0xae, 0xdf, 0x75,
+        0xc3, 0x4a, 0x59, 0x21, 0xc9, 0x1f, 0xa7, 0x41
+    };
+    static const byte data[] = { 1, 2, 3 };
+    FWTPM_CTX ctx;
+    X25519Template t;
+    UINT32 keyH = 0;
+    byte x[5][32];
+    byte seed[FWTPM_SEED_SIZE];
+    byte priv[32];
+    TPMT_PUBLIC pub;
+    TPMS_ECC_POINT point;
+    int i, j, privSz = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    for (i = 0; i < 5; i++) {
+        X25519DefaultTemplate(&t);
+        if (i == 2) {
+            t.data = data;
+            t.dataSz = sizeof(data);
+        }
+        else if (i == 3) {
+            t.x = data;
+            t.xSz = sizeof(data);
+        }
+        else if (i == 4) {
+            t.attributes |= TPMA_OBJECT_noDA;
+        }
+        AssertIntEQ(X25519Create(&ctx, TPM_CC_CreatePrimary, TPM_RH_OWNER, &t,
+            &gDup, &keyH), TPM_RC_SUCCESS);
+        memcpy(x[i], X25519BlobX(&gDup), 32);
+        X25519CheckUse(&ctx, keyH, x[i]);
+        FlushHandle(&ctx, keyH);
+    }
+    AssertIntEQ(memcmp(x[0], x[1], 32), 0);
+    for (i = 1; i < 5; i++) {
+        for (j = i + 1; j < 5; j++) {
+            AssertIntNE(memcmp(x[i], x[j], 32), 0);
+        }
+    }
+
+    memset(seed, 0xA5, sizeof(seed));
+    memset(&pub, 0, sizeof(pub));
+    pub.type = TPM_ALG_ECC;
+    pub.nameAlg = TPM_ALG_SHA256;
+    pub.objectAttributes = X25519_ATTR_GEN;
+    pub.parameters.eccDetail.symmetric.algorithm = TPM_ALG_NULL;
+    pub.parameters.eccDetail.scheme.scheme = TPM_ALG_ECDH;
+    pub.parameters.eccDetail.scheme.details.any.hashAlg = TPM_ALG_SHA256;
+    pub.parameters.eccDetail.curveID = TPM_ECC_CURVE_25519;
+    pub.parameters.eccDetail.kdf.scheme = TPM_ALG_NULL;
+    AssertIntEQ(FwX25519DerivePrimaryKey(&pub, seed, data, sizeof(data),
+        &ctx.rng, &point, priv, (int)sizeof(priv), &privSz), TPM_RC_SUCCESS);
+    AssertIntEQ(privSz, 32);
+    AssertIntEQ(point.x.size, 32);
+    AssertIntEQ(memcmp(point.x.buffer, vector, sizeof(vector)), 0);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("X25519 primary key derivation:", 0);
+}
+
+/* Templates, commands and capabilities */
+static void test_fwtpm_x25519_limits(void)
+{
+    /* keyBits, kdf KDF1_SP800_56A with SHA256, sign NULL, size of p */
+    static const byte head[] = {
+        0x00, 0x40, 0x01, 0x00, 0x00, 0x20, 0x00, 0x0B, 0x00, 0x10,
+        0x00, 0x20, 0x7F, 0xFF
+    };
+    FWTPM_CTX ctx;
+    X25519Template t;
+    UINT32 keyH = 0, parentH;
+    int pos, rspSize = 0;
+    int i, count, found = 0;
+    TPM_RC rc;
+    byte params[64];
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    parentH = CreatePrimaryHelper(&ctx, TPM_ALG_ECC);
+    AssertIntNE(parentH, 0);
+
+    for (i = 0; i < 2; i++) {
+        UINT32 cc = (i == 0) ? TPM_CC_CreatePrimary : TPM_CC_Create;
+        UINT32 parent = (i == 0) ? (UINT32)TPM_RH_OWNER : parentH;
+
+        X25519DefaultTemplate(&t);
+        t.scheme = TPM_ALG_NULL;
+        AssertIntEQ(X25519Create(&ctx, cc, parent, &t, &gDup, &keyH),
+            TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2);
+        X25519DefaultTemplate(&t);
+        t.kdf = TPM_ALG_KDF1_SP800_56A;
+        AssertIntEQ(X25519Create(&ctx, cc, parent, &t, &gDup, &keyH),
+            TPM_RC_KDF | TPM_RC_P | TPM_RC_2);
+        /* A storage key */
+        X25519DefaultTemplate(&t);
+        t.attributes |= TPMA_OBJECT_restricted;
+        t.symmetric = TPM_ALG_AES;
+        t.scheme = TPM_ALG_NULL;
+        AssertIntEQ(X25519Create(&ctx, cc, parent, &t, &gDup, &keyH),
+            TPM_RC_CURVE | TPM_RC_P | TPM_RC_2);
+        /* A signing key */
+        X25519DefaultTemplate(&t);
+        t.attributes = (t.attributes & ~(UINT32)TPMA_OBJECT_decrypt) |
+            TPMA_OBJECT_sign;
+        t.scheme = TPM_ALG_ECDSA;
+        AssertIntNE(X25519Create(&ctx, cc, parent, &t, &gDup, &keyH),
+            TPM_RC_SUCCESS);
+    }
+
+    X25519DefaultTemplate(&t);
+    AssertIntEQ(X25519Create(&ctx, TPM_CC_CreatePrimary, TPM_RH_OWNER, &t,
+        &gDup, &keyH), TPM_RC_SUCCESS);
+
+#ifndef FWTPM_NO_ZGEN_2PHASE
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_EC_Ephemeral);
+    PutU16BE(gCmd + pos, TPM_ECC_CURVE_25519); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp) & 0xBF, TPM_RC_CURVE);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_EC_Ephemeral);
+    PutU16BE(gCmd + pos, TPM_ECC_NIST_P256); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_ZGen_2Phase);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    for (i = 0; i < 2; i++) {
+        PutU16BE(gCmd + pos, 36); pos += 2;
+        PutU16BE(gCmd + pos, 32); pos += 2;
+        memcpy(gCmd + pos, gX25519PubB, 32); pos += 32;
+        PutU16BE(gCmd + pos, 0); pos += 2;
+    }
+    PutU16BE(gCmd + pos, TPM_ALG_ECDH); pos += 2;
+    PutU16BE(gCmd + pos, ctx.ecEphemeralCounter); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp) & 0xBF, TPM_RC_CURVE);
+#endif
+
+    /* Nor is it a key for MakeCredential, ECC_Encrypt or Commit */
+    pos = 0;
+    PutU16BE(params + pos, 16); pos += 2; /* credential */
+    memset(params + pos, 0x11, 16); pos += 16;
+    PutU16BE(params + pos, 34); pos += 2; /* objectName */
+    PutU16BE(params + pos, TPM_ALG_SHA256); pos += 2;
+    memset(params + pos, 0x22, 32); pos += 32;
+    rc = SendHandleParams(&ctx, TPM_CC_MakeCredential, &keyH, 1, 0, NULL, 0,
+        params, pos);
+    if (rc != TPM_RC_COMMAND_CODE) {
+        AssertIntEQ(rc & 0xBF, TPM_RC_TYPE);
+    }
+    pos = 0;
+    PutU16BE(params + pos, 16); pos += 2; /* plainText */
+    memset(params + pos, 0x11, 16); pos += 16;
+    PutU16BE(params + pos, TPM_ALG_NULL); pos += 2;
+    rc = SendHandleParams(&ctx, TPM_CC_ECC_Encrypt, &keyH, 1, 0, NULL, 0,
+        params, pos);
+    AssertIntNE(rc, TPM_RC_SUCCESS);
+    AssertIntNE(rc, TPM_RC_FAILURE);
+    memset(params, 0, 6); /* empty P1, s2 and y2 */
+    rc = SendHandleParams(&ctx, TPM_CC_Commit, &keyH, 1, 1, NULL, 0, params,
+        6);
+    AssertIntNE(rc, TPM_RC_SUCCESS);
+    AssertIntNE(rc, TPM_RC_FAILURE);
+
+    /* TestParms agrees with Create on the scheme and the KDF */
+    pos = 0;
+    PutU16BE(params + pos, TPM_ALG_ECC); pos += 2;
+    PutU16BE(params + pos, TPM_ALG_NULL); pos += 2; /* symmetric */
+    PutU16BE(params + pos, TPM_ALG_ECDH); pos += 2;
+    PutU16BE(params + pos, TPM_ALG_SHA256); pos += 2;
+    PutU16BE(params + pos, TPM_ECC_CURVE_25519); pos += 2;
+    PutU16BE(params + pos, TPM_ALG_NULL); pos += 2; /* kdf */
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_TestParms, NULL, 0, 0, NULL, 0,
+        params, pos), TPM_RC_SUCCESS);
+    PutU16BE(params + 4, TPM_ALG_ECDSA);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_TestParms, NULL, 0, 0, NULL, 0,
+        params, pos) & 0xBF, TPM_RC_SCHEME);
+    PutU16BE(params + 4, TPM_ALG_ECDH);
+    PutU16BE(params + 8, TPM_ECC_CURVE_448);
+    AssertIntEQ(SendHandleParams(&ctx, TPM_CC_TestParms, NULL, 0, 0, NULL, 0,
+        params, pos) & 0xBF, TPM_RC_CURVE);
+
+    /* It does not verify a signature */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_VerifySignature);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, gX25519Z, 32); pos += 32;
+    PutU16BE(gCmd + pos, TPM_ALG_ECDSA); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    for (i = 0; i < 2; i++) {
+        PutU16BE(gCmd + pos, 32); pos += 2;
+        memcpy(gCmd + pos, gX25519Z, 32); pos += 32;
+    }
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntNE(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntNE(GetRspRC(gRsp), TPM_RC_FAILURE);
+
+    /* Nor does it salt a session: a NULL-bind HMAC session with tpmKey */
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_StartAuthSession);
+    PutU32BE(gCmd + pos, keyH); pos += 4;
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU16BE(gCmd + pos, 32); pos += 2; /* nonceCaller */
+    memcpy(gCmd + pos, gX25519Z, 32); pos += 32;
+    PutU16BE(gCmd + pos, 36); pos += 2; /* encryptedSalt */
+    PutU16BE(gCmd + pos, 32); pos += 2;
+    memcpy(gCmd + pos, gX25519PubB, 32); pos += 32;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    gCmd[pos++] = TPM_SE_HMAC;
+    PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntNE(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntNE(GetRspRC(gRsp), TPM_RC_FAILURE);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ECC_Parameters);
+    PutU16BE(gCmd + pos, TPM_ECC_CURVE_25519); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE, head, sizeof(head)), 0);
+    /* six 32-byte values and the cofactor */
+    AssertIntEQ(rspSize, TPM2_HEADER_SIZE + 10 + 6 * 34 + 3);
+    AssertIntEQ(gRsp[rspSize - 1], 8);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_GetCapability);
+    PutU32BE(gCmd + pos, TPM_CAP_ECC_CURVES); pos += 4;
+    PutU32BE(gCmd + pos, 0); pos += 4;
+    PutU32BE(gCmd + pos, 32); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    count = (int)GetU32BE(gRsp + TPM2_HEADER_SIZE + 5);
+    for (i = 0; i < count; i++) {
+        if (GetU16BE(gRsp + TPM2_HEADER_SIZE + 9 + i * 2) ==
+                TPM_ECC_CURVE_25519) {
+            found = 1;
+        }
+    }
+    AssertIntEQ(found, 1);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("X25519 refusals and capabilities:", 0);
+}
+#endif /* FWTPM_HAVE_X25519 */
+
 #ifndef NO_MAIN_DRIVER
 int main(int argc, char *argv[])
 #else
@@ -49565,6 +50365,14 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #endif
 #endif /* !FWTPM_NO_KEY_MIGRATION */
+#ifdef FWTPM_HAVE_X25519
+    test_fwtpm_x25519_vectors();
+#if !defined(FWTPM_NO_KEY_MIGRATION) && !defined(FWTPM_NO_POLICY)
+    test_fwtpm_x25519_roundtrips();
+#endif
+    test_fwtpm_x25519_primary();
+    test_fwtpm_x25519_limits();
+#endif
     test_fwtpm_evict_control();
     test_fwtpm_evict_control_cross_hierarchy_rejected();
     test_fwtpm_evict_control_bad_persistent_handle_rejected();

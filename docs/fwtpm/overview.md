@@ -273,6 +273,7 @@ RSA_Encrypt, RSA_Decrypt, ECDH_KeyGen, ECDH_ZGen, ECC_Parameters, EC_Ephemeral, 
 - `FWTPM_NO_PARAM_ENC`: Disables parameter encryption and decryption for command and response parameters. Sessions still work for HMAC auth, but encrypted transport is disabled. Reduces code size by removing AES-CFB and XOR parameter encryption.
 - `FWTPM_NO_KEY_MIGRATION`: Import, Duplicate, Rewrap (3 commands). Shared key helpers used by Create and Load are retained.
 - `FWTPM_NO_ECDH`: ECDH_KeyGen, ECDH_ZGen, EC_Ephemeral, ZGen_2Phase, ECC_Parameters (5 commands). ECDSA sign and verify are retained. Also drops the `ecEphemeral*` commit state from `FWTPM_CTX`.
+- `FWTPM_NO_X25519`: keys on `TPM_ECC_CURVE_25519`. Removes no command. These keys are built only when wolfSSL defines `HAVE_CURVE25519`, and never in a FIPS build or with `FWTPM_NO_ECDH`.
 - `FWTPM_NO_HASH_CMDS`: Hash, HMAC, HMAC_Start, HashSequenceStart, SequenceUpdate, SequenceComplete, EventSequenceComplete (7 commands). When `WOLFTPM_MLDSA` is built, only SequenceUpdate is retained, because the ML-DSA verify sequences stream their message through it. SequenceComplete is not shared: ML-DSA sequences finalize through SignSequenceComplete and VerifySequenceComplete, so advertising it in a gated build would expose a command that can never succeed. Also drops the per-instance hash-sequence slots (`hashSeq[FWTPM_MAX_HASH_SEQ]`) from `FWTPM_CTX`.
 - `FWTPM_NO_CONTEXT`: ContextSave, ContextLoad (2 commands). FlushContext is retained. Also drops the per-boot context protection key and the saved-context replay list from `FWTPM_CTX`.
 - `FWTPM_NO_SYM_ENCRYPT`: EncryptDecrypt, EncryptDecrypt2 (2 commands). Nests inside `NO_AES`. AES itself is retained for session parameter encryption, AES-GCM, and (unless `FWTPM_NO_CONTEXT` is also set) context protection.
@@ -350,9 +351,26 @@ Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_Incremental
 The fwTPM refuses these requests that the specification allows:
 
 - **Salt keys are restricted.** `TPM2_StartAuthSession` takes only a `tpmKey` with both `restricted` and `decrypt` set, and returns `TPM_RC_ATTRIBUTES` for any other. Version 185 deprecates unrestricted salt keys but still allows them. A storage key such as the SRK or the EK meets the rule.
+- **ECC keys use P-256, P-384, P-521 and Curve25519.** Any other curve returns `TPM_RC_CURVE`, and so does a curve that wolfSSL was built without. `TPM2_GetCapability` with `TPM_CAP_ECC_CURVES` lists the curves of a build.
+- **Curve25519 is for key exchange only.** See [X25519 Keys](#x25519-keys). There is no Ed25519 signing.
 - **`TPM2_Rewrap` needs a new parent.** A `newParent` of `TPM_RH_NULL` would return the private area without protection, so it returns `TPM_RC_HANDLE` for handle 2.
 - **`TPM2_CreateLoaded` needs a storage parent.** A request with a hierarchy or a derivation parent fails.
 - **RSAES and OAEP messages are not empty.** `TPM2_RSA_Encrypt` returns `TPM_RC_VALUE` for an empty message with these schemes, and so does `TPM2_RSA_Decrypt` for a ciphertext that holds one, because wolfCrypt does not tell it from a padding error.
+
+## X25519 Keys
+
+With a wolfSSL built with `--enable-curve25519`, the fwTPM supports X25519 (RFC 7748) keys on `TPM_ECC_CURVE_25519` (0x0040). `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_CreateLoaded`, `TPM2_Load`, `TPM2_LoadExternal`, `TPM2_Import` and `TPM2_Duplicate` accept them, and `TPM2_ECDH_KeyGen` and `TPM2_ECDH_ZGen` do the exchange.
+
+The template is an unrestricted decryption key: `decrypt` set, `sign` and `restricted` clear, the scheme `TPM_ALG_ECDH` with a hash, and the KDF `TPM_ALG_NULL`. The scheme `TPM_ALG_NULL` returns `TPM_RC_SCHEME`.
+
+- **Points:** `x` is the 32-byte u-coordinate in the little-endian byte order of RFC 7748, and `y` is empty. The shared secret from `TPM2_ECDH_ZGen` has the same form.
+- **Private key:** the sensitive area holds the 32-byte scalar in the byte order of RFC 7748.
+- **Peer keys:** a peer point that gives an all-zero shared secret returns `TPM_RC_ECC_POINT`.
+- **Primary keys:** the scalar is derived from the hierarchy seed, the template and the sensitive data, so the same request gives the same key.
+
+These keys cannot be storage parents or salt keys for `TPM2_StartAuthSession`, and do not work with `TPM2_ZGen_2Phase`, `TPM2_EC_Ephemeral`, `TPM2_ECC_Encrypt` or `TPM2_Commit`.
+
+A fwTPM built without X25519 keeps a persistent X25519 key in its NV journal and refuses to use it. The key works again in a build that has X25519.
 
 ## Read-Only Mode (Version 184)
 

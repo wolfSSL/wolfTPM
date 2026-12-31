@@ -536,6 +536,324 @@ int FwGetEccKeySize(UINT16 tpmCurve)
 }
 
 /* ================================================================== */
+/* X25519 (TPM 2.0 Part 1 Section 44.5, RFC 7748)                      */
+/* ================================================================== */
+
+#ifdef FWTPM_HAVE_X25519
+/* x is the 32-byte little-endian u-coordinate and y is empty. u gets x as
+ * RFC 7748 Sec.5 decodes it: without its top bit and reduced modulo
+ * p = 2^255 - 19. wolfCrypt does not clear the bit, and releases before 5.9.6
+ * refuse a value of p or more. */
+static TPM_RC FwX25519DecodePoint(const TPMS_ECC_POINT* point,
+    byte u[CURVE25519_KEYSIZE])
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int i;
+
+    if (point->x.size != CURVE25519_KEYSIZE || point->y.size != 0) {
+        rc = TPM_RC_ECC_POINT;
+    }
+    if (rc == 0) {
+        XMEMCPY(u, point->x.buffer, CURVE25519_KEYSIZE);
+        u[CURVE25519_KEYSIZE - 1] &= 0x7F;
+        if (u[CURVE25519_KEYSIZE - 1] == 0x7F && u[0] >= 0xED) {
+            for (i = CURVE25519_KEYSIZE - 2; i > 0 && u[i] == 0xFF; i--) {
+            }
+            if (i == 0) {
+                u[0] = (byte)(u[0] - 0xED);
+                XMEMSET(u + 1, 0, CURVE25519_KEYSIZE - 1);
+            }
+        }
+        if (wc_curve25519_check_public(u, CURVE25519_KEYSIZE,
+                EC25519_LITTLE_ENDIAN) != 0) {
+            rc = TPM_RC_ECC_POINT;
+        }
+    }
+    return rc;
+}
+
+TPM_RC FwX25519CheckPoint(const TPMS_ECC_POINT* point)
+{
+    byte u[CURVE25519_KEYSIZE];
+
+    return FwX25519DecodePoint(point, u);
+}
+
+static int FwX25519InitKey(curve25519_key* key, WC_RNG* rng)
+{
+    int rc = wc_curve25519_init_ex(key, NULL, INVALID_DEVID);
+#ifdef WOLFSSL_CURVE25519_BLINDING
+    if (rc == 0) {
+        rc = wc_curve25519_set_rng(key, rng);
+        if (rc != 0) {
+            wc_curve25519_free(key);
+        }
+    }
+#else
+    (void)rng;
+#endif
+    return rc;
+}
+
+/* The public point of a scalar */
+static TPM_RC FwX25519MakePub(const byte* scalar, WC_RNG* rng,
+    TPMS_ECC_POINT* pubOut)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keyInit = 0;
+    word32 xSz = (word32)sizeof(pubOut->x.buffer);
+    FWTPM_DECLARE_VAR(key, curve25519_key);
+
+    FWTPM_ALLOC_VAR(key, curve25519_key);
+
+    if (rc == 0) {
+        wcRc = FwX25519InitKey(key, rng);
+        if (wcRc == 0) {
+            keyInit = 1;
+            wcRc = wc_curve25519_import_private_ex(scalar, CURVE25519_KEYSIZE,
+                key, EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            wcRc = wc_curve25519_export_public_ex(key, pubOut->x.buffer, &xSz,
+                EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            pubOut->x.size = (UINT16)xSz;
+            pubOut->y.size = 0;
+        }
+        else {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+
+    if (keyInit) {
+        wc_curve25519_free(key);
+    }
+    FWTPM_FREE_VAR(key);
+    return rc;
+}
+
+TPM_RC FwX25519GenerateKey(WC_RNG* rng, TPMS_ECC_POINT* pubOut,
+    byte* priv, int privBufSz, int* privSz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int keyInit = 0;
+    word32 xSz = (word32)sizeof(pubOut->x.buffer);
+    word32 dSz = CURVE25519_KEYSIZE;
+    FWTPM_DECLARE_VAR(key, curve25519_key);
+
+    if (privBufSz < CURVE25519_KEYSIZE) {
+        return TPM_RC_FAILURE;
+    }
+
+    FWTPM_ALLOC_VAR(key, curve25519_key);
+
+    if (rc == 0) {
+        wcRc = FwX25519InitKey(key, rng);
+        if (wcRc == 0) {
+            keyInit = 1;
+            wcRc = wc_curve25519_make_key(rng, CURVE25519_KEYSIZE, key);
+        }
+        if (wcRc == 0) {
+            wcRc = wc_curve25519_export_public_ex(key, pubOut->x.buffer, &xSz,
+                EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            wcRc = wc_curve25519_export_private_raw_ex(key, priv, &dSz,
+                EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            pubOut->x.size = (UINT16)xSz;
+            pubOut->y.size = 0;
+            *privSz = (int)dSz;
+        }
+        else {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+
+    if (keyInit) {
+        wc_curve25519_free(key);
+    }
+    FWTPM_FREE_VAR(key);
+    return rc;
+}
+
+/* Part 1 Sec.24.6.3 leaves the entropy of a primary key to the vendor. The
+ * scalar is KDFa(nameAlg, seed, "X25519", H(Name(template) ||
+ * TPM2B(sensData))), so every bit of the template takes part. A change to it
+ * changes the primary keys of every user. */
+TPM_RC FwX25519DerivePrimaryKey(TPMT_PUBLIC* tmpl, const byte* seed,
+    const byte* sensData, UINT16 sensDataSz, WC_RNG* rng,
+    TPMS_ECC_POINT* pubOut, byte* priv, int privBufSz, int* privSz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int wcRc;
+    int hashInit = 0;
+    int digestSz = TPM2_GetHashDigestSize(tmpl->nameAlg);
+    enum wc_HashType wcHash = FwGetWcHashType(tmpl->nameAlg);
+    TPM2B_NAME name;
+    byte szBuf[2];
+    byte digest[TPM_MAX_DIGEST_SIZE];
+    FWTPM_DECLARE_VAR(hashCtx, wc_HashAlg);
+
+    if (privBufSz < CURVE25519_KEYSIZE || digestSz <= 0 ||
+            digestSz > (int)sizeof(digest)) {
+        return TPM_RC_FAILURE;
+    }
+
+    FWTPM_ALLOC_VAR(hashCtx, wc_HashAlg);
+
+    if (rc == 0) {
+        rc = (TPM_RC)FwComputePublicName(tmpl, &name);
+    }
+    if (rc == 0) {
+        FwStoreU16BE(szBuf, sensDataSz);
+        wcRc = wc_HashInit(hashCtx, wcHash);
+        if (wcRc == 0) {
+            hashInit = 1;
+            wcRc = wc_HashUpdate(hashCtx, wcHash, name.name, name.size);
+        }
+        if (wcRc == 0) {
+            wcRc = wc_HashUpdate(hashCtx, wcHash, szBuf, sizeof(szBuf));
+        }
+        if (wcRc == 0 && sensDataSz > 0) {
+            wcRc = wc_HashUpdate(hashCtx, wcHash, sensData, sensDataSz);
+        }
+        if (wcRc == 0) {
+            wcRc = wc_HashFinal(hashCtx, wcHash, digest);
+        }
+        if (hashInit) {
+            wc_HashFree(hashCtx, wcHash);
+        }
+        if (wcRc != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+    if (rc == 0 && TPM2_KDFa_ex(tmpl->nameAlg, seed, FWTPM_SEED_SIZE,
+            "X25519", digest, (UINT32)digestSz, NULL, 0, priv,
+            CURVE25519_KEYSIZE) != CURVE25519_KEYSIZE) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0) {
+        rc = FwX25519MakePub(priv, rng, pubOut);
+    }
+    if (rc == 0) {
+        *privSz = CURVE25519_KEYSIZE;
+    }
+
+    TPM2_ForceZero(digest, sizeof(digest));
+    FWTPM_FREE_VAR(hashCtx);
+    return rc;
+}
+
+/* The private key of a public area and a scalar, which have to belong
+ * together. scalar and priv may be the same buffer. */
+TPM_RC FwX25519KeyFromScalar(const TPMT_PUBLIC* pub, const byte* scalar,
+    word32 scalarSz, WC_RNG* rng, byte* priv, int privBufSz, int* privSz)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    TPMS_ECC_POINT point;
+    byte u[CURVE25519_KEYSIZE];
+
+    if (scalarSz != CURVE25519_KEYSIZE) {
+        rc = TPM_RC_KEY_SIZE;
+    }
+    if (rc == 0 && privBufSz < CURVE25519_KEYSIZE) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0) {
+        rc = FwX25519DecodePoint(&pub->unique.ecc, u);
+    }
+    if (rc == 0) {
+        rc = FwX25519MakePub(scalar, rng, &point);
+    }
+    if (rc == 0 && XMEMCMP(point.x.buffer, u, sizeof(u)) != 0) {
+        rc = TPM_RC_BINDING;
+    }
+    if (rc == 0) {
+        XMEMMOVE(priv, scalar, CURVE25519_KEYSIZE);
+        *privSz = CURVE25519_KEYSIZE;
+    }
+    return rc;
+}
+
+/* An all-zero secret comes from a peer point of low order. It is refused here
+ * too because wolfCrypt can be built without that check. */
+TPM_RC FwX25519SharedSecret(WC_RNG* rng, const byte* priv, int privSz,
+    const TPMS_ECC_POINT* peer, byte* z, word32* zSz)
+{
+    TPM_RC rc;
+    int wcRc;
+    int privInit = 0, peerInit = 0;
+    int i;
+    byte u[CURVE25519_KEYSIZE];
+    byte nonZero = 0;
+    FWTPM_DECLARE_VAR(privKey, curve25519_key);
+    FWTPM_DECLARE_VAR(peerKey, curve25519_key);
+
+    rc = FwX25519DecodePoint(peer, u);
+    if (rc == 0 && (privSz != CURVE25519_KEYSIZE ||
+            *zSz < CURVE25519_KEYSIZE)) {
+        rc = TPM_RC_FAILURE;
+    }
+
+    if (rc == 0) {
+        FWTPM_ALLOC_VAR(privKey, curve25519_key);
+        FWTPM_ALLOC_VAR(peerKey, curve25519_key);
+    }
+
+    if (rc == 0) {
+        wcRc = FwX25519InitKey(privKey, rng);
+        if (wcRc == 0) {
+            privInit = 1;
+            wcRc = wc_curve25519_import_private_ex(priv, (word32)privSz,
+                privKey, EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            wcRc = FwX25519InitKey(peerKey, rng);
+        }
+        if (wcRc == 0) {
+            peerInit = 1;
+            wcRc = wc_curve25519_import_public_ex(u, (word32)sizeof(u),
+                peerKey, EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            *zSz = CURVE25519_KEYSIZE;
+            wcRc = wc_curve25519_shared_secret_ex(privKey, peerKey, z, zSz,
+                EC25519_LITTLE_ENDIAN);
+        }
+        if (wcRc == 0) {
+            for (i = 0; i < CURVE25519_KEYSIZE; i++) {
+                nonZero |= z[i];
+            }
+            if (nonZero == 0) {
+                rc = TPM_RC_ECC_POINT;
+            }
+        }
+        else if (wcRc == ECC_OUT_OF_RANGE_E) {
+            rc = TPM_RC_ECC_POINT;
+        }
+        else {
+            rc = TPM_RC_FAILURE;
+        }
+    }
+
+    if (peerInit) {
+        wc_curve25519_free(peerKey);
+    }
+    if (privInit) {
+        wc_curve25519_free(privKey);
+    }
+    FWTPM_FREE_VAR(privKey);
+    FWTPM_FREE_VAR(peerKey);
+    return rc;
+}
+#endif /* FWTPM_HAVE_X25519 */
+
+/* ================================================================== */
 /* Key generation                                                      */
 /* ================================================================== */
 
@@ -2779,7 +3097,8 @@ int FwWrapPrivate(FWTPM_CTX* ctx, FWTPM_Object* parent, WC_RNG* rng,
     }
 #endif
 #if defined(HAVE_ECC) && !defined(FWTPM_NV_COMPAT_4_2)
-    if (rc == 0 && sensitiveType == TPM_ALG_ECC) {
+    /* An X25519 key is the 32-byte scalar already, and any DER key is longer */
+    if (rc == 0 && sensitiveType == TPM_ALG_ECC && privKeyDerSz != 32) {
         rc = FwEccDerToScalar(privKeyDer, privKeyDerSz, scalar, &scalarSz);
         if (rc == 0 && scalarSz > 0) {
             privKeyDer = scalar;
@@ -3974,6 +4293,13 @@ TPM_RC FwImportReconstructKey(
         return TPM_RC_TYPE;
     }
 
+#ifdef FWTPM_HAVE_X25519
+    if (FwIsX25519(&objectPublic->publicArea)) {
+        rc = FwX25519KeyFromScalar(&objectPublic->publicArea, primeBuf,
+            primeSz, rng, privKeyDer, privKeyDerBufSz, privKeyDerSzOut);
+    }
+    else
+#endif
 #ifdef HAVE_ECC
     if (sensType == TPM_ALG_ECC && primeSz > 0) {
         rc = FwEccKeyFromScalar(&objectPublic->publicArea, primeBuf, primeSz,
@@ -4024,6 +4350,8 @@ int FwImportEccKeyFromDer(const FWTPM_Object* obj, ecc_key* key)
 {
     word32 idx = 0;
     int rc;
+    if (FwGetWcCurveId(obj->pub.parameters.eccDetail.curveID) < 0)
+        return TPM_RC_CURVE;
     rc = wc_ecc_init(key);
     if (rc != 0)
         return rc;
@@ -5726,7 +6054,9 @@ TPM_RC FwVerifySignatureCore(FWTPM_Object* obj,
 
             if (rc == 0) {
                 wcRc = FwImportEccKey(obj, eccKey);
-                if (wcRc != 0)
+                if (wcRc == TPM_RC_CURVE)
+                    rc = TPM_RC_CURVE;
+                else if (wcRc != 0)
                     rc = TPM_RC_FAILURE;
                 else
                     eccInit = 1;

@@ -7661,10 +7661,13 @@ int TPM2_GetCurveSize(TPM_ECC_CURVE curveID)
         case TPM_ECC_BN_P256:
         case TPM_ECC_SM2_P256:
         case TPM_ECC_BP_P256_R1:
+        case TPM_ECC_CURVE_25519:
             return 32;
         case TPM_ECC_NIST_P384:
         case TPM_ECC_BP_P384_R1:
             return 48;
+        case TPM_ECC_CURVE_448:
+            return 56;
         case TPM_ECC_BP_P512_R1:
             return 64;
         case TPM_ECC_NIST_P521:

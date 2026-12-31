@@ -91,6 +91,22 @@
     #define FWTPM_HAVE_DHKEM
 #endif
 
+/* X25519 key exchange (Part 1 Sec.44.5), when wolfCrypt has it in software
+ * and the ECC buffers hold its 32-byte coordinate. An SE050 key has no scalar
+ * to export. */
+#if defined(HAVE_ECC) && defined(HAVE_CURVE25519) && \
+    defined(HAVE_CURVE25519_KEY_IMPORT) && \
+    defined(HAVE_CURVE25519_KEY_EXPORT) && \
+    defined(HAVE_CURVE25519_SHARED_SECRET) && !defined(HAVE_FIPS) && \
+    !defined(WOLF_CRYPTO_CB_ONLY_CURVE25519) && \
+    (!defined(WOLFSSL_SE050) || defined(WOLFSSL_SE050_ONLY_KEY_ID)) && \
+    !defined(FWTPM_NO_ECDH) && !defined(FWTPM_NO_X25519) && \
+    MAX_ECC_KEY_BYTES >= 32 && MAX_ECC_BYTES >= 32
+    #if !defined(ECC_MIN_KEY_SZ) || ECC_MIN_KEY_SZ <= 256
+        #define FWTPM_HAVE_X25519
+    #endif
+#endif
+
 /* Endian byte-array helpers - use shared TPM2_Packet helpers.
  * Note: argument order differs (Fw: buf,val; TPM2_Packet: val,buf) */
 #define FwStoreU16BE(buf, val) TPM2_Packet_U16ToByteArray((val), (buf))
@@ -170,6 +186,9 @@
  *   FWTPM_NO_KEY_MIGRATION - Import/Duplicate/Rewrap
  *   FWTPM_NO_ECDH          - ECDH_KeyGen/ECDH_ZGen/EC_Ephemeral/ZGen_2Phase/
  *                            ECC_Parameters (ECDSA sign/verify are retained)
+ *   FWTPM_NO_X25519        - ECDH keys on TPM_ECC_CURVE_25519; automatically
+ *                            left out in a FIPS build, with FWTPM_NO_ECDH and
+ *                            unless wolfCrypt has HAVE_CURVE25519
  *   FWTPM_NO_ZGEN_2PHASE    - EC_Ephemeral/ZGen_2Phase only; automatically
  *                            set unless wolfCrypt exports its RNG-blinded ECC
  *                            scalar multiplication API

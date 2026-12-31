@@ -388,6 +388,15 @@ jobs:
             extra_cflags: -DWOLFTPM_SMALL_STACK
             expect_passed: 'Handler allocation failure:;NV journal load allocation failure:;Persistent RSA key allocation failure:'
 
+          # X25519 keys need a wolfSSL with curve25519, which the other jobs
+          # do not enable.
+          - name: fwtpm-x25519
+            os: ubuntu-latest
+            wolftpm_config: --enable-fwtpm --enable-swtpm
+            wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen --enable-curve25519
+            build_only: false
+            expect_passed: 'X25519 RFC 7748 vectors:;X25519 create, load, move and persist:;X25519 primary key derivation:;X25519 refusals and capabilities:'
+
           # --enable-smallstack also gives the client its 1,350-byte response
           # buffer: make check runs the examples, RSA keys included, in it.
           - name: fwtpm-small-stack-client
