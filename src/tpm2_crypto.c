@@ -63,16 +63,17 @@ int TPM2_KDFa_ex(
     int hashType;
     Hmac hmac_ctx;
     word32 counter = 0;
-    int hLen, copyLen, lLen = 0;
+    int hLen, lLen = 0;
+    word32 copyLen;
     byte uint32Buf[sizeof(UINT32)];
     UINT32 sizeInBits;
     UINT32 pos;
     byte hash[WC_MAX_DIGEST_SIZE];
 
-    if (key == NULL || keySz > (0xFFFFFFFFUL / 8)) {
+    if (key == NULL || keySz > (0xFFFFFFFFUL / 8U)) {
         return BAD_FUNC_ARG;
     }
-    sizeInBits = keySz * 8;
+    sizeInBits = keySz * 8U;
 
     hashType = TPM2_GetHashType(hashAlg);
     if (hashType == (int)WC_HASH_TYPE_NONE) {
@@ -93,12 +94,12 @@ int TPM2_KDFa_ex(
         return ret;
     }
 
-    for (pos = 0; pos < keySz; pos += hLen) {
+    for (pos = 0; pos < keySz; pos += (UINT32)hLen) {
         counter++;
-        copyLen = hLen;
+        copyLen = (word32)hLen;
 
         /* HMAC key */
-        if (keyIn != NULL && keyInSz > 0) {
+        if (keyIn != NULL && keyInSz > 0U) {
             ret = WOLFTPM_HMAC_SETKEY(&hmac_ctx, hashType, keyIn, keyInSz);
         }
         else {
@@ -112,14 +113,15 @@ int TPM2_KDFa_ex(
         }
         /* label (including null terminator) */
         if (ret == 0 && label != NULL) {
-            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, (const byte*)label, lLen);
+            ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, (const byte*)label,
+                (word32)lLen);
         }
         /* contextU */
-        if (ret == 0 && contextU != NULL && contextUSz > 0) {
+        if (ret == 0 && contextU != NULL && contextUSz > 0U) {
             ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, contextU, contextUSz);
         }
         /* contextV */
-        if (ret == 0 && contextV != NULL && contextVSz > 0) {
+        if (ret == 0 && contextV != NULL && contextVSz > 0U) {
             ret = WOLFTPM_HMAC_UPDATE(&hmac_ctx, contextV, contextVSz);
         }
         /* sizeInBits (big-endian) */
@@ -136,10 +138,10 @@ int TPM2_KDFa_ex(
             break;
         }
 
-        if ((UINT32)hLen > keySz - pos) {
+        if (copyLen > keySz - pos) {
             copyLen = keySz - pos;
         }
-        XMEMCPY(key + pos, hash, copyLen);
+        (void)XMEMCPY(key + pos, hash, copyLen);
     }
 
     wc_HmacFree(&hmac_ctx);
@@ -188,12 +190,12 @@ int TPM2_KDFe_ex(
 {
 #ifndef WOLFTPM2_NO_WOLFCRYPT
     int ret;
-    int hashTypeInt;
     enum wc_HashType hashType;
     wc_HashAlg hash_ctx;
     int hashInited = 0;
     word32 counter = 0;
-    int hLen, copyLen, lLen = 0;
+    int hLen, lLen = 0;
+    word32 copyLen;
     byte uint32Buf[sizeof(UINT32)];
     UINT32 pos;
     byte hash[WC_MAX_DIGEST_SIZE];
@@ -202,11 +204,10 @@ int TPM2_KDFe_ex(
         return BAD_FUNC_ARG;
     }
 
-    hashTypeInt = TPM2_GetHashType(hashAlg);
-    if (hashTypeInt == (int)WC_HASH_TYPE_NONE) {
+    hashType = TPM2_GetWcHashType(hashAlg);
+    if (hashType == WC_HASH_TYPE_NONE) {
         return NOT_COMPILED_IN;
     }
-    hashType = (enum wc_HashType)hashTypeInt;
 
     hLen = TPM2_GetHashDigestSize(hashAlg);
     if (hLen <= 0 || hLen > (int)sizeof(hash)) {
@@ -223,40 +224,42 @@ int TPM2_KDFe_ex(
     }
     hashInited = 1;
 
-    for (pos = 0; pos < keySz; pos += hLen) {
+    for (pos = 0; pos < keySz; pos += (UINT32)hLen) {
         counter++;
-        copyLen = hLen;
+        copyLen = (word32)hLen;
 
         /* Reinitialize hash context for each iteration so each block is
          * computed independently: H(counter || Z || label || partyU || partyV) */
-        if (pos > 0) {
-            wc_HashFree(&hash_ctx, hashType);
+        if (pos > 0U) {
+            (void)wc_HashFree(&hash_ctx, hashType);
             hashInited = 0;
             ret = wc_HashInit(&hash_ctx, hashType);
-            if (ret != 0) {
-                break;
+            if (ret == 0) {
+                hashInited = 1;
             }
-            hashInited = 1;
         }
 
         /* counter (big-endian) */
-        TPM2_Packet_U32ToByteArray(counter, uint32Buf);
-        ret = wc_HashUpdate(&hash_ctx, hashType, uint32Buf,
-            (word32)sizeof(uint32Buf));
+        if (ret == 0) {
+            TPM2_Packet_U32ToByteArray(counter, uint32Buf);
+            ret = wc_HashUpdate(&hash_ctx, hashType, uint32Buf,
+                (word32)sizeof(uint32Buf));
+        }
         /* Z (shared secret) */
         if (ret == 0) {
             ret = wc_HashUpdate(&hash_ctx, hashType, Z, ZSz);
         }
         /* label (including null terminator) */
         if (ret == 0 && label != NULL) {
-            ret = wc_HashUpdate(&hash_ctx, hashType, (const byte*)label, lLen);
+            ret = wc_HashUpdate(&hash_ctx, hashType, (const byte*)label,
+                (word32)lLen);
         }
         /* partyU */
-        if (ret == 0 && partyU != NULL && partyUSz > 0) {
+        if (ret == 0 && partyU != NULL && partyUSz > 0U) {
             ret = wc_HashUpdate(&hash_ctx, hashType, partyU, partyUSz);
         }
         /* partyV */
-        if (ret == 0 && partyV != NULL && partyVSz > 0) {
+        if (ret == 0 && partyV != NULL && partyVSz > 0U) {
             ret = wc_HashUpdate(&hash_ctx, hashType, partyV, partyVSz);
         }
         /* finalize */
@@ -267,14 +270,14 @@ int TPM2_KDFe_ex(
             break;
         }
 
-        if ((UINT32)hLen > keySz - pos) {
+        if (copyLen > keySz - pos) {
             copyLen = keySz - pos;
         }
-        XMEMCPY(key + pos, hash, copyLen);
+        (void)XMEMCPY(key + pos, hash, copyLen);
     }
 
-    if (hashInited) {
-        wc_HashFree(&hash_ctx, hashType);
+    if (hashInited != 0) {
+        (void)wc_HashFree(&hash_ctx, hashType);
     }
     /* The hash context's partial block buffer can hold residual Z bytes;
      * scrub the stack object after free. */
@@ -305,12 +308,12 @@ int TPM2_KDFa(
 {
     return TPM2_KDFa_ex(hashAlg,
         (keyIn != NULL) ? keyIn->buffer : NULL,
-        (keyIn != NULL) ? keyIn->size : 0,
+        (keyIn != NULL) ? keyIn->size : 0U,
         label,
         (contextU != NULL) ? contextU->buffer : NULL,
-        (contextU != NULL) ? contextU->size : 0,
+        (contextU != NULL) ? contextU->size : 0U,
         (contextV != NULL) ? contextV->buffer : NULL,
-        (contextV != NULL) ? contextV->size : 0,
+        (contextV != NULL) ? contextV->size : 0U,
         key, keySz);
 }
 
@@ -322,12 +325,12 @@ int TPM2_KDFe(
 {
     return TPM2_KDFe_ex(hashAlg,
         (Z != NULL) ? Z->buffer : NULL,
-        (Z != NULL) ? Z->size : 0,
+        (Z != NULL) ? Z->size : 0U,
         label,
         (partyU != NULL) ? partyU->buffer : NULL,
-        (partyU != NULL) ? partyU->size : 0,
+        (partyU != NULL) ? partyU->size : 0U,
         (partyV != NULL) ? partyV->buffer : NULL,
-        (partyV != NULL) ? partyV->size : 0,
+        (partyV != NULL) ? partyV->size : 0U,
         key, keySz);
 }
 
@@ -348,21 +351,19 @@ int TPM2_AesCfbEncrypt(
     Aes aes;
     byte zeroIV[AES_BLOCK_SIZE];
 
-    if (key == NULL || (data == NULL && dataSz > 0)) {
+    if (key == NULL || (data == NULL && dataSz > 0U)) {
         return BAD_FUNC_ARG;
     }
     if (keySz != 16 && keySz != 24 && keySz != 32) {
         return BAD_FUNC_ARG;
     }
 
-    if (iv == NULL) {
-        XMEMSET(zeroIV, 0, sizeof(zeroIV));
-        iv = zeroIV;
-    }
+    (void)XMEMSET(zeroIV, 0, sizeof(zeroIV));
 
     rc = wc_AesInit(&aes, NULL, INVALID_DEVID);
     if (rc == 0) {
-        rc = wc_AesSetKey(&aes, key, (word32)keySz, iv, AES_ENCRYPTION);
+        rc = wc_AesSetKey(&aes, key, (word32)keySz,
+            (iv != NULL) ? iv : zeroIV, AES_ENCRYPTION);
         if (rc == 0) {
             rc = wc_AesCfbEncrypt(&aes, data, data, dataSz);
         }
@@ -380,21 +381,19 @@ int TPM2_AesCfbDecrypt(
     Aes aes;
     byte zeroIV[AES_BLOCK_SIZE];
 
-    if (key == NULL || (data == NULL && dataSz > 0)) {
+    if (key == NULL || (data == NULL && dataSz > 0U)) {
         return BAD_FUNC_ARG;
     }
     if (keySz != 16 && keySz != 24 && keySz != 32) {
         return BAD_FUNC_ARG;
     }
 
-    if (iv == NULL) {
-        XMEMSET(zeroIV, 0, sizeof(zeroIV));
-        iv = zeroIV;
-    }
+    (void)XMEMSET(zeroIV, 0, sizeof(zeroIV));
 
     rc = wc_AesInit(&aes, NULL, INVALID_DEVID);
     if (rc == 0) {
-        rc = wc_AesSetKey(&aes, key, (word32)keySz, iv, AES_ENCRYPTION);
+        rc = wc_AesSetKey(&aes, key, (word32)keySz,
+            (iv != NULL) ? iv : zeroIV, AES_ENCRYPTION);
         if (rc == 0) {
             rc = wc_AesCfbDecrypt(&aes, data, data, dataSz);
         }
@@ -419,9 +418,9 @@ int TPM2_HmacCompute(
     int hashType;
     int dSz;
 
-    if (digest == NULL || (key == NULL && keySz > 0) ||
-        (data == NULL && dataSz > 0) ||
-        (data2 == NULL && data2Sz > 0)) {
+    if (digest == NULL || (key == NULL && keySz > 0U) ||
+        (data == NULL && dataSz > 0U) ||
+        (data2 == NULL && data2Sz > 0U)) {
         return BAD_FUNC_ARG;
     }
 
@@ -443,7 +442,7 @@ int TPM2_HmacCompute(
         if (rc == 0) {
             rc = WOLFTPM_HMAC_UPDATE(&hmac, data, dataSz);
         }
-        if (rc == 0 && data2 != NULL && data2Sz > 0) {
+        if (rc == 0 && data2 != NULL && data2Sz > 0U) {
             rc = WOLFTPM_HMAC_UPDATE(&hmac, data2, data2Sz);
         }
         if (rc == 0) {
@@ -469,10 +468,10 @@ int TPM2_HmacVerify(
     int rc;
     byte computed[WC_MAX_DIGEST_SIZE];
     word32 computedSz = (word32)sizeof(computed);
-    int neq, diff;
+    word32 neq, diff;
     word32 cmpSz;
 
-    if (expected == NULL || expectedSz == 0) {
+    if (expected == NULL || expectedSz == 0U) {
         return BAD_FUNC_ARG;
     }
 
@@ -480,10 +479,10 @@ int TPM2_HmacVerify(
         data, dataSz, data2, data2Sz, computed, &computedSz);
     if (rc == 0) {
         /* Always run TPM2_ConstantCompare so timing doesn't leak size match */
-        neq = (expectedSz != computedSz);
+        neq = expectedSz ^ computedSz;
         cmpSz = (expectedSz < computedSz) ? expectedSz : computedSz;
-        diff = TPM2_ConstantCompare(computed, expected, cmpSz);
-        if (neq | diff) {
+        diff = (word32)TPM2_ConstantCompare(computed, expected, cmpSz);
+        if ((neq | diff) != 0U) {
             rc = TPM_RC_INTEGRITY;
         }
     }
@@ -499,15 +498,15 @@ int TPM2_HashCompute(
     byte* digest, word32* digestSz)
 {
     int rc;
-    int hashType;
+    enum wc_HashType hashType;
     int dSz;
 
-    if (digest == NULL || (data == NULL && dataSz > 0)) {
+    if (digest == NULL || (data == NULL && dataSz > 0U)) {
         return BAD_FUNC_ARG;
     }
 
-    hashType = TPM2_GetHashType(hashAlg);
-    if (hashType == (int)WC_HASH_TYPE_NONE) {
+    hashType = TPM2_GetWcHashType(hashAlg);
+    if (hashType == WC_HASH_TYPE_NONE) {
         return NOT_COMPILED_IN;
     }
     dSz = TPM2_GetHashDigestSize(hashAlg);
@@ -518,7 +517,7 @@ int TPM2_HashCompute(
         return BUFFER_E;
     }
 
-    rc = wc_Hash((enum wc_HashType)hashType, data, dataSz, digest, (word32)dSz);
+    rc = wc_Hash(hashType, data, dataSz, digest, (word32)dSz);
     if (rc == 0 && digestSz != NULL) {
         *digestSz = (word32)dSz;
     }

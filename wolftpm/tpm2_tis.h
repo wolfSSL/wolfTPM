@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef __TPM2_TIS_H__
-#define __TPM2_TIS_H__
+#ifndef WOLFTPM_TPM2_TIS_H
+#define WOLFTPM_TPM2_TIS_H
 
 #include <wolftpm/tpm2.h>
 #include <wolftpm/tpm2_packet.h>
@@ -47,8 +47,8 @@
 #define WOLFTPM_LOCALITY_TIMEOUT_TRIES 1000
 #endif
 
-#define TPM_TIS_READ       0x80
-#define TPM_TIS_WRITE      0x00
+#define TPM_TIS_READ       0x80U
+#define TPM_TIS_WRITE      0x00U
 
 /* A floating/undecoded bus reads back 0xFF; since that has both the active and
  * valid ACCESS bits set it must not be mistaken for a granted locality. */
@@ -86,4 +86,4 @@ WOLFTPM_LOCAL int TPM2_TIS_Read(TPM2_CTX* ctx, word32 addr, byte* result, word32
     }  /* extern "C" */
 #endif
 
-#endif /* __TPM2_TIS_H__ */
+#endif /* WOLFTPM_TPM2_TIS_H */

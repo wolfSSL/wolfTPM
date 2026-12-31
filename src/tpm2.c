@@ -95,7 +95,7 @@ static THREAD_LS_T TPM2_CTX* gActiveTPM;
 #define TPM2_INTERNAL_CLEANUP(ctx)
 #elif defined(WOLFTPM_WINAPI)
 #define INTERNAL_SEND_COMMAND      TPM2_WinApi_SendCommand
-#define TPM2_INTERNAL_CLEANUP(ctx) TPM2_WinApi_Cleanup(ctx)
+#define TPM2_INTERNAL_CLEANUP(ctx) (void)TPM2_WinApi_Cleanup(ctx)
 #elif defined(WOLFTPM_PIKEOS)
 #define INTERNAL_SEND_COMMAND      TPM2_PIKEOS_SendCommand
 #define TPM2_INTERNAL_CLEANUP(ctx)
@@ -116,22 +116,27 @@ static int TPM2_USER_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 
     if (ctx == NULL || packet == NULL || packet->buf == NULL ||
             packet->pos <= 0 || packet->size <= 0 ||
-            packet->pos > packet->size)
+            packet->pos > packet->size) {
         return BAD_FUNC_ARG;
-    if (ctx->ioCb == NULL)
+    }
+    if (ctx->ioCb == NULL) {
         return TPM_RC_FAILURE;
+    }
 
     rc = ctx->ioCb(ctx, packet->buf, (UINT32)packet->pos, packet->buf,
         (UINT32)packet->size, &rspSz, ctx->userCtx);
-    if (rc != 0 || rspSz < TPM2_HEADER_SIZE || rspSz > (UINT32)packet->size)
+    if (rc != 0 || rspSz < (UINT32)TPM2_HEADER_SIZE ||
+            rspSz > (UINT32)packet->size) {
         return TPM_RC_FAILURE;
+    }
 
     declared = ((UINT32)packet->buf[2] << 24) |
                ((UINT32)packet->buf[3] << 16) |
                ((UINT32)packet->buf[4] << 8) |
                 (UINT32)packet->buf[5];
-    if (declared != rspSz)
+    if (declared != rspSz) {
         return TPM_RC_FAILURE;
+    }
 
     /* Bind the parser to the bytes actually received */
     packet->size = (int)rspSz;
@@ -167,7 +172,7 @@ void TPM2_ReleaseLock(TPM2_CTX* ctx)
 {
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFTPM_NO_LOCK) && \
     !defined(SINGLE_THREADED)
-    wc_UnLockMutex(&gHwLock);
+    (void)wc_UnLockMutex(&gHwLock);
 #endif
     (void)ctx;
 }
@@ -200,10 +205,10 @@ static int TPM2_GetNonceLocked(byte* nonceBuf, int nonceSz)
 static int TPM2_IsAuthSlot(const CmdInfo_t* info, int idx)
 {
     if (idx == 0) {
-        return (info->flags & (CMD_FLAG_AUTH_USER1 | CMD_FLAG_AUTH_ADMIN |
-            CMD_FLAG_AUTH_DUP)) != 0;
+        return ((info->flags & (CMD_FLAG_AUTH_USER1 | CMD_FLAG_AUTH_ADMIN |
+            CMD_FLAG_AUTH_DUP)) != 0U) ? 1 : 0;
     }
-    return (idx == 1 && (info->flags & CMD_FLAG_AUTH_USER2) != 0);
+    return (idx == 1 && (info->flags & CMD_FLAG_AUTH_USER2) != 0U) ? 1 : 0;
 }
 
 static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
@@ -214,7 +219,7 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     BYTE *param, *encParam = NULL;
     TPM2B_AUTH* bind;
     int paramSz;
-    UINT32 encParamSz = 0;
+    UINT32 encParamSz = 0, encOffset = 0;
     int i, authPos;
     int authTotalSzPos = 0;
     int decIdx = -1;
@@ -230,45 +235,54 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     TPM2_GetCmdInfoSlots(ctx, info, slots);
 
     /* Skip the header and handles area */
-    packet->pos = TPM2_HEADER_SIZE + (info->inHandleCnt * sizeof(TPM_HANDLE));
+    packet->pos = TPM2_HEADER_SIZE +
+        ((int)info->inHandleCnt * (int)sizeof(TPM_HANDLE));
 
     /* Parse Auth */
     TPM2_Packet_ParseU32(packet, &authSz);
-    packet->pos -= sizeof(authSz);
+    packet->pos -= (int)sizeof(authSz);
     /* Get position for total auth size to be updated later */
     TPM2_Packet_MarkU32(packet, &authTotalSzPos);
     /* Mark the position of the Auth Area data */
     authPos = packet->pos;
-    if (cmdSz < (UINT32)authPos || authSz > cmdSz - (UINT32)authPos)
+    if (cmdSz < (UINT32)authPos || authSz > cmdSz - (UINT32)authPos) {
         return TPM_RC_SIZE;
-    packet->pos += authSz;
+    }
+    packet->pos += (int)authSz;
 
     /* Mark parameter data */
     param = &packet->buf[packet->pos];
-    paramSz = cmdSz - packet->pos;
+    paramSz = (int)cmdSz - packet->pos;
 
     /* Mark "first" encryption parameter */
-    if (info->flags & CMD_FLAG_ENC2) {
+    if ((info->flags & CMD_FLAG_ENC2) != 0U) {
         UINT16 tempSz;
-        if (paramSz < (int)sizeof(UINT16))
+        if (paramSz < (int)sizeof(UINT16)) {
             return TPM_RC_SIZE;
+        }
         TPM2_Packet_ParseU16(packet, &tempSz);
-        encParam = param + sizeof(UINT16);
+        encOffset = (UINT32)sizeof(UINT16);
+        encParam = param + encOffset;
         encParamSz = tempSz;
     }
-    else if (info->flags & CMD_FLAG_ENC4) {
+    else if ((info->flags & CMD_FLAG_ENC4) != 0U) {
         UINT32 tempSz;
-        if (paramSz < (int)sizeof(UINT32))
+        if (paramSz < (int)sizeof(UINT32)) {
             return TPM_RC_SIZE;
+        }
         TPM2_Packet_ParseU32(packet, &tempSz);
-        encParam = param + sizeof(UINT32);
+        encOffset = (UINT32)sizeof(UINT32);
+        encParam = param + encOffset;
         encParamSz = tempSz;
+    }
+    else {
+        /* nothing to do */
     }
 
     if (encParam != NULL) {
-        UINT32 encOffset = (UINT32)(encParam - param);
-        if (encParamSz > (UINT32)paramSz - encOffset)
+        if (encParamSz > (UINT32)paramSz - encOffset) {
             return TPM_RC_SIZE;
+        }
     }
 
 #ifdef WOLFTPM_DEBUG_VERBOSE
@@ -291,7 +305,7 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
 
     /* Fresh nonces and parameter encryption come first so that every
      * session's cpHash covers the encrypted parameter */
-    for (i=0; i<info->authCnt; i++) {
+    for (i=0; i<(int)info->authCnt; i++) {
         TPM2_AUTH_SESSION* session = &ctx->session[slots[i]];
 
         /* the session array is caller memory; its sizes are copied below */
@@ -303,22 +317,22 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
             continue;
         }
         rc = TPM2_GetNonceLocked(session->nonceCaller.buffer,
-            session->nonceCaller.size);
+            (int)session->nonceCaller.size);
         if (rc != TPM_RC_SUCCESS) {
             return rc;
         }
         if (TPM2_IS_HMAC_SESSION(session->sessionHandle) ||
                 TPM2_IS_POLICY_SESSION(session->sessionHandle)) {
             if (decIdx < 0 &&
-                    (session->sessionAttributes & TPMA_SESSION_decrypt) &&
-                    (info->flags & (CMD_FLAG_ENC2 | CMD_FLAG_ENC4))) {
-                decIdx = slots[i];
+                    (session->sessionAttributes & TPMA_SESSION_decrypt) != 0 &&
+                    ((info->flags & (CMD_FLAG_ENC2 | CMD_FLAG_ENC4)) != 0U)) {
+                decIdx = (int)slots[i];
             }
         #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_HMAC)
             if (encIdx < 0 &&
-                    (session->sessionAttributes & TPMA_SESSION_encrypt) &&
-                    (info->flags & (CMD_FLAG_DEC2 | CMD_FLAG_DEC4))) {
-                encIdx = slots[i];
+                    (session->sessionAttributes & TPMA_SESSION_encrypt) != 0 &&
+                    ((info->flags & (CMD_FLAG_DEC2 | CMD_FLAG_DEC4)) != 0U)) {
+                encIdx = (int)slots[i];
             }
         #endif
         }
@@ -326,7 +340,7 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     if (encParam != NULL && decIdx >= 0) {
         /* Encrypt the first command parameter */
         bind = ctx->session[decIdx].bind;
-        if (!TPM2_IsAuthSlot(info, decIdx)) {
+        if (TPM2_IsAuthSlot(info, decIdx) == 0) {
             ctx->session[decIdx].bind = NULL;
         }
         rc = TPM2_ParamEnc_CmdRequest(&ctx->session[decIdx], encParam,
@@ -340,48 +354,50 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
         }
     }
 
-    for (i=0; i<info->authCnt; i++) {
+    for (i=0; i<(int)info->authCnt; i++) {
         TPM2_AUTH_SESSION* session = &ctx->session[slots[i]];
         TPMS_AUTH_COMMAND authCmd;
         UINT16 keySz;
 
         /* Build auth */
-        XMEMSET(&authCmd, 0, sizeof(authCmd));
+        (void)XMEMSET(&authCmd, 0, sizeof(authCmd));
         authCmd.sessionHandle = session->sessionHandle;
         authCmd.sessionAttributes = session->sessionAttributes;
         authCmd.nonce.size = session->nonceCaller.size;
-        XMEMCPY(authCmd.nonce.buffer, session->nonceCaller.buffer,
+        (void)XMEMCPY(authCmd.nonce.buffer, session->nonceCaller.buffer,
             authCmd.nonce.size);
 
         /* Password Auth */
         if (session->sessionHandle == TPM_RS_PW) {
             authCmd.hmac.size = session->auth.size;
-            XMEMCPY(authCmd.hmac.buffer, session->auth.buffer,
+            (void)XMEMCPY(authCmd.hmac.buffer, session->auth.buffer,
                 session->auth.size);
         }
         /* Policy Session with PolicyPassword sends the authValue itself,
          * which follows the session key */
         else if (TPM2_IS_POLICY_SESSION(session->sessionHandle) &&
-                 session->policyPass) {
-            keySz = session->noSessionKey ? 0 :
+                 session->policyPass != 0U) {
+            keySz = (session->noSessionKey != 0U) ? (UINT16)0 :
                 (UINT16)TPM2_GetHashDigestSize(session->authHash);
             if (session->auth.size > sizeof(session->auth.buffer) ||
                     keySz > session->auth.size ||
-                    session->auth.size - keySz >
-                        (int)sizeof(authCmd.hmac.buffer)) {
+                    (size_t)session->auth.size - keySz >
+                        sizeof(authCmd.hmac.buffer)) {
                 TPM2_ForceZero(&authCmd, sizeof(authCmd));
                 return BUFFER_E;
             }
-            authCmd.hmac.size = session->auth.size - keySz;
-            if (authCmd.hmac.size > 0) {
-                XMEMCPY(authCmd.hmac.buffer, &session->auth.buffer[keySz],
+            authCmd.hmac.size = (UINT16)(session->auth.size - keySz);
+            if (authCmd.hmac.size > 0U) {
+                (void)XMEMCPY(authCmd.hmac.buffer, &session->auth.buffer[keySz],
                     authCmd.hmac.size);
             }
-            if ((info->flags & (CMD_FLAG_ENC2 | CMD_FLAG_ENC4)) == 0) {
-                authCmd.sessionAttributes &= ~TPMA_SESSION_decrypt;
+            if ((info->flags & (CMD_FLAG_ENC2 | CMD_FLAG_ENC4)) == 0U) {
+                authCmd.sessionAttributes &=
+                    (TPMA_SESSION)~(UINT32)TPMA_SESSION_decrypt;
             }
-            if ((info->flags & (CMD_FLAG_DEC2 | CMD_FLAG_DEC4)) == 0) {
-                authCmd.sessionAttributes &= ~TPMA_SESSION_encrypt;
+            if ((info->flags & (CMD_FLAG_DEC2 | CMD_FLAG_DEC4)) == 0U) {
+                authCmd.sessionAttributes &=
+                    (TPMA_SESSION)~(UINT32)TPMA_SESSION_encrypt;
             }
         }
         /* HMAC or Policy Session */
@@ -398,23 +414,31 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
         #endif
 
             /* default is a HMAC output (using alg authHash) */
-            authCmd.hmac.size = TPM2_GetHashDigestSize(session->authHash);
+            authCmd.hmac.size =
+                (UINT16)TPM2_GetHashDigestSize(session->authHash);
 
             /* if param enc is not supported for this command then clear flag */
             /* session attribute flags are from TPM perspective */
-            if ((info->flags & (CMD_FLAG_ENC2 | CMD_FLAG_ENC4)) == 0) {
-                authCmd.sessionAttributes &= ~TPMA_SESSION_decrypt;
+            if ((info->flags & (CMD_FLAG_ENC2 | CMD_FLAG_ENC4)) == 0U) {
+                authCmd.sessionAttributes &=
+                    (TPMA_SESSION)~(UINT32)TPMA_SESSION_decrypt;
             }
-            if ((info->flags & (CMD_FLAG_DEC2 | CMD_FLAG_DEC4)) == 0) {
-                authCmd.sessionAttributes &= ~TPMA_SESSION_encrypt;
+            if ((info->flags & (CMD_FLAG_DEC2 | CMD_FLAG_DEC4)) == 0U) {
+                authCmd.sessionAttributes &=
+                    (TPMA_SESSION)~(UINT32)TPMA_SESSION_encrypt;
             }
 
         #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_HMAC)
-            rc = TPM2_GetName(ctx, handleValue1, info->inHandleCnt, 0, &name1);
-            if (rc == TPM_RC_SUCCESS)
-                rc = TPM2_GetName(ctx, handleValue2, info->inHandleCnt, 1, &name2);
-            if (rc == TPM_RC_SUCCESS)
-                rc = TPM2_GetName(ctx, handleValue3, info->inHandleCnt, 2, &name3);
+            rc = TPM2_GetName(ctx, handleValue1, (int)info->inHandleCnt, 0,
+                &name1);
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_GetName(ctx, handleValue2, (int)info->inHandleCnt, 1,
+                    &name2);
+            }
+            if (rc == TPM_RC_SUCCESS) {
+                rc = TPM2_GetName(ctx, handleValue3, (int)info->inHandleCnt, 2,
+                    &name3);
+            }
             if (rc != TPM_RC_SUCCESS) {
             #ifdef DEBUG_WOLFTPM
                 printf("Error getting names for cpHash!\n");
@@ -425,7 +449,7 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
 
             /* calculate "cpHash" hash for command code, names and parameters */
             rc = TPM2_CalcCpHash(session->authHash, cmdCode, &name1,
-                &name2, &name3, param, paramSz, &hash);
+                &name2, &name3, param, (UINT32)paramSz, &hash);
             if (rc != TPM_RC_SUCCESS) {
             #ifdef DEBUG_WOLFTPM
                 printf("Error calculating cpHash!\n");
@@ -436,10 +460,10 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
             }
             /* Part 1 Sec.19.6.5: the first session's HMAC also covers the
              * nonceTPM of a different decrypt and encrypt session */
-            if (i == 0 && decIdx >= 0 && decIdx != slots[0]) {
+            if (i == 0 && decIdx >= 0 && decIdx != (int)slots[0]) {
                 nonceDecrypt = &ctx->session[decIdx].nonceTPM;
             }
-            if (i == 0 && encIdx >= 0 && encIdx != slots[0] &&
+            if (i == 0 && encIdx >= 0 && encIdx != (int)slots[0] &&
                     encIdx != decIdx) {
                 nonceEncrypt = &ctx->session[encIdx].nonceTPM;
             }
@@ -458,6 +482,9 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
             }
             TPM2_ForceZero(&hash, sizeof(hash));
         #endif /* !WOLFTPM2_NO_WOLFCRYPT && !NO_HMAC */
+        }
+        else {
+            /* nothing to do */
         }
 
         /* Place session auth */
@@ -485,12 +512,143 @@ static int TPM2_CommandProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     return rc;
 }
 
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_HMAC)
+/* Recomputes the response HMAC of one session and compares it */
+static int TPM2_VerifyResponseHmac(TPM2_AUTH_SESSION* session, TPM_CC cmdCode,
+    BYTE* param, UINT32 paramSz, TPMS_AUTH_RESPONSE* authRsp)
+{
+    int rc;
+    UINT16 expectedHmacSz = (UINT16)TPM2_GetHashDigestSize(session->authHash);
+    TPM2B_DIGEST hash;
+    TPM2B_AUTH hmac;
+    word32 sizeMismatch;
+    word32 diff;
+
+    (void)XMEMSET(&hash, 0, sizeof(hash));
+    (void)XMEMSET(&hmac, 0, sizeof(hmac));
+
+    if (expectedHmacSz == 0U) {
+    #ifdef DEBUG_WOLFTPM
+        printf("Response HMAC size invalid! expected=%u\n", expectedHmacSz);
+    #endif
+        return TPM_RC_HMAC;
+    }
+    sizeMismatch = (word32)authRsp->hmac.size ^ (word32)expectedHmacSz;
+#ifdef DEBUG_WOLFTPM
+    if (sizeMismatch != 0U) {
+        printf("Response HMAC size mismatch! expected=%u got=%u\n",
+            expectedHmacSz, authRsp->hmac.size);
+    }
+#endif
+
+    /* calculate "rpHash" hash for command code and parameters */
+    rc = TPM2_CalcRpHash(session->authHash, cmdCode, param, paramSz, &hash);
+#ifdef DEBUG_WOLFTPM
+    if (rc != TPM_RC_SUCCESS) {
+        printf("Error calculating rpHash!\n");
+    }
+#endif
+
+    if (rc == TPM_RC_SUCCESS) {
+        /* Calculate HMAC prior to decryption */
+        rc = TPM2_CalcHmac(session->authHash, &session->auth, &hash,
+            &session->nonceTPM, &session->nonceCaller,
+            authRsp->sessionAttributes, &hmac);
+    #ifdef DEBUG_WOLFTPM
+        if (rc != TPM_RC_SUCCESS) {
+            printf("Error calculating response HMAC!\n");
+        }
+    #endif
+    }
+
+    if (rc == TPM_RC_SUCCESS) {
+        /* Constant-time, and a wire-size mismatch is combined here rather than
+         * rejected early, so this always reads expectedHmacSz bytes whatever
+         * wire size the attacker supplied. */
+        sizeMismatch |= (word32)hmac.size ^ (word32)authRsp->hmac.size;
+        diff = (word32)TPM2_ConstantCompare(hmac.buffer, authRsp->hmac.buffer,
+            expectedHmacSz);
+        if ((sizeMismatch | diff) != 0U) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Response HMAC verification failed!\n");
+        #endif
+            rc = TPM_RC_HMAC;
+        }
+    }
+
+    TPM2_ForceZero(&hmac, sizeof(hmac));
+    TPM2_ForceZero(&hash, sizeof(hash));
+    return rc;
+}
+#endif /* !WOLFTPM2_NO_WOLFCRYPT && !NO_HMAC */
+
+/* Parses and checks the authorization the TPM returned for one session. The
+ * caller wipes authRsp. */
+static int TPM2_CheckAuthResponse(TPM2_Packet* packet,
+    TPM2_AUTH_SESSION* session, TPM_CC cmdCode, BYTE* param, UINT32 paramSz,
+    UINT32 respSz, UINT32* authPos, TPMS_AUTH_RESPONSE* authRsp)
+{
+    int rc = TPM_RC_SUCCESS;
+
+    if (respSz <= *authPos) {
+        return TPM_RC_SIZE;
+    }
+    packet->pos = (int)*authPos;
+    TPM2_Packet_ParseAuth(packet, authRsp);
+    *authPos = (UINT32)packet->pos;
+    if (packet->overflow != 0U) {
+        return TPM_RC_SIZE;
+    }
+
+    if (session->sessionHandle != TPM_RS_PW) {
+        /* update nonceTPM */
+        if (authRsp->nonce.size > 0U) {
+            session->nonceTPM.size = authRsp->nonce.size;
+            (void)XMEMCPY(session->nonceTPM.buffer, authRsp->nonce.buffer,
+                authRsp->nonce.size);
+        }
+
+    #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_HMAC)
+        if (TPM2_IS_POLICY_SESSION(session->sessionHandle) &&
+                session->policyPass != 0U) {
+            /* the TPM answers a PolicyPassword authorization with an
+             * empty HMAC */
+            if (authRsp->hmac.size != 0U) {
+                rc = TPM_RC_HMAC;
+            }
+        }
+        else if (TPM2_IS_HMAC_SESSION(session->sessionHandle) ||
+                TPM2_IS_POLICY_SESSION(session->sessionHandle)) {
+            rc = TPM2_VerifyResponseHmac(session, cmdCode, param, paramSz,
+                authRsp);
+        }
+        else {
+            /* nothing to do */
+        }
+
+        if (rc == TPM_RC_SUCCESS) {
+            /* Save off last known HMAC */
+            session->hmac.size = authRsp->hmac.size;
+            (void)XMEMCPY(session->hmac.buffer, authRsp->hmac.buffer,
+                authRsp->hmac.size);
+        }
+    #else
+        /* Note: TPM session HMAC response verification is disabled
+         * when NO_HMAC is defined */
+        (void)cmdCode;
+        (void)param;
+        (void)paramSz;
+    #endif /* !WOLFTPM2_NO_WOLFCRYPT && !NO_HMAC */
+    }
+    return rc;
+}
+
 int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     CmdInfo_t* info, TPM_CC cmdCode, UINT32 respSz)
 {
     int rc = TPM_RC_SUCCESS;
     BYTE *param, *decParam = NULL;
-    UINT32 paramSz, decParamSz = 0, authPos;
+    UINT32 paramSz, decParamSz = 0, decOffset = 0, authPos;
     int i;
     int encIdx = -1;
     int retireEnc = 0;
@@ -500,7 +658,8 @@ int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
     TPM2_GetCmdInfoSlots(ctx, info, slots);
 
     /* Skip the header output handles */
-    packet->pos = TPM2_HEADER_SIZE + (info->outHandleCnt * sizeof(TPM_HANDLE));
+    packet->pos = TPM2_HEADER_SIZE +
+        ((int)info->outHandleCnt * (int)sizeof(TPM_HANDLE));
 
     /* Response Parameter Size */
     TPM2_Packet_ParseU32(packet, &paramSz);
@@ -510,32 +669,38 @@ int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
         return TPM_RC_SIZE;
     }
     param = &packet->buf[packet->pos]; /* Mark parameter data */
-    authPos = packet->pos + paramSz;
+    authPos = (UINT32)packet->pos + paramSz;
 
     /* Mark "first" decryption parameter. Reject a parameter area too small to
      * hold the size prefix before parsing it, so a truncated response returns
      * TPM_RC_SIZE without reading past the declared parameter area. */
-    if (info->flags & CMD_FLAG_DEC2) {
+    if ((info->flags & CMD_FLAG_DEC2) != 0U) {
         UINT16 tempSz;
-        if (paramSz < sizeof(UINT16))
+        if (paramSz < sizeof(UINT16)) {
             return TPM_RC_SIZE;
+        }
         TPM2_Packet_ParseU16(packet, &tempSz);
-        decParam = param + sizeof(UINT16);
+        decOffset = (UINT32)sizeof(UINT16);
+        decParam = param + decOffset;
         decParamSz = tempSz;
     }
-    else if (info->flags & CMD_FLAG_DEC4) {
+    else if ((info->flags & CMD_FLAG_DEC4) != 0U) {
         UINT32 tempSz;
-        if (paramSz < sizeof(UINT32))
+        if (paramSz < sizeof(UINT32)) {
             return TPM_RC_SIZE;
+        }
         TPM2_Packet_ParseU32(packet, &tempSz);
-        decParam = param + sizeof(UINT32);
+        decOffset = (UINT32)sizeof(UINT32);
+        decParam = param + decOffset;
         decParamSz = tempSz;
+    }
+    else {
+        /* nothing to do */
     }
 
     /* Bound the decrypt region to the parameter area so a malicious or faulty
      * TPM cannot drive an out-of-bounds parameter decryption write */
     if (decParam != NULL) {
-        UINT32 decOffset = (UINT32)(decParam - param);
         if (decParamSz > paramSz - decOffset) {
             return TPM_RC_SIZE;
         }
@@ -546,144 +711,28 @@ int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
         info->outHandleCnt, (int)respSz, (int)paramSz, (int)decParamSz, (int)(respSz - authPos));
 #endif
 
-    for (i=0; i<info->authCnt; i++) {
+    for (i=0; i<(int)info->authCnt; i++) {
         TPM2_AUTH_SESSION* session = &ctx->session[slots[i]];
         TPMS_AUTH_RESPONSE authRsp;
-        XMEMSET(&authRsp, 0, sizeof(authRsp));
+        (void)XMEMSET(&authRsp, 0, sizeof(authRsp));
 
         /* The response carries one authorization for each session sent */
-        if (respSz <= authPos) {
-            rc = TPM_RC_SIZE;
-            break;
-        }
-        packet->pos = authPos;
-        TPM2_Packet_ParseAuth(packet, &authRsp);
-        authPos = packet->pos;
-        if (packet->overflow) {
-            TPM2_ForceZero(&authRsp, sizeof(authRsp));
-            rc = TPM_RC_SIZE;
-            break;
-        }
+        rc = TPM2_CheckAuthResponse(packet, session, cmdCode, param, paramSz,
+            respSz, &authPos, &authRsp);
 
-        if (session->sessionHandle != TPM_RS_PW) {
-            /* update nonceTPM */
-            if (authRsp.nonce.size > 0) {
-                session->nonceTPM.size = authRsp.nonce.size;
-                XMEMCPY(session->nonceTPM.buffer, authRsp.nonce.buffer,
-                    authRsp.nonce.size);
-            }
-
-        #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(NO_HMAC)
-            if (TPM2_IS_POLICY_SESSION(session->sessionHandle) &&
-                session->policyPass)
-            {
-                /* the TPM answers a PolicyPassword authorization with an
-                 * empty HMAC */
-                if (authRsp.hmac.size != 0) {
-                    TPM2_ForceZero(&authRsp, sizeof(authRsp));
-                    rc = TPM_RC_HMAC;
-                    break;
-                }
-            }
-            else if (TPM2_IS_HMAC_SESSION(session->sessionHandle) ||
-                TPM2_IS_POLICY_SESSION(session->sessionHandle))
-            {
-                UINT16 expectedHmacSz = TPM2_GetHashDigestSize(session->authHash);
-                TPM2B_DIGEST hash;
-                TPM2B_AUTH hmac;
-                int sizeMismatch;
-                int diff;
-
-                XMEMSET(&hash, 0, sizeof(hash));
-                XMEMSET(&hmac, 0, sizeof(hmac));
-
-                if (expectedHmacSz == 0) {
-                #ifdef DEBUG_WOLFTPM
-                    printf("Response HMAC size invalid! expected=%u\n",
-                        expectedHmacSz);
-                #endif
-                    TPM2_ForceZero(&authRsp, sizeof(authRsp));
-                    rc = TPM_RC_HMAC;
-                    break;
-                }
-                sizeMismatch = (authRsp.hmac.size != expectedHmacSz);
-                #ifdef DEBUG_WOLFTPM
-                if (sizeMismatch) {
-                    printf("Response HMAC size mismatch! expected=%u got=%u\n",
-                        expectedHmacSz, authRsp.hmac.size);
-                }
-                #endif
-
-                /* calculate "rpHash" hash for command code and parameters */
-                rc = TPM2_CalcRpHash(session->authHash, cmdCode, param, paramSz,
-                    &hash);
-                if (rc != TPM_RC_SUCCESS) {
-                #ifdef DEBUG_WOLFTPM
-                    printf("Error calculating rpHash!\n");
-                #endif
-                    TPM2_ForceZero(&hash, sizeof(hash));
-                    TPM2_ForceZero(&authRsp, sizeof(authRsp));
-                    break;
-                }
-
-                /* Calculate HMAC prior to decryption */
-                rc = TPM2_CalcHmac(session->authHash, &session->auth, &hash,
-                    &session->nonceTPM, &session->nonceCaller,
-                    authRsp.sessionAttributes, &hmac);
-                if (rc != TPM_RC_SUCCESS) {
-                #ifdef DEBUG_WOLFTPM
-                    printf("Error calculating response HMAC!\n");
-                #endif
-                    TPM2_ForceZero(&hmac, sizeof(hmac));
-                    TPM2_ForceZero(&hash, sizeof(hash));
-                    TPM2_ForceZero(&authRsp, sizeof(authRsp));
-                    break;
-                }
-
-                /* Verify HMAC using constant-time comparison. A wire-size
-                 * mismatch captured above is combined here rather than
-                 * rejected early, so this always reads expectedHmacSz
-                 * bytes regardless of the attacker-supplied wire size. */
-                sizeMismatch |= (hmac.size != authRsp.hmac.size);
-                diff = TPM2_ConstantCompare(hmac.buffer, authRsp.hmac.buffer,
-                    expectedHmacSz);
-                if (sizeMismatch | diff) {
-                #ifdef DEBUG_WOLFTPM
-                    printf("Response HMAC verification failed!\n");
-                #endif
-                    TPM2_ForceZero(&hmac, sizeof(hmac));
-                    TPM2_ForceZero(&hash, sizeof(hash));
-                    TPM2_ForceZero(&authRsp, sizeof(authRsp));
-                    rc = TPM_RC_HMAC;
-                    break;
-                }
-
-                TPM2_ForceZero(&hmac, sizeof(hmac));
-                TPM2_ForceZero(&hash, sizeof(hash));
-            }
-
-            /* Save off last known HMAC */
-            session->hmac.size = authRsp.hmac.size;
-            XMEMCPY(session->hmac.buffer, authRsp.hmac.buffer,
-                authRsp.hmac.size);
-        #else
-            (void)cmdCode;
-            /* Note: TPM session HMAC response verification is disabled
-             * when NO_HMAC is defined */
-        #endif /* !WOLFTPM2_NO_WOLFCRYPT && !NO_HMAC */
-
+        if (rc == TPM_RC_SUCCESS && session->sessionHandle != TPM_RS_PW) {
             /* Decrypt only after every session's rpHash is verified, since
              * rpHash covers the encrypted response parameter */
-            if (decParam && encIdx < 0 &&
-                    (authRsp.sessionAttributes & TPMA_SESSION_encrypt)) {
-                encIdx = slots[i];
+            if (decParam != NULL && encIdx < 0 &&
+                    ((authRsp.sessionAttributes & TPMA_SESSION_encrypt) != 0)) {
+                encIdx = (int)slots[i];
             }
             /* Retire a one-shot session: when the TPM clears
              * continueSession the session is consumed, so clear the local
              * slot to prevent reuse of a stale handle. */
-            if ((authRsp.sessionAttributes & TPMA_SESSION_continueSession)
-                    == 0) {
-                if (slots[i] == encIdx) {
+            if ((authRsp.sessionAttributes &
+                    TPMA_SESSION_continueSession) == 0) {
+                if ((int)slots[i] == encIdx) {
                     retireEnc = 1; /* still needed to decrypt */
                 }
                 else {
@@ -694,13 +743,16 @@ int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
         }
 
         TPM2_ForceZero(&authRsp, sizeof(authRsp));
+        if (rc != TPM_RC_SUCCESS) {
+            break;
+        }
     }
 
     if (encIdx >= 0) {
         if (rc == TPM_RC_SUCCESS) {
             /* Decrypt the first response parameter */
             bind = ctx->session[encIdx].bind;
-            if (!TPM2_IsAuthSlot(info, encIdx)) {
+            if (TPM2_IsAuthSlot(info, encIdx) == 0) {
                 ctx->session[encIdx].bind = NULL;
             }
             rc = TPM2_ParamDec_CmdResponse(&ctx->session[encIdx], decParam,
@@ -712,7 +764,7 @@ int TPM2_ResponseProcess(TPM2_CTX* ctx, TPM2_Packet* packet,
             }
         #endif
         }
-        if (retireEnc) {
+        if (retireEnc != 0) {
             TPM2_ForceZero(&ctx->session[encIdx], sizeof(TPM2_AUTH_SESSION));
             ctx->session[encIdx].sessionHandle = TPM_RS_PW;
         }
@@ -730,17 +782,20 @@ static TPM_RC TPM2_SPDM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 {
     WOLFTPM2_SPDM_CTX* spdmCtx;
     byte tpmResp[WOLFSPDM_MAX_MSG_SIZE];
-    word32 tpmRespSz = sizeof(tpmResp);
+    word32 tpmRespSz = (word32)sizeof(tpmResp);
     TPM_RC rc;
 
-    if (ctx->spdmCtx == NULL)
+    if (ctx->spdmCtx == NULL) {
         return -1; /* SPDM not configured */
+    }
     spdmCtx = (WOLFTPM2_SPDM_CTX*)ctx->spdmCtx;
-    if (spdmCtx->spdmCtx == NULL || !wolfSPDM_IsConnected(spdmCtx->spdmCtx))
+    if (spdmCtx->spdmCtx == NULL ||
+            wolfSPDM_IsConnected(spdmCtx->spdmCtx) == 0) {
         return -1; /* SPDM not connected */
+    }
 
     rc = wolfTPM2_SPDM_SecuredExchange(spdmCtx,
-        packet->buf, packet->pos, tpmResp, &tpmRespSz);
+        packet->buf, (word32)packet->pos, tpmResp, &tpmRespSz);
     if (rc != 0) {
         TPM2_ForceZero(tpmResp, sizeof(tpmResp));
     #ifdef DEBUG_WOLFTPM
@@ -752,15 +807,15 @@ static TPM_RC TPM2_SPDM_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
         return TPM_RC_FAILURE;
     }
 
-    if (tpmRespSz > MAX_RESPONSE_SIZE || packet->size < 0 ||
+    if (tpmRespSz > (word32)MAX_RESPONSE_SIZE || packet->size < 0 ||
             tpmRespSz > (word32)packet->size ||
-            tpmRespSz < TPM2_HEADER_SIZE) {
+            tpmRespSz < (word32)TPM2_HEADER_SIZE) {
         TPM2_ForceZero(tpmResp, sizeof(tpmResp));
         return TPM_RC_SIZE;
     }
-    XMEMCPY(packet->buf, tpmResp, tpmRespSz);
+    (void)XMEMCPY(packet->buf, tpmResp, tpmRespSz);
     packet->pos = 0;
-    packet->size = tpmRespSz;
+    packet->size = (int)tpmRespSz;
     TPM2_ForceZero(tpmResp, sizeof(tpmResp));
     return TPM_RC_SUCCESS;
 }
@@ -780,7 +835,7 @@ static TPM_RC TPM2_DispatchCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
      * is ctx->cmdBuf[XFER_MAX_SIZE], the larger of MAX_COMMAND_SIZE and
      * MAX_RESPONSE_SIZE, which --enable-smallstack lowers to 1024 and 1350
      * respectively, so this is reachable on a supported build. */
-    if (packet->overflow) {
+    if (packet->overflow != 0U) {
     #ifdef DEBUG_WOLFTPM
         printf("Command exceeds the %d byte packet buffer\n", packet->size);
     #endif
@@ -789,8 +844,9 @@ static TPM_RC TPM2_DispatchCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 
 #ifdef WOLFTPM_SPDM
     rc = TPM2_SPDM_SendCommand(ctx, packet);
-    if (rc >= 0)
+    if (rc >= 0) {
         return rc; /* SPDM active: success or hard failure, no cleartext */
+    }
     /* rc < 0: SPDM not active, use normal transport */
 #endif
     rc = (TPM_RC)INTERNAL_SEND_COMMAND(ctx, packet);
@@ -804,7 +860,7 @@ static void TPM2_WipePacketTail(TPM2_Packet* packet, int bufferSz)
 {
     if (bufferSz > TPM2_HEADER_SIZE) {
         TPM2_ForceZero(packet->buf + TPM2_HEADER_SIZE,
-            bufferSz - TPM2_HEADER_SIZE);
+            (size_t)bufferSz - (size_t)TPM2_HEADER_SIZE);
     }
 }
 
@@ -818,7 +874,7 @@ static TPM_RC TPM2_TransmitCommand(TPM2_CTX* ctx, TPM2_Packet* packet,
     int origSize = packet->size;
 
     /* send command requires packet->pos to be the total command length */
-    packet->pos = cmdSz;
+    packet->pos = (int)cmdSz;
 
     rc = TPM2_DispatchCommand(ctx, packet);
     if (rc != 0) {
@@ -835,7 +891,10 @@ static TPM_RC TPM2_TransmitCommand(TPM2_CTX* ctx, TPM2_Packet* packet,
     }
     else if (packet->size >= 0 && (UINT32)packet->size < cmdSz) {
         TPM2_ForceZero(packet->buf + packet->size,
-            cmdSz - (UINT32)packet->size);
+            (size_t)cmdSz - (size_t)packet->size);
+    }
+    else {
+        /* nothing to do */
     }
 
     return rc;
@@ -855,11 +914,11 @@ static TPM_RC TPM2_TransmitCommand(TPM2_CTX* ctx, TPM2_Packet* packet,
     int origSize = packet->size;
     int retries = ctx->retries;
 
-    XMEMCPY(cmdHdr, packet->buf, TPM2_HEADER_SIZE);
+    (void)XMEMCPY(cmdHdr, packet->buf, TPM2_HEADER_SIZE);
 
     for (;;) {
         /* send command requires packet->pos to be the total command length */
-        packet->pos = cmdSz;
+        packet->pos = (int)cmdSz;
 
         rc = TPM2_DispatchCommand(ctx, packet);
         if (rc != 0) {
@@ -870,7 +929,7 @@ static TPM_RC TPM2_TransmitCommand(TPM2_CTX* ctx, TPM2_Packet* packet,
         /* parse response header and extract the TPM response code */
         rc = TPM2_Packet_Parse(rc, packet);
 
-        if (TPM2_Packet_RetryRestore(rc, &retries, packet, cmdHdr, origSize)) {
+        if ((TPM2_Packet_RetryRestore(rc, &retries, packet, cmdHdr, origSize)) != 0) {
         #ifdef DEBUG_WOLFTPM
             printf("TPM_RC_RETRY: resubmitting command, %d retries left\n",
                 retries);
@@ -887,7 +946,10 @@ static TPM_RC TPM2_TransmitCommand(TPM2_CTX* ctx, TPM2_Packet* packet,
     }
     else if (packet->size >= 0 && (UINT32)packet->size < cmdSz) {
         TPM2_ForceZero(packet->buf + packet->size,
-            cmdSz - (UINT32)packet->size);
+            (size_t)cmdSz - (size_t)packet->size);
+    }
+    else {
+        /* nothing to do */
     }
 
     return rc;
@@ -905,14 +967,15 @@ static TPM_RC TPM2_SendCommandAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
     UINT32 cmdSz, respSz;
     int wipeRsp = 0;
 
-    if (ctx == NULL || packet == NULL || info == NULL)
+    if (ctx == NULL || packet == NULL || info == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     cmd = packet->buf;
-    cmdSz = packet->pos;
+    cmdSz = (UINT32)packet->pos;
     (void)cmd;
     if (packet->pos > packet->size) {
-        TPM2_ForceZero(packet->buf, packet->size);
+        TPM2_ForceZero(packet->buf, (size_t)packet->size);
         return BUFFER_E;
     }
 
@@ -925,8 +988,8 @@ static TPM_RC TPM2_SendCommandAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
     /* Is auth session required for this TPM command? */
     if (tag == TPM_ST_SESSIONS) {
         /* Is there at least one auth session present? */
-        if (info->authCnt < 1 || ctx->session == NULL) {
-            packet->pos = cmdSz; /* restore */
+        if (info->authCnt < 1U || ctx->session == NULL) {
+            packet->pos = (int)cmdSz; /* restore */
             TPM2_ForceZero(packet->buf, cmdSz);
             return TPM_RC_AUTH_MISSING;
         }
@@ -944,7 +1007,7 @@ static TPM_RC TPM2_SendCommandAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
 
     /* submit command and parse the response */
     rc = TPM2_TransmitCommand(ctx, packet, cmdSz);
-    respSz = packet->size;
+    respSz = (UINT32)packet->size;
 
     /* restart the unmarshalling position */
     packet->pos = 0;
@@ -962,11 +1025,12 @@ static TPM_RC TPM2_SendCommandAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
     /* Is auth session required for this TPM command? */
     if (rc == TPM_RC_SUCCESS && respTag == TPM_ST_SESSIONS) {
         rc = TPM2_ResponseProcess(ctx, packet, info, cmdCode, respSz);
-        if (rc != TPM_RC_SUCCESS)
+        if (rc != TPM_RC_SUCCESS) {
             wipeRsp = 1;
+        }
     }
 
-    if (wipeRsp) {
+    if (wipeRsp != 0) {
         TPM2_ForceZero(ctx->cmdBuf, sizeof(ctx->cmdBuf));
     }
 
@@ -976,12 +1040,13 @@ static TPM_RC TPM2_SendCommandAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
     return rc;
 }
 
-TPM_RC TPM2_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
+TPM_RC TPM2_SendCommand(TPM2_CTX* ctx, struct TPM2_Packet* packet)
 {
     TPM_RC rc;
 
-    if (ctx == NULL || packet == NULL)
+    if (ctx == NULL || packet == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     /* submit command and parse the response */
     rc = TPM2_TransmitCommand(ctx, packet, (UINT32)packet->pos);
@@ -998,8 +1063,9 @@ static TPM_RC TPM2_CmdBegin(TPM2_CTX** pCtx, TPM2_Packet* packet,
     TPM_RC rc;
     TPM2_CTX* ctx = TPM2_GetActiveCtx();
 
-    if (ctx == NULL || arg1 == NULL || arg2 == NULL)
+    if (ctx == NULL || arg1 == NULL || arg2 == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_AcquireLock(ctx);
     if (rc == TPM_RC_SUCCESS) {
@@ -1015,8 +1081,9 @@ static TPM_RC TPM2_CmdBeginAuth(TPM2_CTX** pCtx, TPM2_Packet* packet,
 {
     TPM2_CTX* ctx = TPM2_GetActiveCtx();
 
-    if (ctx == NULL || ctx->session == NULL)
+    if (ctx == NULL || ctx->session == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     return TPM2_CmdBegin(pCtx, packet, arg1, arg2);
 }
@@ -1024,14 +1091,14 @@ static TPM_RC TPM2_CmdBeginAuth(TPM2_CTX** pCtx, TPM2_Packet* packet,
 static TPM_RC TPM2_CmdSend(TPM2_CTX* ctx, TPM2_Packet* packet, TPM_ST tag,
     TPM_CC cc)
 {
-    TPM2_Packet_Finalize(packet, tag, cc);
+    (void)TPM2_Packet_Finalize(packet, tag, cc);
     return TPM2_SendCommand(ctx, packet);
 }
 
 static TPM_RC TPM2_CmdSendAuth(TPM2_CTX* ctx, TPM2_Packet* packet,
     CmdInfo_t* info, TPM_ST tag, TPM_CC cc)
 {
-    TPM2_Packet_Finalize(packet, tag, cc);
+    (void)TPM2_Packet_Finalize(packet, tag, cc);
     return TPM2_SendCommandAuth(ctx, packet, info);
 }
 
@@ -1057,8 +1124,9 @@ static inline int TPM2_WolfCrypt_Init(void)
     defined(WOLFSSL_MUTEX_INITIALIZER)
     /* gHwLock is statically initialized, so it can guard the reference count
      * before wolfCrypt is initialized */
-    if (wc_LockMutex(&gHwLock) != 0)
+    if (wc_LockMutex(&gHwLock) != 0) {
         return TPM_RC_FAILURE;
+    }
 #endif
 
     /* track reference count for wolfCrypt initialization */
@@ -1067,25 +1135,34 @@ static inline int TPM2_WolfCrypt_Init(void)
         wolfSSL_Debugging_ON();
     #endif
     #ifdef HAVE_FIPS
-        wolfCrypt_SetCb_fips(WolfFipsCb);
+        (void)wolfCrypt_SetCb_fips(WolfFipsCb);
     #endif
         rc = wolfCrypt_Init();
     #ifdef WC_RNG_SEED_CB
-        if (rc == 0)
+        if (rc == 0) {
             rc = wc_SetSeed_Cb(wc_GenerateSeed);
+            if (rc != 0) {
+                (void)wolfCrypt_Cleanup();
+            }
+        }
     #endif
     #if !defined(WOLFTPM_NO_LOCK) && !defined(SINGLE_THREADED) && \
         !defined(WOLFSSL_MUTEX_INITIALIZER)
-        if (rc == 0)
-            wc_InitMutex(&gHwLock);
+        if (rc == 0) {
+            rc = wc_InitMutex(&gHwLock);
+            if (rc != 0) {
+                (void)wolfCrypt_Cleanup();
+            }
+        }
     #endif
     }
-    if (rc == 0)
+    if (rc == 0) {
         gWolfCryptRefCount++;
+    }
 
 #if !defined(WOLFTPM_NO_LOCK) && !defined(SINGLE_THREADED) && \
     defined(WOLFSSL_MUTEX_INITIALIZER)
-    wc_UnLockMutex(&gHwLock);
+    (void)wc_UnLockMutex(&gHwLock);
 #endif
 
     return rc;
@@ -1095,26 +1172,28 @@ static inline void TPM2_WolfCrypt_Cleanup(void)
 {
 #if !defined(WOLFTPM_NO_LOCK) && !defined(SINGLE_THREADED) && \
     defined(WOLFSSL_MUTEX_INITIALIZER)
-    int locked = (wc_LockMutex(&gHwLock) == 0);
+    int lockRc = wc_LockMutex(&gHwLock);
 #endif
 
     /* track wolf initialize reference count in wolfTPM. wolfCrypt does not
      * properly track reference count in v4.1 or older releases */
     gWolfCryptRefCount--;
-    if (gWolfCryptRefCount < 0)
+    if (gWolfCryptRefCount < 0) {
         gWolfCryptRefCount = 0;
+    }
     if (gWolfCryptRefCount == 0) {
     #if !defined(WOLFTPM_NO_LOCK) && !defined(SINGLE_THREADED) && \
         !defined(WOLFSSL_MUTEX_INITIALIZER)
-        wc_FreeMutex(&gHwLock);
+        (void)wc_FreeMutex(&gHwLock);
     #endif
-        wolfCrypt_Cleanup();
+        (void)wolfCrypt_Cleanup();
     }
 
 #if !defined(WOLFTPM_NO_LOCK) && !defined(SINGLE_THREADED) && \
     defined(WOLFSSL_MUTEX_INITIALIZER)
-    if (locked)
-        wc_UnLockMutex(&gHwLock);
+    if (lockRc == 0) {
+        (void)wc_UnLockMutex(&gHwLock);
+    }
 #endif
 }
 #endif
@@ -1137,8 +1216,9 @@ TPM_RC TPM2_SetSessionAuth(TPM2_AUTH_SESSION* session)
     TPM_RC rc;
     TPM2_CTX* ctx = TPM2_GetActiveCtx();
 
-    if (ctx == NULL)
+    if (ctx == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_AcquireLock(ctx);
     if (rc == TPM_RC_SUCCESS) {
@@ -1153,12 +1233,15 @@ TPM_RC TPM2_SetSessionAuth(TPM2_AUTH_SESSION* session)
 int TPM2_GetSessionAuthCount(TPM2_CTX* ctx)
 {
     int rc;
-    if (ctx == NULL)
+    if (ctx == NULL) {
         rc = BAD_FUNC_ARG;
-    else if (ctx->session == NULL)
+    }
+    else if (ctx->session == NULL) {
         rc = 0;
-    else
+    }
+    else {
         rc = TPM2_GetCmdAuthCount(ctx, NULL);
+    }
     return rc;
 }
 
@@ -1263,10 +1346,11 @@ TPM_RC TPM2_Init_ex(TPM2_CTX* ctx, TPM2HalIoCb ioCb, void* userCtx,
         return BAD_FUNC_ARG;
     }
 
-    if (TPM2_GetActiveCtx() == ctx)
+    if (TPM2_GetActiveCtx() == ctx) {
         TPM2_SetActiveCtx(NULL);
+    }
 
-    XMEMSET(ctx, 0, sizeof(TPM2_CTX));
+    (void)XMEMSET(ctx, 0, sizeof(TPM2_CTX));
     ctx->locality = TPM2_LOCALITY_UNINITIALIZED;
     ctx->initialized = 1;
 
@@ -1285,8 +1369,9 @@ TPM_RC TPM2_Init_ex(TPM2_CTX* ctx, TPM2HalIoCb ioCb, void* userCtx,
 
 #ifndef WOLFTPM2_NO_WOLFCRYPT
     rc = TPM2_WolfCrypt_Init();
-    if (rc != 0)
+    if (rc != 0) {
         return rc;
+    }
 #endif
 
 #if defined(WOLFTPM_LINUX_DEV) || defined(WOLFTPM_SWTPM) || \
@@ -1294,31 +1379,26 @@ TPM_RC TPM2_Init_ex(TPM2_CTX* ctx, TPM2HalIoCb ioCb, void* userCtx,
     defined(WOLFTPM_PIKEOS)
     if (ioCb != NULL || userCtx != NULL) {
         rc = BAD_FUNC_ARG;
-        goto exit;
     }
 #ifdef WOLFTPM_PIKEOS
     /* No TIS layer to wait on: the driver owns chip startup and locality */
     if (timeoutTries > 0) {
         rc = BAD_FUNC_ARG;
-        goto exit;
     }
 #endif
 #elif defined(WOLFTPM_LINUX_DEV_AUTODETECT)
     /* Accept IO callback for SPI fallback path */
     if (ioCb != NULL) {
         rc = TPM2_SetHalIoCb(ctx, ioCb, userCtx);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
     }
 #else
     #ifdef WOLFTPM_MMIO
-    if (ioCb == NULL)
+    if (ioCb == NULL) {
         ioCb = TPM2_IoCb_Mmio;
+    }
     #endif
     /* Setup HAL IO Callback */
     rc = TPM2_SetHalIoCb(ctx, ioCb, userCtx);
-    if (rc != TPM_RC_SUCCESS)
-        goto exit;
 #endif
 
 #ifdef WOLFTPM_LINUX_DEV_AUTODETECT
@@ -1330,42 +1410,43 @@ TPM_RC TPM2_Init_ex(TPM2_CTX* ctx, TPM2HalIoCb ioCb, void* userCtx,
      * to bring one up - otherwise TPM2_TIS_SendCommand would call a NULL
      * ctx->ioCb on the first command. TPM2_Init_minimal passes timeoutTries 0
      * and performs no IO, so it keeps succeeding either way. */
-    /* Only fd matters here; the return code adds nothing this branch needs. */
-    (void)TPM2_LINUX_TryOpen(ctx);
-    if (ctx->fd < 0 && ctx->ioCb == NULL && timeoutTries > 0) {
-    #ifdef DEBUG_WOLFTPM
-        printf("TPM2: Kernel driver not available and no IO callback for SPI\n");
-    #endif
-        rc = TPM_RC_FAILURE;
-        goto exit;
+    if (rc == TPM_RC_SUCCESS) {
+        /* Only fd matters here; the return code adds nothing this branch needs. */
+        (void)TPM2_LINUX_TryOpen(ctx);
+        if (ctx->fd < 0 && ctx->ioCb == NULL && timeoutTries > 0) {
+        #ifdef DEBUG_WOLFTPM
+            printf("TPM2: Kernel driver not available and no IO callback for SPI\n");
+        #endif
+            rc = TPM_RC_FAILURE;
+        }
     }
-    rc = TPM_RC_SUCCESS;
 #endif
 
-    if (timeoutTries > 0
-    #ifdef WOLFTPM_LINUX_DEV_AUTODETECT
-        /* skip TIS startup if the kernel driver answered, or SPI has no IO cb */
-        && ctx->fd < 0 && ctx->ioCb != NULL
-    #endif
-    ) {
-    #ifdef WOLFTPM_USER_TRANSPORT
-        /* No TIS layer: the transport owns chip startup and locality */
-        rc = BAD_FUNC_ARG;
-    #else
-        /* Perform chip startup and assign locality */
-        rc = TPM2_ChipStartup(ctx, timeoutTries);
-    #endif
+    if (rc == TPM_RC_SUCCESS) {
+        if (timeoutTries > 0
+        #ifdef WOLFTPM_LINUX_DEV_AUTODETECT
+            /* skip TIS startup if the kernel driver answered, or SPI has no IO cb */
+            && ctx->fd < 0 && ctx->ioCb != NULL
+        #endif
+        ) {
+        #ifdef WOLFTPM_USER_TRANSPORT
+            /* No TIS layer: the transport owns chip startup and locality */
+            rc = BAD_FUNC_ARG;
+        #else
+            /* Perform chip startup and assign locality */
+            rc = TPM2_ChipStartup(ctx, timeoutTries);
+        #endif
+        }
+        else {
+            /* use existing locality */
+            ctx->locality = WOLFTPM_LOCALITY_DEFAULT;
+        }
+    }
+
+    if (rc == TPM_RC_SUCCESS) {
+        TPM2_SetActiveCtx(ctx);
     }
     else {
-        /* use existing locality */
-        ctx->locality = WOLFTPM_LOCALITY_DEFAULT;
-    }
-
-    if (rc == TPM_RC_SUCCESS)
-        TPM2_SetActiveCtx(ctx);
-
-exit:
-    if (rc != TPM_RC_SUCCESS) {
         ctx->locality = TPM2_LOCALITY_UNINITIALIZED;
     #ifndef WOLFTPM2_NO_WOLFCRYPT
         TPM2_WolfCrypt_Cleanup();
@@ -1392,26 +1473,30 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
     TPM_RC closeRc;
 #endif
 #ifndef WOLFTPM2_NO_WOLFCRYPT
-    int wolfCryptInit;
+    int wolfCryptInit = 0;
     #ifdef TPM2_DYNAMIC_HW_LOCK
     int lockCtx;
     #endif
 #endif
 
-    if (ctx == NULL)
+    if (ctx == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     /* A context that never reached TPM2_Init_ex holds no wolfCrypt reference,
      * lock or descriptor, and its zero fields are not valid ones to release. */
-    if (!ctx->initialized) {
-        if (TPM2_GetActiveCtx() == ctx)
+    if (ctx->initialized == 0U) {
+        if (TPM2_GetActiveCtx() == ctx) {
             TPM2_SetActiveCtx(NULL);
+        }
         TPM2_ForceZero(ctx->cmdBuf, sizeof(ctx->cmdBuf));
         return TPM_RC_SUCCESS;
     }
 
 #ifndef WOLFTPM2_NO_WOLFCRYPT
-    wolfCryptInit = (ctx->locality != TPM2_LOCALITY_UNINITIALIZED);
+    if (ctx->locality != TPM2_LOCALITY_UNINITIALIZED) {
+        wolfCryptInit = 1;
+    }
     #ifdef TPM2_DYNAMIC_HW_LOCK
     lockCtx = wolfCryptInit;
     #endif
@@ -1419,7 +1504,7 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
 
     /* clear global */
     #ifdef TPM2_DYNAMIC_HW_LOCK
-    if (lockCtx) {
+    if (lockCtx != 0) {
         rc = TPM2_AcquireLock(ctx);
     }
     else {
@@ -1432,7 +1517,7 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
 
         if (TPM2_GetActiveCtx() == ctx) {
         #ifdef TPM2_DYNAMIC_HW_LOCK
-            if (lockCtx) {
+            if (lockCtx != 0) {
                 TPM2_INTERNAL_CLEANUP(ctx);
             }
         #else
@@ -1447,7 +1532,7 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
         TPM2_ForceZero(ctx->cmdBuf, sizeof(ctx->cmdBuf));
 
     #ifdef TPM2_DYNAMIC_HW_LOCK
-        if (lockCtx) {
+        if (lockCtx != 0) {
             TPM2_ReleaseLock(ctx);
         }
     #else
@@ -1460,13 +1545,13 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
 
 #ifndef WOLFTPM2_NO_WOLFCRYPT
     #ifdef WOLFTPM2_USE_WOLF_RNG
-    if (ctx->rngInit) {
+    if (ctx->rngInit != 0U) {
         ctx->rngInit = 0;
-        wc_FreeRng(&ctx->rng);
+        (void)wc_FreeRng(&ctx->rng);
     }
     #endif
 
-    if (wolfCryptInit) {
+    if (wolfCryptInit != 0) {
         TPM2_WolfCrypt_Cleanup();
     }
 #endif /* !WOLFTPM2_NO_WOLFCRYPT */
@@ -1474,7 +1559,11 @@ TPM_RC TPM2_Cleanup(TPM2_CTX* ctx)
 #if (defined(WOLFTPM_LINUX_DEV) || defined(WOLFTPM_LINUX_DEV_AUTODETECT)) \
     && !defined(__UBOOT__)
     if (ctx->fd >= 0) {
-        close(ctx->fd);
+        if (close(ctx->fd) != 0) {
+        #ifdef DEBUG_WOLFTPM
+            printf("Failed to close the TPM device\n");
+        #endif
+        }
         ctx->fd = -1; /* keep repeat cleanup idempotent */
     }
 #endif
@@ -1567,8 +1656,9 @@ TPM_RC TPM2_IncrementalSelfTest(IncrementalSelfTest_In* in,
         int i;
         UINT32 count;
         count = in->toTest.count;
-        if (count > MAX_ALG_LIST_SIZE)
+        if (count > (UINT32)MAX_ALG_LIST_SIZE) {
             count = MAX_ALG_LIST_SIZE;
+        }
         TPM2_Packet_AppendU32(&packet, count);
         for (i=0; i<(int)count; i++) {
             TPM2_Packet_AppendU16(&packet, in->toTest.algorithms[i]);
@@ -1577,7 +1667,7 @@ TPM_RC TPM2_IncrementalSelfTest(IncrementalSelfTest_In* in,
             TPM_CC_IncrementalSelfTest);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseU32(&packet, &out->toDoList.count);
-            if (out->toDoList.count > MAX_ALG_LIST_SIZE) {
+            if (out->toDoList.count > (UINT32)MAX_ALG_LIST_SIZE) {
                 out->toDoList.count = MAX_ALG_LIST_SIZE;
             }
             for (i=0; i<(int)out->toDoList.count; i++) {
@@ -1604,13 +1694,15 @@ TPM_RC TPM2_GetTestResult(GetTestResult_Out* out)
             UINT16 wireSize;
             TPM2_Packet_ParseU16(&packet, &wireSize);
             out->outData.size = wireSize;
-            if (out->outData.size > (UINT16)sizeof(out->outData.buffer))
+            if (out->outData.size > (UINT16)sizeof(out->outData.buffer)) {
                 out->outData.size = (UINT16)sizeof(out->outData.buffer);
+            }
             TPM2_Packet_ParseBytes(&packet, out->outData.buffer,
                 out->outData.size);
-            if (wireSize > out->outData.size)
+            if (wireSize > out->outData.size) {
                 TPM2_Packet_ParseBytes(&packet, NULL,
-                    (int)wireSize - (int)out->outData.size);
+                    (UINT32)wireSize - out->outData.size);
+            }
             TPM2_Packet_ParseU32(&packet, &out->testResult);
         }
 
@@ -1631,12 +1723,12 @@ static int TPM2_ParseSpdmName(TPM2_Packet* packet, TPM2B_NAME* name)
     avail = packet->size - packet->pos;
     /* A short size field, a declared length past the packet, or a length
      * larger than the Name buffer is a malformed capability response. */
-    if (packet->overflow || avail < 0 || (int)wireSz > avail ||
+    if (packet->overflow != 0U || avail < 0 || (int)wireSz > avail ||
             (int)wireSz > (int)sizeof(name->name)) {
         return TPM_RC_SIZE;
     }
     name->size = wireSz;
-    TPM2_Packet_ParseBytes(packet, name->name, (int)wireSz);
+    TPM2_Packet_ParseBytes(packet, name->name, wireSz);
     return TPM_RC_SUCCESS;
 }
 
@@ -1646,19 +1738,25 @@ int TPM2_ParseSpdmSessionInfo(TPM2_Packet* packet,
     int rc = TPM_RC_SUCCESS;
     int i;
 
-    if (packet == NULL || sessInfo == NULL)
+    if (packet == NULL || sessInfo == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     TPM2_Packet_ParseU32(packet, &sessInfo->count);
-    if (packet->overflow)
+    if (packet->overflow != 0U) {
         return TPM_RC_SIZE;
-    if (sessInfo->count > MAX_SPDM_SESS_INFO)
+    }
+    if (sessInfo->count > (UINT32)MAX_SPDM_SESS_INFO) {
         sessInfo->count = MAX_SPDM_SESS_INFO;
-    for (i = 0; i < (int)sessInfo->count && rc == TPM_RC_SUCCESS; i++) {
+    }
+    for (i = 0; i < (int)sessInfo->count; i++) {
         TPMS_SPDM_SESSION_INFO* si = &sessInfo->spdmSessionInfo[i];
-        rc = TPM2_ParseSpdmName(packet, &si->reqKeyName);
-        if (rc == TPM_RC_SUCCESS)
+        if (rc == TPM_RC_SUCCESS) {
+            rc = TPM2_ParseSpdmName(packet, &si->reqKeyName);
+        }
+        if (rc == TPM_RC_SUCCESS) {
             rc = TPM2_ParseSpdmName(packet, &si->tpmKeyName);
+        }
     }
     return rc;
 }
@@ -1674,27 +1772,30 @@ int TPM2_ParsePcrProperties(TPM2_Packet* packet,
     UINT32 tag;
     UINT8 wireSizeofSelect;
 
-    if (packet == NULL || pcrProp == NULL)
+    if (packet == NULL || pcrProp == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     TPM2_Packet_ParseU32(packet, &wireCount);
     pcrProp->count = wireCount;
-    if (pcrProp->count > MAX_PCR_PROPERTIES)
+    if (pcrProp->count > MAX_PCR_PROPERTIES) {
         pcrProp->count = MAX_PCR_PROPERTIES;
-    for (i = 0; i < wireCount && !packet->overflow; i++) {
+    }
+    for (i = 0; i < wireCount && packet->overflow == 0U; i++) {
         TPM2_Packet_ParseU32(packet, &tag);
         TPM2_Packet_ParseU8(packet, &wireSizeofSelect);
         if (i < pcrProp->count) {
             TPMS_TAGGED_PCR_SELECT* sel = &pcrProp->pcrProperty[i];
             sel->tag = tag;
             sel->sizeofSelect = wireSizeofSelect;
-            if (sel->sizeofSelect > PCR_SELECT_MAX)
+            if (sel->sizeofSelect > sizeof(sel->pcrSelect)) {
                 sel->sizeofSelect = PCR_SELECT_MAX;
+            }
             TPM2_Packet_ParseBytes(packet, sel->pcrSelect,
                 sel->sizeofSelect);
             if (wireSizeofSelect > sel->sizeofSelect) {
                 TPM2_Packet_ParseBytes(packet, NULL,
-                    (int)wireSizeofSelect - (int)sel->sizeofSelect);
+                    (UINT32)wireSizeofSelect - sel->sizeofSelect);
             }
         }
         else {
@@ -1702,7 +1803,7 @@ int TPM2_ParsePcrProperties(TPM2_Packet* packet,
             TPM2_Packet_ParseBytes(packet, NULL, wireSizeofSelect);
         }
     }
-    if (packet->overflow) {
+    if (packet->overflow != 0U) {
         pcrProp->count = 0;
         return TPM_RC_SIZE;
     }
@@ -1715,8 +1816,11 @@ int TPM2_ParsePcrProperties(TPM2_Packet* packet,
 static void TPM2_ParseCapCount(TPM2_Packet* packet, UINT32* count, UINT32 max,
     UINT32 entrySz)
 {
+    int remaining;
+
     TPM2_Packet_ParseU32(packet, count);
-    if (*count > (UINT32)(packet->size - packet->pos) / entrySz) {
+    remaining = packet->size - packet->pos;
+    if (*count > (UINT32)remaining / entrySz) {
         packet->overflow = 1;
     }
     if (*count > max) {
@@ -1763,7 +1867,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     TPML_HANDLE* handles =
                         &out->capabilityData.data.handles;
                     TPM2_ParseCapCount(&packet, &handles->count,
-                        MAX_CAP_HANDLES, sizeof(UINT32));
+                        MAX_CAP_HANDLES, (word32)sizeof(UINT32));
                     for (i=0; i<(int)handles->count; i++) {
                         TPM2_Packet_ParseU32(&packet, &handles->handle[i]);
                     }
@@ -1774,7 +1878,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     TPML_CCA* cmdAttribs =
                         &out->capabilityData.data.command;
                     TPM2_ParseCapCount(&packet, &cmdAttribs->count,
-                        MAX_CAP_CC, sizeof(UINT32));
+                        MAX_CAP_CC, (word32)sizeof(UINT32));
                     for (i=0; i<(int)cmdAttribs->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &cmdAttribs->commandAttributes[i]);
@@ -1787,7 +1891,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     TPML_CC* cmdCodes =
                         &out->capabilityData.data.ppCommands;
                     TPM2_ParseCapCount(&packet, &cmdCodes->count,
-                        MAX_CAP_CC, sizeof(UINT32));
+                        MAX_CAP_CC, (word32)sizeof(UINT32));
                     for (i=0; i<(int)cmdCodes->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &cmdCodes->commandCodes[i]);
@@ -1806,7 +1910,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     TPML_TAGGED_TPM_PROPERTY* prop =
                         &out->capabilityData.data.tpmProperties;
                     TPM2_ParseCapCount(&packet, &prop->count,
-                        MAX_TPM_PROPERTIES, 2 * sizeof(UINT32));
+                        MAX_TPM_PROPERTIES,
+                        (word32)(2U * sizeof(UINT32)));
                     for (i=0; i<(int)prop->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &prop->tpmProperty[i].property);
@@ -1826,7 +1931,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     TPML_ECC_CURVE* eccCurves =
                         &out->capabilityData.data.eccCurves;
                     TPM2_ParseCapCount(&packet, &eccCurves->count,
-                        MAX_ECC_CURVES, sizeof(UINT16));
+                        MAX_ECC_CURVES, (word32)sizeof(UINT16));
                     for (i=0; i<(int)eccCurves->count; i++) {
                         TPM2_Packet_ParseU16(&packet,
                             &eccCurves->eccCurves[i]);
@@ -1840,7 +1945,8 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                      * configuration report, so a count past the local
                      * capacity or a truncated entry is refused rather than
                      * shortened into a partial answer that looks complete. */
-                    if (packet.overflow || cfgs->count > MAX_TAGGED_CONFIGS) {
+                    if (packet.overflow != 0U ||
+                            cfgs->count > (UINT32)MAX_TAGGED_CONFIGS) {
                         cfgs->count = 0;
                         rc = TPM_RC_SIZE;
                         break;
@@ -1851,7 +1957,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                         TPM2_Packet_ParseU8(&packet, &cfg->enable);
                         TPM2_Packet_ParseU8(&packet, &cfg->lock);
                     }
-                    if (packet.overflow) {
+                    if (packet.overflow != 0U) {
                         cfgs->count = 0;
                         rc = TPM_RC_SIZE;
                     }
@@ -1867,10 +1973,13 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     if (authPol->count > MAX_TAGGED_POLICIES) {
                         authPol->count = MAX_TAGGED_POLICIES;
                     }
-                    for (n=0; n<count && !packet.overflow; n++) {
+                    for (n=0; n<count; n++) {
                         int digSz;
                         TPMS_TAGGED_POLICY* pol = (n < authPol->count) ?
                             &authPol->policies[n] : &extra;
+                        if (packet.overflow != 0U) {
+                            break;
+                        }
                         TPM2_Packet_ParseU32(&packet, &pol->handle);
                         TPM2_Packet_ParseU16(&packet, &pol->policyHash.hashAlg);
                         digSz = (int)TPM2_GetHashDigestSize(
@@ -1879,7 +1988,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                             digSz = (int)sizeof(pol->policyHash.digest);
                         }
                         TPM2_Packet_ParseBytes(&packet,
-                            pol->policyHash.digest.H, digSz);
+                            pol->policyHash.digest.H, (UINT32)digSz);
                     }
                     break;
                 }
@@ -1888,7 +1997,7 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     TPML_ACT_DATA* actData =
                         &out->capabilityData.data.actData;
                     TPM2_ParseCapCount(&packet, &actData->count,
-                        MAX_ACT_DATA, 3 * sizeof(UINT32));
+                        MAX_ACT_DATA, (word32)(3U * sizeof(UINT32)));
                     for (i=0; i<(int)actData->count; i++) {
                         TPM2_Packet_ParseU32(&packet,
                             &actData->actData[i].handle);
@@ -1919,11 +2028,11 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
             #endif /* WOLFTPM_SPDM */
                 case TPM_CAP_VENDOR_PROPERTY:
                 {
-                    out->capabilityData.data.vendor.size =
-                        packet.size - packet.pos;
+                    out->capabilityData.data.vendor.size = (UINT16)
+                        ((UINT32)packet.size - (UINT32)packet.pos);
                     if (out->capabilityData.data.vendor.size >
                             sizeof(out->capabilityData.data.vendor.buffer)) {
-                        out->capabilityData.data.vendor.size =
+                        out->capabilityData.data.vendor.size = (UINT16)
                             sizeof(out->capabilityData.data.vendor.buffer);
                     }
                     TPM2_Packet_ParseBytes(&packet,
@@ -1936,10 +2045,11 @@ TPM_RC TPM2_GetCapability(GetCapability_In* in, GetCapability_Out* out)
                     printf("Unknown capability type 0x%x\n",
                         (unsigned int)out->capabilityData.capability);
             #endif
+                    /* an unknown capability is not parsed */
                     break;
             }
             /* The entries of a truncated response were not all received */
-            if (rc == TPM_RC_SUCCESS && packet.overflow) {
+            if (rc == TPM_RC_SUCCESS && packet.overflow != 0U) {
                 rc = TPM_RC_SIZE;
             }
         }
@@ -1962,7 +2072,7 @@ TPM_RC TPM2_SetCapability(SetCapability_In* in)
         info.flags = CMD_FLAG_AUTH_USER1;
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         /* TPM2B_SET_CAPABILITY_DATA: size, capability selector and one
          * TPMS_TAGGED_CONFIG (UINT32 configuration + two BOOL values). */
         TPM2_Packet_AppendU16(&packet, 10);
@@ -1992,7 +2102,7 @@ TPM_RC TPM2_ReadOnlyControl(ReadOnlyControl_In* in)
         info.flags = CMD_FLAG_AUTH_USER1;
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->state);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_ReadOnlyControl);
@@ -2058,7 +2168,7 @@ TPM_RC TPM2_PCR_Read(PCR_Read_In* in, PCR_Read_Out* out)
             TPM2_Packet_ParseU32(&packet, &out->pcrUpdateCounter);
             TPM2_Packet_ParsePCR(&packet, &out->pcrSelectionOut);
             TPM2_Packet_ParseU32(&packet, &out->pcrValues.count);
-            if (out->pcrValues.count > 8) {
+            if (out->pcrValues.count > 8U) {
                 out->pcrValues.count = 8;
             }
             for (i=0; i<(int)out->pcrValues.count; i++) {
@@ -2066,7 +2176,7 @@ TPM_RC TPM2_PCR_Read(PCR_Read_In* in, PCR_Read_Out* out)
                 if (out->pcrValues.digests[i].size >
                         sizeof(out->pcrValues.digests[i].buffer)) {
                     out->pcrValues.digests[i].size =
-                        sizeof(out->pcrValues.digests[i].buffer);
+                        (UINT16)sizeof(out->pcrValues.digests[i].buffer);
                 }
                 TPM2_Packet_ParseBytes(&packet,
                     out->pcrValues.digests[i].buffer,
@@ -2090,22 +2200,24 @@ TPM_RC TPM2_PCR_Extend(PCR_Extend_In* in)
         int i;
         CmdInfo_t info = {0,0,0,0};
         UINT32 count;
+        const UINT32 maxCount = HASH_COUNT;
         info.inHandleCnt = 1;
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         count = in->digests.count;
-        if (count > HASH_COUNT)
+        if (count > maxCount) {
             count = HASH_COUNT;
+        }
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, count);
         for (i=0; i<(int)count; i++) {
             UINT16 hashAlg = in->digests.digests[i].hashAlg;
             int digestSz = TPM2_GetHashDigestSize(hashAlg);
             TPM2_Packet_AppendU16(&packet, hashAlg);
             TPM2_Packet_AppendBytes(&packet, in->digests.digests[i].digest.H,
-                digestSz);
+                (UINT32)digestSz);
         }
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_PCR_Extend);
@@ -2129,7 +2241,7 @@ TPM_RC TPM2_Create(Create_In* in, Create_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendSensitiveCreate(&packet, &in->inSensitive);
         TPM2_Packet_AppendPublic(&packet, &in->inPublic);
         TPM2_Packet_AppendU16(&packet, in->outsideInfo.size);
@@ -2204,7 +2316,7 @@ TPM_RC TPM2_CreateLoaded(CreateLoaded_In* in, CreateLoaded_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendSensitiveCreate(&packet, &in->inSensitive);
         TPM2_Packet_AppendPublic(&packet, &in->inPublic);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
@@ -2244,7 +2356,7 @@ TPM_RC TPM2_CreatePrimary(CreatePrimary_In* in, CreatePrimary_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->primaryHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendSensitiveCreate(&packet, &in->inSensitive);
         TPM2_Packet_AppendPublic(&packet, &in->inPublic);
         TPM2_Packet_AppendU16(&packet, in->outsideInfo.size);
@@ -2321,7 +2433,7 @@ TPM_RC TPM2_Load(Load_In* in, Load_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->inPrivate.size);
         TPM2_Packet_AppendBytes(&packet, in->inPrivate.buffer,
             in->inPrivate.size);
@@ -2371,7 +2483,7 @@ TPM_RC TPM2_Unseal(Unseal_In* in, Unseal_Out* out)
         info.flags = (CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->itemHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_Unseal);
         if (rc == TPM_RC_SUCCESS) {
@@ -2461,9 +2573,9 @@ TPM_RC TPM2_LoadExternal(LoadExternal_In* in, LoadExternal_Out* out)
          * every TPM2B variant in TPMU_SENSITIVE_COMPOSITE has UINT16 size
          * at offset 0, so the .any view reliably reflects the populated
          * typed member (common-initial-sequence aliasing). */
-        if (in->inPrivate.sensitiveArea.authValue.size > 0 ||
-            in->inPrivate.sensitiveArea.seedValue.size > 0 ||
-            in->inPrivate.sensitiveArea.sensitive.any.size > 0) {
+        if (in->inPrivate.sensitiveArea.authValue.size > 0U ||
+            in->inPrivate.sensitiveArea.seedValue.size > 0U ||
+            in->inPrivate.sensitiveArea.sensitive.any.size > 0U) {
             TPM2_Packet_AppendSensitive(&packet, &in->inPrivate);
         }
         else {
@@ -2533,7 +2645,7 @@ TPM_RC TPM2_ActivateCredential(ActivateCredential_In* in,
 
         TPM2_Packet_AppendU32(&packet, in->activateHandle);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->credentialBlob.size);
         TPM2_Packet_AppendBytes(&packet, in->credentialBlob.buffer,
             in->credentialBlob.size);
@@ -2620,7 +2732,7 @@ TPM_RC TPM2_ObjectChangeAuth(ObjectChangeAuth_In* in, ObjectChangeAuth_Out* out)
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->newAuth.size);
         TPM2_Packet_AppendBytes(&packet, in->newAuth.buffer,
@@ -2657,7 +2769,7 @@ TPM_RC TPM2_Duplicate(Duplicate_In* in, Duplicate_Out* out)
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendU32(&packet, in->newParentHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->encryptionKeyIn.size);
         TPM2_Packet_AppendBytes(&packet, in->encryptionKeyIn.buffer,
@@ -2707,7 +2819,7 @@ TPM_RC TPM2_Rewrap(Rewrap_In* in, Rewrap_Out* out)
         TPM2_Packet_AppendU32(&packet, in->oldParent);
         TPM2_Packet_AppendU32(&packet, in->newParent);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->inDuplicate.size);
         TPM2_Packet_AppendBytes(&packet, in->inDuplicate.buffer,
@@ -2755,7 +2867,7 @@ TPM_RC TPM2_Import(Import_In* in, Import_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->parentHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->encryptionKey.size);
         TPM2_Packet_AppendBytes(&packet, in->encryptionKey.buffer,
             in->encryptionKey.size);
@@ -2807,8 +2919,9 @@ TPM_RC TPM2_RSA_Encrypt(RSA_Encrypt_In* in, RSA_Encrypt_Out* out)
 
         TPM2_Packet_AppendU16(&packet, in->inScheme.scheme);
         if (in->inScheme.scheme != TPM_ALG_NULL &&
-            in->inScheme.scheme != TPM_ALG_RSAES)
+            in->inScheme.scheme != TPM_ALG_RSAES) {
             TPM2_Packet_AppendU16(&packet, in->inScheme.details.anySig.hashAlg);
+        }
 
         TPM2_Packet_AppendU16(&packet, in->label.size);
         TPM2_Packet_AppendBytes(&packet, in->label.buffer, in->label.size);
@@ -2845,7 +2958,7 @@ TPM_RC TPM2_RSA_Decrypt(RSA_Decrypt_In* in, RSA_Decrypt_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->cipherText.size);
         TPM2_Packet_AppendBytes(&packet, in->cipherText.buffer,
@@ -2853,8 +2966,9 @@ TPM_RC TPM2_RSA_Decrypt(RSA_Decrypt_In* in, RSA_Decrypt_Out* out)
 
         TPM2_Packet_AppendU16(&packet, in->inScheme.scheme);
         if (in->inScheme.scheme != TPM_ALG_NULL &&
-            in->inScheme.scheme != TPM_ALG_RSAES)
+            in->inScheme.scheme != TPM_ALG_RSAES) {
             TPM2_Packet_AppendU16(&packet, in->inScheme.details.anySig.hashAlg);
+        }
 
         TPM2_Packet_AppendU16(&packet, in->label.size);
         TPM2_Packet_AppendBytes(&packet, in->label.buffer, in->label.size);
@@ -2926,7 +3040,7 @@ TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendPoint(&packet, &in->inPoint);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_ECDH_ZGen);
@@ -2953,10 +3067,11 @@ TPM_RC TPM2_ECDH_ZGen(ECDH_ZGen_In* in, ECDH_ZGen_Out* out)
 static TPM_RC TPM2_LimitToParamArea(TPM2_Packet* packet)
 {
     UINT32 paramSz = 0;
+    int remaining;
 
     TPM2_Packet_ParseU32(packet, &paramSz);
-    if (packet->overflow ||
-            paramSz > (UINT32)(packet->size - packet->pos)) {
+    remaining = packet->size - packet->pos;
+    if (packet->overflow != 0U || paramSz > (UINT32)remaining) {
         return TPM_RC_SIZE;
     }
     packet->size = packet->pos + (int)paramSz;
@@ -2974,8 +3089,9 @@ TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
     TPM_ST st;
 
     if (in == NULL || out == NULL ||
-            in->plainText.size > sizeof(in->plainText.buffer))
+            in->plainText.size > sizeof(in->plainText.buffer)) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBegin(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
@@ -3012,7 +3128,7 @@ TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
                     (UINT16)sizeof(out->C1.point.y.buffer));
             }
             if (rc == TPM_RC_SUCCESS &&
-                    packet.pos != pointPos + out->C1.size) {
+                    packet.pos != pointPos + (int)out->C1.size) {
                 rc = TPM_RC_SIZE;
             }
             if (rc == TPM_RC_SUCCESS) {
@@ -3027,7 +3143,7 @@ TPM_RC TPM2_ECC_Encrypt(ECC_Encrypt_In* in, ECC_Encrypt_Out* out)
                 rc = TPM_RC_SIZE;
             }
             if (rc != TPM_RC_SUCCESS) {
-                XMEMSET(out, 0, sizeof(*out));
+                (void)XMEMSET(out, 0, sizeof(*out));
             }
         }
 
@@ -3047,8 +3163,9 @@ TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out)
             in->C1.point.x.size > sizeof(in->C1.point.x.buffer) ||
             in->C1.point.y.size > sizeof(in->C1.point.y.buffer) ||
             in->C2.size > sizeof(in->C2.buffer) ||
-            in->C3.size > sizeof(in->C3.buffer))
+            in->C3.size > sizeof(in->C3.buffer)) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBeginAuth(&ctx, &packet, in, out);
     if (rc == TPM_RC_SUCCESS) {
@@ -3058,7 +3175,7 @@ TPM_RC TPM2_ECC_Decrypt(ECC_Decrypt_In* in, ECC_Decrypt_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendPoint(&packet, &in->C1);
         TPM2_Packet_AppendU16(&packet, in->C2.size);
@@ -3109,9 +3226,10 @@ TPM_RC TPM2_ECC_Parameters(ECC_Parameters_In* in,
             TPM2_Packet_ParseU16(&packet, &out->parameters.keySize);
 
             TPM2_Packet_ParseU16(&packet, &out->parameters.kdf.scheme);
-            if (out->parameters.kdf.scheme != TPM_ALG_NULL)
+            if (out->parameters.kdf.scheme != TPM_ALG_NULL) {
                 TPM2_Packet_ParseU16(&packet,
                     &out->parameters.kdf.details.any.hashAlg);
+            }
 
             TPM2_Packet_ParseEccScheme(&packet, &out->parameters.sign);
 
@@ -3162,7 +3280,7 @@ TPM_RC TPM2_ZGen_2Phase(ZGen_2Phase_In* in, ZGen_2Phase_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->keyA);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendPoint(&packet, &in->inQsB);
         TPM2_Packet_AppendPoint(&packet, &in->inQeB);
         TPM2_Packet_AppendU16(&packet, in->inScheme);
@@ -3199,7 +3317,7 @@ TPM_RC TPM2_EncryptDecrypt(EncryptDecrypt_In* in, EncryptDecrypt_Out* out)
         info.flags = (CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU8(&packet, in->decrypt);
         TPM2_Packet_AppendU16(&packet, in->mode);
@@ -3244,7 +3362,7 @@ TPM_RC TPM2_EncryptDecrypt2(EncryptDecrypt2_In* in, EncryptDecrypt2_Out* out)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_DEC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->inData.size);
         TPM2_Packet_AppendBytes(&packet, in->inData.buffer, in->inData.size);
@@ -3336,7 +3454,7 @@ TPM_RC TPM2_HMAC(HMAC_In* in, HMAC_Out* out)
 
 
         TPM2_Packet_AppendU32(&packet, in->handle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
@@ -3376,7 +3494,7 @@ TPM_RC TPM2_HMAC_Start(HMAC_Start_In* in, HMAC_Start_Out* out)
 
 
         TPM2_Packet_AppendU32(&packet, in->handle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->auth.size);
         TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
@@ -3444,7 +3562,7 @@ TPM_RC TPM2_SequenceUpdate(SequenceUpdate_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
@@ -3471,7 +3589,7 @@ TPM_RC TPM2_SequenceComplete(SequenceComplete_In* in, SequenceComplete_Out* out)
 
 
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
@@ -3521,7 +3639,7 @@ TPM_RC TPM2_EventSequenceComplete(EventSequenceComplete_In* in,
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
@@ -3531,11 +3649,12 @@ TPM_RC TPM2_EventSequenceComplete(EventSequenceComplete_In* in,
         if (rc == TPM_RC_SUCCESS) {
             int i, digestSz;
             UINT32 paramSz = 0;
+            const UINT32 maxCount = HASH_COUNT;
 
             TPM2_Packet_ParseU32(&packet, &paramSz);
 
             TPM2_Packet_ParseU32(&packet, &out->results.count);
-            if (out->results.count > HASH_COUNT) {
+            if (out->results.count > maxCount) {
                 out->results.count = HASH_COUNT;
             }
             for (i=0; i<(int)out->results.count; i++) {
@@ -3544,7 +3663,7 @@ TPM_RC TPM2_EventSequenceComplete(EventSequenceComplete_In* in,
                 digestSz = TPM2_GetHashDigestSize(
                     out->results.digests[i].hashAlg);
                 TPM2_Packet_ParseBytes(&packet,
-                    out->results.digests[i].digest.H, digestSz);
+                    out->results.digests[i].digest.H, (UINT32)digestSz);
             }
         }
 
@@ -3570,7 +3689,7 @@ TPM_RC TPM2_Certify(Certify_In* in, Certify_Out* out)
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -3613,7 +3732,7 @@ TPM_RC TPM2_CertifyCreation(CertifyCreation_In* in, CertifyCreation_Out* out)
         TPM2_Packet_AppendU32(&packet, in->signHandle);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -3666,7 +3785,7 @@ TPM_RC TPM2_Quote(Quote_In* in, Quote_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -3714,7 +3833,7 @@ TPM_RC TPM2_GetSessionAuditDigest(GetSessionAuditDigest_In* in,
         TPM2_Packet_AppendU32(&packet, in->signHandle);
         TPM2_Packet_AppendU32(&packet, in->sessionHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -3759,7 +3878,7 @@ TPM_RC TPM2_GetCommandAuditDigest(GetCommandAuditDigest_In* in,
         TPM2_Packet_AppendU32(&packet, in->privacyHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -3803,7 +3922,7 @@ TPM_RC TPM2_GetTime(GetTime_In* in, GetTime_Out* out)
         TPM2_Packet_AppendU32(&packet, in->privacyAdminHandle);
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -3845,7 +3964,7 @@ TPM_RC TPM2_Commit(Commit_In* in, Commit_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->signHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendPoint(&packet, &in->P1);
 
@@ -3978,7 +4097,7 @@ TPM_RC TPM2_Sign(Sign_In* in, Sign_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->digest.size);
         TPM2_Packet_AppendBytes(&packet, in->digest.buffer, in->digest.size);
@@ -4126,7 +4245,7 @@ TPM_RC TPM2_SignSequenceComplete(SignSequenceComplete_In* in,
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->buffer.size);
         TPM2_Packet_AppendBytes(&packet, in->buffer.buffer, in->buffer.size);
@@ -4174,7 +4293,7 @@ TPM_RC TPM2_VerifySequenceComplete(VerifySequenceComplete_In* in,
         TPM2_Packet_AppendU32(&packet, in->sequenceHandle);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         /* Part 3 Sec.20.3 Table 118: parameters are {signature} only — no
          * buffer field. Message was accumulated via SequenceUpdate. */
@@ -4232,7 +4351,7 @@ TPM_RC TPM2_SignDigest(SignDigest_In* in, SignDigest_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         /* v185 rc4 Part 3 Sec.20.7.2 Table 126 parameter order:
          * context, digest, validation. */
@@ -4376,7 +4495,7 @@ TPM_RC TPM2_Encapsulate(Encapsulate_In* in, Encapsulate_Out* out)
             }
             if (rc != TPM_RC_SUCCESS) {
                 TPM2_ForceZero(&out->sharedSecret, sizeof(out->sharedSecret));
-                XMEMSET(&out->ciphertext, 0, sizeof(out->ciphertext));
+                (void)XMEMSET(&out->ciphertext, 0, sizeof(out->ciphertext));
             }
         }
 
@@ -4403,7 +4522,7 @@ TPM_RC TPM2_Decapsulate(Decapsulate_In* in, Decapsulate_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->ciphertext.size);
         TPM2_Packet_AppendBytes(&packet, in->ciphertext.buffer,
@@ -4450,15 +4569,17 @@ TPM_RC TPM2_SetCommandCodeAuditStatus(SetCommandCodeAuditStatus_In* in)
 
         setCount = in->setList.count;
         clearCount = in->clearList.count;
-        if (setCount > MAX_CAP_CC)
+        if (setCount > (UINT32)MAX_CAP_CC) {
             setCount = MAX_CAP_CC;
-        if (clearCount > MAX_CAP_CC)
+        }
+        if (clearCount > (UINT32)MAX_CAP_CC) {
             clearCount = MAX_CAP_CC;
+        }
 
 
         TPM2_Packet_AppendU32(&packet, in->auth);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->auditAlg);
 
@@ -4494,7 +4615,7 @@ TPM_RC TPM2_PCR_Event(PCR_Event_In* in, PCR_Event_Out* out)
 
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->eventData.size);
         TPM2_Packet_AppendBytes(&packet, in->eventData.buffer,
@@ -4505,11 +4626,12 @@ TPM_RC TPM2_PCR_Event(PCR_Event_In* in, PCR_Event_Out* out)
         if (rc == TPM_RC_SUCCESS) {
             int i;
             UINT32 paramSz = 0;
+            const UINT32 maxCount = HASH_COUNT;
 
             TPM2_Packet_ParseU32(&packet, &paramSz);
 
             TPM2_Packet_ParseU32(&packet, &out->digests.count);
-            if (out->digests.count > HASH_COUNT) {
+            if (out->digests.count > maxCount) {
                 out->digests.count = HASH_COUNT;
             }
             for (i=0; i < (int)out->digests.count; i++) {
@@ -4518,7 +4640,7 @@ TPM_RC TPM2_PCR_Event(PCR_Event_In* in, PCR_Event_Out* out)
                 digestSz = TPM2_GetHashDigestSize(
                     out->digests.digests[i].hashAlg);
                 TPM2_Packet_ParseBytes(&packet,
-                    out->digests.digests[i].digest.H, digestSz);
+                    out->digests.digests[i].digest.H, (UINT32)digestSz);
             }
         }
 
@@ -4541,7 +4663,7 @@ TPM_RC TPM2_PCR_Allocate(PCR_Allocate_In* in, PCR_Allocate_Out* out)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendPCR(&packet, &in->pcrAllocation);
 
@@ -4577,7 +4699,7 @@ TPM_RC TPM2_PCR_SetAuthPolicy(PCR_SetAuthPolicy_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->authPolicy.size);
         TPM2_Packet_AppendBytes(&packet, in->authPolicy.buffer,
@@ -4608,7 +4730,7 @@ TPM_RC TPM2_PCR_SetAuthValue(PCR_SetAuthValue_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->auth.size);
         TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
@@ -4635,7 +4757,7 @@ TPM_RC TPM2_PCR_Reset(PCR_Reset_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->pcrHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_PCR_Reset);
@@ -4721,7 +4843,7 @@ TPM_RC TPM2_PolicySecret(PolicySecret_In* in, PolicySecret_Out* out)
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->nonceTPM.size);
         TPM2_Packet_AppendBytes(&packet, in->nonceTPM.buffer,
@@ -4821,8 +4943,9 @@ TPM_RC TPM2_PolicyOR(PolicyOR_In* in)
             (UINT32)(sizeof(in->pHashList.digests) /
                      sizeof(in->pHashList.digests[0]));
         UINT32 count = in->pHashList.count;
-        if (count > digestsMax)
+        if (count > digestsMax) {
             count = digestsMax;
+        }
 
 
         TPM2_Packet_AppendU32(&packet, in->policySession);
@@ -4883,8 +5006,9 @@ TPM_RC TPM2_PolicyTransportSPDM(PolicyTransportSPDM_In* in)
 
     if (in == NULL ||
         in->reqKeyName.size > sizeof(in->reqKeyName.name) ||
-        in->tpmKeyName.size > sizeof(in->tpmKeyName.name))
+        in->tpmKeyName.size > sizeof(in->tpmKeyName.name)) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
@@ -4950,7 +5074,7 @@ TPM_RC TPM2_PolicyNV(PolicyNV_In* in)
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendU32(&packet, in->policySession);
 
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->operandB.size);
         TPM2_Packet_AppendBytes(&packet, in->operandB.buffer,
@@ -5055,8 +5179,9 @@ TPM_RC TPM2_PolicyCapability(PolicyCapability_In* in)
     TPM2_Packet packet;
     TPM_ST st;
 
-    if (in == NULL || in->operandB.size > sizeof(in->operandB.buffer))
+    if (in == NULL || in->operandB.size > sizeof(in->operandB.buffer)) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
@@ -5090,8 +5215,9 @@ TPM_RC TPM2_PolicyParameters(PolicyParameters_In* in)
     TPM2_Packet packet;
     TPM_ST st;
 
-    if (in == NULL || in->pHash.size > sizeof(in->pHash.buffer))
+    if (in == NULL || in->pHash.size > sizeof(in->pHash.buffer)) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBegin(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
@@ -5229,8 +5355,9 @@ static TPM_RC TPM2_PolicySessionOnly(TPM_CC cc, TPMI_SH_POLICY policy)
     TPM_RC rc;
     TPM2_CTX* ctx = TPM2_GetActiveCtx();
 
-    if (ctx == NULL)
+    if (ctx == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_AcquireLock(ctx);
     if (rc == TPM_RC_SUCCESS) {
@@ -5247,23 +5374,26 @@ static TPM_RC TPM2_PolicySessionOnly(TPM_CC cc, TPMI_SH_POLICY policy)
 
 TPM_RC TPM2_PolicyPhysicalPresence(PolicyPhysicalPresence_In* in)
 {
-    if (in == NULL)
+    if (in == NULL) {
         return BAD_FUNC_ARG;
+    }
     return TPM2_PolicySessionOnly(TPM_CC_PolicyPhysicalPresence,
         in->policySession);
 }
 
 TPM_RC TPM2_PolicyAuthValue(PolicyAuthValue_In* in)
 {
-    if (in == NULL)
+    if (in == NULL) {
         return BAD_FUNC_ARG;
+    }
     return TPM2_PolicySessionOnly(TPM_CC_PolicyAuthValue, in->policySession);
 }
 
 TPM_RC TPM2_PolicyPassword(PolicyPassword_In* in)
 {
-    if (in == NULL)
+    if (in == NULL) {
         return BAD_FUNC_ARG;
+    }
     return TPM2_PolicySessionOnly(TPM_CC_PolicyPassword, in->policySession);
 }
 
@@ -5358,7 +5488,7 @@ TPM_RC TPM2_PolicyAuthorizeNV(PolicyAuthorizeNV_In* in)
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendU32(&packet, in->policySession);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_PolicyAuthorizeNV);
 
@@ -5381,7 +5511,7 @@ TPM_RC TPM2_HierarchyControl(HierarchyControl_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->enable);
         TPM2_Packet_AppendU8(&packet, in->state);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
@@ -5405,7 +5535,7 @@ TPM_RC TPM2_SetPrimaryPolicy(SetPrimaryPolicy_In* in)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->authPolicy.size);
         TPM2_Packet_AppendBytes(&packet, in->authPolicy.buffer,
             in->authPolicy.size);
@@ -5431,7 +5561,7 @@ static TPM_RC TPM2_ChangeSeed(ChangeSeed_In* in, TPM_CC cc)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS, cc);
 
         TPM2_ReleaseLock(ctx);
@@ -5462,7 +5592,7 @@ TPM_RC TPM2_Clear(Clear_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_Clear);
 
@@ -5484,7 +5614,7 @@ TPM_RC TPM2_ClearControl(ClearControl_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->auth);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->disable);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_ClearControl);
@@ -5507,7 +5637,7 @@ TPM_RC TPM2_HierarchyChangeAuth(HierarchyChangeAuth_In* in)
         info.flags = (CMD_FLAG_ENC2 | CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU16(&packet, in->newAuth.size);
         TPM2_Packet_AppendBytes(&packet, in->newAuth.buffer, in->newAuth.size);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
@@ -5531,7 +5661,7 @@ TPM_RC TPM2_DictionaryAttackLockReset(DictionaryAttackLockReset_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->lockHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_DictionaryAttackLockReset);
 
@@ -5553,7 +5683,7 @@ TPM_RC TPM2_DictionaryAttackParameters(DictionaryAttackParameters_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->lockHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->newMaxTries);
         TPM2_Packet_AppendU32(&packet, in->newRecoveryTime);
         TPM2_Packet_AppendU32(&packet, in->lockoutRecovery);
@@ -5580,14 +5710,16 @@ TPM_RC TPM2_PP_Commands(PP_Commands_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->auth);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         setCount = in->setList.count;
-        if (setCount > MAX_CAP_CC)
+        if (setCount > (UINT32)MAX_CAP_CC) {
             setCount = MAX_CAP_CC;
+        }
         clearCount = in->clearList.count;
-        if (clearCount > MAX_CAP_CC)
+        if (clearCount > (UINT32)MAX_CAP_CC) {
             clearCount = MAX_CAP_CC;
+        }
         TPM2_Packet_AppendU32(&packet, setCount);
         for (i=0; i<(int)setCount; i++) {
             TPM2_Packet_AppendU32(&packet, in->setList.commandCodes[i]);
@@ -5619,7 +5751,7 @@ TPM_RC TPM2_SetAlgorithmSet(SetAlgorithmSet_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU32(&packet, in->algorithmSet);
 
@@ -5646,7 +5778,7 @@ TPM_RC TPM2_FieldUpgradeStart(FieldUpgradeStart_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->authorization);
         TPM2_Packet_AppendU32(&packet, in->keyHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->fuDigest.size);
         TPM2_Packet_AppendBytes(&packet, in->fuDigest.buffer,
@@ -5691,12 +5823,13 @@ TPM_RC TPM2_FieldUpgradeData(FieldUpgradeData_In* in, FieldUpgradeData_Out* out)
 
             TPM2_Packet_ParseU16(&packet, &out->nextDigest.hashAlg);
             digestSz = TPM2_GetHashDigestSize(out->nextDigest.hashAlg);
-            TPM2_Packet_ParseBytes(&packet, out->nextDigest.digest.H, digestSz);
+            TPM2_Packet_ParseBytes(&packet, out->nextDigest.digest.H,
+                (UINT32)digestSz);
 
             TPM2_Packet_ParseU16(&packet, &out->firstDigest.hashAlg);
             digestSz = TPM2_GetHashDigestSize(out->firstDigest.hashAlg);
             TPM2_Packet_ParseBytes(&packet,
-                out->firstDigest.digest.H, digestSz);
+                out->firstDigest.digest.H, (UINT32)digestSz);
         }
 
         TPM2_ReleaseLock(ctx);
@@ -5804,7 +5937,7 @@ TPM_RC TPM2_EvictControl(EvictControl_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->auth);
         TPM2_Packet_AppendU32(&packet, in->objectHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->persistentHandle);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_EvictControl);
@@ -5862,7 +5995,7 @@ TPM_RC TPM2_ClockSet(ClockSet_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->auth);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU64(&packet, in->newTime);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
@@ -5886,7 +6019,7 @@ TPM_RC TPM2_ClockRateAdjust(ClockRateAdjust_In* in)
         info.flags = (CMD_FLAG_AUTH_USER1);
 
         TPM2_Packet_AppendU32(&packet, in->auth);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->rateAdjust);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_ClockRateAdjust);
@@ -5934,14 +6067,14 @@ TPM_RC TPM2_NV_DefineSpace(NV_DefineSpace_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         /* 1st TPM2B parameter, TPM2B_AUTH different from Authorization Area */
         TPM2_Packet_AppendU16(&packet, in->auth.size);
         TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
         /* 2nd TPM2B parameter, TPM2B_PUBLIC */
-        in->publicInfo.size = 4 + 2 + 4 + 2 +
-            in->publicInfo.nvPublic.authPolicy.size + 2;
+        in->publicInfo.size = (UINT16)(4U + 2U + 4U + 2U +
+            in->publicInfo.nvPublic.authPolicy.size + 2U);
         TPM2_Packet_AppendU16(&packet, in->publicInfo.size);
         TPM2_Packet_AppendU32(&packet, in->publicInfo.nvPublic.nvIndex);
         TPM2_Packet_AppendU16(&packet, in->publicInfo.nvPublic.nameAlg);
@@ -5977,7 +6110,7 @@ TPM_RC TPM2_NV_UndefineSpace(NV_UndefineSpace_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_UndefineSpace);
@@ -6002,7 +6135,7 @@ TPM_RC TPM2_NV_UndefineSpaceSpecial(NV_UndefineSpaceSpecial_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
         TPM2_Packet_AppendU32(&packet, in->platform);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_UndefineSpaceSpecial);
@@ -6066,8 +6199,9 @@ TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
     TPM2_Packet packet;
     TPM2B_DIGEST* authPolicy = NULL;
 
-    if (in == NULL)
+    if (in == NULL) {
         return BAD_FUNC_ARG;
+    }
     if (in->publicInfo.nvPublic.handleType == TPM_HT_EXTERNAL_NV) {
         authPolicy = &in->publicInfo.nvPublic.publicArea.externalNV.authPolicy;
     }
@@ -6075,9 +6209,13 @@ TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
             in->publicInfo.nvPublic.handleType == TPM_HT_PERMANENT_NV) {
         authPolicy = &in->publicInfo.nvPublic.publicArea.nvIndex.authPolicy;
     }
+    else {
+        /* nothing to do */
+    }
     if (in->auth.size > sizeof(in->auth.buffer) || (authPolicy != NULL &&
-            authPolicy->size > sizeof(authPolicy->buffer)))
+            authPolicy->size > sizeof(authPolicy->buffer))) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
@@ -6087,7 +6225,7 @@ TPM_RC TPM2_NV_DefineSpace2(NV_DefineSpace2_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->auth.size);
         TPM2_Packet_AppendBytes(&packet, in->auth.buffer, in->auth.size);
@@ -6134,7 +6272,7 @@ TPM_RC TPM2_NV_ReadPublic2(NV_ReadPublic2_In* in, NV_ReadPublic2_Out* out)
                 rc = TPM_RC_SIZE;
             }
             if (rc != TPM_RC_SUCCESS) {
-                XMEMSET(out, 0, sizeof(*out));
+                (void)XMEMSET(out, 0, sizeof(*out));
             }
         }
 
@@ -6162,7 +6300,7 @@ TPM_RC TPM2_NV_Write(NV_Write_In* in)
          * populated in the TPM2_AUTH_SESSION name.name. This is a computed
          * hash (see TPM2_HashNvPublic) */
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->data.size);
         TPM2_Packet_AppendBytes(&packet, in->data.buffer, in->data.size);
@@ -6192,7 +6330,7 @@ TPM_RC TPM2_NV_Increment(NV_Increment_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_Increment);
@@ -6220,7 +6358,7 @@ TPM_RC TPM2_NV_Extend(NV_Extend_In* in)
          * populated in the TPM2_AUTH_SESSION name.name. This is a computed
          * hash (see TPM2_HashNvPublic) */
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->data.size);
         TPM2_Packet_AppendBytes(&packet, in->data.buffer, in->data.size);
@@ -6248,7 +6386,7 @@ TPM_RC TPM2_NV_SetBits(NV_SetBits_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU64(&packet, in->bits);
 
@@ -6275,7 +6413,7 @@ TPM_RC TPM2_NV_WriteLock(NV_WriteLock_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_WriteLock);
@@ -6299,7 +6437,7 @@ TPM_RC TPM2_NV_GlobalWriteLock(NV_GlobalWriteLock_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_GlobalWriteLock);
@@ -6324,7 +6462,7 @@ TPM_RC TPM2_NV_Read(NV_Read_In* in, NV_Read_Out* out)
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->size);
         TPM2_Packet_AppendU16(&packet, in->offset);
@@ -6361,7 +6499,7 @@ TPM_RC TPM2_NV_ReadLock(NV_ReadLock_In* in)
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NV_ReadLock);
@@ -6385,7 +6523,7 @@ TPM_RC TPM2_NV_ChangeAuth(NV_ChangeAuth_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->newAuth.size);
         TPM2_Packet_AppendBytes(&packet, in->newAuth.buffer, in->newAuth.size);
@@ -6415,7 +6553,7 @@ TPM_RC TPM2_NV_Certify(NV_Certify_In* in, NV_Certify_Out* out)
         TPM2_Packet_AppendU32(&packet, in->signHandle);
         TPM2_Packet_AppendU32(&packet, in->authHandle);
         TPM2_Packet_AppendU32(&packet, in->nvIndex);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
 
         TPM2_Packet_AppendU16(&packet, in->qualifyingData.size);
         TPM2_Packet_AppendBytes(&packet, in->qualifyingData.buffer,
@@ -6469,7 +6607,7 @@ int TPM2_SetCommandSet(SetCommandSet_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->commandCode);
         TPM2_Packet_AppendU32(&packet, in->enableFlag);
         TPM2_Packet_AppendU32(&packet, in->lockFlag);
@@ -6496,7 +6634,7 @@ int TPM2_SetMode(SetMode_In* in)
 
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU8(&packet, in->modeSet.CmdToLowPower);
         TPM2_Packet_AppendU8(&packet, in->modeSet.BootToLowPower);
         TPM2_Packet_AppendU8(&packet, in->modeSet.modeLock);
@@ -6563,12 +6701,15 @@ TPM_RC TPM2_GetProductInfo(uint8_t* info, uint16_t size)
             if (packet.size <= 26) {
                 rc = TPM_RC_SIZE;
             }
-            else if (size > 0) {
-                size_t payloadSz = (size_t)(packet.size - 26);
-                if (payloadSz > (size_t)size) {
-                    payloadSz = (size_t)size;
+            else if (size > 0U) {
+                int payloadSz = packet.size - 26;
+                if (payloadSz > (int)size) {
+                    payloadSz = (int)size;
                 }
-                XMEMCPY(info, &packet.buf[26], payloadSz);
+                (void)XMEMCPY(info, &packet.buf[26], (size_t)payloadSz);
+            }
+            else {
+                /* nothing to do */
             }
         }
         TPM2_ReleaseLock(ctx);
@@ -6586,8 +6727,9 @@ int TPM2_GPIO_Config(GpioConfig_In* in)
     TPM2_Packet packet;
     UINT32 i;
 
-    if (in == NULL || in->config.count > MAX_GPIO_COUNT)
+    if (in == NULL || in->config.count > (UINT32)MAX_GPIO_COUNT) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_CmdBeginAuth(&ctx, &packet, in, in);
     if (rc == TPM_RC_SUCCESS) {
@@ -6597,7 +6739,7 @@ int TPM2_GPIO_Config(GpioConfig_In* in)
 
         /* Process the nvIndex used for GPIO configuration */
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->config.count);
         /* Process the GPIO configuration */
         for (i=0; i < in->config.count; i++) {
@@ -6629,9 +6771,10 @@ int TPM2_NTC2_PreConfig(NTC2_PreConfig_In* in)
 
         /* Process the auth handle for GPIO configuration */
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         /* Process the NPCT7xx configuration */
-        TPM2_Packet_AppendBytes(&packet, (byte*)&in->preConfig, sizeof(in->preConfig));
+        TPM2_Packet_AppendBytes(&packet, (byte*)&in->preConfig,
+            (UINT32)sizeof(in->preConfig));
         /* Send the new NPCT7xx configuration */
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NTC2_PreConfig);
@@ -6653,7 +6796,8 @@ int TPM2_NTC2_GetConfig(NTC2_GetConfig_Out* out)
         rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS,
             TPM_CC_NTC2_GetConfig);
         if (rc == TPM_RC_SUCCESS) {
-            TPM2_Packet_ParseBytes(&packet, (byte*)&out->preConfig, sizeof(out->preConfig));
+            TPM2_Packet_ParseBytes(&packet, (byte*)&out->preConfig,
+                (UINT32)sizeof(out->preConfig));
         }
 
         TPM2_ReleaseLock(ctx);
@@ -6680,9 +6824,9 @@ int TPM2_NTC2_PreConfig(NTC2_PreConfig_In* in)
         info.flags = CMD_FLAG_AUTH_USER1;
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendBytes(&packet, (byte*)&in->preConfig,
-                                sizeof(in->preConfig));
+                                (UINT32)sizeof(in->preConfig));
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_NTC2_PreConfig);
 
@@ -6703,7 +6847,7 @@ int TPM2_NTC2_GetConfig(NTC2_GetConfig_Out* out)
             TPM_CC_NTC2_GetConfig);
         if (rc == TPM_RC_SUCCESS) {
             TPM2_Packet_ParseBytes(&packet, (byte*)&out->preConfig,
-                                   sizeof(out->preConfig));
+                                   (UINT32)sizeof(out->preConfig));
         }
 
         TPM2_ReleaseLock(ctx);
@@ -6728,7 +6872,7 @@ int TPM2_Nations_IdentityKeySet(Nations_IdentityKeySet_In* in)
         info.flags = CMD_FLAG_AUTH_USER1;
 
         TPM2_Packet_AppendU32(&packet, in->authHandle);
-        TPM2_Packet_AppendAuth(&packet, ctx, &info);
+        (void)TPM2_Packet_AppendAuth(&packet, ctx, &info);
         TPM2_Packet_AppendU32(&packet, in->configuration);
         rc = TPM2_CmdSendAuth(ctx, &packet, &info, TPM_ST_SESSIONS,
             TPM_CC_Nations_IdentityKeySet);
@@ -6759,12 +6903,12 @@ int TPM2_IFX_FieldUpgradeStart(TPM_HANDLE sessionHandle,
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, TPM_RH_PLATFORM);
 
-        XMEMSET(&session, 0, sizeof(session));
+        (void)XMEMSET(&session, 0, sizeof(session));
         session.sessionHandle = sessionHandle;
 
         TPM2_Packet_MarkU32(&packet, &tmpSz);
         TPM2_Packet_AppendAuthCmd(&packet, &session);
-        TPM2_Packet_PlaceU32(&packet, tmpSz);
+        (void)TPM2_Packet_PlaceU32(&packet, tmpSz);
 
         TPM2_Packet_AppendBytes(&packet, data, size);
 
@@ -6804,7 +6948,7 @@ int TPM2_IFX_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t size)
  *   status (2), process package,
  *   serial number size (2), serial number, field upgrade counter (2) */
 #define IFX_FU_INFO_PKG_SZ      12
-#define IFX_FU_INFO_PKG_MAX     2
+#define IFX_FU_INFO_PKG_MAX     2U
 #define IFX_FU_INFO_LOGIC_SZ    (2 + 4 + 34 + IFX_FU_INFO_PKG_SZ)
 #define IFX_FU_INFO_MAX_SZ      160
 
@@ -6817,7 +6961,7 @@ int TPM2_IFX_FieldUpgradeStart12(TPM_HANDLE sessionHandle,
     TPM2_Packet packet;
     int tmpSz = 0;
 
-    if (ctx == NULL || block == NULL || blockSz == 0) {
+    if (ctx == NULL || block == NULL || blockSz == 0U) {
         return BAD_FUNC_ARG;
     }
 
@@ -6826,16 +6970,16 @@ int TPM2_IFX_FieldUpgradeStart12(TPM_HANDLE sessionHandle,
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, TPM_RH_PLATFORM);
 
-        XMEMSET(&session, 0, sizeof(session));
+        (void)XMEMSET(&session, 0, sizeof(session));
         session.sessionHandle = sessionHandle;
 
         TPM2_Packet_MarkU32(&packet, &tmpSz);
         TPM2_Packet_AppendAuthCmd(&packet, &session);
-        TPM2_Packet_PlaceU32(&packet, tmpSz);
+        (void)TPM2_Packet_PlaceU32(&packet, tmpSz);
 
         TPM2_Packet_AppendU8(&packet, TPM_IFX_FU_START);
         TPM2_Packet_AppendU16(&packet, blockSz);
-        TPM2_Packet_AppendBytes(&packet, (byte*)block, blockSz);
+        TPM2_Packet_AppendBytes(&packet, block, blockSz);
 
         rc = TPM2_CmdSend(ctx, &packet, TPM_ST_SESSIONS,
             TPM_CC_FieldUpgradeStartVendor);
@@ -6855,7 +6999,7 @@ int TPM2_IFX_FieldUpgradeCommand12(uint8_t subCmd, const uint8_t* in,
     uint8_t lrc = subCmd;
     uint16_t i;
 
-    if (ctx == NULL || (in == NULL && inSz > 0) ||
+    if (ctx == NULL || (in == NULL && inSz > 0U) ||
             (out != NULL && outSz == NULL)) {
         return BAD_FUNC_ARG;
     }
@@ -6869,11 +7013,11 @@ int TPM2_IFX_FieldUpgradeCommand12(uint8_t subCmd, const uint8_t* in,
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU8(&packet, subCmd);
         TPM2_Packet_AppendU16(&packet, inSz);
-        TPM2_Packet_AppendBytes(&packet, (byte*)in, inSz);
+        TPM2_Packet_AppendBytes(&packet, in, inSz);
         if (subCmd != TPM_IFX_FU_INFO_REQUEST2) {
             /* XOR of the sub-command, size and data bytes */
             lrc ^= (uint8_t)(inSz >> 8);
-            lrc ^= (uint8_t)(inSz & 0xFF);
+            lrc ^= (uint8_t)(inSz & 0xFFU);
             for (i = 0; i < inSz; i++) {
                 lrc ^= in[i];
             }
@@ -6920,7 +7064,7 @@ int TPM2_IFX_ParseFieldUpgradeInfo(const uint8_t* buf, int bufSz,
         return BAD_FUNC_ARG;
     }
 
-    XMEMSET(info, 0, sizeof(*info));
+    (void)XMEMSET(info, 0, sizeof(*info));
     TPM2_Packet_InitBuf(&packet, (byte*)buf, bufSz);
     packet.pos = (int)sizeof(UINT16); /* no command header, skip version */
 
@@ -6930,14 +7074,15 @@ int TPM2_IFX_ParseFieldUpgradeInfo(const uint8_t* buf, int bufSz,
     if (count > IFX_FU_INFO_PKG_MAX) {
         return TPM_RC_SIZE;
     }
-    TPM2_Packet_ParseBytes(&packet, NULL, count * IFX_FU_INFO_PKG_SZ);
+    TPM2_Packet_ParseBytes(&packet, NULL,
+        (UINT32)count * (UINT32)IFX_FU_INFO_PKG_SZ);
     TPM2_Packet_ParseU16(&packet, &info->status);
     TPM2_Packet_ParseBytes(&packet, NULL, IFX_FU_INFO_PKG_SZ);
     TPM2_Packet_ParseU16(&packet, &serialSz);
     TPM2_Packet_ParseBytes(&packet, NULL, serialSz);
     TPM2_Packet_ParseU16(&packet, &info->fwCounter);
 
-    return packet.overflow ? TPM_RC_SIZE : TPM_RC_SUCCESS;
+    return packet.overflow != 0U ? TPM_RC_SIZE : TPM_RC_SUCCESS;
 }
 
 int TPM2_IFX_FieldUpgradeInfo12(TPM2_IFX_FU_INFO* info)
@@ -6953,7 +7098,7 @@ int TPM2_IFX_FieldUpgradeInfo12(TPM2_IFX_FU_INFO* info)
     rc = TPM2_IFX_FieldUpgradeCommand12(TPM_IFX_FU_INFO_REQUEST2, NULL, 0,
         buf, &sz);
     if (rc == TPM_RC_SUCCESS) {
-        rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, sz, info);
+        rc = TPM2_IFX_ParseFieldUpgradeInfo(buf, (int)sz, info);
     }
     return rc;
 }
@@ -6979,12 +7124,12 @@ int TPM2_ST33_FieldUpgradeStart_ex(TPM_HANDLE sessionHandle, TPM_CC cc,
         TPM2_Packet_Init(ctx, &packet);
         TPM2_Packet_AppendU32(&packet, TPM_RH_PLATFORM);
 
-        XMEMSET(&session, 0, sizeof(session));
+        (void)XMEMSET(&session, 0, sizeof(session));
         session.sessionHandle = sessionHandle;
 
         TPM2_Packet_MarkU32(&packet, &tmpSz);
         TPM2_Packet_AppendAuthCmd(&packet, &session);
-        TPM2_Packet_PlaceU32(&packet, tmpSz);
+        (void)TPM2_Packet_PlaceU32(&packet, tmpSz);
 
         TPM2_Packet_AppendBytes(&packet, data, size);
 
@@ -7045,7 +7190,7 @@ int TPM2_GetNonceNoLock(byte* nonceBuf, int nonceSz)
     WC_RNG* rng = NULL;
 #else
     TPM2_Packet packet;
-    byte buffer[TPM2_HEADER_SIZE + sizeof(GetRandom_Out)];
+    byte buffer[(size_t)TPM2_HEADER_SIZE + sizeof(GetRandom_Out)];
     int randSz = 0;
 #endif
 
@@ -7061,40 +7206,41 @@ int TPM2_GetNonceNoLock(byte* nonceBuf, int nonceSz)
     rc = TPM2_GetWolfRng(&rng);
     if (rc == 0) {
         /* Use wolfCrypt */
-        rc = wc_RNG_GenerateBlock(rng, nonceBuf, nonceSz);
+        rc = wc_RNG_GenerateBlock(rng, nonceBuf, (word32)nonceSz);
     }
 #else
     /* Call GetRandom directly, so a custom packet buffer can be used.
      * This won't conflict when being called from TPM2_CommandProcess. */
     rc = 0; /* default to success */
     while (randSz < nonceSz) {
-        UINT16 inSz = nonceSz - randSz, outSz = 0;
-        if (inSz > MAX_RNG_REQ_SIZE) {
-            inSz = MAX_RNG_REQ_SIZE;
+        UINT32 inSz = (UINT32)nonceSz - (UINT32)randSz;
+        UINT16 outSz = 0;
+        if (inSz > (UINT32)MAX_RNG_REQ_SIZE) {
+            inSz = (UINT32)MAX_RNG_REQ_SIZE;
         }
 
         TPM2_Packet_InitBuf(&packet, buffer, (int)sizeof(buffer));
-        TPM2_Packet_AppendU16(&packet, inSz);
+        TPM2_Packet_AppendU16(&packet, (UINT16)inSz);
         rc = TPM2_CmdSend(ctx, &packet, TPM_ST_NO_SESSIONS, TPM_CC_GetRandom);
     #ifdef WOLFTPM_DEBUG_VERBOSE
         printf("TPM2_GetNonce (%d bytes at %d): %d (%s)\n",
-            inSz, randSz, rc, TPM2_GetRCString(rc));
+            (int)inSz, randSz, rc, TPM2_GetRCString(rc));
     #endif
+        if (rc == TPM_RC_SUCCESS) {
+            TPM2_Packet_ParseU16(&packet, &outSz);
+            if (outSz == 0U || outSz > (UINT16)MAX_RNG_REQ_SIZE ||
+                randSz > nonceSz || (int)outSz > (nonceSz - randSz)) {
+            #ifdef DEBUG_WOLFTPM
+                printf("TPM2_GetNonce out size error\n");
+            #endif
+                rc = BAD_FUNC_ARG;
+            }
+        }
         if (rc != TPM_RC_SUCCESS) {
             break;
         }
-
-        TPM2_Packet_ParseU16(&packet, &outSz);
-        if (outSz == 0 || outSz > MAX_RNG_REQ_SIZE ||
-            randSz > nonceSz || outSz > (nonceSz - randSz)) {
-        #ifdef DEBUG_WOLFTPM
-            printf("TPM2_GetNonce out size error\n");
-        #endif
-            rc = BAD_FUNC_ARG;
-            break;
-        }
         TPM2_Packet_ParseBytes(&packet, &nonceBuf[randSz], outSz);
-        randSz += outSz;
+        randSz += (int)outSz;
     }
     /* response buffer held freshly generated random; wipe before return */
     TPM2_ForceZero(buffer, sizeof(buffer));
@@ -7134,10 +7280,11 @@ int TPM2_GetName(TPM2_CTX* ctx, UINT32 handleValue, int handleCnt, int idx, TPM2
         return BAD_FUNC_ARG;
     }
 
-    XMEMSET(name, 0, sizeof(TPM2B_NAME));
+    (void)XMEMSET(name, 0, sizeof(TPM2B_NAME));
 
-    if (idx >= handleCnt)
+    if (idx >= handleCnt) {
         return TPM_RC_SUCCESS;
+    }
 
     session = &ctx->session[idx];
 
@@ -7149,15 +7296,15 @@ int TPM2_GetName(TPM2_CTX* ctx, UINT32 handleValue, int handleCnt, int idx, TPM2
         if (session->name.size > sizeof(name->name)) {
             return BUFFER_E;
         }
-        if (session->name.size > 0) {
+        if (session->name.size > 0U) {
             name->size = session->name.size;
-            XMEMCPY(name->name, session->name.name, name->size);
+            (void)XMEMCPY(name->name, session->name.name, name->size);
         }
     }
     else {
         handleValue = TPM2_Packet_SwapU32(handleValue);
-        name->size = sizeof(handleValue);
-        XMEMCPY(name->name, (byte*)&handleValue, name->size);
+        name->size = (UINT16)sizeof(handleValue);
+        (void)XMEMCPY(name->name, (byte*)&handleValue, name->size);
     }
 
 #ifdef WOLFTPM_DEBUG_VERBOSE
@@ -7171,28 +7318,30 @@ int TPM2_GetName(TPM2_CTX* ctx, UINT32 handleValue, int handleCnt, int idx, TPM2
 void TPM2_SetupPCRSel(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg, int pcrIndex)
 {
     int i = 0;
+    const UINT32 maxCount = HASH_COUNT;
 
-    if (pcr && pcrIndex >= (int)PCR_FIRST && pcrIndex <= (int)PCR_LAST) {
-        if (pcr->count > HASH_COUNT) {
+    if (pcr != NULL && pcrIndex >= 0 && (word32)pcrIndex <= PCR_LAST) {
+        if (pcr->count > maxCount) {
         #ifdef DEBUG_WOLFTPM
             printf("TPM2_SetupPCRSel: Hash algorithm count error\n");
         #endif
             return;
         }
         /* if we have no banks in use, use the 0th one */
-        if (pcr->count == 0) {
+        if (pcr->count == 0U) {
             pcr->count = 1;
         }
         else {
             /* iterate over all banks until the alg matches */
             for (i = 0; (word32)i < pcr->count; i++) {
-                if (pcr->pcrSelections[i].hash == alg)
+                if (pcr->pcrSelections[i].hash == alg) {
                     break;
+                }
             }
 
             /* if no match increase the number of banks */
             if ((word32)i >= pcr->count) {
-                if (pcr->count + 1 > HASH_COUNT) {
+                if (pcr->count + 1U > maxCount) {
                 #ifdef DEBUG_WOLFTPM
                     printf("TPM2_SetupPCRSel: Hash algorithm count error\n");
                 #endif
@@ -7204,8 +7353,8 @@ void TPM2_SetupPCRSel(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg, int pcrIndex)
 
         pcr->pcrSelections[i].hash = alg;
         pcr->pcrSelections[i].sizeofSelect = PCR_SELECT_MAX;
-        pcr->pcrSelections[i].pcrSelect[pcrIndex >> 3] |=
-            (1 << (pcrIndex & 0x7));
+        pcr->pcrSelections[i].pcrSelect[pcrIndex / 8] |=
+            (BYTE)(1U << ((word32)pcrIndex & 0x7U));
     }
 #ifdef DEBUG_WOLFTPM
     else {
@@ -7245,25 +7394,34 @@ TPM_ALG_ID TPM2_GetAlgId(const char* name)
 #else
 #define TPM_RC_STRINGIFY(rc) #rc
 #ifdef DEBUG_WOLFTPM
-    #define TPM_RC_STR(rc, desc) case rc: return TPM_RC_STRINGIFY(rc) ": " desc
+    #define TPM_RC_STR(rc, desc) case (rc): \
+        str = TPM_RC_STRINGIFY(rc) ": " desc; break
 #else
-    #define TPM_RC_STR(rc, desc) case rc: return TPM_RC_STRINGIFY(rc)
+    #define TPM_RC_STR(rc, desc) case (rc): \
+        str = TPM_RC_STRINGIFY(rc); break
 #endif
 
 const char* TPM2_GetRCString(int rc)
 {
+    const char* str = NULL;
+    word32 code = (word32)rc;
+
     /* for negative return codes use wolfCrypt */
     if (rc < 0) {
         switch (rc) {
             TPM_RC_STR(TPM_RC_TIMEOUT,           "Hardware timeout");
             default:
+                /* no other value is handled */
                 break;
+        }
+        if (str != NULL) {
+            return str;
         }
     #ifndef WOLFTPM2_NO_WOLFCRYPT
         #if !defined(WOLFCRYPT_ONLY) && \
             (!defined(NO_WOLFSSL_SERVER) || !defined(NO_WOLFSSL_CLIENT))
             /* include TLS error codes */
-            return wolfSSL_ERR_reason_error_string(rc);
+            return wolfSSL_ERR_reason_error_string((unsigned long)rc);
         #else
             return wc_GetErrorString(rc);
         #endif
@@ -7279,12 +7437,19 @@ const char* TPM2_GetRCString(int rc)
             TPM_RC_STR(WC_TIMEOUT_E,             "Timeout error");
 
             default:
+                /* no other value is handled */
                 break;
+        }
+        if (str != NULL) {
+            return str;
         }
     #endif
     }
     else if (rc == TPM_RC_SUCCESS) {
         return "Success";
+    }
+    else {
+        /* nothing to do */
     }
 
     /* Format-zero codes carry the vendor bit (T, bit 10). This has to be
@@ -7293,12 +7458,12 @@ const char* TPM2_GetRCString(int rc)
      * standard code shares its low bits - an ST33 field upgrade rejection of
      * 0x501 reads as TPM_RC_FAILURE. Format-one codes have no vendor bit, and
      * negative values are wolfCrypt errors, not TPM response codes. */
-    if (rc > 0 && (rc & RC_FMT1) == 0 && (rc & 0x400)) { /* bit 10 */
+    if (rc > 0 && (code & RC_FMT1) == 0U && (code & 0x400U) != 0U) {
         return "Vendor defined response code";
     }
 
-    if ((rc & RC_WARN) == RC_WARN && (rc & RC_FMT1) == 0) {
-        int rc_warn = rc & RC_MAX_WARN;
+    if ((code & RC_WARN) == (word32)RC_WARN && (code & RC_FMT1) == 0U) {
+        word32 rc_warn = code & RC_MAX_WARN;
 
         switch (rc_warn) {
             TPM_RC_STR(TPM_RC_CONTEXT_GAP,       "Gap for context ID is too large");
@@ -7318,12 +7483,14 @@ const char* TPM2_GetRCString(int rc)
             TPM_RC_STR(TPM_RC_NV_UNAVAILABLE,    "The command may require writing of NV and NV is not current accessible");
             TPM_RC_STR(TPM_RC_NOT_USED,          "This value is reserved and shall not be returned by the TPM");
         default:
+            str = "Unknown";
             break;
         }
+        return str;
     }
 
-    else if ((rc & RC_VER1) && (rc & RC_FMT1) == 0) {
-        int rc_fm0 = rc & RC_MAX_FM0;
+    else if ((code & RC_VER1) != 0U && (code & RC_FMT1) == 0U) {
+        word32 rc_fm0 = code & RC_MAX_FM0;
 
         switch (rc_fm0) {
             TPM_RC_STR(TPM_RC_BAD_TAG,           "Bad Tag");
@@ -7364,13 +7531,15 @@ const char* TPM2_GetRCString(int rc)
             TPM_RC_STR(TPM_RC_SENSITIVE,         "The sensitive area did not unmarshal correctly after decryption");
             TPM_RC_STR(TPM_RC_READ_ONLY,         "The TPM is in Read-Only mode and the command would modify state");
         default:
+            str = "Unknown";
             break;
         }
+        return str;
     }
 
     /* Format-One Response Codes */
-    else if (rc & RC_FMT1) {
-        int rc_fmt1 = rc & RC_MAX_FMT1;
+    else if ((code & RC_FMT1) != 0U) {
+        word32 rc_fmt1 = code & RC_MAX_FMT1;
 
         /* Bits:
          *   0-5: Error Number
@@ -7379,27 +7548,27 @@ const char* TPM2_GetRCString(int rc)
          *  8-11: Number of handle, session or parameter
          *    11: 1=Session, 0=Handle
          */
-        if (rc & 0x40) { /* bit 6 */
+        if ((code & 0x40U) != 0U) { /* bit 6 */
             /* bits 8-11 */
-            int param_num = (rc & 0xF00) >> 8;
+            word32 param_num = (code & 0xF00U) >> 8;
         #ifdef DEBUG_WOLFTPM
-            printf("Error: Parameter Number %d\n", param_num);
+            printf("Error: Parameter Number %u\n", (unsigned int)param_num);
         #endif
             (void)param_num;
         }
-        else if (rc & 0x800) { /* bit 11 */
+        else if ((code & 0x800U) != 0U) { /* bit 11 */
             /* bits 8-10 */
-            int session_num = (rc & 0x700) >> 8;
+            word32 session_num = (code & 0x700U) >> 8;
         #ifdef DEBUG_WOLFTPM
-            printf("Error: Session Number %d\n", session_num);
+            printf("Error: Session Number %u\n", (unsigned int)session_num);
         #endif
             (void)session_num;
         }
         else {
             /* bits 8-10 */
-            int handle_num = (rc & 0x700) >> 8;
+            word32 handle_num = (code & 0x700U) >> 8;
         #ifdef DEBUG_WOLFTPM
-            printf("Error: Handle Number %d\n", handle_num);
+            printf("Error: Handle Number %u\n", (unsigned int)handle_num);
         #endif
             (void)handle_num;
         }
@@ -7446,8 +7615,13 @@ const char* TPM2_GetRCString(int rc)
             TPM_RC_STR(TPM_RC_CHANNEL_KEY,       "Secure channel key does not match the key required by the policy");
         #endif
         default:
+            str = "Unknown";
             break;
         }
+        return str;
+    }
+    else {
+        /* nothing to do */
     }
 
     return "Unknown";
@@ -7455,177 +7629,259 @@ const char* TPM2_GetRCString(int rc)
 
 const char* TPM2_GetAlgName(TPM_ALG_ID alg)
 {
+    const char* name = "Unknown";
+
     switch (alg) {
         case TPM_ALG_RSA:
-            return "RSA";
+            name = "RSA";
+            break;
         case TPM_ALG_SHA1:
-            return "SHA1";
+            name = "SHA1";
+            break;
         case TPM_ALG_HMAC:
-            return "HMAC";
+            name = "HMAC";
+            break;
         case TPM_ALG_AES:
-            return "AES";
+            name = "AES";
+            break;
         case TPM_ALG_MGF1:
-            return "MGF1";
+            name = "MGF1";
+            break;
         case TPM_ALG_KEYEDHASH:
-            return "KEYEDHASH";
+            name = "KEYEDHASH";
+            break;
         case TPM_ALG_XOR:
-            return "XOR";
+            name = "XOR";
+            break;
         case TPM_ALG_SHA256:
-            return "SHA256";
+            name = "SHA256";
+            break;
         case TPM_ALG_SHA384:
-            return "SHA384";
+            name = "SHA384";
+            break;
         case TPM_ALG_SHA512:
-            return "SHA512";
+            name = "SHA512";
+            break;
         case TPM_ALG_SHA3_256:
-            return "SHA3_256";
+            name = "SHA3_256";
+            break;
         case TPM_ALG_SHA3_384:
-            return "SHA3_384";
+            name = "SHA3_384";
+            break;
         case TPM_ALG_SHA3_512:
-            return "SHA3_512";
+            name = "SHA3_512";
+            break;
         case TPM_ALG_NULL:
-            return "NULL";
+            name = "NULL";
+            break;
         case TPM_ALG_SM3_256:
-            return "SM3_256";
+            name = "SM3_256";
+            break;
         case TPM_ALG_SM4:
-            return "SM4";
+            name = "SM4";
+            break;
         case TPM_ALG_RSASSA:
-            return "RSASSA";
+            name = "RSASSA";
+            break;
         case TPM_ALG_RSAES:
-            return "RSAES";
+            name = "RSAES";
+            break;
         case TPM_ALG_RSAPSS:
-            return "RSAPSS";
+            name = "RSAPSS";
+            break;
         case TPM_ALG_OAEP:
-            return "OAEP";
+            name = "OAEP";
+            break;
         case TPM_ALG_ECDSA:
-            return "ECDSA";
+            name = "ECDSA";
+            break;
         case TPM_ALG_ECDH:
-            return "ECDH";
+            name = "ECDH";
+            break;
         case TPM_ALG_ECDAA:
-            return "ECDAA";
+            name = "ECDAA";
+            break;
         case TPM_ALG_SM2:
-            return "SM2";
+            name = "SM2";
+            break;
         case TPM_ALG_ECSCHNORR:
-            return "ECSCHNORR";
+            name = "ECSCHNORR";
+            break;
         case TPM_ALG_ECMQV:
-            return "ECMQV";
+            name = "ECMQV";
+            break;
         case TPM_ALG_KDF1_SP800_56A:
-            return "KDF1_SP800_56A";
+            name = "KDF1_SP800_56A";
+            break;
         case TPM_ALG_KDF2:
-            return "KDF2";
+            name = "KDF2";
+            break;
         case TPM_ALG_KDF1_SP800_108:
-            return "KDF1_SP800_108";
+            name = "KDF1_SP800_108";
+            break;
         case TPM_ALG_ECC:
-            return "ECC";
+            name = "ECC";
+            break;
         case TPM_ALG_SYMCIPHER:
-            return "SYMCIPHER";
+            name = "SYMCIPHER";
+            break;
         case TPM_ALG_CTR:
-            return "AES-CTR";
+            name = "AES-CTR";
+            break;
         case TPM_ALG_OFB:
-            return "AES-OFB";
+            name = "AES-OFB";
+            break;
         case TPM_ALG_CBC:
-            return "AES-CBC";
+            name = "AES-CBC";
+            break;
         case TPM_ALG_CFB:
-            return "AES-CFB";
+            name = "AES-CFB";
+            break;
         case TPM_ALG_ECB:
-            return "AES-ECB";
+            name = "AES-ECB";
+            break;
 #ifdef WOLFTPM_PQC
         case TPM_ALG_MLKEM:
-            return "ML-KEM";
+            name = "ML-KEM";
+            break;
         case TPM_ALG_MLDSA:
-            return "ML-DSA";
+            name = "ML-DSA";
+            break;
         case TPM_ALG_HASH_MLDSA:
-            return "HashML-DSA";
+            name = "HashML-DSA";
+            break;
 #endif
         default:
+            /* no other value is handled */
             break;
     }
-    return "Unknown";
+    return name;
 }
 
 TPM_ALG_ID TPM2_GetAlgId(const char* name)
 {
-    if (!name)
+    if (name == NULL) {
         return TPM_ALG_ERROR;
+    }
 
-    if (!XSTRCMP(name, "RSA"))
+    if (XSTRCMP(name, "RSA") == 0) {
         return TPM_ALG_RSA;
-    if (!XSTRCMP(name, "SHA1"))
+    }
+    if (XSTRCMP(name, "SHA1") == 0) {
         return TPM_ALG_SHA1;
-    if (!XSTRCMP(name, "HMAC"))
+    }
+    if (XSTRCMP(name, "HMAC") == 0) {
         return TPM_ALG_HMAC;
-    if (!XSTRCMP(name, "AES"))
+    }
+    if (XSTRCMP(name, "AES") == 0) {
         return TPM_ALG_AES;
-    if (!XSTRCMP(name, "MGF1"))
+    }
+    if (XSTRCMP(name, "MGF1") == 0) {
         return TPM_ALG_MGF1;
-    if (!XSTRCMP(name, "KEYEDHASH"))
+    }
+    if (XSTRCMP(name, "KEYEDHASH") == 0) {
         return TPM_ALG_KEYEDHASH;
-    if (!XSTRCMP(name, "XOR"))
+    }
+    if (XSTRCMP(name, "XOR") == 0) {
         return TPM_ALG_XOR;
-    if (!XSTRCMP(name, "SHA256"))
+    }
+    if (XSTRCMP(name, "SHA256") == 0) {
         return TPM_ALG_SHA256;
-    if (!XSTRCMP(name, "SHA384"))
+    }
+    if (XSTRCMP(name, "SHA384") == 0) {
         return TPM_ALG_SHA384;
-    if (!XSTRCMP(name, "SHA512"))
+    }
+    if (XSTRCMP(name, "SHA512") == 0) {
         return TPM_ALG_SHA512;
-    if (!XSTRCMP(name, "NULL"))
+    }
+    if (XSTRCMP(name, "NULL") == 0) {
         return TPM_ALG_NULL;
-    if (!XSTRCMP(name, "SM3_256"))
+    }
+    if (XSTRCMP(name, "SM3_256") == 0) {
         return TPM_ALG_SM3_256;
-    if (!XSTRCMP(name, "SM4"))
+    }
+    if (XSTRCMP(name, "SM4") == 0) {
         return TPM_ALG_SM4;
-    if (!XSTRCMP(name, "RSASSA"))
+    }
+    if (XSTRCMP(name, "RSASSA") == 0) {
         return TPM_ALG_RSASSA;
-    if (!XSTRCMP(name, "RSAES"))
+    }
+    if (XSTRCMP(name, "RSAES") == 0) {
         return TPM_ALG_RSAES;
-    if (!XSTRCMP(name, "RSAPSS"))
+    }
+    if (XSTRCMP(name, "RSAPSS") == 0) {
         return TPM_ALG_RSAPSS;
-    if (!XSTRCMP(name, "OAEP"))
+    }
+    if (XSTRCMP(name, "OAEP") == 0) {
         return TPM_ALG_OAEP;
-    if (!XSTRCMP(name, "ECDSA"))
+    }
+    if (XSTRCMP(name, "ECDSA") == 0) {
         return TPM_ALG_ECDSA;
-    if (!XSTRCMP(name, "ECDH"))
+    }
+    if (XSTRCMP(name, "ECDH") == 0) {
         return TPM_ALG_ECDH;
-    if (!XSTRCMP(name, "ECDAA"))
+    }
+    if (XSTRCMP(name, "ECDAA") == 0) {
         return TPM_ALG_ECDAA;
-    if (!XSTRCMP(name, "SM2"))
+    }
+    if (XSTRCMP(name, "SM2") == 0) {
         return TPM_ALG_SM2;
-    if (!XSTRCMP(name, "ECSCHNORR"))
+    }
+    if (XSTRCMP(name, "ECSCHNORR") == 0) {
         return TPM_ALG_ECSCHNORR;
-    if (!XSTRCMP(name, "ECMQV"))
+    }
+    if (XSTRCMP(name, "ECMQV") == 0) {
         return TPM_ALG_ECMQV;
-    if (!XSTRCMP(name, "KDF1_SP800_56A"))
+    }
+    if (XSTRCMP(name, "KDF1_SP800_56A") == 0) {
         return TPM_ALG_KDF1_SP800_56A;
-    if (!XSTRCMP(name, "KDF2"))
+    }
+    if (XSTRCMP(name, "KDF2") == 0) {
         return TPM_ALG_KDF2;
-    if (!XSTRCMP(name, "KDF1_SP800_108"))
+    }
+    if (XSTRCMP(name, "KDF1_SP800_108") == 0) {
         return TPM_ALG_KDF1_SP800_108;
-    if (!XSTRCMP(name, "ECC"))
+    }
+    if (XSTRCMP(name, "ECC") == 0) {
         return TPM_ALG_ECC;
-    if (!XSTRCMP(name, "SYMCIPHER"))
+    }
+    if (XSTRCMP(name, "SYMCIPHER") == 0) {
         return TPM_ALG_SYMCIPHER;
-    if (!XSTRCMP(name, "AES-CTR"))
+    }
+    if (XSTRCMP(name, "AES-CTR") == 0) {
         return TPM_ALG_CTR;
-    if (!XSTRCMP(name, "AES-OFB"))
+    }
+    if (XSTRCMP(name, "AES-OFB") == 0) {
         return TPM_ALG_OFB;
-    if (!XSTRCMP(name, "AES-CBC"))
+    }
+    if (XSTRCMP(name, "AES-CBC") == 0) {
         return TPM_ALG_CBC;
-    if (!XSTRCMP(name, "AES-CFB"))
+    }
+    if (XSTRCMP(name, "AES-CFB") == 0) {
         return TPM_ALG_CFB;
-    if (!XSTRCMP(name, "AES-ECB"))
+    }
+    if (XSTRCMP(name, "AES-ECB") == 0) {
         return TPM_ALG_ECB;
-    if (!XSTRCMP(name, "SHA3_256"))
+    }
+    if (XSTRCMP(name, "SHA3_256") == 0) {
         return TPM_ALG_SHA3_256;
-    if (!XSTRCMP(name, "SHA3_384"))
+    }
+    if (XSTRCMP(name, "SHA3_384") == 0) {
         return TPM_ALG_SHA3_384;
-    if (!XSTRCMP(name, "SHA3_512"))
+    }
+    if (XSTRCMP(name, "SHA3_512") == 0) {
         return TPM_ALG_SHA3_512;
+    }
 #ifdef WOLFTPM_PQC
-    if (!XSTRCMP(name, "ML-KEM"))
+    if (XSTRCMP(name, "ML-KEM") == 0) {
         return TPM_ALG_MLKEM;
-    if (!XSTRCMP(name, "ML-DSA"))
+    }
+    if (XSTRCMP(name, "ML-DSA") == 0) {
         return TPM_ALG_MLDSA;
-    if (!XSTRCMP(name, "HashML-DSA"))
+    }
+    if (XSTRCMP(name, "HashML-DSA") == 0) {
         return TPM_ALG_HASH_MLDSA;
+    }
 #endif
 
     return TPM_ALG_ERROR;
@@ -7635,44 +7891,64 @@ TPM_ALG_ID TPM2_GetAlgId(const char* name)
 #ifdef DEBUG_WOLFTPM
 const char* TPM2_GetHierarchyDesc(TPMI_RH_HIERARCHY_AUTH authHandle)
 {
+    const char* desc = "Unknown";
+
     switch (authHandle) {
         case TPM_RH_LOCKOUT:
-            return "Lockout";
+            desc = "Lockout";
+            break;
         case TPM_RH_ENDORSEMENT:
-            return "Endorsement";
+            desc = "Endorsement";
+            break;
         case TPM_RH_OWNER:
-            return "Owner";
+            desc = "Owner";
+            break;
         case TPM_RH_PLATFORM:
-            return "Platform";
+            desc = "Platform";
+            break;
         default:
-            return "Unknown";
+            /* no other value is handled */
+            break;
     }
+    return desc;
 }
 #endif /* DEBUG_WOLFTPM */
 
 int TPM2_GetCurveSize(TPM_ECC_CURVE curveID)
 {
+    int curveSz = 0;
+
     switch (curveID) {
         case TPM_ECC_NIST_P192:
-            return 24;
+            curveSz = 24;
+            break;
         case TPM_ECC_NIST_P224:
-            return 28;
+            curveSz = 28;
+            break;
         case TPM_ECC_NIST_P256:
         case TPM_ECC_BN_P256:
         case TPM_ECC_SM2_P256:
         case TPM_ECC_BP_P256_R1:
-            return 32;
+            curveSz = 32;
+            break;
         case TPM_ECC_NIST_P384:
         case TPM_ECC_BP_P384_R1:
-            return 48;
+            curveSz = 48;
+            break;
         case TPM_ECC_BP_P512_R1:
-            return 64;
+            curveSz = 64;
+            break;
         case TPM_ECC_NIST_P521:
-            return 66;
+            curveSz = 66;
+            break;
         case TPM_ECC_BN_P638:
-            return 80;
+            curveSz = 80;
+            break;
+        default:
+            /* no other value is handled */
+            break;
     }
-    return 0;
+    return curveSz;
 }
 
 TPM_ALG_ID TPM2_GetCurveHashAlg(TPM_ECC_CURVE curveID)
@@ -7680,18 +7956,20 @@ TPM_ALG_ID TPM2_GetCurveHashAlg(TPM_ECC_CURVE curveID)
     int curveSz = TPM2_GetCurveSize(curveID);
 
     /* Pair digest strength to curve size per TCG (P256/SHA256, P384/SHA384, P521/SHA512). */
-    if (curveSz >= 64) /* P521 (66), BP512 (64) */
+    if (curveSz >= 64) { /* P521 (66), BP512 (64) */
         return TPM_ALG_SHA512;
-    if (curveSz == 48) /* P384, BP384 */
+    }
+    if (curveSz == 48) { /* P384, BP384 */
         return TPM_ALG_SHA384;
+    }
     return TPM_ALG_SHA256; /* P256 and smaller */
 }
 
-int TPM2_GetTpmCurve(int curve_id)
+int TPM2_GetTpmCurve(int curveID)
 {
     int ret = -1;
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC)
-    switch (curve_id) {
+    switch (curveID) {
         case ECC_SECP192R1:
             ret = TPM_ECC_NIST_P192;
             break;
@@ -7719,9 +7997,10 @@ int TPM2_GetTpmCurve(int curve_id)
         case TPM_ECC_BN_P638:
         default:
             ret = ECC_CURVE_OID_E;
+            break;
     }
 #endif
-    (void)curve_id;
+    (void)curveID;
     return ret;
 }
 
@@ -7758,6 +8037,7 @@ int TPM2_GetWolfCurve(int curve_id)
         case TPM_ECC_BN_P638:
         default:
             ret = ECC_CURVE_OID_E;
+            break;
     }
 #endif
     (void)curve_id;
@@ -7770,25 +8050,26 @@ int TPM2_GetWolfRng(WC_RNG** rng)
     int rc;
     TPM2_CTX* ctx = TPM2_GetActiveCtx();
 
-    if (ctx == NULL)
+    if (ctx == NULL) {
         return BAD_FUNC_ARG;
+    }
 
-    if (!ctx->rngInit) {
+    if (ctx->rngInit == 0U) {
         /* Use did_vid for devId (conforms with wolfTPM2_GetTpmDevId) */
-        rc = wc_InitRng_ex(&ctx->rng, NULL, ctx->did_vid);
+        rc = wc_InitRng_ex(&ctx->rng, NULL, (int)ctx->did_vid);
         if (rc < 0) {
         #ifdef DEBUG_WOLFTPM
             printf("wc_InitRng_ex failed %d: %s\n",
                 (int)rc, wc_GetErrorString(rc));
         #endif
-            if (rng) {
+            if (rng != NULL) {
                 *rng = NULL;
             }
             return rc;
         }
         ctx->rngInit = 1;
     }
-    if (rng) {
+    if (rng != NULL) {
         *rng = &ctx->rng;
     }
 
@@ -7800,14 +8081,16 @@ int TPM2_ParseAttest(const TPM2B_ATTEST* in, TPMS_ATTEST* out)
 {
     TPM2_Packet packet;
 
-    if (in == NULL || out == NULL)
+    if (in == NULL || out == NULL) {
         return BAD_FUNC_ARG;
-    if (in->size > sizeof(in->attestationData))
+    }
+    if (in->size > sizeof(in->attestationData)) {
         return TPM_RC_SIZE;
+    }
 
-    XMEMSET(&packet, 0, sizeof(packet));
+    (void)XMEMSET(&packet, 0, sizeof(packet));
     packet.buf = (byte*)in->attestationData;
-    packet.size = in->size;
+    packet.size = (int)in->size;
 
     return TPM2_Packet_ParseAttest(&packet, out);
 }
@@ -7816,8 +8099,8 @@ UINT16 TPM2_GetVendorID(void)
 {
     UINT16 vid = 0;
     TPM2_CTX* ctx = TPM2_GetActiveCtx();
-    if (ctx) {
-        vid = (UINT16)(ctx->did_vid & 0xFFFF);
+    if (ctx != NULL) {
+        vid = (UINT16)(ctx->did_vid & 0xFFFFU);
     }
     return vid;
 }
@@ -7828,25 +8111,23 @@ static int TPM2_HashNvMarshaled(TPMI_ALG_HASH nameAlg, TPM2_Packet* packet,
     byte* buffer, UINT16* size)
 {
     int rc;
-    int hashSize, nameAlgSize;
+    int hashSize = 0;
+    int nameAlgSize;
     int hashInitialized = 0;
     UINT16 nameAlgValue;
     wc_HashAlg hash;
     enum wc_HashType hashType;
 
     /* Hashing nvPublic */
-    rc = TPM2_GetHashType(nameAlg);
-    hashType = (enum wc_HashType)rc;
+    hashType = TPM2_GetWcHashType(nameAlg);
     rc = wc_HashGetDigestSize(hashType);
-    if (rc < 0) {
-        goto exit;
+    if (rc >= 0) {
+        hashSize = rc;
+        rc = wc_HashInit(&hash, hashType);
     }
-    hashSize = rc;
-
-    rc = wc_HashInit(&hash, hashType);
     if (rc == 0) {
         hashInitialized = 1;
-        rc = wc_HashUpdate(&hash, hashType, packet->buf, packet->pos);
+        rc = wc_HashUpdate(&hash, hashType, packet->buf, (word32)packet->pos);
     }
     if (rc == 0) {
         rc = wc_HashFinal(&hash, hashType, &buffer[2]);
@@ -7855,16 +8136,15 @@ static int TPM2_HashNvMarshaled(TPMI_ALG_HASH nameAlg, TPM2_Packet* packet,
     if (rc == 0) {
         /* Concatenate the nvPublic digest with nameAlg at the front */
         nameAlgValue = TPM2_Packet_SwapU16(nameAlg);
-        nameAlgSize = sizeof(nameAlg);
-        XMEMCPY(buffer, (byte*)&nameAlgValue, nameAlgSize);
+        nameAlgSize = (int)sizeof(nameAlg);
+        (void)XMEMCPY(buffer, (byte*)&nameAlgValue, (size_t)nameAlgSize);
         /* account for nameAlg concatenation */
-        *size = hashSize + nameAlgSize;
+        *size = (UINT16)((word32)hashSize + (word32)nameAlgSize);
         rc = TPM_RC_SUCCESS;
     }
 
-exit:
-    if (hashInitialized) {
-        wc_HashFree(&hash, hashType);
+    if (hashInitialized != 0) {
+        (void)wc_HashFree(&hash, hashType);
     }
     TPM2_ForceZero(&hash, sizeof(hash));
 
@@ -7887,7 +8167,7 @@ int TPM2_HashNvPublic(TPMS_NV_PUBLIC* nvPublic, byte* buffer, UINT16* size)
     /* Prepare temporary buffer */
     packet.buf = appending;
     packet.pos = 0;
-    packet.size = sizeof(appending);
+    packet.size = (int)sizeof(appending);
 
     /* nvPublic must be in Marshaled state for hashing */
     TPM2_Packet_AppendU32(&packet, nvPublic->nvIndex);
@@ -7941,7 +8221,7 @@ int TPM2_HashNvPublic2(TPMT_NV_PUBLIC_2* nvPublic, byte* buffer, UINT16* size)
     }
     packet.buf = appending;
     packet.pos = 0;
-    packet.size = sizeof(appending);
+    packet.size = (int)sizeof(appending);
 
     TPM2_Packet_AppendU32(&packet, ext->nvIndex);
     TPM2_Packet_AppendU16(&packet, ext->nameAlg);
@@ -7968,8 +8248,9 @@ int TPM2_AppendPublic(byte* buf, word32 size, int* sizeUsed, TPM2B_PUBLIC* pub)
 {
     TPM2_Packet packet;
 
-    if (buf == NULL || pub == NULL || sizeUsed == NULL)
+    if (buf == NULL || pub == NULL || sizeUsed == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     /* Prepare temporary buffer. The append helpers bounds-check against
      * packet.size and set packet.overflow, so an exact-fit buffer is
@@ -7980,7 +8261,7 @@ int TPM2_AppendPublic(byte* buf, word32 size, int* sizeUsed, TPM2B_PUBLIC* pub)
     packet.overflow = 0;
 
     TPM2_Packet_AppendPublic(&packet, pub);
-    if (packet.overflow) {
+    if (packet.overflow != 0U) {
     #ifdef DEBUG_WOLFTPM
         printf("Insufficient buffer size for TPM2B_PUBLIC operations\n");
     #endif
@@ -7995,8 +8276,9 @@ int TPM2_ParsePublic(TPM2B_PUBLIC* pub, byte* buf, word32 size, int* sizeUsed)
 {
     TPM2_Packet packet;
 
-    if (buf == NULL || pub == NULL || sizeUsed == NULL)
+    if (buf == NULL || pub == NULL || sizeUsed == NULL) {
         return BAD_FUNC_ARG;
+    }
 
     /* Prepare temporary buffer */
     packet.buf = buf;
@@ -8006,7 +8288,7 @@ int TPM2_ParsePublic(TPM2B_PUBLIC* pub, byte* buf, word32 size, int* sizeUsed)
 
     TPM2_Packet_ParsePublic(&packet, pub);
 
-    if (packet.overflow) {
+    if (packet.overflow != 0U) {
         *sizeUsed = 0;
         return TPM_RC_SIZE;
     }
@@ -8165,8 +8447,8 @@ int TPM2_IsAlgSupported(TPM_ALG_ID alg, int* isSupported)
     }
     *isSupported = 0;
 
-    XMEMSET(&in, 0, sizeof(in));
-    XMEMSET(&out, 0, sizeof(out));
+    (void)XMEMSET(&in, 0, sizeof(in));
+    (void)XMEMSET(&out, 0, sizeof(out));
     in.capability = TPM_CAP_ALGS;
     in.property = alg;
     in.propertyCount = 1;
@@ -8180,7 +8462,7 @@ int TPM2_IsAlgSupported(TPM_ALG_ID alg, int* isSupported)
     }
 
     algs = &out.capabilityData.data.algorithms;
-    if (algs->count >= 1 && algs->algProperties[0].alg == alg) {
+    if (algs->count >= 1U && algs->algProperties[0].alg == alg) {
         *isSupported = 1;
     }
     return TPM_RC_SUCCESS;
@@ -8205,8 +8487,8 @@ int TPM2_IsPcrBankAllocated(TPM_ALG_ID hashAlg, int pcrIndex, int* isAllocated)
         return BAD_FUNC_ARG;
     }
 
-    XMEMSET(&in, 0, sizeof(in));
-    XMEMSET(&out, 0, sizeof(out));
+    (void)XMEMSET(&in, 0, sizeof(in));
+    (void)XMEMSET(&out, 0, sizeof(out));
     in.capability = TPM_CAP_PCRS;
     in.property = 0;
     in.propertyCount = HASH_COUNT; /* all assigned banks */
@@ -8222,7 +8504,7 @@ int TPM2_IsPcrBankAllocated(TPM_ALG_ID hashAlg, int pcrIndex, int* isAllocated)
     /* HASH_COUNT is this build's TPML capacity, not the TPM's bank count, so a
      * TPM with more banks returns a partial page. Reporting "not allocated"
      * from a truncated list would be a false negative. */
-    if (out.moreData == YES) {
+    if (out.moreData == (BYTE)YES) {
         return TPM_RC_SIZE;
     }
     for (i = 0; i < banks->count; i++) {
@@ -8231,7 +8513,7 @@ int TPM2_IsPcrBankAllocated(TPM_ALG_ID hashAlg, int pcrIndex, int* isAllocated)
         }
         if ((pcrIndex / 8) < (int)banks->pcrSelections[i].sizeofSelect &&
                 (banks->pcrSelections[i].pcrSelect[pcrIndex / 8] &
-                    (1 << (pcrIndex % 8))) != 0) {
+                    (1U << ((word32)pcrIndex % 8U))) != 0U) {
             *isAllocated = 1;
             break;
         }

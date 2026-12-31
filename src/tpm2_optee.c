@@ -43,7 +43,7 @@
  * wolfTPM2_Test, flushes only that context's handles. Held through an opaque
  * pointer to keep tee_client_api.h out of tpm2.h, which every caller
  * includes. */
-typedef struct OPTEE_CLIENT {
+typedef struct wolfTPM_opteeContext {
     TEEC_Context teeCtx;
     TEEC_Session sess;
     TEEC_SharedMemory cmdShm;
@@ -52,7 +52,7 @@ typedef struct OPTEE_CLIENT {
 
 static void OpteeDisconnect(TPM2_CTX* ctx)
 {
-    OPTEE_CLIENT* c = (OPTEE_CLIENT*)ctx->opteeCtx;
+    OPTEE_CLIENT* c = ctx->opteeCtx;
 
     if (c != NULL) {
         TEEC_ReleaseSharedMemory(&c->rspShm);
@@ -74,7 +74,7 @@ static int OpteeOpen(OPTEE_CLIENT* c)
     uint32_t taCmdSize;
 
     res = TEEC_InitializeContext(NULL, &c->teeCtx);
-    if (res != TEEC_SUCCESS) {
+    if (res != (TEEC_Result)TEEC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TEEC_InitializeContext failed 0x%08x\n", (unsigned int)res);
     #endif
@@ -83,7 +83,7 @@ static int OpteeOpen(OPTEE_CLIENT* c)
 
     res = TEEC_OpenSession(&c->teeCtx, &c->sess, &uuid, TEEC_LOGIN_PUBLIC,
         NULL, NULL, &origin);
-    if (res != TEEC_SUCCESS) {
+    if (res != (TEEC_Result)TEEC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TEEC_OpenSession failed 0x%08x origin %u\n",
             (unsigned int)res, (unsigned int)origin);
@@ -97,12 +97,13 @@ static int OpteeOpen(OPTEE_CLIENT* c)
      * FWTPM_MAX_COMMAND_SIZE there are set by independent feature flags, and
      * a response buffer smaller than the TA stages only fails at run time on
      * whichever command first exceeds it. */
-    XMEMSET(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_OUTPUT, TEEC_NONE,
-                                     TEEC_NONE, TEEC_NONE);
+    (void)XMEMSET(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(
+        (uint32_t)TEEC_VALUE_OUTPUT, (uint32_t)TEEC_NONE,
+        (uint32_t)TEEC_NONE, (uint32_t)TEEC_NONE);
     res = TEEC_InvokeCommand(&c->sess, FWTPM_OPTEE_CMD_GET_INFO, &op,
         &origin);
-    if (res != TEEC_SUCCESS) {
+    if (res != (TEEC_Result)TEEC_SUCCESS) {
         TEEC_CloseSession(&c->sess);
         TEEC_FinalizeContext(&c->teeCtx);
         return TPM_RC_FAILURE;
@@ -128,7 +129,7 @@ static int OpteeOpen(OPTEE_CLIENT* c)
     }
     c->cmdShm.flags = TEEC_MEM_INPUT;
     res = TEEC_AllocateSharedMemory(&c->teeCtx, &c->cmdShm);
-    if (res != TEEC_SUCCESS) {
+    if (res != (TEEC_Result)TEEC_SUCCESS) {
         TEEC_CloseSession(&c->sess);
         TEEC_FinalizeContext(&c->teeCtx);
         return TPM_RC_FAILURE;
@@ -139,7 +140,7 @@ static int OpteeOpen(OPTEE_CLIENT* c)
     }
     c->rspShm.flags = TEEC_MEM_OUTPUT;
     res = TEEC_AllocateSharedMemory(&c->teeCtx, &c->rspShm);
-    if (res != TEEC_SUCCESS) {
+    if (res != (TEEC_Result)TEEC_SUCCESS) {
         TEEC_ReleaseSharedMemory(&c->cmdShm);
         TEEC_CloseSession(&c->sess);
         TEEC_FinalizeContext(&c->teeCtx);
@@ -162,7 +163,7 @@ static int OpteeConnect(TPM2_CTX* ctx)
     if (c == NULL) {
         return MEMORY_E;
     }
-    XMEMSET(c, 0, sizeof(*c));
+    (void)XMEMSET(c, 0, sizeof(*c));
     rc = OpteeOpen(c);
     if (rc != TPM_RC_SUCCESS) {
         XFREE(c, NULL, DYNAMIC_TYPE_TMP_BUFFER);
@@ -194,7 +195,7 @@ int TPM2_OPTEE_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     if (rc != TPM_RC_SUCCESS) {
         return rc;
     }
-    c = (OPTEE_CLIENT*)ctx->opteeCtx;
+    c = ctx->opteeCtx;
     if ((uint32_t)packet->pos > c->cmdShm.size) {
         return BAD_FUNC_ARG;
     }
@@ -204,12 +205,13 @@ int TPM2_OPTEE_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     TPM2_PrintBin(packet->buf, packet->pos);
 #endif
 
-    XMEMCPY(c->cmdShm.buffer, packet->buf, (size_t)packet->pos);
+    (void)XMEMCPY(c->cmdShm.buffer, packet->buf, (size_t)packet->pos);
 
-    XMEMSET(&op, 0, sizeof(op));
-    op.paramTypes = TEEC_PARAM_TYPES(TEEC_MEMREF_PARTIAL_INPUT,
-                                     TEEC_MEMREF_PARTIAL_OUTPUT,
-                                     TEEC_NONE, TEEC_NONE);
+    (void)XMEMSET(&op, 0, sizeof(op));
+    op.paramTypes = TEEC_PARAM_TYPES(
+        (uint32_t)TEEC_MEMREF_PARTIAL_INPUT,
+        (uint32_t)TEEC_MEMREF_PARTIAL_OUTPUT,
+        (uint32_t)TEEC_NONE, (uint32_t)TEEC_NONE);
     op.params[0].memref.parent = &c->cmdShm;
     op.params[0].memref.offset = 0;
     op.params[0].memref.size = (size_t)packet->pos;
@@ -221,9 +223,10 @@ int TPM2_OPTEE_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 
     /* Trust the buffer size, not the length the response claims for itself. */
     rspSz = (uint32_t)op.params[1].memref.size;
-    if (res == TEEC_SUCCESS && rspSz >= TPM2_HEADER_SIZE &&
+    if (res == (TEEC_Result)TEEC_SUCCESS &&
+            rspSz >= (uint32_t)TPM2_HEADER_SIZE &&
             rspSz <= (uint32_t)packet->size && rspSz <= c->rspShm.size) {
-        XMEMCPY(packet->buf, c->rspShm.buffer, (size_t)rspSz);
+        (void)XMEMCPY(packet->buf, c->rspShm.buffer, (size_t)rspSz);
         rc = TPM_RC_SUCCESS;
     }
     else {
@@ -235,7 +238,7 @@ int TPM2_OPTEE_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
     TPM2_ForceZero(c->cmdShm.buffer, (word32)c->cmdShm.size);
     TPM2_ForceZero(c->rspShm.buffer, (word32)c->rspShm.size);
 
-    if (res != TEEC_SUCCESS) {
+    if (res != (TEEC_Result)TEEC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
         printf("TEEC_InvokeCommand failed 0x%08x origin %u\n",
             (unsigned int)res, (unsigned int)origin);

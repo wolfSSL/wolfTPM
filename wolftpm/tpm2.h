@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef __TPM2_H__
-#define __TPM2_H__
+#ifndef WOLFTPM_TPM2_H
+#define WOLFTPM_TPM2_H
 
 #include <wolftpm/tpm2_types.h>
 
@@ -673,7 +673,7 @@ typedef UINT32 TPM_PT_CONFIG;
 /* NTC2 PreConfig CFG_H Bit Definitions for SPDM */
 #define NTC2_CFG_H_SPDM_ENABLE_BIT    1  /* Bit position in CFG_H */
 #define NTC2_CFG_H_SPDM_ENABLE        0x00  /* SPDM enabled (bit 1 = 0) */
-#define NTC2_CFG_H_SPDM_DISABLE       0x02  /* SPDM disabled (bit 1 = 1) */
+#define NTC2_CFG_H_SPDM_DISABLE       0x02U /* SPDM disabled (bit 1 = 1) */
 
 /* SPDM ONLY mode sub-commands */
 #define SPDM_ONLY_LOCK         0x01
@@ -699,8 +699,8 @@ typedef enum {
     TPM_PT_NONE    = 0x00000000,
     PT_GROUP       = 0x00000100,
 
-    PT_FIXED = PT_GROUP * 1,
-    TPM_PT_FAMILY_INDICATOR     = PT_FIXED + 0,
+    PT_FIXED = PT_GROUP,
+    TPM_PT_FAMILY_INDICATOR     = PT_FIXED,
     TPM_PT_LEVEL                = PT_FIXED + 1,
     TPM_PT_REVISION             = PT_FIXED + 2,
     TPM_PT_DAY_OF_YEAR          = PT_FIXED + 3,
@@ -754,7 +754,7 @@ typedef enum {
 #endif
 
     PT_VAR = PT_GROUP * 2,
-    TPM_PT_PERMANENT            = PT_VAR + 0,
+    TPM_PT_PERMANENT            = PT_VAR,
     TPM_PT_STARTUP_CLEAR        = PT_VAR + 1,
     TPM_PT_HR_NV_INDEX          = PT_VAR + 2,
     TPM_PT_HR_LOADED            = PT_VAR + 3,
@@ -874,7 +874,7 @@ typedef UINT32 TPM_RH;
  */
 #define HR_HANDLE_MASK       0x00FFFFFFUL
 #define HR_RANGE_MASK        0xFF000000UL
-#define HR_SHIFT             24
+#define HR_SHIFT             24U
 #define HR_PCR               ((UINT32)TPM_HT_PCR << HR_SHIFT)
 #define HR_HMAC_SESSION      ((UINT32)TPM_HT_HMAC_SESSION << HR_SHIFT)
 #define HR_POLICY_SESSION    ((UINT32)TPM_HT_POLICY_SESSION << HR_SHIFT)
@@ -884,27 +884,29 @@ typedef UINT32 TPM_RH;
 #define HR_PERMANENT         ((UINT32)TPM_HT_PERMANENT << HR_SHIFT)
 #define HR_EXTERNAL_NV       ((UINT32)TPM_HT_EXTERNAL_NV << HR_SHIFT)
 #define HR_PERMANENT_NV      ((UINT32)TPM_HT_PERMANENT_NV << HR_SHIFT)
-#define PCR_FIRST            (HR_PCR + 0)
-#define PCR_LAST             (PCR_FIRST + IMPLEMENTATION_PCR-1)
-#define HMAC_SESSION_FIRST   (HR_HMAC_SESSION + 0)
-#define HMAC_SESSION_LAST    (HMAC_SESSION_FIRST+MAX_ACTIVE_SESSIONS-1)
+#define PCR_FIRST            (HR_PCR + 0U)
+#define PCR_LAST             (PCR_FIRST + (UINT32)IMPLEMENTATION_PCR - 1U)
+#define HMAC_SESSION_FIRST   (HR_HMAC_SESSION + 0U)
+#define HMAC_SESSION_LAST    \
+    (HMAC_SESSION_FIRST + (UINT32)MAX_ACTIVE_SESSIONS - 1U)
 #define LOADED_SESSION_FIRST HMAC_SESSION_FIRST
 #define LOADED_SESSION_LAST  HMAC_SESSION_LAST
-#define POLICY_SESSION_FIRST (HR_POLICY_SESSION + 0)
-#define POLICY_SESSION_LAST  (POLICY_SESSION_FIRST+MAX_ACTIVE_SESSIONS-1)
-#define TRANSIENT_FIRST      (HR_TRANSIENT + 0)
+#define POLICY_SESSION_FIRST (HR_POLICY_SESSION + 0U)
+#define POLICY_SESSION_LAST  \
+    (POLICY_SESSION_FIRST + (UINT32)MAX_ACTIVE_SESSIONS - 1U)
+#define TRANSIENT_FIRST      (HR_TRANSIENT + 0U)
 #define ACTIVE_SESSION_FIRST POLICY_SESSION_FIRST
 #define ACTIVE_SESSION_LAST  POLICY_SESSION_LAST
-#define TRANSIENT_LAST       (TRANSIENT_FIRST+MAX_LOADED_OBJECTS-1)
-#define PERSISTENT_FIRST     (HR_PERSISTENT + 0)
-#define PERSISTENT_LAST      (PERSISTENT_FIRST + 0x00FFFFFFUL)
-#define PLATFORM_PERSISTENT  (PERSISTENT_FIRST + 0x00800000UL)
-#define NV_INDEX_FIRST       (HR_NV_INDEX + 0)
-#define NV_INDEX_LAST        (NV_INDEX_FIRST + 0x00FFFFFFUL)
-#define EXTERNAL_NV_FIRST    (HR_EXTERNAL_NV + 0)
-#define EXTERNAL_NV_LAST     (EXTERNAL_NV_FIRST + 0x00FFFFFFUL)
-#define PERMANENT_NV_FIRST   (HR_PERMANENT_NV + 0)
-#define PERMANENT_NV_LAST    (PERMANENT_NV_FIRST + 0x00FFFFFFUL)
+#define TRANSIENT_LAST       (TRANSIENT_FIRST + (UINT32)MAX_LOADED_OBJECTS - 1U)
+#define PERSISTENT_FIRST     (HR_PERSISTENT + 0U)
+#define PERSISTENT_LAST      (PERSISTENT_FIRST + 0x00FFFFFFU)
+#define PLATFORM_PERSISTENT  (PERSISTENT_FIRST + 0x00800000U)
+#define NV_INDEX_FIRST       (HR_NV_INDEX + 0U)
+#define NV_INDEX_LAST        (NV_INDEX_FIRST + 0x00FFFFFFU)
+#define EXTERNAL_NV_FIRST    (HR_EXTERNAL_NV + 0U)
+#define EXTERNAL_NV_LAST     (EXTERNAL_NV_FIRST + 0x00FFFFFFU)
+#define PERMANENT_NV_FIRST   (HR_PERMANENT_NV + 0U)
+#define PERMANENT_NV_LAST    (PERMANENT_NV_FIRST + 0x00FFFFFFU)
 #define PERMANENT_FIRST      TPM_RH_FIRST
 #define PERMANENT_LAST       TPM_RH_LAST
 typedef UINT32 TPM_HC;
@@ -1536,7 +1538,7 @@ typedef struct TPMT_SYM_DEF {
     TPMI_ALG_SYM algorithm;
     TPMU_SYM_KEY_BITS keyBits;
     TPMU_SYM_MODE mode;
-    /*TPMU_SYM_DETAILS details;*/ /* not used */
+    /* The TPMU_SYM_DETAILS member of the specification is not used */
 } TPMT_SYM_DEF;
 
 typedef TPMT_SYM_DEF TPMT_SYM_DEF_OBJECT;
@@ -2143,42 +2145,42 @@ typedef struct TPM2_AUTH_SESSION {
 
 /* Macros to determine TPM 2.0 Session type */
 #define TPM2_IS_PWD_SESSION(sessionHandle) ((sessionHandle) == TPM_RS_PW)
-#define TPM2_IS_HMAC_SESSION(sessionHandle) ((sessionHandle & 0xFF000000) == HMAC_SESSION_FIRST)
-#define TPM2_IS_POLICY_SESSION(sessionHandle) ((sessionHandle & 0xFF000000) == POLICY_SESSION_FIRST)
+#define TPM2_IS_HMAC_SESSION(sessionHandle) (((sessionHandle) & 0xFF000000U) == HMAC_SESSION_FIRST)
+#define TPM2_IS_POLICY_SESSION(sessionHandle) (((sessionHandle) & 0xFF000000U) == POLICY_SESSION_FIRST)
 
 /* Predetermined TPM 2.0 Indexes */
-#define TPM_20_TPM_MFG_NV_SPACE        ((TPM_HT_NV_INDEX << 24) | (0x00 << 22))
-#define TPM_20_PLATFORM_MFG_NV_SPACE   ((TPM_HT_NV_INDEX << 24) | (0x01 << 22))
-#define TPM_20_OWNER_NV_SPACE          ((TPM_HT_NV_INDEX << 24) | (0x02 << 22))
-#define TPM_20_TCG_NV_SPACE            ((TPM_HT_NV_INDEX << 24) | (0x03 << 22))
+#define TPM_20_TPM_MFG_NV_SPACE        (((UINT32)TPM_HT_NV_INDEX << 24) | ((UINT32)0x00 << 22))
+#define TPM_20_PLATFORM_MFG_NV_SPACE   (((UINT32)TPM_HT_NV_INDEX << 24) | ((UINT32)0x01 << 22))
+#define TPM_20_OWNER_NV_SPACE          (((UINT32)TPM_HT_NV_INDEX << 24) | ((UINT32)0x02 << 22))
+#define TPM_20_TCG_NV_SPACE            (((UINT32)TPM_HT_NV_INDEX << 24) | ((UINT32)0x03 << 22))
 
 /* EK (Low Range): RSA 2048 */
-#define TPM2_NV_RSA_EK_CERT            (TPM_20_TCG_NV_SPACE + 0x2)
-#define TPM2_NV_RSA_EK_NONCE           (TPM_20_TCG_NV_SPACE + 0x3)
-#define TPM2_NV_RSA_EK_TEMPLATE        (TPM_20_TCG_NV_SPACE + 0x4)
+#define TPM2_NV_RSA_EK_CERT            (TPM_20_TCG_NV_SPACE + 0x2U)
+#define TPM2_NV_RSA_EK_NONCE           (TPM_20_TCG_NV_SPACE + 0x3U)
+#define TPM2_NV_RSA_EK_TEMPLATE        (TPM_20_TCG_NV_SPACE + 0x4U)
 
 /* EK (Low Range): ECC P256 */
-#define TPM2_NV_ECC_EK_CERT            (TPM_20_TCG_NV_SPACE + 0xA)
-#define TPM2_NV_ECC_EK_NONCE           (TPM_20_TCG_NV_SPACE + 0xB)
-#define TPM2_NV_ECC_EK_TEMPLATE        (TPM_20_TCG_NV_SPACE + 0xC)
+#define TPM2_NV_ECC_EK_CERT            (TPM_20_TCG_NV_SPACE + 0xAU)
+#define TPM2_NV_ECC_EK_NONCE           (TPM_20_TCG_NV_SPACE + 0xBU)
+#define TPM2_NV_ECC_EK_TEMPLATE        (TPM_20_TCG_NV_SPACE + 0xCU)
 
 /* EK (High Range) */
-#define TPM2_NV_EK_RSA2048             (TPM_20_TCG_NV_SPACE + 0x12)
-#define TPM2_NV_EK_ECC_P256            (TPM_20_TCG_NV_SPACE + 0x14)
-#define TPM2_NV_EK_ECC_P384            (TPM_20_TCG_NV_SPACE + 0x16)
-#define TPM2_NV_EK_ECC_P521            (TPM_20_TCG_NV_SPACE + 0x18)
-#define TPM2_NV_EK_ECC_SM2             (TPM_20_TCG_NV_SPACE + 0x1A)
-#define TPM2_NV_EK_RSA3072             (TPM_20_TCG_NV_SPACE + 0x1C)
-#define TPM2_NV_EK_RSA4096             (TPM_20_TCG_NV_SPACE + 0x1E)
+#define TPM2_NV_EK_RSA2048             (TPM_20_TCG_NV_SPACE + 0x12U)
+#define TPM2_NV_EK_ECC_P256            (TPM_20_TCG_NV_SPACE + 0x14U)
+#define TPM2_NV_EK_ECC_P384            (TPM_20_TCG_NV_SPACE + 0x16U)
+#define TPM2_NV_EK_ECC_P521            (TPM_20_TCG_NV_SPACE + 0x18U)
+#define TPM2_NV_EK_ECC_SM2             (TPM_20_TCG_NV_SPACE + 0x1AU)
+#define TPM2_NV_EK_RSA3072             (TPM_20_TCG_NV_SPACE + 0x1CU)
+#define TPM2_NV_EK_RSA4096             (TPM_20_TCG_NV_SPACE + 0x1EU)
 
 /* EK Certificate Chains (0x100 - 0x1FF) - Not common */
-#define TPM2_NV_EK_CHAIN               (TPM_20_TCG_NV_SPACE + 0x100)
+#define TPM2_NV_EK_CHAIN               (TPM_20_TCG_NV_SPACE + 0x100U)
 
 /* EK Policy Indices for PolicyAuthorizeNV (0x7F01 - 0x7F04) */
-#define TPM2_NV_EK_POLICY_SHA256       (TPM_20_TCG_NV_SPACE + 0x7F01)
-#define TPM2_NV_EK_POLICY_SHA384       (TPM_20_TCG_NV_SPACE + 0x7F02)
-#define TPM2_NV_EK_POLICY_SHA512       (TPM_20_TCG_NV_SPACE + 0x7F03)
-#define TPM2_NV_EK_POLICY_SM3_256      (TPM_20_TCG_NV_SPACE + 0x7F04)
+#define TPM2_NV_EK_POLICY_SHA256       (TPM_20_TCG_NV_SPACE + 0x7F01U)
+#define TPM2_NV_EK_POLICY_SHA384       (TPM_20_TCG_NV_SPACE + 0x7F02U)
+#define TPM2_NV_EK_POLICY_SHA512       (TPM_20_TCG_NV_SPACE + 0x7F03U)
+#define TPM2_NV_EK_POLICY_SM3_256      (TPM_20_TCG_NV_SPACE + 0x7F04U)
 
 /* Predetermined TPM 2.0 Endorsement policy auth templates */
 /* SHA256 (Low Range) */
@@ -2316,7 +2318,7 @@ struct wolfTPM_winContext {
 };
 /* may be needed with msys */
 #ifndef TPM_E_COMMAND_BLOCKED
-#define TPM_E_COMMAND_BLOCKED (0x80280400)
+#define TPM_E_COMMAND_BLOCKED (0x80280400U)
 #endif
 
 #endif /* WOLFTPM_WINAPI */
@@ -2332,17 +2334,17 @@ struct wolfTPM_winContext {
  * HRESULT (negative), so it is matched exactly rather than masked. */
 #ifdef WOLFTPM_WINAPI
     #define WOLFTPM_IS_COMMAND_UNAVAILABLE(code) \
-        (WOLFTPM_RC_IS(code, TPM_RC_COMMAND_CODE) || \
+        (WOLFTPM_RC_IS((code), TPM_RC_COMMAND_CODE) || \
          (code) == (int)TPM_E_COMMAND_BLOCKED)
 #else
     #define WOLFTPM_IS_COMMAND_UNAVAILABLE(code) \
-        WOLFTPM_RC_IS(code, TPM_RC_COMMAND_CODE)
+        WOLFTPM_RC_IS((code), TPM_RC_COMMAND_CODE)
 #endif
 
 /* Implemented but switched off, commonly TPM2_EncryptDecrypt for export
  * controls; answers TPM_RC_DISABLED not TPM_RC_COMMAND_CODE. */
 #define WOLFTPM_IS_COMMAND_DISABLED(code) \
-    WOLFTPM_RC_IS(code, TPM_RC_DISABLED)
+    WOLFTPM_RC_IS((code), TPM_RC_DISABLED)
 
 /* Either form of "the TPM will not run this command". */
 #define WOLFTPM_IS_COMMAND_UNAVAILABLE_OR_DISABLED(code) \
@@ -2400,7 +2402,7 @@ typedef struct TPM2_CTX {
     struct wolfTPM_winContext winCtx;
 #endif
 #ifdef WOLFTPM_OPTEE
-    void* opteeCtx; /* TEE session, see src/tpm2_optee.c */
+    struct wolfTPM_opteeContext* opteeCtx; /* see src/tpm2_optee.c */
 #endif
 #ifdef WOLFTPM_PIKEOS
     struct wolfTPM_pikeosContext pikeosCtx;
@@ -3770,14 +3772,14 @@ WOLFTPM_API int TPM2_IFX_FieldUpgradeCommand(TPM_CC cc, uint8_t* data, uint32_t 
 #define TPM_ORD_FieldUpgrade            0x000000AA
 
 /* TPM_FieldUpgrade sub-commands */
-#define TPM_IFX_FU_INFO_REQUEST2        0x11
-#define TPM_IFX_FU_UPDATE               0x31
-#define TPM_IFX_FU_COMPLETE             0x32
-#define TPM_IFX_FU_START                0x34
+#define TPM_IFX_FU_INFO_REQUEST2        0x11U
+#define TPM_IFX_FU_UPDATE               0x31U
+#define TPM_IFX_FU_COMPLETE             0x32U
+#define TPM_IFX_FU_START                0x34U
 
 /* TPM2_IFX_FU_INFO status */
-#define TPM_IFX_FU_STATUS_NORMAL        0x36A5
-#define TPM_IFX_FU_STATUS_BOOTLOADER    0x5A3C
+#define TPM_IFX_FU_STATUS_NORMAL        0x36A5U
+#define TPM_IFX_FU_STATUS_BOOTLOADER    0x5A3CU
 
 typedef struct TPM2_IFX_FU_INFO {
     UINT16 maxDataSz; /* data block size for TPM_IFX_FU_UPDATE */
@@ -4347,6 +4349,10 @@ WOLFTPM_API int TPM2_GetHashDigestSize(TPMI_ALG_HASH hashAlg);
 */
 WOLFTPM_API int TPM2_GetHashType(TPMI_ALG_HASH hashAlg);
 
+#ifndef WOLFTPM2_NO_WOLFCRYPT
+WOLFTPM_LOCAL enum wc_HashType TPM2_GetWcHashType(TPMI_ALG_HASH hashAlg);
+#endif
+
 /*!
     \ingroup TPM2_Proprietary
     \brief Translate a wolfCrypt hash type to TPM2 hash type
@@ -4910,7 +4916,7 @@ WOLFTPM_API const char* TPM2_GetCapsFipsStr(int fips140_3, int fips140_2);
 
     \sa TPM2_ConstantCompare
 */
-WOLFTPM_LOCAL void TPM2_ForceZero(void* mem, word32 len);
+WOLFTPM_LOCAL void TPM2_ForceZero(void* mem, size_t len);
 
 /*!
     \ingroup TPM2_Proprietary
@@ -5000,4 +5006,4 @@ WOLFTPM_API void TPM2_PrintPublicArea(const TPM2B_PUBLIC* pub);
     }  /* extern "C" */
 #endif
 
-#endif /* __TPM2_H__ */
+#endif /* WOLFTPM_TPM2_H */

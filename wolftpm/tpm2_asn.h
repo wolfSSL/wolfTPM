@@ -57,18 +57,16 @@
 #endif
 
 /* ASN.1 Constants */
-enum {
-    TPM2_ASN_SEQUENCE         = 0x10,
-    TPM2_ASN_CONSTRUCTED      = 0x20,
-    TPM2_ASN_CONTEXT_SPECIFIC = 0x80,
-    TPM2_ASN_LONG_LENGTH      = 0x80,
-    TPM2_ASN_INTEGER          = 0x02,
-    TPM2_ASN_BIT_STRING       = 0x03,
-    TPM2_ASN_OCTET_STRING     = 0x04,
-    TPM2_ASN_TAG_NULL         = 0x05,
-    TPM2_ASN_OBJECT_ID        = 0x06,
-    TPM2_ASN_SET              = 0x11
-};
+#define TPM2_ASN_SEQUENCE         0x10U
+#define TPM2_ASN_CONSTRUCTED      0x20U
+#define TPM2_ASN_CONTEXT_SPECIFIC 0x80U
+#define TPM2_ASN_LONG_LENGTH      0x80U
+#define TPM2_ASN_INTEGER          0x02U
+#define TPM2_ASN_BIT_STRING       0x03U
+#define TPM2_ASN_OCTET_STRING     0x04U
+#define TPM2_ASN_TAG_NULL         0x05U
+#define TPM2_ASN_OBJECT_ID        0x06U
+#define TPM2_ASN_SET              0x11U
 
 #if defined(WOLFTPM2_NO_WOLFCRYPT) || defined(NO_RSA)
 #define RSA_BLOCK_TYPE_1 1

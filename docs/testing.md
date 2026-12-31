@@ -61,6 +61,8 @@ The workflows live in `.github/workflows/`. The table lists the workflow name fr
 | `fuzz.yml` | Fuzz Testing |
 | `fwtpm-test.yml` | fwTPM Tests |
 | `make-test-swtpm.yml` | WolfTPM Build Tests |
+| `misra-2012.yml` | MISRA C 2012 |
+| `misra-2023.yml` | MISRA C 2023 |
 | `multi-compiler.yml` | Multiple Compilers |
 | `nightly.yml` | Nightly CI |
 | `pqc-build-matrix.yml` | PQC Build Matrix (v1.85 trimming) |
@@ -83,6 +85,7 @@ The workflows live in `.github/workflows/`. The table lists the workflow name fr
 
 ## See Also
 
+- [MISRA C Compliance](misra-compliance.md)
 - [Benchmarks](benchmarks.md)
 - [SBOM and Compliance](sbom-and-compliance.md)
 - [Release Notes](release-notes.md)

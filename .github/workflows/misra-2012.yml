@@ -1,0 +1,127 @@
+name: MISRA C 2012
+
+# cppcheck's MISRA addon and GitHub's CodeQL MISRA pack over the client library.
+# Mandatory rules must be clean. Other findings need an entry in
+# scripts/misra/deviations.json. See docs/misra-compliance.md.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '**' ]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.profile }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    # wolfCOSE's image: it carries cppcheck 2.13.0, which the results depend on
+    container:
+      image: ghcr.io/wolfssl/wolfcose-ci@sha256:c073c7afb4cd3f296b8c1a305db2f718530b7a8aca899482629aee3a5cf8bfbc
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [full, options, st33i2c, minimal, nocrypt, devtpm, swtpm, pikeos,
+                  optee, winapi]
+    env:
+      WOLFSSL_PREFIX: /tmp/wolfssl-install
+      CODEQL_DIR: /tmp/codeql
+    steps:
+      - name: Checkout wolfTPM
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check cppcheck version
+        run: test "$(cppcheck --version)" = "Cppcheck 2.13.0"
+
+      - name: Setup wolfSSL
+        uses: ./.github/actions/setup-wolfssl
+        with:
+          ref: v5.9.6-stable
+          configure-flags: >-
+            --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            --enable-certgen --enable-certreq --enable-certext --enable-aescfb
+            --enable-cryptocb --enable-sha384 --enable-sha512 --enable-hkdf
+            --enable-ecc --enable-mldsa --enable-mlkem --enable-experimental
+          cflags: -DWC_RSA_NO_PADDING
+          prefix: /tmp/wolfssl-install
+
+      - name: Cache CodeQL
+        id: codeql
+        uses: actions/cache@v4
+        with:
+          path: /tmp/codeql
+          key: codeql-2.23.9-misra-2.63.0
+
+      # The pack release names the one CLI version it supports
+      - name: Install CodeQL and the MISRA pack
+        if: steps.codeql.outputs.cache-hit != 'true'
+        run: |
+          set -eo pipefail
+          mkdir -p "$CODEQL_DIR" && cd "$CODEQL_DIR"
+          curl -fsSL --retry 3 -o cli.tar.gz https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.23.9/codeql-bundle-linux64.tar.gz
+          curl -fsSL --retry 3 -o packs.zip https://github.com/github/codeql-coding-standards/releases/download/v2.63.0/coding-standards-codeql-packs.zip
+          sha256sum -c "$GITHUB_WORKSPACE/scripts/misra/codeql.sha256"
+          tar -xzf cli.tar.gz --exclude=codeql/{csharp,go,java,javascript,python,ruby,rust,swift}
+          python3 -m zipfile -e packs.zip packs
+          mkdir misra
+          tar -xzf packs/misra-c-coding-standards.tgz -C misra
+          rm -rf cli.tar.gz packs.zip packs
+
+      - name: Run cppcheck and CodeQL
+        run: scripts/misra/run.sh 2012 ${{ matrix.profile }}
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: misra-2012-${{ matrix.profile }}
+          path: |
+            misra-out/cppcheck-*.txt
+            misra-out/codeql-*.sarif
+
+  # Judged together, as a deviation may only show up in one profile
+  misra:
+    name: MISRA C 2012
+    needs: analyze
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout wolfTPM
+        uses: actions/checkout@v4
+
+      - name: Test the classifier
+        run: python3 scripts/misra/test_classify.py
+
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: misra-2012-*
+          path: misra-out
+          merge-multiple: true
+
+      - name: Compare the reports with the documented deviations
+        run: |
+          set -o pipefail
+          test "$(find misra-out -type f | wc -l)" -eq 20
+          python3 scripts/misra/classify.py misra-out/*.txt misra-out/*.sarif 2>&1 |
+              tee misra-summary.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo '## MISRA C 2012'; echo '```'
+            tail -n 50 misra-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

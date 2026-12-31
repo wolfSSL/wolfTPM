@@ -55,6 +55,8 @@ findings is far more useful than a long list of nits.
 - Logic and contracts: inverted conditions, wrong enum/handle/`TPM_RC_*`,
   copy-paste errors, missing `rc` checks, error paths that skip `UnloadHandle` /
   session cleanup, and API misuse (wrong call order, use after a failed call).
+- MISRA C:2012: a break of a Mandatory rule in the client library, or an edit to
+  `scripts/misra/deviations.json` that hides a new finding. See `AGENTS.md`.
 - Spec conformance: deviations from the TCG TPM 2.0 spec in command/response
   marshaling, handle and authorization-area construction, or session/HMAC
   computation.

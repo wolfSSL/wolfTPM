@@ -78,6 +78,12 @@ endif
 endif
 EXTRA_DIST += tests/pikeos_stub/p4.h tests/pikeos_stub/vm.h
 
+# SDK stand-ins that only scripts/misra/run.sh compiles against
+EXTRA_DIST += tests/optee_stub/tee_client_api.h \
+              tests/winapi_stub/tbs.h \
+              tests/winapi_stub/windows.h \
+              tests/winapi_stub/winerror.h
+
 # --enable-fwtpm-only does not build the client library this links against.
 if BUILD_USERTRANSPORT
 if !BUILD_FWTPM_ONLY

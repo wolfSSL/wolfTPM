@@ -61,6 +61,8 @@ TPM またはシミュレータに対してサンプルプログラムを実行�
 | `fuzz.yml` | Fuzz Testing |
 | `fwtpm-test.yml` | fwTPM Tests |
 | `make-test-swtpm.yml` | WolfTPM Build Tests |
+| `misra-2012.yml` | MISRA C 2012 |
+| `misra-2023.yml` | MISRA C 2023 |
 | `multi-compiler.yml` | Multiple Compilers |
 | `nightly.yml` | Nightly CI |
 | `pqc-build-matrix.yml` | PQC Build Matrix (v1.85 trimming) |
@@ -83,6 +85,7 @@ TPM またはシミュレータに対してサンプルプログラムを実行�
 
 ## 関連項目
 
+- [MISRA C 準拠](misra-compliance.md)
 - [ベンチマーク](benchmarks.md)
 - [SBOM とコンプライアンス](sbom-and-compliance.md)
 - [リリースノート](release-notes.md)

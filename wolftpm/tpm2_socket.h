@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM2_SOCKET_H_
-#define _TPM2_SOCKET_H_
+#ifndef WOLFTPM_TPM2_SOCKET_H
+#define WOLFTPM_TPM2_SOCKET_H
 
 #if !defined(WOLFTPM2_NO_WOLFCRYPT) && !defined(WOLFCRYPT_ONLY)
 #include <wolfssl/wolfio.h>
@@ -95,4 +95,4 @@
 
 #endif /* !USE_WOLFSSL_IO */
 
-#endif /* _TPM2_SOCKET_H_ */
+#endif /* WOLFTPM_TPM2_SOCKET_H */

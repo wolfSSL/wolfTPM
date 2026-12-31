@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM2_PIKEOS_H_
-#define _TPM2_PIKEOS_H_
+#ifndef WOLFTPM_TPM2_PIKEOS_H
+#define WOLFTPM_TPM2_PIKEOS_H
 
 #ifdef WOLFTPM_PIKEOS
 
@@ -44,4 +44,4 @@ WOLFTPM_LOCAL int TPM2_PIKEOS_Cleanup(TPM2_CTX* ctx);
 
 #endif /* WOLFTPM_PIKEOS */
 
-#endif /* _TPM2_PIKEOS_H_ */
+#endif /* WOLFTPM_TPM2_PIKEOS_H */

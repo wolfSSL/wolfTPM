@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM2_LINUX_H_
-#define _TPM2_LINUX_H_
+#ifndef WOLFTPM_TPM2_LINUX_H
+#define WOLFTPM_TPM2_LINUX_H
 
 #if defined(WOLFTPM_LINUX_DEV) || defined(WOLFTPM_LINUX_DEV_AUTODETECT)
 
@@ -51,4 +51,4 @@ WOLFTPM_LOCAL int TPM2_LINUX_AUTODETECT_SendCommand(TPM2_CTX* ctx,
 
 #endif /* WOLFTPM_LINUX_DEV || WOLFTPM_LINUX_DEV_AUTODETECT */
 
-#endif /* _TPM2_LINUX_H_ */
+#endif /* WOLFTPM_TPM2_LINUX_H */

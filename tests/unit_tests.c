@@ -4410,6 +4410,7 @@ static void test_wolfTPM2_BoundOwnEntity_ParamEnc(void)
     byte buf[8];
     byte readBuf[8];
     word32 readSz;
+    UINT16 sessAuthSz;
 
     XMEMSET(&dev, 0, sizeof(dev));
     XMEMSET(&session, 0, sizeof(session));
@@ -4469,6 +4470,14 @@ static void test_wolfTPM2_BoundOwnEntity_ParamEnc(void)
     rc = wolfTPM2_NVWriteAuthPolicy(&dev, &session, TPM_ALG_SHA256, pcrArray, 1,
         &nv, nvIndex, buf, (word32)sizeof(buf), 0);
     AssertIntEQ(rc, TPM_RC_SUCCESS);
+
+    /* a session that cannot be set stops the command */
+    sessAuthSz = session.handle.auth.size;
+    session.handle.auth.size = (UINT16)sizeof(session.handle.auth.buffer) + 1;
+    rc = wolfTPM2_NVWriteAuthPolicy(&dev, &session, TPM_ALG_SHA256, pcrArray, 1,
+        &nv, nvIndex, buf, (word32)sizeof(buf), 0);
+    AssertIntEQ(rc, BUFFER_E);
+    session.handle.auth.size = sessAuthSz;
 
     /* Read back with plain password auth (no param enc) and verify the data
      * round-tripped. A doubled or dropped bind authValue would have stored
@@ -5115,6 +5124,123 @@ static void test_wolfTPM2_ParamEncSession_SlotGap(void)
     wolfTPM2_NVDeleteAuth(&dev, &parent, nvIndex);
     wolfTPM2_Cleanup(&dev);
     printf("Test TPM Wrapper: %-40s Passed\n", "Param-enc slot gap:");
+#endif
+}
+
+/* A key marked policyAuth with no policy session set: a command that needs its
+ * authorization fails before it is sent, and one that does not still runs. */
+static void test_wolfTPM2_PolicyAuthKey_NoSession(void)
+{
+#if !defined(WOLFTPM2_NO_WOLFCRYPT) && defined(HAVE_ECC) && !defined(NO_RSA)
+    int rc;
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY srk;
+    WOLFTPM2_KEY rsa;
+    WOLFTPM2_KEY ecc;
+    WOLFTPM2_KEYBLOB blob;
+    WOLFTPM2_HASH hash;
+    TPMT_PUBLIC tmpl;
+    TPM2B_ECC_POINT point;
+    TPM_HANDLE eccHandle;
+    int eccAuthSz;
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte sig[2 * MAX_ECC_BYTES];
+    byte cipher[MAX_RSA_KEY_BYTES];
+    byte plain[MAX_RSA_KEY_BYTES];
+    int sigSz = (int)sizeof(sig);
+    int cipherSz = (int)sizeof(cipher);
+    int plainSz = (int)sizeof(plain);
+    word32 digestSz = (word32)sizeof(digest);
+    static const byte auth[] = { 'k', 'e', 'y', 'a', 'u', 't', 'h' };
+
+    XMEMSET(&dev, 0, sizeof(dev));
+    XMEMSET(&srk, 0, sizeof(srk));
+    XMEMSET(&rsa, 0, sizeof(rsa));
+    XMEMSET(&ecc, 0, sizeof(ecc));
+    XMEMSET(&blob, 0, sizeof(blob));
+    XMEMSET(&hash, 0, sizeof(hash));
+    XMEMSET(&point, 0, sizeof(point));
+    XMEMSET(digest, 0x5A, sizeof(digest));
+
+    rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
+    if (rc != 0) {
+        printf("Test TPM Wrapper: %-40s Skipped\n",
+            "policyAuth key, no session:");
+        return;
+    }
+    AssertIntEQ(wolfTPM2_CreateSRK(&dev, &srk, TPM_ALG_ECC, NULL, 0), 0);
+    /* a TPM may hold only three objects, and a create needs a free slot */
+    AssertIntEQ(wolfTPM2_GetKeyTemplate_ECC(&tmpl,
+        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_sign | TPMA_OBJECT_decrypt | TPMA_OBJECT_noDA,
+        TPM_ECC_NIST_P256, TPM_ALG_NULL), 0);
+    AssertIntEQ(wolfTPM2_CreateKey(&dev, &blob, &srk.handle, &tmpl, NULL, 0),
+        0);
+    AssertIntEQ(wolfTPM2_CreateAndLoadKey(&dev, &ecc, &srk.handle, &tmpl,
+        auth, (int)sizeof(auth)), 0);
+    AssertIntEQ(wolfTPM2_SignHashScheme(&dev, &ecc, digest,
+        (int)sizeof(digest), sig, &sigSz, TPM_ALG_ECDSA, TPM_ALG_SHA256), 0);
+    AssertIntEQ(wolfTPM2_GetKeyTemplate_RSA(&tmpl,
+        TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+        TPMA_OBJECT_decrypt | TPMA_OBJECT_noDA), 0);
+    AssertIntEQ(wolfTPM2_CreateAndLoadKey(&dev, &rsa, &srk.handle, &tmpl,
+        auth, (int)sizeof(auth)), 0);
+
+    /* the public key needs no authorization, so the password stays out */
+    rsa.handle.policyAuth = 1;
+    ecc.handle.policyAuth = 1;
+    AssertIntEQ(wolfTPM2_SetAuthPassword(&dev, 0, NULL), 0);
+    AssertIntEQ(wolfTPM2_RsaEncrypt(&dev, &rsa, TPM_ALG_OAEP, digest,
+        (int)sizeof(digest), cipher, &cipherSz), 0);
+    AssertIntEQ(wolfTPM2_VerifyHashScheme(&dev, &ecc, sig, sigSz, digest,
+        (int)sizeof(digest), TPM_ALG_ECDSA, TPM_ALG_SHA256), 0);
+    AssertIntEQ(wolfTPM2_ECDHGen(&dev, &ecc, &point, plain, &plainSz), 0);
+    AssertIntEQ(dev.session[0].auth.size, 0);
+    AssertIntEQ(dev.session[0].name.size, ecc.handle.name.size);
+
+    /* the private key does */
+    plainSz = (int)sizeof(plain);
+    AssertIntEQ(wolfTPM2_RsaDecrypt(&dev, &rsa, TPM_ALG_OAEP, cipher, cipherSz,
+        plain, &plainSz), BUFFER_E);
+    plainSz = (int)sizeof(plain);
+    AssertIntEQ(wolfTPM2_ECDHGenZ(&dev, &ecc, &point, plain, &plainSz),
+        BUFFER_E);
+    sigSz = (int)sizeof(sig);
+    AssertIntEQ(wolfTPM2_SignHashScheme(&dev, &ecc, digest,
+        (int)sizeof(digest), sig, &sigSz, TPM_ALG_ECDSA, TPM_ALG_SHA256),
+        BUFFER_E);
+
+    /* and so does a parent */
+    srk.handle.policyAuth = 1;
+    AssertIntEQ(wolfTPM2_LoadKey(&dev, &blob, &srk.handle), BUFFER_E);
+    AssertIntEQ(wolfTPM2_CreateKey(&dev, &blob, &srk.handle, &tmpl, NULL, 0),
+        BUFFER_E);
+
+    /* a new auth that cannot be loaded leaves the key as it was */
+    ecc.handle.policyAuth = 0;
+    eccHandle = ecc.handle.hndl;
+    eccAuthSz = ecc.handle.auth.size;
+    AssertIntEQ(wolfTPM2_ChangeAuthKey(&dev, &ecc, &srk.handle, digest, 8),
+        BUFFER_E);
+    AssertIntEQ(ecc.handle.hndl, eccHandle);
+    AssertIntEQ(ecc.handle.auth.size, eccAuthSz);
+    sigSz = (int)sizeof(sig);
+    AssertIntEQ(wolfTPM2_SignHashScheme(&dev, &ecc, digest,
+        (int)sizeof(digest), sig, &sigSz, TPM_ALG_ECDSA, TPM_ALG_SHA256), 0);
+
+    /* a hash that cannot finish is still flushed */
+    wolfTPM2_UnloadHandle(&dev, &rsa.handle);
+    AssertIntEQ(wolfTPM2_HashStart(&dev, &hash, TPM_ALG_SHA256, NULL, 0), 0);
+    hash.handle.policyAuth = 1;
+    AssertIntEQ(wolfTPM2_SetAuthPassword(&dev, 0, NULL), 0);
+    AssertIntEQ(wolfTPM2_HashUpdate(&dev, &hash, digest, 8), BUFFER_E);
+    AssertIntEQ(wolfTPM2_HashFinish(&dev, &hash, digest, &digestSz), BUFFER_E);
+    AssertIntEQ(hash.handle.hndl, TPM_RH_NULL);
+
+    wolfTPM2_UnloadHandle(&dev, &ecc.handle);
+    wolfTPM2_UnloadHandle(&dev, &srk.handle);
+    wolfTPM2_Cleanup(&dev);
+    printf("Test TPM Wrapper: %-40s Passed\n", "policyAuth key, no session:");
 #endif
 }
 
@@ -9829,6 +9955,42 @@ static void test_wolfTPM2_RsaEncryptDecrypt_ex(void)
 
     printf("Test TPM Wrapper:\tRsaEncDec_ex SHA512:\t\tPassed\n");
 #endif
+}
+
+/* A negative size must be refused, not converted to a huge memset length */
+static void test_wolfTPM2_SetKeyTemplate_Unique(void)
+{
+    int rc;
+    TPMT_PUBLIC pub;
+    const byte unique[4] = { 1, 2, 3, 4 };
+
+    XMEMSET(&pub, 0, sizeof(pub));
+    pub.type = TPM_ALG_RSA;
+    pub.parameters.rsaDetail.keyBits = 2048;
+
+    rc = wolfTPM2_SetKeyTemplate_Unique(&pub, NULL, -1);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = wolfTPM2_SetKeyTemplate_Unique(&pub, unique, -1);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = wolfTPM2_SetKeyTemplate_Unique(&pub, unique, 0);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+
+    rc = wolfTPM2_SetKeyTemplate_Unique(&pub, unique, (int)sizeof(unique));
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(pub.unique.rsa.size, (int)sizeof(unique));
+    AssertIntEQ(XMEMCMP(pub.unique.rsa.buffer, unique, sizeof(unique)), 0);
+
+    rc = wolfTPM2_SetKeyTemplate_Unique(&pub, NULL, 0);
+    AssertIntEQ(rc, TPM_RC_SUCCESS);
+    AssertIntEQ(pub.unique.rsa.size, 256);
+
+    rc = wolfTPM2_GetKeyTemplate_RSA_ex(&pub, TPM_ALG_SHA256, 0, -1, 0,
+        TPM_ALG_NULL, TPM_ALG_NULL);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+    rc = wolfTPM2_GetKeyTemplate_Symmetric(&pub, -1, TPM_ALG_CFB, 0, 1);
+    AssertIntEQ(rc, BAD_FUNC_ARG);
+
+    printf("Test TPM Wrapper:\tSetKeyTemplate_Unique:\t\tPassed\n");
 }
 
 /* Verify the PQC key-template _ex wrappers select the object name algorithm
@@ -16451,6 +16613,9 @@ static void test_wolfTPM2_MLDSA_SignSequence_PolicyAuth(WOLFTPM2_DEV* dev,
     int rc;
     WOLFTPM2_KEY key;
     WOLFTPM2_SESSION sess;
+    TPM_HANDLE seqHandle = 0;
+    FlushContext_In flushCtx;
+    int lastSigSz;
     TPMT_PUBLIC pub;
     TPM2B_NONCE nonceTPM;
     word32 polSz;
@@ -16504,8 +16669,20 @@ static void test_wolfTPM2_MLDSA_SignSequence_PolicyAuth(WOLFTPM2_DEV* dev,
     sigSz = (int)sizeof(sig);
     test_wolfTPM2_MLDSA_SignSequence(dev, &key, gMsg, msgSz, sig, &sigSz);
     AssertIntEQ(dev->session[1].sessionHandle, sess.handle.hndl);
+    lastSigSz = sigSz;
 
     wolfTPM2_SetAuthSession(dev, 1, NULL, 0);
+
+    /* without the policy session the sequence is flushed, not signed */
+    AssertIntEQ(wolfTPM2_SignSequenceStart(dev, &key, NULL, 0, &seqHandle), 0);
+    sigSz = (int)sizeof(sig);
+    AssertIntEQ(wolfTPM2_SignSequenceComplete(dev, seqHandle, &key, gMsg,
+        msgSz, sig, &sigSz), BUFFER_E);
+    XMEMSET(&flushCtx, 0, sizeof(flushCtx));
+    flushCtx.flushHandle = seqHandle;
+    AssertIntNE(TPM2_FlushContext(&flushCtx), 0);
+    sigSz = lastSigSz;
+
     test_wolfTPM2_MLDSA_VerifySequence(dev, &key, gMsg, msgSz, sig, sigSz);
     printf("Test TPM Wrapper: %-40s Passed\n",
         "ML-DSA Sign Seq w/ policy auth:");
@@ -17423,6 +17600,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_PolicyPassword_Installed(1);
     test_wolfTPM2_ParamEncSession_SlotGap();
     test_wolfTPM2_NoAuthCmd_ParamEnc();
+    test_wolfTPM2_PolicyAuthKey_NoSession();
     test_wolfTPM2_NVPolicyAuth(1, 0);
     test_wolfTPM2_NVPolicyAuth(0, 0);
     test_wolfTPM2_NVPolicyAuth(1, 1);
@@ -17485,6 +17663,7 @@ int unit_tests(int argc, char *argv[])
     test_wolfTPM2_RsaEncryptDecrypt_OversizedBufferE();
     test_wolfTPM2_RsaEncryptDecrypt_ex();
     test_wolfTPM2_GetKeyTemplate_ex_nameAlg();
+    test_wolfTPM2_SetKeyTemplate_Unique();
     test_wolfTPM2_SignHashScheme_DigestSize();
     test_wolfTPM2_VerifyHashTicket_DigestSize();
 #ifndef WOLFTPM_NO_RETRY

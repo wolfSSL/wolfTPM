@@ -48,8 +48,8 @@
  * - All cryptographic operations
  */
 
-#ifndef __TPM2_SPDM_H__
-#define __TPM2_SPDM_H__
+#ifndef WOLFTPM_TPM2_SPDM_H
+#define WOLFTPM_TPM2_SPDM_H
 
 #include <wolftpm/tpm2.h>
 
@@ -193,4 +193,4 @@ WOLFTPM_API int wolfTPM2_SPDM_ValidateRspSz(word32 rspSz, word32 rxSz,
 
 #endif /* WOLFTPM_SPDM */
 
-#endif /* __TPM2_SPDM_H__ */
+#endif /* WOLFTPM_TPM2_SPDM_H */

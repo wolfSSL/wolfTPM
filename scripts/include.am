@@ -4,3 +4,8 @@
 
 EXTRA_DIST += scripts/swtpm_sim.test
 EXTRA_DIST += scripts/tls_setup.sh
+EXTRA_DIST += scripts/misra/run.sh
+EXTRA_DIST += scripts/misra/classify.py
+EXTRA_DIST += scripts/misra/test_classify.py
+EXTRA_DIST += scripts/misra/deviations.json
+EXTRA_DIST += scripts/misra/codeql.sha256

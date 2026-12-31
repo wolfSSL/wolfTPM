@@ -32,7 +32,7 @@
 byte* TPM2_ASN_TrimZeros(byte* in, word32* len)
 {
     word32 idx = 0;
-    while (idx+1 < *len && in[idx] == 0 && (in[idx+1] & 0x80) == 0) {
+    while (idx+1U < *len && in[idx] == 0U && (in[idx+1U] & 0x80U) == 0U) {
         idx++;
     }
     *len -= idx;
@@ -42,40 +42,44 @@ byte* TPM2_ASN_TrimZeros(byte* in, word32* len)
 int TPM2_ASN_GetLength_ex(const uint8_t* input, word32* inOutIdx, int* len,
                            word32 maxIdx, int check)
 {
-    int     length = 0;
+    word32  length = 0;
     word32  idx = *inOutIdx;
     byte    b;
 
     *len = 0;    /* default length */
 
-    if ((idx + 1) > maxIdx) {
+    if ((idx + 1U) > maxIdx) {
         return TPM_RC_ASN_INSUFFICIENT;
     }
 
-    b = input[idx++];
+    b = input[idx];
+    idx++;
     if (b >= TPM2_ASN_LONG_LENGTH) {
-        word32 bytes = b & 0x7F;
+        word32 bytes = (word32)b & 0x7FU;
         /* DER does not allow BER indefinite-length (0x80 => bytes == 0) */
-        if (bytes == 0 || bytes > 3 || (idx + bytes) > maxIdx) {
+        if (bytes == 0U || bytes > 3U || (idx + bytes) > maxIdx) {
             return TPM_RC_ASN_INSUFFICIENT;
         }
-        while (bytes--) {
-            b = input[idx++];
+        while (bytes-- != 0U) {
+            b = input[idx];
+            idx++;
             length = (length << 8) | b;
         }
     }
-    else
+    else {
         length = b;
+    }
 
-    if (check && (idx + length) > maxIdx) {
+    if (check != 0 && (idx + length) > maxIdx) {
         return TPM_RC_ASN_INSUFFICIENT;
     }
 
     *inOutIdx = idx;
-    if (length > 0)
-        *len = length;
+    if (length > 0U) {
+        *len = (int)length;
+    }
 
-    return length;
+    return (int)length;
 }
 
 int TPM2_ASN_GetLength(const uint8_t* input, word32* inOutIdx, int* len,
@@ -102,16 +106,20 @@ static int TPM2_ASN_GetHeader(const uint8_t* input, byte tag, word32* inOutIdx, 
     int    length;
     int    rc;
 
-    if ((idx + 1) > maxIdx)
+    if ((idx + 1U) > maxIdx) {
         return TPM_RC_ASN_INSUFFICIENT;
+    }
 
-    b = input[idx++];
-    if (b != tag)
+    b = input[idx];
+    idx++;
+    if (b != tag) {
         return TPM_RC_ASN_VALUE;
+    }
 
     rc = TPM2_ASN_GetLength(input, &idx, &length, maxIdx);
-    if (rc < 0)
+    if (rc < 0) {
         return rc;
+    }
 
     *len      = length;
     *inOutIdx = idx;
@@ -121,10 +129,16 @@ static int TPM2_ASN_GetHeader(const uint8_t* input, byte tag, word32* inOutIdx, 
 int TPM2_ASN_DecodeTag(const uint8_t* input, int inputSz,
     int* inOutIdx, int* tag_len, uint8_t tag)
 {
-    word32 idx = *inOutIdx;
-    int rc = TPM2_ASN_GetHeader(input, tag, &idx, tag_len, inputSz);
+    word32 idx;
+    int rc;
+
+    if (inputSz < 0 || *inOutIdx < 0) {
+        return TPM_RC_ASN_INSUFFICIENT;
+    }
+    idx = (word32)*inOutIdx;
+    rc = TPM2_ASN_GetHeader(input, tag, &idx, tag_len, (word32)inputSz);
     if (rc >= 0) {
-        *inOutIdx = idx;
+        *inOutIdx = (int)idx;
         rc = 0;
     }
     return rc;
@@ -135,11 +149,12 @@ int TPM2_ASN_RsaDecodeSignature(uint8_t** pInput, int inputSz)
     int rc;
     uint8_t* input;
     int idx = 0;
-    int tot_len, algo_len, digest_len = 0;
+    int tot_len, algo_len = 0, digest_len = 0;
     int sequenceEnd = 0;
 
-    if (pInput == NULL || *pInput == NULL || inputSz <= 0)
+    if (pInput == NULL || *pInput == NULL || inputSz <= 0) {
         return TPM_RC_ASN_VALUE;
+    }
 
     input = *pInput;
 
@@ -147,26 +162,30 @@ int TPM2_ASN_RsaDecodeSignature(uint8_t** pInput, int inputSz)
         (TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED));
     if (rc == 0) {
         sequenceEnd = idx + tot_len;
-        if (sequenceEnd != inputSz)
+        if (sequenceEnd != inputSz) {
             rc = TPM_RC_ASN_VALUE;
+        }
     }
     if (rc == 0) {
         rc = TPM2_ASN_DecodeTag(input, sequenceEnd, &idx, &algo_len,
             (TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED));
     }
     if (rc == 0) {
-        if (idx + algo_len > sequenceEnd)
+        if (idx + algo_len > sequenceEnd) {
             rc = TPM_RC_ASN_VALUE;
-        else
+        }
+        else {
             idx += algo_len;
+        }
     }
     if (rc == 0) {
         rc = TPM2_ASN_DecodeTag(input, sequenceEnd, &idx, &digest_len,
             TPM2_ASN_OCTET_STRING);
     }
     if (rc == 0) {
-        if (idx + digest_len != sequenceEnd)
+        if (idx + digest_len != sequenceEnd) {
             rc = TPM_RC_ASN_VALUE;
+        }
         else {
             *pInput = &input[idx];
             rc = digest_len;
@@ -182,17 +201,17 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
     word32 idx = 0, sigAlgEnd = 0, nameBegin = 0;
     word32 tbsSigAlgBegin = 0, tbsSigAlgSz = 0;
     word32 outerSigAlgBegin = 0, outerSigAlgSz = 0;
-    int tot_len, cert_len = 0, len, pubkey_len = 0, sig_len = 0;
+    int tot_len, cert_len = 0, len = 0, pubkey_len = 0, sig_len = 0;
     byte sigParamTag = 0;
 
-    if (input == NULL || x509 == NULL) {
+    if (input == NULL || x509 == NULL || inputSz < 0) {
         rc = TPM_RC_ASN_VALUE;
     }
 
     /* Decode outer SEQUENCE */
     if (rc == 0) {
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &tot_len, inputSz);
+                               &idx, &tot_len, (word32)inputSz);
     }
 
     /* Store certificate location */
@@ -202,15 +221,15 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
 
         /* Decode certificate SEQUENCE */
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &cert_len, inputSz);
+                               &idx, &cert_len, (word32)inputSz);
     }
 
     if (rc >= 0) {
-        x509->certSz = cert_len + (idx - x509->certBegin);
+        x509->certSz = (word32)cert_len + (idx - x509->certBegin);
 
         /* Decode version */
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_CONTEXT_SPECIFIC | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
 
     if (rc >= 0) {
@@ -227,83 +246,85 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
     }
 
     if (rc >= 0) {
-        idx += len; /* skip version */
+        idx += (word32)len; /* skip version */
 
         /* Skip serial number */
-        rc = TPM2_ASN_GetHeader(input, TPM2_ASN_INTEGER, &idx, &len, inputSz);
+        rc = TPM2_ASN_GetHeader(input, TPM2_ASN_INTEGER, &idx, &len,
+            (word32)inputSz);
     }
 
     if (rc >= 0) {
-        idx += len; /* skip serial */
+        idx += (word32)len; /* skip serial */
 
         /* Skip algorithm identifier */
         tbsSigAlgBegin = idx;
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
 
     if (rc >= 0) {
         tbsSigAlgSz = idx - tbsSigAlgBegin + (word32)len;
-        idx += len; /* skip signature oid */
+        idx += (word32)len; /* skip signature oid */
 
         /* Issuer */
         x509->issuer = &input[idx];
         nameBegin = idx;
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
 
     if (rc >= 0) {
-        idx += len; /* skip issuer */
+        idx += (word32)len; /* skip issuer */
         x509->issuerSz = idx - nameBegin;
 
         /* Skip validity */
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
 
     if (rc >= 0) {
-        idx += len; /* skip validity */
+        idx += (word32)len; /* skip validity */
 
         /* Subject */
         x509->subject = &input[idx];
         nameBegin = idx;
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
 
     if (rc >= 0) {
-        idx += len; /* skip subject */
+        idx += (word32)len; /* skip subject */
         x509->subjectSz = idx - nameBegin;
         /* subject public key info */
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
     if (rc >= 0) {
         /* cert - subject public key alg oid */
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
     }
     if (rc >= 0) {
-        idx += len; /* skip alg oid */
+        idx += (word32)len; /* skip alg oid */
         /* Get public key */
-        rc = TPM2_ASN_GetHeader(input, TPM2_ASN_BIT_STRING, &idx, &pubkey_len, inputSz);
+        rc = TPM2_ASN_GetHeader(input, TPM2_ASN_BIT_STRING, &idx, &pubkey_len,
+            (word32)inputSz);
     }
 
     if (rc >= 0) {
         /* skip leading zero for bit string */
-        if (pubkey_len > 0 && input[idx] == 0x00) {
+        if (pubkey_len > 0 && input[idx] == 0x00U) {
             idx++;
             pubkey_len--;
         }
         x509->publicKey = &input[idx];
-        x509->pubKeySz = pubkey_len;
+        x509->pubKeySz = (word32)pubkey_len;
 
         /* Get signature algorithm */
         idx = x509->certBegin + x509->certSz;
         outerSigAlgBegin = idx;
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_SEQUENCE | TPM2_ASN_CONSTRUCTED,
-                               &idx, &len, inputSz);
+                               &idx, &len, (word32)inputSz);
         if (rc >= 0) {
             sigAlgEnd = idx + (word32)len;
             outerSigAlgSz = sigAlgEnd - outerSigAlgBegin;
@@ -317,11 +338,12 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
 
     if (rc >= 0) {
         /* signature oid */
-        rc = TPM2_ASN_GetHeader(input, TPM2_ASN_OBJECT_ID, &idx, &len, inputSz);
+        rc = TPM2_ASN_GetHeader(input, TPM2_ASN_OBJECT_ID, &idx, &len,
+            (word32)inputSz);
     }
 
     if (rc >= 0) {
-        idx += len; /* skip oid */
+        idx += (word32)len; /* skip oid */
         if (idx < sigAlgEnd) {
             sigParamTag = input[idx];
             if (sigParamTag != TPM2_ASN_TAG_NULL &&
@@ -336,7 +358,7 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
                     rc = TPM_RC_ASN_VALUE;
                 }
                 if (rc >= 0) {
-                    idx += len;
+                    idx += (word32)len;
                 }
             }
         }
@@ -348,23 +370,23 @@ int TPM2_ASN_DecodeX509Cert(uint8_t* input, int inputSz,
     if (rc >= 0) {
         /* Get signature */
         rc = TPM2_ASN_GetHeader(input, TPM2_ASN_BIT_STRING, &idx, &sig_len,
-            inputSz);
+            (word32)inputSz);
     }
 
     if (rc >= 0) {
         /* skip leading zero for bit string */
-        if (sig_len > 0 && input[idx] == 0x00) {
+        if (sig_len > 0 && input[idx] == 0x00U) {
             idx++;
             sig_len--;
         }
         /* signature */
-        x509->sigSz = sig_len;
+        x509->sigSz = (word32)sig_len;
         x509->signature = &input[idx];
         rc = TPM_RC_SUCCESS;
     }
 
     if (rc != TPM_RC_SUCCESS && x509 != NULL) {
-        XMEMSET(x509, 0, sizeof(*x509));
+        (void)XMEMSET(x509, 0, sizeof(*x509));
     }
     return rc;
 }
@@ -377,7 +399,7 @@ int TPM2_ASN_GetNameAttr(const uint8_t* name, word32 nameSz,
     int match;
     word32 idx = 0, nameEnd, setEnd, attrEnd;
 
-    if (name == NULL || oid == NULL || oidSz == 0 || value == NULL ||
+    if (name == NULL || oid == NULL || oidSz == 0U || value == NULL ||
             valueSz == NULL) {
         return TPM_RC_ASN_VALUE;
     }
@@ -414,8 +436,11 @@ int TPM2_ASN_GetNameAttr(const uint8_t* name, word32 nameSz,
             if (rc < 0) {
                 return rc;
             }
-            match = ((word32)oidLen == oidSz &&
-                     XMEMCMP(&name[idx], oid, oidSz) == 0);
+            match = 0;
+            if ((word32)oidLen == oidSz &&
+                    XMEMCMP(&name[idx], oid, oidSz) == 0) {
+                match = 1;
+            }
             idx += (word32)oidLen;
 
             /* value must be exactly one TLV filling the rest of the SEQUENCE */
@@ -430,7 +455,7 @@ int TPM2_ASN_GetNameAttr(const uint8_t* name, word32 nameSz,
             if (idx + (word32)len != attrEnd) {
                 return TPM_RC_ASN_VALUE;
             }
-            if (match) {
+            if (match != 0) {
                 *value = &name[idx];
                 *valueSz = (word32)len;
                 return 0;
@@ -464,7 +489,7 @@ int TPM2_ASN_DecodeRsaPubKey(uint8_t* input, int inputSz,
         }
     }
     if (rc == 0) {
-        if (input[idx] == 0x00) {
+        if (input[idx] == 0x00U) {
             idx++;
             mod_len--;
         }
@@ -473,9 +498,11 @@ int TPM2_ASN_DecodeRsaPubKey(uint8_t* input, int inputSz,
         }
     }
     if (rc == 0) {
-        pub->publicArea.parameters.rsaDetail.keyBits = mod_len * 8;
-        pub->publicArea.unique.rsa.size = mod_len;
-        XMEMCPY(pub->publicArea.unique.rsa.buffer, &input[idx], mod_len);
+        pub->publicArea.parameters.rsaDetail.keyBits =
+            (UINT16)((word32)mod_len * 8U);
+        pub->publicArea.unique.rsa.size = (UINT16)mod_len;
+        (void)XMEMCPY(pub->publicArea.unique.rsa.buffer, &input[idx],
+            (size_t)mod_len);
     }
     if (rc == 0) {
         idx += mod_len;
@@ -488,7 +515,7 @@ int TPM2_ASN_DecodeRsaPubKey(uint8_t* input, int inputSz,
         }
     }
     if (rc == 0) {
-        if (input[idx] == 0x00) {
+        if (input[idx] == 0x00U) {
             idx++;
             exp_len--;
         }
@@ -498,7 +525,7 @@ int TPM2_ASN_DecodeRsaPubKey(uint8_t* input, int inputSz,
     }
     if (rc == 0) {
         pub->publicArea.parameters.rsaDetail.exponent =
-            wolfTPM2_RsaKey_Exponent(&input[idx], exp_len);
+            wolfTPM2_RsaKey_Exponent(&input[idx], (word32)exp_len);
     }
     return rc;
 }
@@ -509,20 +536,24 @@ int TPM2_ASN_RsaUnpadPkcsv15(uint8_t** pSig, int* sigSz)
     uint8_t* sig = *pSig;
     int idx = 0;
 
-    if (*sigSz < 3)
+    if (*sigSz < 3) {
         return rc;
+    }
 
-    if (sig[idx++] == 0x00 && sig[idx++] == 0x01) {
+    if (sig[0] == 0x00U && sig[1] == 0x01U) {
+        idx = 2;
         while (idx < *sigSz) {
-            if (sig[idx] != 0xFF)
+            if (sig[idx] != 0xFFU) {
                 break;
+            }
             idx++;
         }
         /* Require the null separator to be in bounds (avoids a 1-byte
          * over-read) and at least 8 padding bytes per PKCS#1 v1.5 Sec.9.2
          * (also rejects the all-0xFF Bleichenbacher variant). */
-        if (idx < *sigSz && (idx - 2) >= 8 && sig[idx++] == 0x00) {
+        if (idx < *sigSz && (idx - 2) >= 8 && sig[idx] == 0x00U) {
             rc = 0;
+            idx++;
             *pSig = &sig[idx];
             *sigSz -= idx;
         }

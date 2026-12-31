@@ -19,8 +19,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#ifndef _TPM_IO_H_
-#define _TPM_IO_H_
+#ifndef WOLFTPM_TPM_IO_H
+#define WOLFTPM_TPM_IO_H
 
 #include <wolftpm/tpm2.h>
 
@@ -174,4 +174,4 @@ WOLFTPM_LOCAL int TPM2_IoCb_Linux_Reset(TPM2_CTX* ctx, void* userCtx);
     }  /* extern "C" */
 #endif
 
-#endif /* _TPM_IO_H_ */
+#endif /* WOLFTPM_TPM_IO_H */

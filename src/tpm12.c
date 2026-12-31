@@ -29,9 +29,10 @@
 
 #ifdef WOLFTPM_V12
 
-int TPM12_Packet_Send(TPM2_CTX* ctx, TPM2_Packet* packet, UINT32 ordinal)
+int TPM12_Packet_Send(TPM2_CTX* ctx, struct TPM2_Packet* packet,
+    UINT32 ordinal)
 {
-    TPM2_Packet_Finalize(packet, TPM_TAG_RQU_COMMAND, ordinal);
+    (void)TPM2_Packet_Finalize(packet, TPM_TAG_RQU_COMMAND, ordinal);
     return TPM2_SendCommand(ctx, packet);
 }
 
@@ -54,7 +55,7 @@ int TPM12_SendCommand(UINT32 ordinal, const byte* in, int inSz,
     rc = TPM2_AcquireLock(ctx);
     if (rc == TPM_RC_SUCCESS) {
         TPM2_Packet_Init(ctx, &packet);
-        TPM2_Packet_AppendBytes(&packet, (byte*)in, inSz);
+        TPM2_Packet_AppendBytes(&packet, in, (UINT32)inSz);
 
         rc = TPM12_Packet_Send(ctx, &packet, ordinal);
         if (rc == TPM_RC_SUCCESS) {
@@ -64,7 +65,7 @@ int TPM12_SendCommand(UINT32 ordinal, const byte* in, int inSz,
                     rc = BUFFER_E;
                 }
                 else {
-                    TPM2_Packet_ParseBytes(&packet, out, respSz);
+                    TPM2_Packet_ParseBytes(&packet, out, (UINT32)respSz);
                 }
             }
             if (outSz != NULL) {

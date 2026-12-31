@@ -32,22 +32,18 @@
 /* --- BEGIN TPM Interface Specification (TIS) Layer */
 /******************************************************************************/
 
-enum tpm_tis_access {
-    TPM_ACCESS_VALID            = 0x80,
-    TPM_ACCESS_ACTIVE_LOCALITY  = 0x20,
-    TPM_ACCESS_REQUEST_PENDING  = 0x04,
-    TPM_ACCESS_REQUEST_USE      = 0x02,
-};
+#define TPM_ACCESS_VALID            0x80U
+#define TPM_ACCESS_ACTIVE_LOCALITY  0x20U
+#define TPM_ACCESS_REQUEST_PENDING  0x04U
+#define TPM_ACCESS_REQUEST_USE      0x02U
 
-enum tpm_tis_status {
-    TPM_STS_VALID               = 0x80,
-    TPM_STS_COMMAND_READY       = 0x40,
-    TPM_STS_GO                  = 0x20,
-    TPM_STS_DATA_AVAIL          = 0x10,
-    TPM_STS_DATA_EXPECT         = 0x08,
-    TPM_STS_SELF_TEST_DONE      = 0x04,
-    TPM_STS_RESP_RETRY          = 0x02,
-};
+#define TPM_STS_VALID               0x80U
+#define TPM_STS_COMMAND_READY       0x40U
+#define TPM_STS_GO                  0x20U
+#define TPM_STS_DATA_AVAIL          0x10U
+#define TPM_STS_DATA_EXPECT         0x08U
+#define TPM_STS_SELF_TEST_DONE      0x04U
+#define TPM_STS_RESP_RETRY          0x02U
 
 /* enum tpm_tis_int_flags */
 #define TPM_GLOBAL_INT_ENABLE       0x80000000UL
@@ -68,27 +64,27 @@ enum tpm_tis_status {
 
 #ifdef WOLFTPM_I2C
 /* For I2C only the lower 8-bits of the address are used */
-#define TPM_ACCESS(l)           (TPM_BASE_ADDRESS | 0x0004u | ((l) << 12u))
-#define TPM_INTF_CAPS(l)        (TPM_BASE_ADDRESS | 0x0030u | ((l) << 12u))
-#define TPM_DID_VID(l)          (TPM_BASE_ADDRESS | 0x0048u | ((l) << 12u))
-#define TPM_RID(l)              (TPM_BASE_ADDRESS | 0x004Cu | ((l) << 12u))
-#define TPM_I2C_DEVICE_ADDR(l)  (TPM_BASE_ADDRESS | 0x0038u | ((l) << 12u))
-#define TPM_DATA_CSUM_ENABLE(l) (TPM_BASE_ADDRESS | 0x0040u | ((l) << 12u))
-#define TPM_DATA_CSUM(l)        (TPM_BASE_ADDRESS | 0x0044u | ((l) << 12u))
+#define TPM_ACCESS(l)           (TPM_BASE_ADDRESS | 0x0004u | ((word32)(l) << 12u))
+#define TPM_INTF_CAPS(l)        (TPM_BASE_ADDRESS | 0x0030u | ((word32)(l) << 12u))
+#define TPM_DID_VID(l)          (TPM_BASE_ADDRESS | 0x0048u | ((word32)(l) << 12u))
+#define TPM_RID(l)              (TPM_BASE_ADDRESS | 0x004Cu | ((word32)(l) << 12u))
+#define TPM_I2C_DEVICE_ADDR(l)  (TPM_BASE_ADDRESS | 0x0038u | ((word32)(l) << 12u))
+#define TPM_DATA_CSUM_ENABLE(l) (TPM_BASE_ADDRESS | 0x0040u | ((word32)(l) << 12u))
+#define TPM_DATA_CSUM(l)        (TPM_BASE_ADDRESS | 0x0044u | ((word32)(l) << 12u))
 #else
-#define TPM_ACCESS(l)           (TPM_BASE_ADDRESS | 0x0000u | ((l) << 12u))
-#define TPM_INTF_CAPS(l)        (TPM_BASE_ADDRESS | 0x0014u | ((l) << 12u))
-#define TPM_DID_VID(l)          (TPM_BASE_ADDRESS | 0x0F00u | ((l) << 12u))
-#define TPM_RID(l)              (TPM_BASE_ADDRESS | 0x0F04u | ((l) << 12u))
+#define TPM_ACCESS(l)           (TPM_BASE_ADDRESS | 0x0000u | ((word32)(l) << 12u))
+#define TPM_INTF_CAPS(l)        (TPM_BASE_ADDRESS | 0x0014u | ((word32)(l) << 12u))
+#define TPM_DID_VID(l)          (TPM_BASE_ADDRESS | 0x0F00u | ((word32)(l) << 12u))
+#define TPM_RID(l)              (TPM_BASE_ADDRESS | 0x0F04u | ((word32)(l) << 12u))
 #endif
 
-#define TPM_INT_ENABLE(l)       (TPM_BASE_ADDRESS | 0x0008u | ((l) << 12u))
-#define TPM_INT_VECTOR(l)       (TPM_BASE_ADDRESS | 0x000Cu | ((l) << 12u))
-#define TPM_INT_STATUS(l)       (TPM_BASE_ADDRESS | 0x0010u | ((l) << 12u))
-#define TPM_STS(l)              (TPM_BASE_ADDRESS | 0x0018u | ((l) << 12u))
-#define TPM_BURST_COUNT(l)      (TPM_BASE_ADDRESS | 0x0019u | ((l) << 12u))
-#define TPM_DATA_FIFO(l)        (TPM_BASE_ADDRESS | TPM_TIS_DATA_FIFO_OFFSET | ((l) << 12u))
-#define TPM_XDATA_FIFO(l)       (TPM_BASE_ADDRESS | TPM_TIS_XDATA_FIFO_OFFSET | ((l) << 12u))
+#define TPM_INT_ENABLE(l)       (TPM_BASE_ADDRESS | 0x0008u | ((word32)(l) << 12u))
+#define TPM_INT_VECTOR(l)       (TPM_BASE_ADDRESS | 0x000Cu | ((word32)(l) << 12u))
+#define TPM_INT_STATUS(l)       (TPM_BASE_ADDRESS | 0x0010u | ((word32)(l) << 12u))
+#define TPM_STS(l)              (TPM_BASE_ADDRESS | 0x0018u | ((word32)(l) << 12u))
+#define TPM_BURST_COUNT(l)      (TPM_BASE_ADDRESS | 0x0019u | ((word32)(l) << 12u))
+#define TPM_DATA_FIFO(l)        (TPM_BASE_ADDRESS | TPM_TIS_DATA_FIFO_OFFSET | ((word32)(l) << 12u))
+#define TPM_XDATA_FIFO(l)       (TPM_BASE_ADDRESS | TPM_TIS_XDATA_FIFO_OFFSET | ((word32)(l) << 12u))
 
 
 /* this option enables named semaphore protection on TIS commands for protected
@@ -114,7 +110,9 @@ enum tpm_tis_status {
             struct timespec timeoutTime;
 
             if (gLockCount == 0) {
-                clock_gettime(CLOCK_REALTIME, &timeoutTime);
+                if (clock_gettime(CLOCK_REALTIME, &timeoutTime) != 0) {
+                    return BAD_MUTEX_E;
+                }
                 timeoutTime.tv_sec += TIMEOUT_SECONDS;
 
                 /* open semaphore and create if not found */
@@ -128,7 +126,8 @@ enum tpm_tis_status {
                 }
 
                 /* Try and decrement semaphore */
-                if (sem_timedwait(sem, &timeoutTime) != 0) {
+                ret = sem_timedwait(sem, &timeoutTime);
+                if (ret != 0) {
                 #ifdef DEBUG_WOLFTPM
                     printf("TPM2_TIS_Lock: Semaphore %s timeout! %d\n",
                         SEM_NAME, errno);
@@ -136,7 +135,7 @@ enum tpm_tis_status {
                     ret = WC_TIMEOUT_E;
                 }
 
-                sem_close(sem);
+                (void)sem_close(sem);
             }
             if (ret == 0) {
                 gLockCount++;
@@ -160,8 +159,8 @@ enum tpm_tis_status {
                     return;
                 }
 
-                sem_post(sem); /* increment semaphore */
-                sem_close(sem);
+                (void)sem_post(sem); /* increment semaphore */
+                (void)sem_close(sem);
             }
         }
         #define TPM2_TIS_LOCK()   TPM2_TIS_Lock()
@@ -187,26 +186,32 @@ int TPM2_TIS_Read(TPM2_CTX* ctx, word32 addr, byte* result,
     byte rxBuf[MAX_SPI_FRAMESIZE+TPM_TIS_HEADER_SZ];
 #endif
 
-    if (ctx == NULL || result == NULL || len == 0 || len > MAX_SPI_FRAMESIZE)
+    if (ctx == NULL || result == NULL || len == 0U ||
+            len > (word32)MAX_SPI_FRAMESIZE) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_TIS_LOCK();
-    if (rc != 0)
+    if (rc != 0) {
         return rc;
+    }
 
 #ifdef WOLFTPM_ADV_IO
-    rc = ctx->ioCb(ctx, TPM_TIS_READ, addr, result, len, ctx->userCtx);
+    rc = ctx->ioCb(ctx, (int)TPM_TIS_READ, addr, result, (UINT16)len,
+        ctx->userCtx);
 #else
-    txBuf[0] = TPM_TIS_READ | ((len & 0xFF) - 1);
-    txBuf[1] = (addr>>16) & 0xFF;
-    txBuf[2] = (addr>>8)  & 0xFF;
-    txBuf[3] = (addr)     & 0xFF;
-    XMEMSET(&txBuf[TPM_TIS_HEADER_SZ], 0, sizeof(txBuf) - TPM_TIS_HEADER_SZ);
-    XMEMSET(rxBuf, 0, sizeof(rxBuf));
+    txBuf[0] = (byte)(TPM_TIS_READ | ((len & 0xFFU) - 1U));
+    txBuf[1] = (byte)((addr>>16) & 0xFFU);
+    txBuf[2] = (byte)((addr>>8) & 0xFFU);
+    txBuf[3] = (byte)(addr & 0xFFU);
+    (void)XMEMSET(&txBuf[TPM_TIS_HEADER_SZ], 0,
+        sizeof(txBuf) - (size_t)TPM_TIS_HEADER_SZ);
+    (void)XMEMSET(rxBuf, 0, sizeof(rxBuf));
 
-    rc = ctx->ioCb(ctx, txBuf, rxBuf, len + TPM_TIS_HEADER_SZ, ctx->userCtx);
+    rc = ctx->ioCb(ctx, txBuf, rxBuf, (UINT16)(len + (word32)TPM_TIS_HEADER_SZ),
+        ctx->userCtx);
 
-    XMEMCPY(result, &rxBuf[TPM_TIS_HEADER_SZ], len);
+    (void)XMEMCPY(result, &rxBuf[TPM_TIS_HEADER_SZ], len);
     TPM2_ForceZero(txBuf, sizeof(txBuf));
     TPM2_ForceZero(rxBuf, sizeof(rxBuf));
 #endif
@@ -227,28 +232,33 @@ int TPM2_TIS_Write(TPM2_CTX* ctx, word32 addr, const byte* value,
     byte rxBuf[MAX_SPI_FRAMESIZE+TPM_TIS_HEADER_SZ];
 #endif
 
-    if (ctx == NULL || value == NULL || len == 0 || len > MAX_SPI_FRAMESIZE)
+    if (ctx == NULL || value == NULL || len == 0U ||
+            len > (word32)MAX_SPI_FRAMESIZE) {
         return BAD_FUNC_ARG;
+    }
 
     rc = TPM2_TIS_LOCK();
-    if (rc != 0)
+    if (rc != 0) {
         return rc;
+    }
 
 #ifdef WOLFTPM_ADV_IO
-    rc = ctx->ioCb(ctx, TPM_TIS_WRITE, addr, (byte*)value, len, ctx->userCtx);
+    rc = ctx->ioCb(ctx, (int)TPM_TIS_WRITE, addr, (byte*)value, (UINT16)len,
+        ctx->userCtx);
 #else
-    txBuf[0] = TPM_TIS_WRITE | ((len & 0xFF) - 1);
-    txBuf[1] = (addr>>16) & 0xFF;
-    txBuf[2] = (addr>>8)  & 0xFF;
-    txBuf[3] = (addr)     & 0xFF;
-    XMEMCPY(&txBuf[TPM_TIS_HEADER_SZ], value, len);
-    if (len < MAX_SPI_FRAMESIZE) {
-        XMEMSET(&txBuf[TPM_TIS_HEADER_SZ + len], 0,
-            sizeof(txBuf) - TPM_TIS_HEADER_SZ - len);
+    txBuf[0] = (byte)(TPM_TIS_WRITE | ((len & 0xFFU) - 1U));
+    txBuf[1] = (byte)((addr>>16) & 0xFFU);
+    txBuf[2] = (byte)((addr>>8) & 0xFFU);
+    txBuf[3] = (byte)(addr & 0xFFU);
+    (void)XMEMCPY(&txBuf[TPM_TIS_HEADER_SZ], value, len);
+    if (len < (word32)MAX_SPI_FRAMESIZE) {
+        (void)XMEMSET(&txBuf[(word32)TPM_TIS_HEADER_SZ + len], 0,
+            sizeof(txBuf) - (size_t)TPM_TIS_HEADER_SZ - (size_t)len);
     }
-    XMEMSET(rxBuf, 0, sizeof(rxBuf));
+    (void)XMEMSET(rxBuf, 0, sizeof(rxBuf));
 
-    rc = ctx->ioCb(ctx, txBuf, rxBuf, len + TPM_TIS_HEADER_SZ, ctx->userCtx);
+    rc = ctx->ioCb(ctx, txBuf, rxBuf, (UINT16)(len + (word32)TPM_TIS_HEADER_SZ),
+        ctx->userCtx);
     TPM2_ForceZero(txBuf, sizeof(txBuf));
     TPM2_ForceZero(rxBuf, sizeof(rxBuf));
 #endif
@@ -266,25 +276,30 @@ int TPM2_TIS_StartupWait(TPM2_CTX* ctx, int timeout)
     byte access = 0;
 
     do {
-        rc = TPM2_TIS_Read(ctx, TPM_ACCESS(0), &access, sizeof(access));
+        rc = TPM2_TIS_Read(ctx, TPM_ACCESS(0), &access, (word32)sizeof(access));
         /* if chip isn't present MISO will be high and return 0xFF */
-        if (rc == TPM_RC_SUCCESS && (access & TPM_ACCESS_VALID) &&
+        if (rc == TPM_RC_SUCCESS && ((access & TPM_ACCESS_VALID) != 0U) &&
                 (access != TPM_TIS_ACCESS_INVALID)) {
             return TPM_RC_SUCCESS;
         }
         XTPM_WAIT();
-    } while (rc == TPM_RC_SUCCESS && --timeout > 0);
+        if (rc == TPM_RC_SUCCESS) {
+            timeout--;
+        }
+    } while (rc == TPM_RC_SUCCESS && timeout > 0);
 #ifdef WOLFTPM_DEBUG_TIMEOUT
     printf("TIS_StartupWait: Timeout %d\n", TPM_TIMEOUT_TRIES - timeout);
 #endif
-    if (timeout <= 0)
+    if (timeout <= 0) {
         return TPM_RC_TIMEOUT;
+    }
     return rc;
 }
 
 int TPM2_TIS_CheckLocality(TPM2_CTX* ctx, int locality, byte* access)
 {
-    return TPM2_TIS_Read(ctx, TPM_ACCESS(locality), access, sizeof(*access));
+    return TPM2_TIS_Read(ctx, TPM_ACCESS(locality), access,
+        (word32)sizeof(*access));
 }
 
 static int TPM2_TIS_CheckLocalityAccessValid(TPM2_CTX* ctx, int locality,
@@ -309,28 +324,35 @@ int TPM2_TIS_RequestLocalityEx(TPM2_CTX* ctx, int locality, int timeout)
     rc = TPM2_TIS_CheckLocality(ctx, locality, &access);
     if (rc == TPM_RC_SUCCESS) {
         rc = TPM2_TIS_CheckLocalityAccessValid(ctx, locality, access);
-        if (rc >= 0)
+        if (rc >= 0) {
             return rc;
+        }
     }
 
     access = TPM_ACCESS_REQUEST_USE;
-    rc = TPM2_TIS_Write(ctx, TPM_ACCESS(locality), &access, sizeof(access));
+    rc = TPM2_TIS_Write(ctx, TPM_ACCESS(locality), &access,
+        (word32)sizeof(access));
     if (rc == TPM_RC_SUCCESS) {
         do {
             access = 0;
             rc = TPM2_TIS_CheckLocality(ctx, locality, &access);
             if (rc == TPM_RC_SUCCESS) {
                 rc = TPM2_TIS_CheckLocalityAccessValid(ctx, locality, access);
-                if (rc >= 0)
+                if (rc >= 0) {
                     return rc;
+                }
             }
             XTPM_WAIT();
-        } while (rc < 0 && --timeout > 0);
+            if (rc < 0) {
+                timeout--;
+            }
+        } while (rc < 0 && timeout > 0);
 #ifdef WOLFTPM_DEBUG_TIMEOUT
         printf("TIS_RequestLocality: Timeout %d\n", TPM_TIMEOUT_TRIES - timeout);
 #endif
-        if (timeout <= 0)
+        if (timeout <= 0) {
             return TPM_RC_TIMEOUT;
+        }
     }
 
     return rc;
@@ -348,7 +370,7 @@ int TPM2_TIS_RequestLocality(TPM2_CTX* ctx, int timeout)
      * the default locality is not active, release any other active one so it
      * can be granted instead of spinning to timeout. */
     if (TPM2_TIS_CheckLocality(ctx, locality, &access) == TPM_RC_SUCCESS &&
-            (access & TPM_ACCESS_ACTIVE_LOCALITY) == 0) {
+            (access & TPM_ACCESS_ACTIVE_LOCALITY) == 0U) {
         for (l = 0; l <= WOLFTPM_LOCALITY_MAX; l++) {
             if (l == locality) {
                 continue;
@@ -356,7 +378,7 @@ int TPM2_TIS_RequestLocality(TPM2_CTX* ctx, int timeout)
             access = 0;
             if (TPM2_TIS_CheckLocality(ctx, l, &access) == TPM_RC_SUCCESS &&
                     access != TPM_TIS_ACCESS_INVALID &&
-                    (access & TPM_ACCESS_ACTIVE_LOCALITY)) {
+                    ((access & TPM_ACCESS_ACTIVE_LOCALITY) != 0U)) {
                 (void)TPM2_TIS_ReleaseLocality(ctx, l);
             }
         }
@@ -366,8 +388,9 @@ int TPM2_TIS_RequestLocality(TPM2_CTX* ctx, int timeout)
     rc = TPM2_TIS_RequestLocalityEx(ctx, locality, timeout);
     /* RequestLocalityEx returns the granted locality (0-4) on success; status
      * callers expect TPM_RC_SUCCESS, so map any granted locality onto it. */
-    if (rc >= 0 && rc <= WOLFTPM_LOCALITY_MAX)
+    if (rc >= 0 && rc <= WOLFTPM_LOCALITY_MAX) {
         rc = TPM_RC_SUCCESS;
+    }
     return rc;
 }
 
@@ -376,7 +399,8 @@ int TPM2_TIS_ReleaseLocality(TPM2_CTX* ctx, int locality)
     /* Relinquish the locality by writing the active locality bit. The TPM
      * clears its active locality so another locality can be requested. */
     byte access = TPM_ACCESS_ACTIVE_LOCALITY;
-    return TPM2_TIS_Write(ctx, TPM_ACCESS(locality), &access, sizeof(access));
+    return TPM2_TIS_Write(ctx, TPM_ACCESS(locality), &access,
+        (word32)sizeof(access));
 }
 
 int TPM2_TIS_GetInfo(TPM2_CTX* ctx)
@@ -385,18 +409,20 @@ int TPM2_TIS_GetInfo(TPM2_CTX* ctx)
     word32 reg;
 
     rc = TPM2_TIS_Read(ctx, TPM_INTF_CAPS(ctx->locality), (byte*)&reg,
-        sizeof(reg));
-    if (rc != TPM_RC_SUCCESS)
+        (word32)sizeof(reg));
+    if (rc != TPM_RC_SUCCESS) {
         return rc;
+    }
 #ifdef BIG_ENDIAN_ORDER
     reg = ByteReverseWord32(reg);
 #endif
     ctx->caps = reg;
 
     rc = TPM2_TIS_Read(ctx, TPM_DID_VID(ctx->locality), (byte*)&reg,
-        sizeof(reg));
-    if (rc != TPM_RC_SUCCESS)
+        (word32)sizeof(reg));
+    if (rc != TPM_RC_SUCCESS) {
         return rc;
+    }
 #ifdef BIG_ENDIAN_ORDER
     reg = ByteReverseWord32(reg);
 #endif
@@ -404,12 +430,13 @@ int TPM2_TIS_GetInfo(TPM2_CTX* ctx)
 
     reg = 0;
     rc = TPM2_TIS_Read(ctx, TPM_RID(ctx->locality), (byte*)&reg, 1);
-    if (rc != TPM_RC_SUCCESS)
+    if (rc != TPM_RC_SUCCESS) {
         return rc;
+    }
 #ifdef BIG_ENDIAN_ORDER
     reg = ByteReverseWord32(reg);
 #endif
-    ctx->rid = reg;
+    ctx->rid = (byte)reg;
 
     return TPM_RC_SUCCESS;
 }
@@ -417,7 +444,7 @@ int TPM2_TIS_GetInfo(TPM2_CTX* ctx)
 int TPM2_TIS_Status(TPM2_CTX* ctx, byte* status)
 {
     return TPM2_TIS_Read(ctx, TPM_STS(ctx->locality), status,
-        sizeof(*status));
+        (word32)sizeof(*status));
 }
 
 /* Budget for the wait loops below. An iteration count makes the real timeout
@@ -440,7 +467,7 @@ typedef struct TPM2_TIS_TIMEOUT {
 
 static void TPM2_TIS_TimeoutStart(TPM2_TIS_TIMEOUT* to)
 {
-    XMEMSET(to, 0, sizeof(*to));
+    (void)XMEMSET(to, 0, sizeof(*to));
     to->tries = TPM_TIMEOUT_TRIES;
 #ifdef WOLFTPM_HAVE_MONOTONIC_MS
     /* A zero tick is a real timestamp (boot, or the word32 wrapping through
@@ -475,8 +502,11 @@ static int TPM2_TIS_TimeoutExpired(TPM2_TIS_TIMEOUT* to)
         elapsed = (word32)(now - to->start);
     #endif
     }
-    else if (elapsed >= TPM_TIMEOUT_MS) {
+    else if (elapsed >= (word32)TPM_TIMEOUT_MS) {
         return 1;
+    }
+    else {
+        /* nothing to do */
     }
 
     /* A clock that stops advancing - at startup or part way through - would
@@ -543,33 +573,37 @@ int TPM2_TIS_WaitForStatus(TPM2_CTX* ctx, byte status, byte status_mask)
     TPM2_TIS_TimeoutStart(&to);
     do {
         rc = TPM2_TIS_Status(ctx, &reg);
-        if (rc == TPM_RC_SUCCESS && (reg & status) == status_mask)
+        if (rc == TPM_RC_SUCCESS && (reg & status) == status_mask) {
             break;
+        }
         XTPM_WAIT();
         expired = TPM2_TIS_TimeoutExpired(&to);
-    } while (rc == TPM_RC_SUCCESS && !expired);
+    } while (rc == TPM_RC_SUCCESS && expired == 0);
     TPM2_TIS_TimeoutDone(&to);
 #ifdef WOLFTPM_DEBUG_TIMEOUT
     printf("TIS_WaitForStatus: spent %u\n",
         (unsigned int)TPM2_TIS_TimeoutSpent(&to));
 #endif
-    if (expired)
+    if (expired != 0) {
         return TPM_RC_TIMEOUT;
+    }
     return rc;
 }
 
 int TPM2_TIS_Ready(TPM2_CTX* ctx)
 {
     byte status = TPM_STS_COMMAND_READY;
-    return TPM2_TIS_Write(ctx, TPM_STS(ctx->locality), &status, sizeof(status));
+    return TPM2_TIS_Write(ctx, TPM_STS(ctx->locality), &status,
+        (word32)sizeof(status));
 }
 
 int TPM2_TIS_GetBurstCount(TPM2_CTX* ctx, word16* burstCount)
 {
     int rc = TPM_RC_SUCCESS;
 
-    if (burstCount == NULL)
+    if (burstCount == NULL) {
         return BAD_FUNC_ARG;
+    }
 
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
     if (TPM2_GetVendorID() == TPM_VENDOR_STM) {
@@ -586,15 +620,16 @@ int TPM2_TIS_GetBurstCount(TPM2_CTX* ctx, word16* burstCount)
         *burstCount = 0;
         do {
             rc = TPM2_TIS_Read(ctx, TPM_BURST_COUNT(ctx->locality),
-                (byte*)burstCount, sizeof(*burstCount));
+                (byte*)burstCount, (word32)sizeof(*burstCount));
         #ifdef BIG_ENDIAN_ORDER
             *burstCount = ByteReverseWord16(*burstCount);
         #endif
-            if (rc == TPM_RC_SUCCESS && *burstCount > 0)
+            if (rc == TPM_RC_SUCCESS && *burstCount > 0U) {
                 break;
+            }
             XTPM_WAIT();
             expired = TPM2_TIS_TimeoutExpired(&to);
-        } while (rc == TPM_RC_SUCCESS && !expired);
+        } while (rc == TPM_RC_SUCCESS && expired == 0);
         TPM2_TIS_TimeoutDone(&to);
 
     #ifdef WOLFTPM_DEBUG_TIMEOUT
@@ -602,11 +637,13 @@ int TPM2_TIS_GetBurstCount(TPM2_CTX* ctx, word16* burstCount)
             (unsigned int)TPM2_TIS_TimeoutSpent(&to));
     #endif
 
-        if (*burstCount > MAX_SPI_FRAMESIZE)
+        if (*burstCount > (word16)MAX_SPI_FRAMESIZE) {
             *burstCount = MAX_SPI_FRAMESIZE;
+        }
 
-        if (expired)
+        if (expired != 0) {
             return TPM_RC_TIMEOUT;
+        }
     }
 
     return rc;
@@ -631,13 +668,14 @@ int TPM2_TIS_ValidateRspSz(int rspSz, int packetSize)
 int TPM2_TIS_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 {
     int rc;
-    int xferSz, pos, rspSz;
+    int xferSz = 0, pos, rspSz;
     byte access, status = 0;
-    word16 burstCount;
+    word16 burstCount = 0;
 
     rc = TPM2_TIS_LOCK();
-    if (rc != 0)
+    if (rc != 0) {
         return rc;
+    }
 
 #ifdef WOLFTPM_DEBUG_VERBOSE
     printf("Command: %d\n", packet->pos);
@@ -646,131 +684,119 @@ int TPM2_TIS_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 
     /* Make sure TPM is ready for command */
     rc = TPM2_TIS_Status(ctx, &status);
-    if (rc != TPM_RC_SUCCESS)
-        goto exit;
-    if ((status & TPM_STS_COMMAND_READY) == 0) {
+    if (rc == TPM_RC_SUCCESS && (status & TPM_STS_COMMAND_READY) == 0U) {
         /* Tell TPM chip to expect a command */
         rc = TPM2_TIS_Ready(ctx);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
-
-        /* Wait for command ready (TPM_STS_COMMAND_READY = 1) */
-        rc = TPM2_TIS_WaitForStatus(ctx, TPM_STS_COMMAND_READY,
-                                         TPM_STS_COMMAND_READY);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
+        if (rc == TPM_RC_SUCCESS) {
+            /* Wait for command ready (TPM_STS_COMMAND_READY = 1) */
+            rc = TPM2_TIS_WaitForStatus(ctx, TPM_STS_COMMAND_READY,
+                                             TPM_STS_COMMAND_READY);
+        }
     }
 
     /* Write Command */
     pos = 0;
-    while (pos < packet->pos) {
+    while (rc == TPM_RC_SUCCESS && pos < packet->pos) {
         rc = TPM2_TIS_GetBurstCount(ctx, &burstCount);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
+        if (rc == TPM_RC_SUCCESS) {
+            xferSz = packet->pos - pos;
+            if (xferSz > (int)burstCount) {
+                xferSz = (int)burstCount;
+            }
 
-        xferSz = packet->pos - pos;
-        if (xferSz > burstCount)
-            xferSz = burstCount;
+            rc = TPM2_TIS_Write(ctx, TPM_DATA_FIFO(ctx->locality),
+                &packet->buf[pos], (word32)xferSz);
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            pos += xferSz;
 
-        rc = TPM2_TIS_Write(ctx, TPM_DATA_FIFO(ctx->locality), &packet->buf[pos],
-                               xferSz);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
-        pos += xferSz;
-
-        if (pos < packet->pos) {
-            /* Wait for expect more data (TPM_STS_DATA_EXPECT = 1) */
-            rc = TPM2_TIS_WaitForStatus(ctx, TPM_STS_DATA_EXPECT,
-                                             TPM_STS_DATA_EXPECT);
-            if (rc != TPM_RC_SUCCESS) {
+            if (pos < packet->pos) {
+                /* Wait for expect more data (TPM_STS_DATA_EXPECT = 1) */
+                rc = TPM2_TIS_WaitForStatus(ctx, TPM_STS_DATA_EXPECT,
+                                                 TPM_STS_DATA_EXPECT);
             #ifdef DEBUG_WOLFTPM
-                printf("TPM2_TIS_SendCommand write expected more data!\n");
+                if (rc != TPM_RC_SUCCESS) {
+                    printf("TPM2_TIS_SendCommand write expected more data!\n");
+                }
             #endif
-                goto exit;
             }
         }
     }
 
 #if defined(WOLFTPM_ST33) || defined(WOLFTPM_AUTODETECT)
-    if (TPM2_GetVendorID() != TPM_VENDOR_STM)
+    if (rc == TPM_RC_SUCCESS && TPM2_GetVendorID() != TPM_VENDOR_STM)
+#else
+    if (rc == TPM_RC_SUCCESS)
 #endif
     {
         /* Wait for TPM_STS_DATA_EXPECT = 0 and TPM_STS_VALID = 1 */
         rc = TPM2_TIS_WaitForStatus(ctx, TPM_STS_DATA_EXPECT | TPM_STS_VALID,
                                         TPM_STS_VALID);
+    #ifdef DEBUG_WOLFTPM
         if (rc != TPM_RC_SUCCESS) {
-        #ifdef DEBUG_WOLFTPM
             printf("TPM2_TIS_SendCommand status valid timeout!\n");
-        #endif
-            goto exit;
         }
+    #endif
     }
 
-    /* Execute Command */
-    access = TPM_STS_GO;
-    rc = TPM2_TIS_Write(ctx, TPM_STS(ctx->locality), &access,
-                           sizeof(access));
-    if (rc != TPM_RC_SUCCESS)
-        goto exit;
+    if (rc == TPM_RC_SUCCESS) {
+        /* Execute Command */
+        access = TPM_STS_GO;
+        rc = TPM2_TIS_Write(ctx, TPM_STS(ctx->locality), &access,
+                               (word32)sizeof(access));
+    }
 
     /* Read response */
     pos = 0;
     rspSz = TPM2_HEADER_SIZE; /* Read at least TPM header */
-    while (pos < rspSz) {
+    while (rc == TPM_RC_SUCCESS && pos < rspSz) {
         /* Wait for data to be available (TPM_STS_DATA_AVAIL = 1) */
         rc = TPM2_TIS_WaitForStatus(ctx, TPM_STS_DATA_AVAIL,
                                          TPM_STS_DATA_AVAIL);
+    #ifdef DEBUG_WOLFTPM
         if (rc != TPM_RC_SUCCESS) {
-        #ifdef DEBUG_WOLFTPM
             printf("TPM2_TIS_SendCommand read no data available!\n");
-        #endif
-            goto exit;
         }
+    #endif
+        if (rc == TPM_RC_SUCCESS) {
+            rc = TPM2_TIS_GetBurstCount(ctx, &burstCount);
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            xferSz = rspSz - pos;
+            if (xferSz > (int)burstCount) {
+                xferSz = (int)burstCount;
+            }
 
-        rc = TPM2_TIS_GetBurstCount(ctx, &burstCount);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
+            rc = TPM2_TIS_Read(ctx, TPM_DATA_FIFO(ctx->locality),
+                &packet->buf[pos], (word32)xferSz);
+        }
+        if (rc == TPM_RC_SUCCESS) {
+            pos += xferSz;
 
-        xferSz = rspSz - pos;
-        if (xferSz > burstCount)
-            xferSz = burstCount;
+            /* Get real response size */
+            if (pos == TPM2_HEADER_SIZE) {
+                /* Extract size from header */
+                UINT32 tmpSz;
+                (void)XMEMCPY(&tmpSz, &packet->buf[2], sizeof(UINT32));
+                rspSz = (int)TPM2_Packet_SwapU32(tmpSz);
 
-        rc = TPM2_TIS_Read(ctx, TPM_DATA_FIFO(ctx->locality), &packet->buf[pos],
-                              xferSz);
-        if (rc != TPM_RC_SUCCESS)
-            goto exit;
-
-        pos += xferSz;
-
-        /* Get real response size */
-        if (pos == TPM2_HEADER_SIZE) {
-            /* Extract size from header */
-            UINT32 tmpSz;
-            XMEMCPY(&tmpSz, &packet->buf[2], sizeof(UINT32));
-            rspSz = TPM2_Packet_SwapU32(tmpSz);
-
-            /* safety check for stuck FFFF case */
-            rc = TPM2_TIS_ValidateRspSz(rspSz, packet->size);
-            if (rc != TPM_RC_SUCCESS) {
-                goto exit;
+                /* safety check for stuck FFFF case */
+                rc = TPM2_TIS_ValidateRspSz(rspSz, packet->size);
             }
         }
     }
 
 #ifdef WOLFTPM_DEBUG_VERBOSE
-    if (rspSz > 0) {
+    if (rc == TPM_RC_SUCCESS && rspSz > 0) {
         printf("Response: %d\n", rspSz);
         TPM2_PrintBin(packet->buf, rspSz);
     }
 #endif
 
-    rc = TPM_RC_SUCCESS;
-
-exit:
-
     /* Tell TPM we are done */
-    if (rc == TPM_RC_SUCCESS)
+    if (rc == TPM_RC_SUCCESS) {
         rc = TPM2_TIS_Ready(ctx);
+    }
 
     TPM2_TIS_UNLOCK();
 

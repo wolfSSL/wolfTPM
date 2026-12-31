@@ -112,7 +112,7 @@ int TPM2_LINUX_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 #endif
 
 #ifndef TPM2_LINUX_DEV_POLL_TIMEOUT
-#define TPM2_LINUX_DEV_POLL_TIMEOUT -1 /* Infinite time for poll events */
+#define TPM2_LINUX_DEV_POLL_TIMEOUT (-1) /* Infinite time for poll events */
 #endif
 
 /* Open a TPM device node that exec'd child processes do not inherit */
@@ -128,9 +128,12 @@ static int TPM2_LINUX_OpenDev(const char* devPath)
     fd = open(devPath, O_RDWR | O_NONBLOCK);
     if (fd >= 0) {
         fdFlags = fcntl(fd, F_GETFD);
-        if (fdFlags < 0 || fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) < 0) {
+        if (fdFlags >= 0) {
+            fdFlags = fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC);
+        }
+        if (fdFlags < 0) {
             savedErrno = errno;
-            close(fd);
+            (void)close(fd);
             errno = savedErrno;
             fd = -1;
         }
@@ -167,28 +170,31 @@ int TPM2_LINUX_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 
     if (ctx->fd < 0) {
         ctx->fd = TPM2_LINUX_OpenDev(TPM2_LINUX_DEV);
-        if (ctx->fd < 0)
+        if (ctx->fd < 0) {
             errPrimary = errno;
+        }
 #ifdef TPM2_LINUX_DEV_FALLBACK
         if (ctx->fd < 0) {
         #ifdef DEBUG_WOLFTPM
             devName = TPM2_LINUX_DEV_FALLBACK;
         #endif
             ctx->fd = TPM2_LINUX_OpenDev(TPM2_LINUX_DEV_FALLBACK);
-            if (ctx->fd < 0)
+            if (ctx->fd < 0) {
                 errFallback = errno;
+            }
         }
 #endif
     }
     if (ctx->fd >= 0) {
         /* Send the TPM command */
-        if (write(ctx->fd, packet->buf, packet->pos) == packet->pos) {
+        if (write(ctx->fd, packet->buf, (size_t)packet->pos) == packet->pos) {
             fds.fd = ctx->fd;
             fds.events = POLLIN;
             /* Wait for response to be available */
-            rc_poll = poll(&fds, nfds, TPM2_LINUX_DEV_POLL_TIMEOUT);
-            if (rc_poll > 0 && (fds.revents & POLLIN)) {
-                ssize_t ret = read(ctx->fd, packet->buf, packet->size);
+            rc_poll = poll(&fds, (nfds_t)nfds, TPM2_LINUX_DEV_POLL_TIMEOUT);
+            if (rc_poll > 0 && ((word16)fds.revents & (word16)POLLIN) != 0U) {
+                ssize_t ret = read(ctx->fd, packet->buf,
+                    (size_t)packet->size);
                 /* The caller parses the TPM_Packet for correctness */
                 if (ret >= TPM2_HEADER_SIZE) {
                     /* Enough bytes for a TPM response */
@@ -227,12 +233,12 @@ int TPM2_LINUX_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
         }
     }
     else if (ctx->fd == -1 && errPrimary == EACCES) {
-        printf("Permission denied on %s\n"
+        (void)printf("Permission denied on %s\n"
             "Use sudo or add tss group to user.\n", TPM2_LINUX_DEV);
     }
 #ifdef TPM2_LINUX_DEV_FALLBACK
     else if (ctx->fd == -1 && errFallback == EACCES) {
-        printf("Permission denied on %s\n"
+        (void)printf("Permission denied on %s\n"
             "Use sudo or add tss group to user.\n", TPM2_LINUX_DEV_FALLBACK);
     }
 #endif
@@ -300,13 +306,13 @@ int TPM2_LINUX_TryOpen(TPM2_CTX* ctx)
      * permissions problem into a misleading "device absent". The nodes can
      * differ in owner/group, so name the one that was actually refused. */
     if (errPrimary == EACCES) {
-        printf("Permission denied on %s\n"
+        (void)printf("Permission denied on %s\n"
             "Use sudo or add tss group to user.\n", TPM2_LINUX_DEV);
         return TPM_RC_FAILURE;
     }
 #ifdef TPM2_LINUX_DEV_FALLBACK
     if (errFallback == EACCES) {
-        printf("Permission denied on %s\n"
+        (void)printf("Permission denied on %s\n"
             "Use sudo or add tss group to user.\n", TPM2_LINUX_DEV_FALLBACK);
         return TPM_RC_FAILURE;
     }
@@ -318,8 +324,9 @@ int TPM2_LINUX_TryOpen(TPM2_CTX* ctx)
 
 int TPM2_LINUX_AUTODETECT_SendCommand(TPM2_CTX* ctx, TPM2_Packet* packet)
 {
-    if (ctx->fd >= 0)
+    if (ctx->fd >= 0) {
         return TPM2_LINUX_SendCommand(ctx, packet);
+    }
     return TPM2_TIS_SendCommand(ctx, packet);
 }
 #endif /* WOLFTPM_LINUX_DEV_AUTODETECT */

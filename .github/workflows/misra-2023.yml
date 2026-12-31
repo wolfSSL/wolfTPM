@@ -1,0 +1,70 @@
+name: MISRA C 2023
+
+# Strict GCC warnings and clang-tidy, for the ground MISRA C:2023 adds that the
+# 2012 job does not cover. See docs/misra-compliance.md.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '**' ]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  misra:
+    name: MISRA C 2023 (GCC, clang-tidy)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/wolfssl/wolfcose-ci@sha256:c073c7afb4cd3f296b8c1a305db2f718530b7a8aca899482629aee3a5cf8bfbc
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    env:
+      WOLFSSL_PREFIX: /tmp/wolfssl-install
+    steps:
+      - name: Checkout wolfTPM
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Setup wolfSSL
+        uses: ./.github/actions/setup-wolfssl
+        with:
+          ref: v5.9.6-stable
+          configure-flags: >-
+            --enable-wolftpm --enable-pkcallbacks --enable-keygen
+            --enable-certgen --enable-certreq --enable-certext --enable-aescfb
+            --enable-cryptocb --enable-sha384 --enable-sha512 --enable-hkdf
+            --enable-ecc --enable-mldsa --enable-mlkem --enable-experimental
+          cflags: -DWC_RSA_NO_PADDING
+          prefix: /tmp/wolfssl-install
+
+      - name: Run the strict warning check
+        run: |
+          set -o pipefail
+          scripts/misra/run.sh 2023 | tee misra-summary.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo '## MISRA C 2023'; echo '```'
+            tail -n 50 misra-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: misra-2023-reports
+          path: |
+            misra-out/gcc-*.txt
+            misra-out/tidy-*.txt

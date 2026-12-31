@@ -93,7 +93,7 @@ static int wolfTPM2_SPDM_TisIoCb(
     byte ioBuf[MAX_RESPONSE_SIZE];
     TPM2_Packet packet;
     int rc;
-    UINT32 rspSz;
+    UINT32 rspSz = 0;
 
     (void)spdmCtx;
 
@@ -106,7 +106,7 @@ static int wolfTPM2_SPDM_TisIoCb(
     }
 
     /* Set up packet with TX data */
-    XMEMCPY(ioBuf, txBuf, txSz);
+    (void)XMEMCPY(ioBuf, txBuf, txSz);
     packet.buf = ioBuf;
     packet.pos = (int)txSz;
     packet.size = (int)sizeof(ioBuf);
@@ -122,16 +122,17 @@ static int wolfTPM2_SPDM_TisIoCb(
         /* Extract response size from header bytes [2..5] (big-endian).
          * Both TPM headers and TCG SPDM binding headers store the total
          * message size at this offset in the same format. */
-        XMEMCPY(&rspSz, &ioBuf[2], sizeof(UINT32));
+        (void)XMEMCPY(&rspSz, &ioBuf[2], sizeof(UINT32));
         rspSz = TPM2_Packet_SwapU32(rspSz);
 
-        if (wolfTPM2_SPDM_ValidateRspSz(rspSz, *rxSz, sizeof(ioBuf)) != 0) {
+        if (wolfTPM2_SPDM_ValidateRspSz(rspSz, *rxSz,
+                (word32)sizeof(ioBuf)) != 0) {
             rc = -1;
         }
     }
 
     if (rc == TPM_RC_SUCCESS) {
-        XMEMCPY(rxBuf, ioBuf, rspSz);
+        (void)XMEMCPY(rxBuf, ioBuf, rspSz);
         *rxSz = rspSz;
     }
 
@@ -151,7 +152,7 @@ static int wolfTPM2_SPDM_SwtpmIoCb(
     TPM2_CTX* tpmCtx = (TPM2_CTX*)userCtx;
     byte ioBuf[MAX_RESPONSE_SIZE];
     TPM2_Packet packet;
-    word32 rspSz;
+    word32 rspSz = 0;
     int rc;
 
     (void)spdmCtx;
@@ -163,7 +164,7 @@ static int wolfTPM2_SPDM_SwtpmIoCb(
         return -1;
     }
 
-    XMEMCPY(ioBuf, txBuf, txSz);
+    (void)XMEMCPY(ioBuf, txBuf, txSz);
     packet.buf = ioBuf;
     packet.pos = (int)txSz;
     packet.size = (int)sizeof(ioBuf);
@@ -176,20 +177,23 @@ static int wolfTPM2_SPDM_SwtpmIoCb(
 
         /* TCG SPDM Binding header and TPM2 header both carry total size at
          * bytes [2..5] big-endian. */
-        XMEMCPY(&rspSz, &ioBuf[2], sizeof(word32));
+        (void)XMEMCPY(&rspSz, &ioBuf[2], sizeof(word32));
         rspSz = TPM2_Packet_SwapU32(rspSz);
 
-        if (rspSz < TPM2_HEADER_SIZE) {
+        if (rspSz < (word32)TPM2_HEADER_SIZE) {
             rc = -1;
         }
         else if (wolfTPM2_SPDM_ValidateRspSz(rspSz, *rxSz,
-                sizeof(ioBuf)) != 0) {
+                (word32)sizeof(ioBuf)) != 0) {
             rc = -1;
+        }
+        else {
+            /* nothing to do */
         }
     }
 
     if (rc == TPM_RC_SUCCESS) {
-        XMEMCPY(rxBuf, ioBuf, rspSz);
+        (void)XMEMCPY(rxBuf, ioBuf, rspSz);
         *rxSz = rspSz;
     }
 
@@ -215,7 +219,7 @@ int wolfTPM2_SPDM_InitCtx(
     }
 
     /* Zero initialize context */
-    XMEMSET(ctx, 0, sizeof(WOLFTPM2_SPDM_CTX));
+    (void)XMEMSET(ctx, 0, sizeof(WOLFTPM2_SPDM_CTX));
 
 #ifdef WOLFTPM_SMALL_STACK
     /* Heap path: allocate and initialize via wolfSPDM_New() */
@@ -319,7 +323,9 @@ int wolfTPM2_SPDM_SecuredExchange(
 
         /* Wrap TPM command in SPDM VENDOR_DEFINED_REQUEST("TPM2_CMD") */
         ver = wolfSPDM_GetNegotiatedVersion(ctx->spdmCtx);
-        if (ver == 0) ver = SPDM_VERSION_13;
+        if (ver == 0U) {
+            ver = SPDM_VERSION_13;
+        }
         vdMsgSz = wolfSPDM_BuildVendorDefined(ver,
             WOLFSPDM_VDCODE_TPM2_CMD,
             cmdPlain, cmdSz, vdMsg, WOLFSPDM_MAX_MSG_SIZE);
@@ -345,7 +351,7 @@ int wolfTPM2_SPDM_SecuredExchange(
         }
 
         /* Verify response is for our TPM2_CMD request */
-        if (rc == 0 && XMEMCMP(rspVdCode, WOLFSPDM_VDCODE_TPM2_CMD,
+        if (rc == 0 && XSTRNCMP(rspVdCode, WOLFSPDM_VDCODE_TPM2_CMD,
                      WOLFSPDM_VDCODE_LEN) != 0) {
             rc = WOLFSPDM_E_PEER_ERROR;
         }
@@ -380,7 +386,7 @@ int wolfTPM2_SPDM_SetTisIO(WOLFTPM2_SPDM_CTX* ctx)
 
     /* Vendor connect wrappers attach a default transport. Preserve an
      * application-supplied callback (including in-process responder I/O). */
-    if (wolfSPDM_HasIO(ctx->spdmCtx)) {
+    if (wolfSPDM_HasIO(ctx->spdmCtx) != 0) {
         return TPM_RC_SUCCESS;
     }
 
@@ -409,7 +415,7 @@ int wolfTPM2_SPDM_Enable(WOLFTPM2_SPDM_CTX* ctx)
     }
 
     /* Get current NTC2 configuration */
-    XMEMSET(&getConfigOut, 0, sizeof(getConfigOut));
+    (void)XMEMSET(&getConfigOut, 0, sizeof(getConfigOut));
     rc = TPM2_NTC2_GetConfig(&getConfigOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
@@ -419,7 +425,7 @@ int wolfTPM2_SPDM_Enable(WOLFTPM2_SPDM_CTX* ctx)
     }
 
     /* Check if SPDM is already enabled (bit 1 of Cfg_H, 0 = enabled) */
-    if ((getConfigOut.preConfig.Cfg_H & NTC2_CFG_H_SPDM_DISABLE) == 0) {
+    if ((getConfigOut.preConfig.Cfg_H & NTC2_CFG_H_SPDM_DISABLE) == 0U) {
     #ifdef DEBUG_WOLFTPM
         printf("SPDM already enabled on TPM\n");
     #endif
@@ -428,10 +434,10 @@ int wolfTPM2_SPDM_Enable(WOLFTPM2_SPDM_CTX* ctx)
 
 
     /* Set SPDM capability bit (clear bit 1 to enable) */
-    XMEMSET(&preConfigIn, 0, sizeof(preConfigIn));
+    (void)XMEMSET(&preConfigIn, 0, sizeof(preConfigIn));
     preConfigIn.authHandle = TPM_RH_PLATFORM;
     preConfigIn.preConfig = getConfigOut.preConfig;
-    preConfigIn.preConfig.Cfg_H &= ~NTC2_CFG_H_SPDM_DISABLE;
+    preConfigIn.preConfig.Cfg_H &= (BYTE)~NTC2_CFG_H_SPDM_DISABLE;
 
     rc = TPM2_NTC2_PreConfig(&preConfigIn);
     if (rc != TPM_RC_SUCCESS) {
@@ -459,7 +465,7 @@ int wolfTPM2_SPDM_Disable(WOLFTPM2_SPDM_CTX* ctx)
     }
 
     /* Get current NTC2 configuration */
-    XMEMSET(&getConfigOut, 0, sizeof(getConfigOut));
+    (void)XMEMSET(&getConfigOut, 0, sizeof(getConfigOut));
     rc = TPM2_NTC2_GetConfig(&getConfigOut);
     if (rc != TPM_RC_SUCCESS) {
     #ifdef DEBUG_WOLFTPM
@@ -469,7 +475,7 @@ int wolfTPM2_SPDM_Disable(WOLFTPM2_SPDM_CTX* ctx)
     }
 
     /* Check if SPDM is already disabled (bit 1 of Cfg_H, 1 = disabled) */
-    if ((getConfigOut.preConfig.Cfg_H & NTC2_CFG_H_SPDM_DISABLE) != 0) {
+    if ((getConfigOut.preConfig.Cfg_H & NTC2_CFG_H_SPDM_DISABLE) != 0U) {
     #ifdef DEBUG_WOLFTPM
         printf("SPDM already disabled on TPM\n");
     #endif
@@ -478,7 +484,7 @@ int wolfTPM2_SPDM_Disable(WOLFTPM2_SPDM_CTX* ctx)
 
 
     /* Set SPDM disable bit (set bit 1 to disable) */
-    XMEMSET(&preConfigIn, 0, sizeof(preConfigIn));
+    (void)XMEMSET(&preConfigIn, 0, sizeof(preConfigIn));
     preConfigIn.authHandle = TPM_RH_PLATFORM;
     preConfigIn.preConfig = getConfigOut.preConfig;
     preConfigIn.preConfig.Cfg_H |= NTC2_CFG_H_SPDM_DISABLE;
