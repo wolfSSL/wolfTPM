@@ -65,6 +65,18 @@
     #endif
 #endif
 
+#if defined(WOLFTPM_CRYPTOCB) && !defined(NO_RSA) && \
+    defined(WOLFSSL_KEY_GEN) && !defined(WC_NO_RNG) && \
+    !defined(WOLFTPM2_NO_WRAPPER)
+    #define TEST_RSA_KEYGEN
+    #if !defined(WOLFSSL_ASYNC_CRYPT) && !defined(WOLF_CRYPTO_CB_ONLY_RSA) && \
+        !defined(WOLFSSL_RSA_PUBLIC_ONLY) && \
+        !defined(WOLFSSL_RSA_VERIFY_ONLY) && !defined(HAVE_FIPS)
+        /* wolfCrypt passes RSA to the callback and falls back to software */
+        #define TEST_RSA_SOFTWARE
+    #endif
+#endif
+
 enum {
     RSP_OK,
     RSP_SHORT,
@@ -706,6 +718,133 @@ static void test_ecc_keygen_no_parent(void)
 #endif
     (void)wolfTPM2_Cleanup(&dev);
     printf("Test user transport: ECC key generation without a parent done\n");
+}
+#endif
+
+#ifdef TEST_RSA_SOFTWARE
+static int rsaKeyGens;
+static int rsaOps;
+
+/* Counts the RSA requests wolfCrypt passes to the TPM callback */
+static int rsaCountCb(int devId, wc_CryptoInfo* info, void* ctx)
+{
+    if (info->algo_type == WC_ALGO_TYPE_PK) {
+        rsaKeyGens += (info->pk.type == WC_PK_TYPE_RSA_KEYGEN);
+        rsaOps += (info->pk.type == WC_PK_TYPE_RSA);
+    }
+    return wolfTPM2_CryptoDevCb(devId, info, ctx);
+}
+#endif
+
+#ifdef TEST_RSA_KEYGEN
+/* RSA key generation without both a storage key and a key to fill is left to
+ * software, and so is signing with the key it makes, whatever TPM key is set
+ * by then */
+static void test_rsa_keygen_no_parent(void)
+{
+    WOLFTPM2_DEV dev;
+    WOLFTPM2_KEY parent;
+    WOLFTPM2_KEYBLOB keyBlob;
+    TpmCryptoDevCtx tpmCtx;
+    wc_CryptoInfo info;
+    RsaKey rsa;
+    int sends;
+    int i;
+#ifdef TEST_RSA_SOFTWARE
+    WOLFTPM2_KEY key;
+    WC_RNG rng;
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    byte sig[2048 / 8];
+    byte out[2048 / 8];
+    int sigSz;
+    int devId = INVALID_DEVID;
+#ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+    RsaKey labelKey;
+#endif
+#endif
+
+    XMEMSET(&stub, 0, sizeof(stub));
+    XMEMSET(&parent, 0, sizeof(parent));
+    XMEMSET(&keyBlob, 0, sizeof(keyBlob));
+    XMEMSET(&tpmCtx, 0, sizeof(tpmCtx));
+    XMEMSET(&info, 0, sizeof(info));
+    CHECK(wolfTPM2_Init(&dev, stubSend, &gUser) == TPM_RC_SUCCESS);
+    CHECK(wc_InitRsaKey(&rsa, NULL) == 0);
+    tpmCtx.dev = &dev;
+    info.algo_type = WC_ALGO_TYPE_PK;
+    info.pk.type = WC_PK_TYPE_RSA_KEYGEN;
+    info.pk.rsakg.size = 2048;
+    info.pk.rsakg.e = WC_RSA_EXPONENT;
+    info.pk.rsakg.key = &rsa;
+    sends = stub.sends;
+
+    for (i = 0; i < 3; i++) {
+        tpmCtx.storageKey = (i == 1) ? &parent : NULL;
+        tpmCtx.rsaKeyGen = (i == 2) ? &keyBlob : NULL;
+        rsa.devId = 1;
+        tpmCtx.useFIPSMode = 1;
+        CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) == FIPS_NOT_ALLOWED_E);
+        CHECK(rsa.devId == 1);
+        tpmCtx.useFIPSMode = 0;
+        CHECK(wolfTPM2_CryptoDevCb(1, &info, &tpmCtx) ==
+            CRYPTOCB_UNAVAILABLE);
+    #ifdef WOLF_CRYPTO_CB_ONLY_RSA
+        CHECK(rsa.devId == 1);
+    #else
+        CHECK(rsa.devId == INVALID_DEVID);
+    #endif
+    }
+    tpmCtx.rsaKeyGen = NULL;
+    CHECK(stub.sends == sends);
+    rsa.devId = INVALID_DEVID;
+    wc_FreeRsaKey(&rsa);
+
+#ifdef TEST_RSA_SOFTWARE
+    XMEMSET(&key, 0, sizeof(key));
+    XMEMSET(digest, 0x5A, sizeof(digest));
+    CHECK(wc_InitRng(&rng) == 0);
+    CHECK(wolfTPM2_SetCryptoDevCb(&dev, rsaCountCb, &tpmCtx, &devId) == 0);
+    CHECK(wc_InitRsaKey_ex(&rsa, NULL, devId) == 0);
+#ifdef WC_RSA_BLINDING
+    CHECK(wc_RsaSetRNG(&rsa, &rng) == 0);
+#endif
+    rsaKeyGens = 0;
+    CHECK(wc_MakeRsaKey(&rsa, 2048, WC_RSA_EXPONENT, &rng) == 0);
+    CHECK(rsaKeyGens == 1);
+#ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+    /* wolfCrypt refuses a labeled key the TPM did not make, on a retry too */
+    CHECK(wc_InitRsaKey_Label(&labelKey, "label", NULL, devId) == 0);
+    for (i = 0; i < 2; i++) {
+        CHECK(wc_MakeRsaKey(&labelKey, 2048, WC_RSA_EXPONENT, &rng) ==
+            NO_VALID_DEVID);
+        CHECK(labelKey.devId == devId);
+    }
+    wc_FreeRsaKey(&labelKey);
+#endif
+    /* another key of the same size is loaded before signing */
+    key.handle.hndl = TRANSIENT_FIRST;
+    key.pub.publicArea.type = TPM_ALG_RSA;
+    key.pub.publicArea.parameters.rsaDetail.keyBits = 2048;
+    tpmCtx.rsaKey = &key;
+    rsaOps = 0;
+    sends = stub.sends;
+    sigSz = wc_RsaSSL_Sign(digest, (word32)sizeof(digest), sig,
+        (word32)sizeof(sig), &rsa, &rng);
+    CHECK(sigSz == (int)sizeof(sig));
+    if (sigSz == (int)sizeof(sig)) {
+        CHECK(wc_RsaSSL_Verify(sig, (word32)sigSz, out, (word32)sizeof(out),
+            &rsa) == (int)sizeof(digest));
+        CHECK(XMEMCMP(out, digest, sizeof(digest)) == 0);
+    }
+    CHECK(rsaOps == 0);
+    CHECK(stub.sends == sends);
+    CHECK(wolfTPM2_ClearCryptoDevCb(&dev, devId) == 0);
+
+    wc_FreeRsaKey(&rsa);
+    wc_FreeRng(&rng);
+#endif
+    (void)wolfTPM2_Cleanup(&dev);
+    printf("Test user transport: RSA key generation without a parent done\n");
 }
 #endif
 
@@ -1697,6 +1836,9 @@ int main(void)
 #endif
 #ifdef TEST_ECC_KEYGEN
     test_ecc_keygen_no_parent();
+#endif
+#ifdef TEST_RSA_KEYGEN
+    test_rsa_keygen_no_parent();
 #endif
 #ifdef TEST_IFX12_FW_UPGRADE
     for (ifx12VendorId = 0; ifx12VendorId <= 1; ifx12VendorId++) {

@@ -61,6 +61,10 @@
 #include <wolftpm/fwtpm/fwtpm_tis.h>
 #endif
 
+#if PCR_SELECT_DEFAULT < PCR_SELECT_MIN
+    #error Lower PLATFORM_PCR with IMPLEMENTATION_PCR
+#endif
+
 /* Write NV state and private blobs that wolfTPM 4.2.0 can read: no format 5
  * journal, whole RSA keys, and pools that hold them */
 #if defined(WOLFTPM_COMPAT_4_2) && !defined(FWTPM_NV_COMPAT_4_2)

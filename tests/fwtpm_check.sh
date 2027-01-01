@@ -50,23 +50,6 @@ SKIP_EXAMPLES_REASON=""
 
 # --- Helpers ---
 
-# Wait for a TCP port to be listening
-# Uses ss/netstat to check without connecting (nc -z would consume the accept slot)
-# Port separator in netstat output is ':' on Linux and '.' on macOS.
-wait_for_port() {
-    local port="$1" timeout="${2:-500}" elapsed=0
-    while [ $elapsed -lt $timeout ]; do
-        if command -v ss >/dev/null 2>&1; then
-            ss -tln 2>/dev/null | grep -qE "[:.]${port} " && return 0
-        elif netstat -an 2>/dev/null | grep -qE "[:.]${port} .*LISTEN"; then
-            return 0
-        fi
-        sleep 0.01
-        elapsed=$((elapsed + 1))
-    done
-    return 1
-}
-
 # Check if a port is in use.
 # Returns: 0 = in use, 1 = free, 2 = unknown (no probe tool available)
 check_port_in_use() {
@@ -99,11 +82,52 @@ pick_available_port() {
             return 0
         fi
         if [ $rv -eq 2 ]; then
-            # No probe tool — accept the port; bind-time conflicts will surface
-            # as a server startup error rather than silent flakiness.
+            # No probe tool: accept the port, start_fwtpm_server retries when
+            # it is taken
             echo "$port"
             return 0
         fi
+        attempts=$((attempts + 1))
+    done
+    return 1
+}
+
+# Start fwtpm_server on the socket transport and wait until it reports both
+# listeners. A picked port can be taken before the server binds it, so with
+# FWTPM_PICK_PORT=1 a bind failure picks another port and tries again.
+start_fwtpm_server() {
+    local log="/tmp/fwtpm_check_$$.log" attempts=0 elapsed started failed pid
+    while [ $attempts -lt 10 ]; do
+        if [ "$FWTPM_PICK_PORT" = "1" ]; then
+            FWTPM_PORT=$(pick_available_port)
+            if [ -z "$FWTPM_PORT" ]; then
+                echo "FAIL: Could not find available port"
+                return 1
+            fi
+            FWTPM_PLAT_PORT=$((FWTPM_PORT + 1))
+            export TPM2_SWTPM_PORT="$FWTPM_PORT"
+        fi
+        started=$(grep -c "Listening on command port" "$log")
+        failed=$(grep -c "Failed to listen on" "$log")
+        "$FWTPM_SERVER" --port "$FWTPM_PORT" \
+            --platform-port "$FWTPM_PLAT_PORT" >> "$log" 2>&1 &
+        pid=$!
+        echo $pid > "$PID_FILE"
+        elapsed=0
+        while [ $elapsed -lt 500 ]; do
+            if [ "$(grep -c "Listening on command port" "$log")" \
+                    -gt "$started" ]; then
+                return 0
+            fi
+            kill -0 $pid 2>/dev/null || break
+            sleep 0.01
+            elapsed=$((elapsed + 1))
+        done
+        if [ "$FWTPM_PICK_PORT" != "1" ] || \
+                [ "$(grep -c "Failed to listen on" "$log")" -eq "$failed" ]; then
+            return 1
+        fi
+        wait $pid 2>/dev/null
         attempts=$((attempts + 1))
     done
     return 1
@@ -128,17 +152,19 @@ pick_available_port() {
 #   sig-cap-alg-fail    The same limits, and the algorithm query fails
 run_mock_tpm_test() {
     local mode="$1"
-    local port server_pid rc
+    local port="" server_pid rc elapsed=0
+    local port_file="/tmp/fwtpm_check_mock_$$.port"
 
     command -v python3 >/dev/null 2>&1 || return 77
-    port=$(pick_available_port) || return 1
 
-    python3 - "$port" "$mode" <<'PY' &
+    # The mock binds port 0 and reports the port the kernel gave it
+    : > "$port_file"
+    python3 - "$mode" > "$port_file" <<'PY' &
 import socket
 import struct
 import sys
 
-mode = sys.argv[2]
+mode = sys.argv[1]
 
 # TPM_PT_INPUT_BUFFER, TPM_PT_HR_TRANSIENT_MIN, TPM_PT_MAX_COMMAND_SIZE
 SIG_PROPS = [(0x10D, 2048), (0x10E, 3), (0x11E, 1500)]
@@ -215,9 +241,9 @@ def respond(command):
     return 0, b""
 
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("127.0.0.1", int(sys.argv[1])))
+    listener.bind(("127.0.0.1", 0))
     listener.listen(1)
+    print(listener.getsockname()[1], flush=True)
     conn, _ = listener.accept()
     with conn:
         while True:
@@ -231,7 +257,13 @@ if mode in SIG_QUERIES and sig_queries != SIG_QUERIES[mode]:
 PY
     server_pid=$!
 
-    if ! wait_for_port "$port" 500; then
+    while ! read -r port < "$port_file" && [ $elapsed -lt 500 ] && \
+            kill -0 "$server_pid" 2>/dev/null; do
+        sleep 0.01
+        elapsed=$((elapsed + 1))
+    done
+    rm -f "$port_file"
+    if [ -z "$port" ]; then
         kill "$server_pid" 2>/dev/null
         wait "$server_pid" 2>/dev/null
         return 1
@@ -340,20 +372,25 @@ ensure_wolfssl() {
 
 # --- Cleanup ---
 
+# Returns once the server has exited, so that it no longer writes its NV file
+stop_fwtpm_server() {
+    local spid i=0
+    [ -f "$PID_FILE" ] || return 0
+    spid="$(cat "$PID_FILE")"
+    kill "$spid" 2>/dev/null
+    # SHM-mode server may block on sem_wait, so force kill after 2s
+    while kill -0 "$spid" 2>/dev/null && [ $i -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    kill -9 "$spid" 2>/dev/null
+    wait "$spid" 2>/dev/null
+    rm -f "$PID_FILE"
+}
+
 cleanup() {
     if [ "$STARTED_SERVER" = "1" ] && [ -f "$PID_FILE" ]; then
-        local spid
-        spid="$(cat "$PID_FILE")"
-        kill "$spid" 2>/dev/null
-        # SHM-mode server may block on sem_wait — force kill after 2s
-        local i=0
-        while kill -0 "$spid" 2>/dev/null && [ $i -lt 20 ]; do
-            sleep 0.1
-            i=$((i + 1))
-        done
-        kill -9 "$spid" 2>/dev/null
-        wait "$spid" 2>/dev/null
-        rm -f "$PID_FILE"
+        stop_fwtpm_server
         rm -f /tmp/fwtpm.shm
     fi
     rm -f /tmp/wolftpm_tls_ready_$$
@@ -377,7 +414,10 @@ if [ -f "$WOLFTPM_OPTIONS" ]; then
     if grep -q "^#define NO_GETENV" "$WOLFTPM_OPTIONS"; then
         HAS_GETENV=0
     fi
+    IMPL_PCR=$(sed -n 's/^#define IMPLEMENTATION_PCR *\([0-9xXa-fA-F]*\).*/\1/p' \
+        "$WOLFTPM_OPTIONS")
 fi
+IMPL_PCR=$((${IMPL_PCR:-24}))
 
 # Determine mode
 if [ $IS_FWTPM_MODE -eq 1 ]; then
@@ -421,6 +461,12 @@ if [ $HAS_RSA_NO_PAD -eq 0 ]; then
     echo "      fwTPM requires WC_RSA_NO_PADDING for RSA encrypt/decrypt"
     SKIP_EXAMPLES=1
     SKIP_EXAMPLES_REASON="missing WC_RSA_NO_PADDING"
+fi
+
+# The examples and tpm2-tools tests use the resettable PCRs 16 to 23
+if [ $IS_FWTPM_MODE -eq 1 ] && [ "$IMPL_PCR" -lt 24 ]; then
+    SKIP_EXAMPLES=1
+    SKIP_EXAMPLES_REASON="needs 24 PCRs, build has $IMPL_PCR"
 fi
 
 # --- Auto-detect feature flags for run_examples.sh ---
@@ -496,37 +542,28 @@ if [ $IS_FWTPM_MODE -eq 1 ]; then
             rm -f "$stale_pid_file"
         done
 
+        FWTPM_PICK_PORT=0
         if [ $HAS_GETENV -eq 1 ] && [ $IS_SWTPM_MODE -eq 1 ]; then
             if [ "${FWTPM_USE_FIXED_PORT:-0}" != "1" ]; then
-                FWTPM_PORT=$(pick_available_port)
-                if [ -z "$FWTPM_PORT" ]; then
-                    echo "FAIL: Could not find available port"
-                    exit 1
-                fi
+                FWTPM_PICK_PORT=1
             else
                 echo "Using fixed port $FWTPM_PORT (namespace isolation)"
+                export TPM2_SWTPM_PORT="$FWTPM_PORT"
             fi
-            FWTPM_PLAT_PORT=$((FWTPM_PORT + 1))
-            export TPM2_SWTPM_PORT="$FWTPM_PORT"
         fi
 
         STARTED_SERVER=1
+        : > /tmp/fwtpm_check_$$.log
         if [ $IS_SWTPM_MODE -eq 1 ]; then
-            "$FWTPM_SERVER" --port "$FWTPM_PORT" --platform-port "$FWTPM_PLAT_PORT" \
-                > /tmp/fwtpm_check_$$.log 2>&1 &
-        else
-            "$FWTPM_SERVER" > /tmp/fwtpm_check_$$.log 2>&1 &
-        fi
-        echo $! > "$PID_FILE"
-
-        if [ $IS_SWTPM_MODE -eq 1 ]; then
-            if ! wait_for_port "$FWTPM_PORT" 500; then
+            if ! start_fwtpm_server; then
                 echo "FAIL: fwtpm_server failed to start on port $FWTPM_PORT"
                 cat /tmp/fwtpm_check_$$.log
                 exit 1
             fi
             echo "fwTPM server started (pid=$(cat "$PID_FILE"), port=$FWTPM_PORT)"
         else
+            "$FWTPM_SERVER" > /tmp/fwtpm_check_$$.log 2>&1 &
+            echo $! > "$PID_FILE"
             # TIS/SHM mode: wait for shared memory file
             elapsed=0
             while [ ! -f /tmp/fwtpm.shm ] && [ $elapsed -lt 500 ]; do
@@ -610,7 +647,8 @@ fi
 # per-PCR map, which differs from an external server (e.g. ibmswtpm2) that CI may
 # have left listening on the port (which fwtpm_check.sh reuses).
 FWTPM_RESET="$BUILD_DIR/examples/pcr/reset"
-if [ "${STARTED_SERVER:-0}" -eq 1 ] && [ -x "$FWTPM_RESET" ]; then
+if [ "${STARTED_SERVER:-0}" -eq 1 ] && [ "$IMPL_PCR" -ge 24 ] && \
+        [ -x "$FWTPM_RESET" ]; then
     echo ""
     echo "=== fwTPM PCR reset locality ==="
     cd "$BUILD_DIR"
@@ -687,6 +725,9 @@ TPM2_TOOLS_SCRIPT="$SRC_DIR/scripts/tpm2_tools_test.sh"
 if [ $IS_SWTPM_MODE -ne 1 ]; then
     echo "SKIP: tpm2-tools (requires --enable-swtpm for TCP socket transport)"
     SKIP=$((SKIP + 1))
+elif [ $IS_FWTPM_MODE -eq 1 ] && [ "$IMPL_PCR" -lt 24 ]; then
+    echo "SKIP: tpm2-tools (needs 24 PCRs, build has $IMPL_PCR)"
+    SKIP=$((SKIP + 1))
 elif [ -x "$TPM2_TOOLS_SCRIPT" ]; then
     echo ""
     echo "=== Running tpm2_tools_test.sh ==="
@@ -697,18 +738,11 @@ elif [ -x "$TPM2_TOOLS_SCRIPT" ]; then
     # in run_examples.sh (e.g. 0x1500001) are not always cleared by it.
     # Only restart if we actually started the server ourselves.
     if [ $STARTED_SERVER -eq 1 ]; then
-        if [ -f "$PID_FILE" ]; then
-            kill "$(cat "$PID_FILE")" 2>/dev/null || true
-            sleep 0.3
-        fi
+        stop_fwtpm_server
         rm -f "$BUILD_DIR/fwtpm_nv.bin"
         echo "--- fwtpm_server restart for tpm2-tools ---" \
             >> /tmp/fwtpm_check_$$.log
-        "$FWTPM_SERVER" --port "$FWTPM_PORT" \
-            --platform-port "$FWTPM_PLAT_PORT" \
-            >> /tmp/fwtpm_check_$$.log 2>&1 &
-        echo $! > "$PID_FILE"
-        if ! wait_for_port "$FWTPM_PORT" 500; then
+        if ! start_fwtpm_server; then
             echo "FAIL: fwtpm_server restart failed before tpm2-tools tests"
             cat /tmp/fwtpm_check_$$.log
             FAIL=$((FAIL + 1))

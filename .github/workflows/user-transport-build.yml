@@ -64,7 +64,7 @@ jobs:
         uses: ./.github/actions/setup-wolfssl
         with:
           ref: master
-          configure-flags: --enable-wolftpm --enable-pkcallbacks
+          configure-flags: --enable-wolftpm --enable-pkcallbacks --enable-keygen
 
       - name: Reject options that conflict with the user transport
         run: |
