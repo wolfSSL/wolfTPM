@@ -715,7 +715,9 @@ static TPM_RC FwValidatePcrSelection(TPM2_Packet* cmd, int cmdSize)
 
         hashAlg = FwGetU16(&check);
         sizeofSelect = FwGetU8(&check);
-        (void)hashAlg;
+        if (wc_HashGetDigestSize(FwGetWcHashType(hashAlg)) <= 0) {
+            return TPM_RC_HASH;
+        }
 
         if (sizeofSelect < PCR_SELECT_MIN ||
                 sizeofSelect > PCR_SELECT_MAX) {
@@ -1059,6 +1061,24 @@ WOLFTPM_TEST_VIS int FwSessionIsBoundToEntity(FWTPM_CTX* ctx,
         entityAuth, entityAuthSz) == 0;
 }
 
+/* Size of an authValue without its trailing zeros (Part 1 Sec.17.6.4.3).
+ * Constant time: always reads TPM_MAX_DIGEST_SIZE bytes of auth, and masks
+ * out the ones from authSz on. */
+static UINT16 FwAuthTrimSize(const byte* auth, UINT16 authSz)
+{
+    UINT32 size = 0;
+    UINT32 mask;
+    int i;
+
+    for (i = 0; i < TPM_MAX_DIGEST_SIZE; i++) {
+        /* All ones if i < authSz and auth[i] != 0 */
+        mask = (UINT32)0 - (((UINT32)(i - (int)authSz) >> 31) &
+            (((UINT32)0 - (UINT32)auth[i]) >> 31));
+        size = (size & ~mask) | ((UINT32)(i + 1) & mask);
+    }
+    return (UINT16)size;
+}
+
 /** \brief Look up the authValue for an entity by its TPM handle.
  *  Searches hierarchies, NV indices, loaded objects, and hash sequences. */
 static void FwLookupEntityAuth(FWTPM_CTX* ctx, TPM_HANDLE handle,
@@ -1137,6 +1157,10 @@ static void FwLookupEntityAuth(FWTPM_CTX* ctx, TPM_HANDLE handle,
             }
 #endif
         }
+    }
+
+    if (*authVal != NULL) {
+        *authValSz = FwAuthTrimSize(*authVal, (UINT16)*authValSz);
     }
 }
 
@@ -1756,6 +1780,9 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 }
             }
             XMEMSET(ctx->pcrDigest, 0, sizeof(ctx->pcrDigest));
+            if (!stateShutdown) {
+                ctx->pcrUpdateCounter = 0;
+            }
             /* A staged TPM2_PCR_Allocate takes effect here, and only here */
             if (ctx->pcrAllocPending) {
                 ctx->pcrAllocatedBanks = ctx->pcrAllocatedBanksPending;
@@ -1833,7 +1860,9 @@ static TPM_RC FwCmd_Startup(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
                 oldAttrs = nv->nvPublic.attributes;
                 oldWritten = nv->written;
                 attrs = oldAttrs;
-                clearData = (attrs & TPMA_NV_CLEAR_STCLEAR) != 0 &&
+                clearData = ((attrs & TPMA_NV_CLEAR_STCLEAR) != 0 ||
+                        ((attrs & TPMA_NV_ORDERLY) != 0 && !stateShutdown &&
+                         (attrs & TPMA_NV_WRITTEN) != 0)) &&
                     ((attrs & TPMA_NV_TPM_NT) >> 4) != TPM_NT_COUNTER;
 
                 if (clearData) {
@@ -2643,6 +2672,12 @@ static TPM_RC FwCmd_GetCapability(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             #endif
             #ifndef NO_AES
                 { TPM_ALG_CFB, TPMA_ALGORITHM_symmetric |
+                    TPMA_ALGORITHM_encrypting },
+            #endif
+            #if !defined(NO_AES) && !defined(FWTPM_NO_SYM_ENCRYPT)
+                { TPM_ALG_CBC, TPMA_ALGORITHM_symmetric |
+                    TPMA_ALGORITHM_encrypting },
+                { TPM_ALG_ECB, TPMA_ALGORITHM_symmetric |
                     TPMA_ALGORITHM_encrypting },
             #endif
                 { TPM_ALG_KEYEDHASH, TPMA_ALGORITHM_hash |
@@ -3633,6 +3668,7 @@ static TPM_RC FwTestPublicParms(TPM2_Packet* cmd, UINT16 algType)
 {
     TPM_RC rc = TPM_RC_SUCCESS;
     TPMU_PUBLIC_PARMS params;
+    TPMT_SYM_DEF symDef;
 
     XMEMSET(&params, 0, sizeof(params));
     TPM2_Packet_ParsePublicParms(cmd, algType, &params);
@@ -3643,7 +3679,12 @@ static TPM_RC FwTestPublicParms(TPM2_Packet* cmd, UINT16 algType)
             rc = TPM_RC_SYMMETRIC;
         }
         else {
-            rc = FwTestSymDef((const TPMT_SYM_DEF*)&params.symDetail.sym);
+            symDef = *(const TPMT_SYM_DEF*)&params.symDetail.sym;
+            /* TPMI_ALG_SYM_MODE+: EncryptDecrypt then supplies the mode */
+            if (symDef.mode.sym == TPM_ALG_NULL) {
+                symDef.mode.sym = TPM_ALG_CFB;
+            }
+            rc = FwTestSymDef(&symDef);
         }
     }
     else if (algType == TPM_ALG_KEYEDHASH) {
@@ -3742,8 +3783,10 @@ static int FwMlkemPubKeySize(TPMI_MLKEM_PARAMETER_SET ps)
  * (TPM_RC_VALUE), external-mu requests fwTPM cannot honor (TPM_RC_EXT_MU), an
  * invalid Hash-ML-DSA hash (TPM_RC_HASH), and invalid ML-KEM symmetric
  * parameters (TPM_RC_SYMMETRIC). When checkPubSize is set, the caller-supplied
- * unique public key must match the parameter set (TPM_RC_KEY_SIZE). Other
- * types pass through, except RSA in a NO_RSA build (TPM_RC_TYPE). */
+ * unique public key must match the parameter set (TPM_RC_KEY_SIZE). A type
+ * the build does not have is refused (TPM_RC_TYPE), and a SYMCIPHER key needs
+ * a supported algorithm and keyBits and a block cipher mode. A CTR or OFB key
+ * can be created and loaded, though EncryptDecrypt does not run its mode. */
 static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
     int checkPubSize)
 {
@@ -3812,9 +3855,34 @@ static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
             rc = TPM_RC_TYPE;
             break;
 #endif /* WOLFTPM_PQC && !WOLFTPM_HASH_MLDSA */
-#ifdef NO_RSA
+#ifndef NO_RSA
         case TPM_ALG_RSA:
-            rc = TPM_RC_TYPE;
+#endif
+#ifdef HAVE_ECC
+        case TPM_ALG_ECC:
+#endif
+            break;
+#ifndef NO_AES
+        case TPM_ALG_SYMCIPHER:
+            if (pub->parameters.symDetail.sym.algorithm == TPM_ALG_NULL) {
+                rc = TPM_RC_SYMMETRIC;
+            }
+            /* The mode of a SYMCIPHER key is TPMI_ALG_SYM_MODE+ */
+            else if (pub->parameters.symDetail.sym.mode.sym ==
+                    TPM_ALG_NULL) {
+                if (pub->parameters.symDetail.sym.algorithm != TPM_ALG_AES) {
+                    rc = TPM_RC_SYMMETRIC;
+                }
+                else if (pub->parameters.symDetail.sym.keyBits.sym != 128 &&
+                        pub->parameters.symDetail.sym.keyBits.sym != 192 &&
+                        pub->parameters.symDetail.sym.keyBits.sym != 256) {
+                    rc = TPM_RC_KEY_SIZE;
+                }
+            }
+            else {
+                rc = FwTestSymDef(
+                    (const TPMT_SYM_DEF*)&pub->parameters.symDetail.sym);
+            }
             break;
 #endif
 #ifdef WOLFTPM_MLKEM
@@ -3849,6 +3917,7 @@ static TPM_RC FwValidatePublicTemplate(const TPMT_PUBLIC* pub,
         }
 #endif /* WOLFTPM_MLKEM */
         default:
+            rc = TPM_RC_TYPE;
             break;
     }
     return rc;
@@ -3924,6 +3993,13 @@ static TPM_RC FwValidateKeyUsage(const TPMT_PUBLIC* pub)
             pub->parameters.keyedHashDetail.scheme.scheme != TPM_ALG_NULL) {
         return TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
     }
+    /* HMAC is the signing scheme and XOR the encryption scheme
+     * (Part 2 Sec.12.2.3.3) */
+    if (pub->type == TPM_ALG_KEYEDHASH && sign != decrypt &&
+            pub->parameters.keyedHashDetail.scheme.scheme ==
+                (sign ? TPM_ALG_XOR : TPM_ALG_HMAC)) {
+        return TPM_RC_SCHEME | TPM_RC_P | TPM_RC_2;
+    }
     if (pub->type == TPM_ALG_RSA || pub->type == TPM_ALG_ECC) {
         return FwRcAddIndex(FwValidateAsymScheme(pub),
             TPM_RC_P | TPM_RC_2);
@@ -3987,11 +4063,56 @@ static int FwX509SignMisused(const TPMT_PUBLIC* pub)
 }
 #endif
 
+/* The attribute rules of Part 2 Sec.8.3.3 for an object that is created,
+ * loaded or imported. parent is NULL for a Primary Object and for an
+ * import. */
+static TPM_RC FwValidateObjectAttributes(const TPMT_PUBLIC* pub,
+    const FWTPM_Object* parent)
+{
+    UINT32 attrs = pub->objectAttributes;
+    UINT32 parentAttrs = (parent != NULL) ? parent->pub.objectAttributes : 0;
+    int fixedTpm = (attrs & TPMA_OBJECT_fixedTPM) != 0;
+    int fixedParent = (attrs & TPMA_OBJECT_fixedParent) != 0;
+    int restricted = (attrs & TPMA_OBJECT_restricted) != 0;
+    int decrypt = (attrs & TPMA_OBJECT_decrypt) != 0;
+    int sign = (attrs & TPMA_OBJECT_sign) != 0;
+
+    if ((parent == NULL ||
+         (parentAttrs & TPMA_OBJECT_fixedTPM) != 0) &&
+            fixedTpm != fixedParent) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (parent != NULL &&
+            (parentAttrs & TPMA_OBJECT_fixedTPM) == 0 && fixedTpm) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (restricted && sign == decrypt) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (pub->type != TPM_ALG_KEYEDHASH && !sign && !decrypt) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (fixedTpm && (attrs & TPMA_OBJECT_encryptedDuplication) != 0) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    if (parent != NULL &&
+            (parentAttrs & TPMA_OBJECT_fixedTPM) == 0 &&
+            ((attrs ^ parentAttrs) &
+             TPMA_OBJECT_encryptedDuplication) != 0) {
+        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
+    }
+    /* An ECC signing key has no KDF (Part 2 Sec.12.2.3.6) */
+    if (pub->type == TPM_ALG_ECC && sign && !decrypt &&
+            pub->parameters.eccDetail.kdf.scheme != TPM_ALG_NULL) {
+        return TPM_RC_KDF | TPM_RC_P | TPM_RC_2;
+    }
+    return FwValidateKeyUsage(pub);
+}
+
 static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
     const FWTPM_Object* parent, UINT16 sensitiveDataSz)
 {
     UINT32 attrs = pub->objectAttributes;
-    UINT32 parentAttrs = (parent != NULL) ? parent->pub.objectAttributes : 0;
     int fixedTpm = (attrs & TPMA_OBJECT_fixedTPM) != 0;
     int fixedParent = (attrs & TPMA_OBJECT_fixedParent) != 0;
     int sensitiveOrigin =
@@ -4046,30 +4167,6 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 
-    if ((parent == NULL ||
-         (parentAttrs & TPMA_OBJECT_fixedTPM) != 0) &&
-            fixedTpm != fixedParent) {
-        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
-    }
-    if (parent != NULL &&
-            (parentAttrs & TPMA_OBJECT_fixedTPM) == 0 && fixedTpm) {
-        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
-    }
-    if (restricted && sign == decrypt) {
-        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
-    }
-    if (pub->type != TPM_ALG_KEYEDHASH && !sign && !decrypt) {
-        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
-    }
-    if (fixedTpm && (attrs & TPMA_OBJECT_encryptedDuplication) != 0) {
-        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
-    }
-    if (parent != NULL &&
-            (parentAttrs & TPMA_OBJECT_fixedTPM) == 0 &&
-            ((attrs ^ parentAttrs) &
-             TPMA_OBJECT_encryptedDuplication) != 0) {
-        return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
-    }
 #ifdef WOLFTPM_V185
     if (FwX509SignMisused(pub) ||
             ((attrs & TPMA_OBJECT_x509sign) != 0 && !asymmetric)) {
@@ -4082,12 +4179,29 @@ static TPM_RC FwValidateCreateAttributes(const TPMT_PUBLIC* pub,
         return TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2;
     }
 #endif
-    /* An ECC signing key has no KDF (Part 2 Sec.12.2.3.6) */
-    if (pub->type == TPM_ALG_ECC && sign && !decrypt &&
-            pub->parameters.eccDetail.kdf.scheme != TPM_ALG_NULL) {
-        return TPM_RC_KDF | TPM_RC_P | TPM_RC_2;
+    /* A storage key that stays with its parent has the nameAlg and the
+     * symmetric definition of the parent (Part 1 Sec.25.2.3). Each of these
+     * types has the symmetric definition as its first parameter. The scheme
+     * of a derivation parent is there instead and never matches. */
+    if (parent != NULL && fixedParent && restricted && decrypt &&
+            (pub->type == TPM_ALG_RSA || pub->type == TPM_ALG_ECC ||
+        #ifdef WOLFTPM_MLKEM
+             pub->type == TPM_ALG_MLKEM ||
+        #endif
+             pub->type == TPM_ALG_SYMCIPHER)) {
+        if (pub->nameAlg != parent->pub.nameAlg) {
+            return TPM_RC_HASH | TPM_RC_P | TPM_RC_2;
+        }
+        if (pub->parameters.asymDetail.symmetric.algorithm !=
+                parent->pub.parameters.asymDetail.symmetric.algorithm ||
+            pub->parameters.asymDetail.symmetric.keyBits.sym !=
+                parent->pub.parameters.asymDetail.symmetric.keyBits.sym ||
+            pub->parameters.asymDetail.symmetric.mode.sym !=
+                parent->pub.parameters.asymDetail.symmetric.mode.sym) {
+            return TPM_RC_SYMMETRIC | TPM_RC_P | TPM_RC_2;
+        }
     }
-    return FwValidateKeyUsage(pub);
+    return FwValidateObjectAttributes(pub, parent);
 }
 
 #ifdef WOLFTPM_V185
@@ -4462,6 +4576,26 @@ static int FwPcrLocalityAllowed(int pcrIndex, int locality, int isReset)
     return (mask & (byte)(1u << locality)) ? 1 : 0;
 }
 
+/* Hash algorithms this build implements, the limit of a TPML_DIGEST_VALUES.
+ * HASH_COUNT is the list size of the client structures and counts the SHA-3
+ * sizes as one. */
+static UINT32 FwHashAlgCount(void)
+{
+    static const UINT16 algs[] = {
+        TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_ALG_SHA384, TPM_ALG_SHA512,
+        TPM_ALG_SHA3_256, TPM_ALG_SHA3_384, TPM_ALG_SHA3_512, TPM_ALG_SM3_256
+    };
+    UINT32 count = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(algs) / sizeof(algs[0]); i++) {
+        if (wc_HashGetDigestSize(FwGetWcHashType(algs[i])) > 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     TPM2_Packet* rsp, UINT16 cmdTag)
 {
@@ -4510,6 +4644,9 @@ static TPM_RC FwCmd_PCR_Extend(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
 
     if (rc == 0) {
         digestCount = FwGetU32(cmd);
+        if (digestCount > FwHashAlgCount()) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+        }
 
     #ifdef DEBUG_WOLFTPM
         printf("fwTPM: PCR_Extend(pcr=%d, digests=%d)\n",
@@ -4774,6 +4911,9 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 c;
     UINT8 newBanks = 0;
     byte excluded[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
+    byte oldExcludedPending[FWTPM_PCR_BANKS][PCR_SELECT_MAX];
+    UINT8 oldAllocPending;
+    UINT8 oldBanksPending;
     int paramSzPos;
     int anySelected = 0;
     int b, i;
@@ -4841,7 +4981,7 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                     XMEMSET(excluded[bank], 0, sizeof(excluded[bank]));
                 }
             }
-            /* Unsupported hash algorithms are silently ignored per spec */
+            /* A known hash with no fwTPM bank is ignored */
         }
     }
     if (rc == 0) {
@@ -4876,11 +5016,19 @@ static TPM_RC FwCmd_PCR_Allocate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             return rc;
         }
 
+        oldAllocPending = ctx->pcrAllocPending;
+        oldBanksPending = ctx->pcrAllocatedBanksPending;
+        XMEMCPY(oldExcludedPending, ctx->pcrExcludedPending,
+            sizeof(oldExcludedPending));
         XMEMCPY(ctx->pcrExcludedPending, excluded, sizeof(excluded));
         ctx->pcrAllocatedBanksPending = newBanks;
         ctx->pcrAllocPending = 1;
         rc = FWTPM_NV_Save(ctx);
         if (rc != TPM_RC_SUCCESS) {
+            ctx->pcrAllocPending = oldAllocPending;
+            ctx->pcrAllocatedBanksPending = oldBanksPending;
+            XMEMCPY(ctx->pcrExcludedPending, oldExcludedPending,
+                sizeof(oldExcludedPending));
             return rc;
         }
 
@@ -4997,6 +5145,7 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     TPM2B_AUTH oldPcrAuth;
 
     XMEMSET(&oldPcrAuth, 0, sizeof(oldPcrAuth));
+    XMEMSET(newAuthBuf, 0, sizeof(newAuthBuf));
 
     (void)cmdSize;
 
@@ -5011,7 +5160,7 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         newAuthSz = FwGetU16(cmd);
         if (newAuthSz > sizeof(newAuthBuf))
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
     if (rc == 0 && newAuthSz > 0) {
         TPM2_Packet_ParseBytes(cmd, newAuthBuf, newAuthSz);
@@ -5019,10 +5168,13 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwParamLast(cmd, TPM_RC_1);
     }
+    if (rc == 0) {
+        newAuthSz = FwAuthTrimSize(newAuthBuf, newAuthSz);
+    }
 
     /* PCR auth must not exceed the SHA-256 bank digest size */
     if (rc == 0 && (int)newAuthSz > TPM2_GetHashDigestSize(TPM_ALG_SHA256)) {
-        rc = TPM_RC_SIZE;
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
     }
 
     if (rc == 0) {
@@ -5056,8 +5208,6 @@ static TPM_RC FwCmd_PCR_SetAuthValue(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     return rc;
 }
 
-#if !defined(FWTPM_NO_CLOCK) || !defined(FWTPM_NO_POLICY) || \
-    !defined(FWTPM_NO_ATTESTATION)
 /* Time restarts at each platform power-on (Part 2 Sec.10.10.6). */
 static UINT64 FwTimeMs(FWTPM_CTX* ctx)
 {
@@ -5066,6 +5216,17 @@ static UINT64 FwTimeMs(FWTPM_CTX* ctx)
     }
     return 0;
 }
+
+/* Changes each time Time restarts (timeEpoch, Part 3 Sec.23.3). A saved
+ * session cannot outlive ctxProtectKey, which is new for every FWTPM_Init,
+ * so a count of power-ons in this context is enough. */
+static UINT32 FwTimeEpoch(const FWTPM_CTX* ctx)
+{
+    return ctx->timeEpochCount;
+}
+
+#if !defined(FWTPM_NO_CLOCK) || !defined(FWTPM_NO_POLICY) || \
+    !defined(FWTPM_NO_ATTESTATION)
 
 /* clockInfo.safe is NO with no clock HAL registered: Clock does not advance
  * then, so a value that was reported can be reported again. */
@@ -5271,6 +5432,23 @@ static int FwObjectIsParent(const FWTPM_Object* obj, int derivation)
         (derivation || obj->pub.type != TPM_ALG_KEYEDHASH);
 }
 
+#ifndef FWTPM_NO_KEY_MIGRATION
+/* A storage key in the sense of Part 1 Sec.25.2.3: an asymmetric restricted
+ * decryption key. It may be public only, as a Duplicate target. */
+static int FwObjectIsStorage(const FWTPM_Object* obj)
+{
+    return TPM2_GetHashDigestSize(obj->pub.nameAlg) > 0 &&
+        (obj->pub.objectAttributes & TPMA_OBJECT_restricted) != 0 &&
+        (obj->pub.objectAttributes & TPMA_OBJECT_decrypt) != 0 &&
+        (obj->pub.objectAttributes & TPMA_OBJECT_sign) == 0 &&
+        (obj->pub.type == TPM_ALG_RSA ||
+    #ifdef WOLFTPM_MLKEM
+         obj->pub.type == TPM_ALG_MLKEM ||
+    #endif
+         obj->pub.type == TPM_ALG_ECC);
+}
+#endif /* !FWTPM_NO_KEY_MIGRATION */
+
 /** \brief Find a loaded object by handle (transient or persistent). */
 static FWTPM_Object* FwFindObject(FWTPM_CTX* ctx, TPM_HANDLE handle)
 {
@@ -5360,6 +5538,29 @@ static void FwFlushAllObjects(FWTPM_CTX* ctx)
         }
     }
 }
+
+/* Flush the transient objects of one hierarchy. A legacy-provenance
+ * transient (hierarchy 0, a child of a pre-upgrade persistent object) goes
+ * with owner or endorsement so it cannot outlive its hierarchy. */
+static void FwFlushHierarchyObjects(FWTPM_CTX* ctx, UINT32 hierarchy)
+{
+    int i;
+    int flushUnknown = (hierarchy == TPM_RH_OWNER ||
+                        hierarchy == TPM_RH_ENDORSEMENT);
+    for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
+        if (ctx->objects[i].used &&
+            (ctx->objects[i].hierarchy == hierarchy ||
+             (flushUnknown && ctx->objects[i].hierarchy == 0))) {
+            FwFreeObject(&ctx->objects[i]);
+        }
+    }
+}
+
+/* Hierarchies whose transient objects ctx->pendingClear flushes after the
+ * response auth is built */
+#define FW_PENDING_FLUSH_OWNER       0x1
+#define FW_PENDING_FLUSH_ENDORSEMENT 0x2
+#define FW_PENDING_FLUSH_PLATFORM    0x4
 
 /* --- Session management helpers --- */
 
@@ -7544,7 +7745,13 @@ static TPM_RC FwRestoreObjectContext(FWTPM_CTX* ctx, byte* plain,
             (privateSz == 0);
         obj->ancestorStClear = (flagPos != 0) &&
             ((plain[flagPos] & 0x02) != 0);
-        rc = FwComputePublicName(&obj->pub, &obj->name);
+        /* An object loaded with nameAlg TPM_ALG_NULL has an empty Name */
+        if (obj->pub.nameAlg == TPM_ALG_NULL) {
+            obj->name.size = 0;
+        }
+        else {
+            rc = FwComputePublicName(&obj->pub, &obj->name);
+        }
         if (rc != 0) {
             FwFreeObject(obj);
         }
@@ -8086,11 +8293,6 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     byte newOwnerSeed[FWTPM_SEED_SIZE];
     byte newTimeEpoch[FWTPM_SEED_SIZE];
     int ci;
-#ifndef FWTPM_NO_POLICY
-    UINT64 oldClock;
-    UINT64 newClock;
-    int si;
-#endif
 
     if (cmdSize < TPM2_HEADER_SIZE + 4) {
         rc = TPM_RC_COMMAND_SIZE;
@@ -8133,7 +8335,8 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             /* Defer object flush until after response auth is computed.
              * Sessions must remain valid for response HMAC generation.
              * Per TPM spec, Clear flushes transient objects but not sessions. */
-            ctx->pendingClear = 1;
+            ctx->pendingClear = FW_PENDING_FLUSH_OWNER |
+                FW_PENDING_FLUSH_ENDORSEMENT;
 
             XMEMSET(&ctx->ownerAuth, 0, sizeof(ctx->ownerAuth));
             XMEMSET(&ctx->endorsementAuth, 0, sizeof(ctx->endorsementAuth));
@@ -8189,9 +8392,6 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             ctx->lockoutPolicyAlg = TPM_ALG_NULL;
 
             TPM2_ForceZero(ctx->pcrAuth, sizeof(ctx->pcrAuth));
-        #ifndef FWTPM_NO_POLICY
-            oldClock = FWTPM_Clock_GetMs(ctx);
-        #endif
             if (ctx->clockHal.get_ms != NULL) {
                 ctx->clockOffset = 0 -
                     ctx->clockHal.get_ms(ctx->clockHal.ctx);
@@ -8204,27 +8404,6 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             ctx->clockSafe = 1;
             ctx->resetCount = 0;
             ctx->restartCount = 0;
-        #ifndef FWTPM_NO_POLICY
-            newClock = FWTPM_Clock_GetMs(ctx);
-            for (si = 0; si < FWTPM_MAX_SESSIONS; si++) {
-                FWTPM_Session* sess = &ctx->sessions[si];
-                if (!sess->used ||
-                        (sess->sessionType != TPM_SE_POLICY &&
-                         sess->sessionType != TPM_SE_TRIAL)) {
-                    continue;
-                }
-                if (sess->timeout != 0) {
-                    if (sess->timeout < oldClock) {
-                        FwResetPolicyData(sess);
-                    }
-                    else {
-                        sess->timeout = newClock +
-                            (sess->timeout - oldClock);
-                    }
-                }
-                sess->startTime = newClock;
-            }
-        #endif
 
             /* Reset disableClear per spec */
             ctx->disableClear = 0;
@@ -8237,6 +8416,10 @@ static TPM_RC FwCmd_Clear(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
             TPM2_ForceZero(ctx->lockoutAuth.buffer,
                 sizeof(ctx->lockoutAuth.buffer));
             ctx->lockoutAuth.size = 0;
+        #ifndef FWTPM_NO_AUDIT
+            /* Clear resets the audit counter (Part 1 Section 32) */
+            ctx->auditCounter = 0;
+        #endif
         #ifndef FWTPM_NO_DA
             /* Clear resets the DA state to defaults (Part 3 Sec.24.6) */
             ctx->daFailedTries = 0;
@@ -8329,7 +8512,7 @@ static TPM_RC FwCmd_ChangeEPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             ctx->ehDisabled = 0;
 
             /* Defer object flush until after response auth */
-            ctx->pendingClear = 1;
+            ctx->pendingClear = FW_PENDING_FLUSH_ENDORSEMENT;
 
             FwRspNoParams(rsp, cmdTag);
         }
@@ -8403,7 +8586,7 @@ static TPM_RC FwCmd_ChangePPS(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             }
 
             /* Defer object flush until after response auth */
-            ctx->pendingClear = 1;
+            ctx->pendingClear = FW_PENDING_FLUSH_PLATFORM;
 
             FwRspNoParams(rsp, cmdTag);
         }
@@ -8586,21 +8769,9 @@ static TPM_RC FwCmd_HierarchyControl(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
 
         /* Disabling a hierarchy flushes its transient objects (Part 1
-         * Sec.14.2); persistent objects and NV stay but become unusable.
-         * A legacy-provenance transient (hierarchy 0, a child of a
-         * pre-upgrade persistent object) is flushed under owner or
-         * endorsement disable so it cannot outlive its hierarchy. */
+         * Sec.14.2); persistent objects and NV stay but become unusable. */
         if (rc == 0 && flushHierarchy != 0) {
-            int i;
-            int flushUnknown = (flushHierarchy == TPM_RH_OWNER ||
-                                flushHierarchy == TPM_RH_ENDORSEMENT);
-            for (i = 0; i < FWTPM_MAX_OBJECTS; i++) {
-                if (ctx->objects[i].used &&
-                    (ctx->objects[i].hierarchy == flushHierarchy ||
-                     (flushUnknown && ctx->objects[i].hierarchy == 0))) {
-                    FwFreeObject(&ctx->objects[i]);
-                }
-            }
+            FwFlushHierarchyObjects(ctx, flushHierarchy);
         }
     }
 
@@ -8878,6 +9049,8 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     (void)cmdSize;
 
+    XMEMSET(newAuthBuf, 0, sizeof(newAuthBuf));
+
     authHandle = FwGetU32(cmd);
     rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
@@ -8893,6 +9066,7 @@ static TPM_RC FwCmd_HierarchyChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0 && newAuthSize > 0) {
         TPM2_Packet_ParseBytes(cmd, newAuthBuf, newAuthSize);
+        newAuthSize = FwAuthTrimSize(newAuthBuf, newAuthSize);
     }
     if (rc == 0) {
         rc = FwParamLast(cmd, TPM_RC_1);
@@ -9759,7 +9933,7 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         newAuth.size = FwGetU16(cmd);
         if (newAuth.size > sizeof(newAuth.buffer)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
     if (rc == 0 && newAuth.size > 0) {
@@ -9768,6 +9942,7 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
         if (rc == 0) {
             TPM2_Packet_ParseBytes(cmd, newAuth.buffer, newAuth.size);
+            newAuth.size = FwAuthTrimSize(newAuth.buffer, newAuth.size);
         }
     }
     if (rc == 0) {
@@ -9778,7 +9953,7 @@ static TPM_RC FwCmd_ObjectChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && obj != NULL) {
         int digestSz = TPM2_GetHashDigestSize(obj->pub.nameAlg);
         if (digestSz > 0 && (int)newAuth.size > digestSz) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -9903,6 +10078,9 @@ static TPM_RC FwCmd_Load(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwRcAddIndex(FwValidatePublicTemplate(&inPublic->publicArea, 0),
             TPM_RC_P | TPM_RC_2);
+    }
+    if (rc == 0) {
+        rc = FwValidateObjectAttributes(&inPublic->publicArea, parent);
     }
 #ifdef WOLFTPM_V185
     if (rc == 0) {
@@ -10330,6 +10508,11 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (qSz != 16 && qSz != 24 && qSz != 32) {
             rc = TPM_RC_SIZE;
         }
+        /* Part 3 Sec.12.3.1: the key is of the size in the public area */
+        else if ((int)qSz * 8 != (int)inPublic->publicArea.parameters.
+                symDetail.sym.keyBits.sym) {
+            rc = TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_1;
+        }
         if (rc == 0) {
             rc = FwCheckExternalSymUnique(&inPublic->publicArea,
                 cmd->buf + seedPos, seedSz, qBuf, qSz);
@@ -10479,7 +10662,12 @@ static TPM_RC FwCmd_LoadExternal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         obj->hierarchy = (hierarchy != 0) ? hierarchy : (UINT32)TPM_RH_NULL;
     }
 
-    if (rc == 0) {
+    /* With nameAlg TPM_ALG_NULL the Name is the Empty Buffer
+     * (Part 3 Sec.12.3.1) */
+    if (rc == 0 && inPublic->publicArea.nameAlg == TPM_ALG_NULL) {
+        obj->name.size = 0;
+    }
+    else if (rc == 0) {
         rc = FwComputeObjectName(obj);
     }
     if (rc == 0) {
@@ -10942,7 +11130,7 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             &objectPublic->publicArea, 0), TPM_RC_P | TPM_RC_2);
     }
     if (rc == 0) {
-        rc = FwValidateKeyUsage(&objectPublic->publicArea);
+        rc = FwValidateObjectAttributes(&objectPublic->publicArea, NULL);
     }
     if (rc == 0 && (objectPublic->publicArea.objectAttributes &
             (TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent)) != 0) {
@@ -11216,7 +11404,13 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             sensSeed, sensSeedSz, primeBuf, primeSz,
             privKeyDer, (int)FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz);
     }
-    else if (rc == 0 && primeSz > 0) {
+    else if (rc == 0 && sensType != objectPublic->publicArea.type) {
+        rc = TPM_RC_TYPE | TPM_RC_P | TPM_RC_3;
+    }
+    else if (rc == 0 && primeSz == 0) {
+        rc = TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_3;
+    }
+    else if (rc == 0) {
         rc = FwImportReconstructKey(objectPublic, sensType,
             primeBuf, primeSz,
             privKeyDer, (int)FWTPM_MAX_PRIVKEY_DER, &privKeyDerSz, &ctx->rng);
@@ -11227,6 +11421,9 @@ static TPM_RC FwCmd_Import(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     while (rc == 0 && importedAuth.size > 0 &&
             importedAuth.buffer[importedAuth.size - 1] == 0) {
         importedAuth.size--;
+    }
+    if (rc == 0 && (int)importedAuth.size > objDigestSz) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_3;
     }
 
     /* Wrap private for output, bound to the imported object's Name */
@@ -11407,6 +11604,9 @@ static TPM_RC FwCmd_Duplicate(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         newParent = FwFindObject(ctx, newParentHandle);
         if (newParent == NULL) {
             rc = TPM_RC_HANDLE;
+        }
+        else if (!FwObjectIsStorage(newParent)) {
+            rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_2;
         }
     }
 
@@ -11596,11 +11796,17 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         rc = FwCmdEnd(cmd);
     }
 
-    /* Look up oldParent (TPM_RH_NULL means no outer protection) */
+    /* Look up oldParent (TPM_RH_NULL means no outer protection, and so no
+     * inSymSeed) */
+    if (rc == 0 && (symSeedSz == 0) != (oldParentH == TPM_RH_NULL)) {
+        rc = TPM_RC_HANDLE | TPM_RC_H | TPM_RC_1;
+    }
     if (rc == 0 && oldParentH != TPM_RH_NULL) {
         oldParent = FwFindObject(ctx, oldParentH);
         if (oldParent == NULL)
             rc = (TPM_RC_HANDLE | TPM_RC_1);
+        else if (!FwObjectIsStorage(oldParent))
+            rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
 
     /* Look up newParent. Rewrap must re-encrypt under a storage key; a
@@ -11614,9 +11820,8 @@ static TPM_RC FwCmd_Rewrap(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             if (newParent == NULL) {
                 rc = (TPM_RC_HANDLE | TPM_RC_2);
             }
-            else if (!(newParent->pub.objectAttributes & TPMA_OBJECT_restricted)
-                  || !(newParent->pub.objectAttributes & TPMA_OBJECT_decrypt)) {
-                rc = TPM_RC_ATTRIBUTES;
+            else if (!FwObjectIsStorage(newParent)) {
+                rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_2;
             }
         }
     }
@@ -12341,7 +12546,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      *   - Restricted signing keys REQUIRE a valid ticket.
      *   - For any key, if a ticket is supplied, it must verify. */
     if (rc == 0) {
-        ticketSupplied = (ticketHier != TPM_RH_NULL && vdSz > 0);
+        ticketSupplied = (vdSz > 0);
         if ((obj->pub.objectAttributes & TPMA_OBJECT_restricted) &&
                 !ticketSupplied) {
             rc = TPM_RC_TICKET | TPM_RC_P | TPM_RC_3;
@@ -12352,7 +12557,7 @@ static TPM_RC FwCmd_Sign(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         UINT16 sizeMismatch;
         word32 cmpLen;
         int diff;
-        hmacRc = FwComputeTicketHmac(ctx, ticketHier, obj->pub.nameAlg,
+        hmacRc = FwComputeTicketHmac(ctx, ticketHier, sigHashAlg,
             TPM_ST_HASHCHECK,
             digest.buffer, digest.size,
             NULL, 0,
@@ -12474,6 +12679,10 @@ static TPM_RC FwCmd_VerifySignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         byte ticketData[TPM_MAX_DIGEST_SIZE + sizeof(TPM2B_NAME)];
         int ticketDataSz = 0;
 
+        /* A key without a Name gets a NULL Ticket (Part 3 Sec.20.1.1) */
+        if (obj->pub.nameAlg == TPM_ALG_NULL) {
+            ticketHier = TPM_RH_NULL;
+        }
         if (obj->name.size == 0) {
             FwComputeObjectName(obj);
         }
@@ -14036,6 +14245,26 @@ static TPM_RC FwCmd_EventSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
 #ifdef HAVE_ECC
 #ifndef FWTPM_NO_ECDH
+/* The ECDH point P = d * Q (Part 3 Sec.14.4 and 14.5), with the RNG-blinded
+ * multiplication of ZGen_2Phase and ECC_Encrypt. A build without it returns
+ * x only, with *ySz 0. */
+static int FwEcdhPoint(ecc_key* priv, ecc_key* peer, WC_RNG* rng,
+    byte* xBuf, word32* xSz, byte* yBuf, word32* ySz)
+{
+    int rc;
+#if !defined(FWTPM_NO_ZGEN_2PHASE) || !defined(FWTPM_NO_ECC_ENCRYPT)
+    rc = FwEccSharedPoint(priv, peer, rng, xBuf, xSz, yBuf, ySz);
+#else
+    (void)rng;
+    (void)yBuf;
+    *ySz = 0;
+    PRIVATE_KEY_UNLOCK();
+    rc = wc_ecc_shared_secret(priv, peer, xBuf, xSz);
+    PRIVATE_KEY_LOCK();
+#endif
+    return rc;
+}
+
 /* --- TPM2_ECDH_KeyGen (CC 0x0163) --- */
 static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int cmdSize, TPM2_Packet* rsp, UINT16 cmdTag)
@@ -14048,8 +14277,8 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     int pubKeyInit = 0, ephKeyInit = 0;
     int wcCurve, keySz;
     UINT16 curveId;
-    byte zBuf[MAX_ECC_BYTES];
-    word32 zSz;
+    byte zBuf[MAX_ECC_BYTES], zyBuf[MAX_ECC_BYTES];
+    word32 zSz, zySz;
     byte qxBuf[MAX_ECC_BYTES], qyBuf[MAX_ECC_BYTES];
     word32 qxSz, qySz;
     int paramSzPos;
@@ -14123,12 +14352,12 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    /* Compute shared secret Z = ephPriv * pubKey */
+    /* Compute shared point Z = ephPriv * pubKey */
     if (rc == 0) {
         zSz = (word32)sizeof(zBuf);
-        PRIVATE_KEY_UNLOCK();
-        rc = wc_ecc_shared_secret(ephKey, pubKey, zBuf, &zSz);
-        PRIVATE_KEY_LOCK();
+        zySz = (word32)sizeof(zyBuf);
+        rc = FwEcdhPoint(ephKey, pubKey, &ctx->rng, zBuf, &zSz, zyBuf,
+            &zySz);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -14152,7 +14381,8 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         TPM2_Packet_MarkU16(rsp, &markPos);
         TPM2_Packet_AppendU16(rsp, (UINT16)zSz);
         TPM2_Packet_AppendBytes(rsp, zBuf, zSz);
-        TPM2_Packet_AppendU16(rsp, 0); /* y = empty for x-only */
+        TPM2_Packet_AppendU16(rsp, (UINT16)zySz);
+        TPM2_Packet_AppendBytes(rsp, zyBuf, zySz);
         TPM2_Packet_PlaceU16(rsp, markPos);
 
         /* pubPoint (TPM2B_ECC_POINT) */
@@ -14167,6 +14397,7 @@ static TPM_RC FwCmd_ECDH_KeyGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     TPM2_ForceZero(zBuf, sizeof(zBuf));
+    TPM2_ForceZero(zyBuf, sizeof(zyBuf));
     if (ephKeyInit) {
         wc_ecc_free(ephKey);
     }
@@ -14192,8 +14423,8 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT16 curveId;
     UINT16 inPointSize;
     FWTPM_DECLARE_VAR(inPoint, TPM2B_ECC_POINT);
-    byte zBuf[MAX_ECC_BYTES];
-    word32 zSz;
+    byte zBuf[MAX_ECC_BYTES], zyBuf[MAX_ECC_BYTES];
+    word32 zSz, zySz;
     int paramSzPos;
     int markPos;
 
@@ -14257,6 +14488,10 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
             inPoint->point.y.size);
         rc = FwParamLast(cmd, TPM_RC_1);
     }
+    if (rc == 0 && (inPointSize == 0 || inPointSize !=
+            (UINT16)(4 + inPoint->point.x.size + inPoint->point.y.size))) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+    }
     if (rc == 0) {
         curveId = obj->pub.parameters.eccDetail.curveID;
         wcCurve = FwGetWcCurveId(curveId);
@@ -14302,12 +14537,12 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    /* Compute shared secret */
+    /* Compute shared point */
     if (rc == 0) {
         zSz = (word32)sizeof(zBuf);
-        PRIVATE_KEY_UNLOCK();
-        rc = wc_ecc_shared_secret(privKey, peerPub, zBuf, &zSz);
-        PRIVATE_KEY_LOCK();
+        zySz = (word32)sizeof(zyBuf);
+        rc = FwEcdhPoint(privKey, peerPub, &ctx->rng, zBuf, &zSz, zyBuf,
+            &zySz);
         if (rc != 0) {
             rc = TPM_RC_FAILURE;
         }
@@ -14317,17 +14552,19 @@ static TPM_RC FwCmd_ECDH_ZGen(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* Build response */
         paramSzPos = FwRspParamsBegin(rsp, cmdTag);
 
-        /* outPoint (TPM2B_ECC_POINT) - x-only shared secret */
+        /* outPoint (TPM2B_ECC_POINT) */
         TPM2_Packet_MarkU16(rsp, &markPos);
         TPM2_Packet_AppendU16(rsp, (UINT16)zSz);
         TPM2_Packet_AppendBytes(rsp, zBuf, zSz);
-        TPM2_Packet_AppendU16(rsp, 0); /* y = empty */
+        TPM2_Packet_AppendU16(rsp, (UINT16)zySz);
+        TPM2_Packet_AppendBytes(rsp, zyBuf, zySz);
         TPM2_Packet_PlaceU16(rsp, markPos);
 
         FwRspParamsEnd(rsp, paramSzPos);
     }
 
     TPM2_ForceZero(zBuf, sizeof(zBuf));
+    TPM2_ForceZero(zyBuf, sizeof(zyBuf));
     if (peerPubInit) {
         wc_ecc_free(peerPub);
     }
@@ -15200,7 +15437,8 @@ static TPM_RC FwCmd_StartAuthSession(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (sessionType == TPM_SE_POLICY || sessionType == TPM_SE_TRIAL) {
             sess->policyDigest.size = nonceSize;
             XMEMSET(sess->policyDigest.buffer, 0, nonceSize);
-            sess->startTime = FWTPM_Clock_GetMs(ctx);
+            sess->startTime = FwTimeMs(ctx);
+            sess->timeEpochCount = FwTimeEpoch(ctx);
         }
     }
 
@@ -15580,11 +15818,11 @@ static TPM_RC FwCmd_Unseal(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && obj->pub.type != TPM_ALG_KEYEDHASH) {
         rc = TPM_RC_TYPE | TPM_RC_H | TPM_RC_1;
     }
-    /* Per TPM 2.0 Part 3 Section 12.7.2: Unseal requires that the object
-     * has neither sign nor decrypt attributes (sealed data, not an HMAC key) */
+    /* Per TPM 2.0 Part 3 Section 12.7.1: Unseal requires that the object
+     * has none of restricted, sign and decrypt (sealed data, not a key) */
     if (rc == 0) {
-        if (obj->pub.objectAttributes &
-                (TPMA_OBJECT_sign | TPMA_OBJECT_decrypt)) {
+        if (obj->pub.objectAttributes & (TPMA_OBJECT_restricted |
+                TPMA_OBJECT_sign | TPMA_OBJECT_decrypt)) {
             rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
         }
     }
@@ -16214,9 +16452,9 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0 && sess->sessionType == TPM_SE_POLICY && expiration != 0) {
-        now = FWTPM_Clock_GetMs(ctx);
+        now = FwTimeMs(ctx);
         authTimeout = FwPolicyAuthTimeout(sess, expiration, nonceTpmSz, now);
-        if (authTimeout < now) {
+        if (authTimeout < now || sess->timeEpochCount != FwTimeEpoch(ctx)) {
             rc = TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_4;
         }
     }
@@ -16245,8 +16483,10 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         }
     }
 
-    /* A negative expiration returns a reusable authorization ticket. */
-    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && expiration < 0) {
+    /* A negative expiration returns a reusable authorization ticket, but an
+     * object without a Name gets a NULL Ticket (Part 3 Sec.12.3.1). */
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && expiration < 0 &&
+            entityNameSz > 0) {
         ticketHierarchy = FwGetEntityHierarchy(ctx, authHandle);
         expiresOnReset = (nonceTpmSz == 0);
         if (FwBuildPolicyTicketData(ctx, authTimeout, expiresOnReset,
@@ -16285,7 +16525,8 @@ static TPM_RC FwCmd_PolicySecret(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         /* Response: timeout(TPM2B) + ticket(TPMT_TK_AUTH) */
         paramSzPos = FwRspParamsBegin(rsp, cmdTag);
-        if (expiration < 0 && sess->sessionType == TPM_SE_POLICY) {
+        if (expiration < 0 && sess->sessionType == TPM_SE_POLICY &&
+                entityNameSz > 0) {
             TPM2_Packet_AppendU16(rsp, 8);
             TPM2_Packet_AppendU64(rsp, wireTimeout);
             TPM2_Packet_AppendU16(rsp, TPM_ST_AUTH_SECRET);
@@ -16989,9 +17230,9 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     if (rc == 0 && sess->sessionType == TPM_SE_POLICY && expiration != 0) {
-        now = FWTPM_Clock_GetMs(ctx);
+        now = FwTimeMs(ctx);
         authTimeout = FwPolicyAuthTimeout(sess, expiration, nonceTpmSz, now);
-        if (authTimeout < now) {
+        if (authTimeout < now || sess->timeEpochCount != FwTimeEpoch(ctx)) {
             rc = TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_4;
         }
     }
@@ -17082,13 +17323,17 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         /* Build entity name for the auth object */
         entityNameSz = FwGetEntityName(ctx, authObjHandle,
             entityName, (int)sizeof(entityName));
-        if (entityNameSz <= 0) {
+        /* A sequence has an empty Name too, but it is not a key. A trial
+         * session did not look the key up above. */
+        if (entityNameSz < 0 || FwFindObject(ctx, authObjHandle) == NULL) {
             rc = TPM_RC_HANDLE | TPM_RC_1;
         }
     }
 
-    /* A negative expiration returns a reusable authorization ticket. */
-    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && expiration < 0) {
+    /* A negative expiration returns a reusable authorization ticket, but an
+     * object without a Name gets a NULL Ticket. */
+    if (rc == 0 && sess->sessionType == TPM_SE_POLICY && expiration < 0 &&
+            entityNameSz > 0) {
         authObj = FwFindObject(ctx, authObjHandle);
         if (authObj == NULL) {
             rc = TPM_RC_HANDLE | TPM_RC_1;
@@ -17131,7 +17376,8 @@ static TPM_RC FwCmd_PolicySigned(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     if (rc == 0) {
         paramSzPos = FwRspParamsBegin(rsp, cmdTag);
-        if (expiration < 0 && sess->sessionType == TPM_SE_POLICY) {
+        if (expiration < 0 && sess->sessionType == TPM_SE_POLICY &&
+                entityNameSz > 0) {
             TPM2_Packet_AppendU16(rsp, 8);
             TPM2_Packet_AppendU64(rsp, wireTimeout);
             TPM2_Packet_AppendU16(rsp, TPM_ST_AUTH_SIGNED);
@@ -17216,6 +17462,9 @@ static TPM_RC FwCmd_PolicyNV(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         TPM2_Packet_ParseU16(cmd, &operation);
         rc = FwParamLast(cmd, TPM_RC_3);
+        if (rc == 0 && operation > TPM_EO_BITCLEAR) {
+            rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_3;
+        }
     }
 
 #ifdef DEBUG_WOLFTPM
@@ -18328,6 +18577,14 @@ static TPM_RC FwPolicyFetchCapability(FWTPM_CTX* ctx, UINT32 capability,
             else {
                 gotId = property; /* nothing to check against */
             }
+            /* GetCapability lists a saved session in the HMAC session
+             * form; the policy compares the requested handle. */
+            if (capability == TPM_CAP_HANDLES &&
+                    (property & HR_RANGE_MASK) == HR_POLICY_SESSION &&
+                    gotId == (HR_HMAC_SESSION | (property & HR_HANDLE_MASK))) {
+                gotId = property;
+                FwStoreU32BE(capRsp + entryPos, property);
+            }
             if (gotId != property) {
                 entrySz = 0;
             }
@@ -18679,8 +18936,8 @@ static TPM_RC FwCmd_PolicyTicket(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
 
     /* A timeout of zero is an authorization that does not expire. */
-    if (rc == 0 && authTimeout != 0 &&
-            authTimeout < FWTPM_Clock_GetMs(ctx)) {
+    if (rc == 0 && authTimeout != 0 && (authTimeout < FwTimeMs(ctx) ||
+            sess->timeEpochCount != FwTimeEpoch(ctx))) {
         rc = TPM_RC_EXPIRED | TPM_RC_P | TPM_RC_1;
     }
 
@@ -20185,6 +20442,8 @@ static TPM_RC FwCmd_NV_ChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     (void)cmdSize;
 
+    XMEMSET(newAuthBuf, 0, sizeof(newAuthBuf));
+
     nvHandle = FwGetU32(cmd);
     rc = FwSkipAuthArea(cmd, cmdSize, cmdTag);
 
@@ -20192,7 +20451,7 @@ static TPM_RC FwCmd_NV_ChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         newAuthSize = FwGetU16(cmd);
         if (newAuthSize > (UINT16)sizeof(newAuthBuf)) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
         else if (newAuthSize > 0 && cmd->pos + newAuthSize > cmdSize) {
             rc = TPM_RC_COMMAND_SIZE;
@@ -20200,6 +20459,7 @@ static TPM_RC FwCmd_NV_ChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0 && newAuthSize > 0) {
         TPM2_Packet_ParseBytes(cmd, newAuthBuf, newAuthSize);
+        newAuthSize = FwAuthTrimSize(newAuthBuf, newAuthSize);
     }
     if (rc == 0) {
         rc = FwParamLast(cmd, TPM_RC_1);
@@ -20214,7 +20474,7 @@ static TPM_RC FwCmd_NV_ChangeAuth(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0 && newAuthSize > 0) {
         int digestSz = TPM2_GetHashDigestSize(nv->nvPublic.nameAlg);
         if (digestSz > 0 && (int)newAuthSize > digestSz) {
-            rc = TPM_RC_SIZE;
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
         }
     }
 
@@ -22073,6 +22333,10 @@ static TPM_RC FwCmd_MakeCredential(FWTPM_CTX* ctx, TPM2_Packet* cmd,
         if (credential.size > sizeof(credential.buffer)) {
             rc = TPM_RC_SIZE;
         }
+        /* no larger than the nameAlg digest of the key */
+        else if (credential.size > (UINT16)hmacKeySz) {
+            rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+        }
     }
     if (rc == 0) {
         if (cmd->pos + credential.size > cmdSize) {
@@ -22638,6 +22902,7 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     FWTPM_Object* keyA;
     TPM2B_ECC_POINT inQsB, inQeB;
     UINT16 inScheme, counter;
+    UINT16 qsSz = 0, qeSz = 0;
     FWTPM_DECLARE_VAR(privKeyA, ecc_key);
     FWTPM_DECLARE_VAR(privEph, ecc_key);
     FWTPM_DECLARE_VAR(peerPub, ecc_key);
@@ -22676,9 +22941,7 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
 
     /* Parse inQsB (TPM2B_ECC_POINT) */
     if (rc == 0) {
-        UINT16 ptSz;
-        ptSz = FwGetU16(cmd); /* point size */
-        (void)ptSz;
+        qsSz = FwGetU16(cmd); /* point size */
         inQsB.point.x.size = FwGetU16(cmd);
         if (inQsB.point.x.size > sizeof(inQsB.point.x.buffer))
             rc = TPM_RC_SIZE;
@@ -22697,12 +22960,14 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         rc = FwParamRead(cmd, TPM_RC_1);
     }
+    if (rc == 0 && (qsSz == 0 ||
+            qsSz != (UINT16)(4 + inQsB.point.x.size + inQsB.point.y.size))) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_1;
+    }
 
     /* Parse inQeB (TPM2B_ECC_POINT) */
     if (rc == 0) {
-        UINT16 ptSz;
-        ptSz = FwGetU16(cmd);
-        (void)ptSz;
+        qeSz = FwGetU16(cmd);
         inQeB.point.x.size = FwGetU16(cmd);
         if (inQeB.point.x.size > sizeof(inQeB.point.x.buffer))
             rc = TPM_RC_SIZE;
@@ -22720,6 +22985,10 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0) {
         rc = FwParamRead(cmd, TPM_RC_2);
+    }
+    if (rc == 0 && (qeSz == 0 ||
+            qeSz != (UINT16)(4 + inQeB.point.x.size + inQeB.point.y.size))) {
+        rc = TPM_RC_SIZE | TPM_RC_P | TPM_RC_2;
     }
 
     /* Parse scheme and counter */
@@ -22743,6 +23012,11 @@ static TPM_RC FwCmd_ZGen_2Phase(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     }
     if (rc == 0 && ctx->ecEphemeralKeySz == 0) {
         rc = TPM_RC_VALUE; /* no ephemeral key available */
+    }
+    /* an ephemeral key of another curve is not one for this counter */
+    if (rc == 0 && ctx->ecEphemeralCurve !=
+            keyA->pub.parameters.eccDetail.curveID) {
+        rc = TPM_RC_VALUE | TPM_RC_P | TPM_RC_4;
     }
 
     wcCurve = (rc == 0) ?
@@ -23170,6 +23444,66 @@ static void FwFreeSignSeq(FWTPM_SignSeq* seq)
     TPM2_ForceZero(seq, sizeof(*seq));
 }
 
+/* Identity that binds a sequence to its key: the Name, or a digest of the
+ * public area for a key without one (nameAlg TPM_ALG_NULL). Without a nameAlg
+ * the public area of an HMAC key does not depend on the key, so the digest
+ * covers the private area as well. */
+static TPM_RC FwSignSeqKeyId(FWTPM_Object* obj, TPM2B_NAME* id)
+{
+    int rc = TPM_RC_SUCCESS;
+    int hashInit = 0;
+    TPM2_Packet pkt;
+    enum wc_HashType wcHash = FwGetWcHashType(CONTEXT_INTEGRITY_HASH_ALG);
+    FWTPM_DECLARE_VAR(hash, wc_HashAlg);
+    FWTPM_DECLARE_BUF(pubBuf, FWTPM_MAX_PUB_BUF);
+
+    if (obj->pub.nameAlg != TPM_ALG_NULL) {
+        if (obj->name.size == 0) {
+            rc = FwComputeObjectName(obj);
+        }
+        if (rc == 0) {
+            XMEMCPY(id, &obj->name, sizeof(*id));
+        }
+        return (TPM_RC)rc;
+    }
+
+    FWTPM_ALLOC_VAR(hash, wc_HashAlg);
+    FWTPM_ALLOC_BUF(pubBuf, FWTPM_MAX_PUB_BUF);
+    if (rc == 0) {
+        XMEMSET(&pkt, 0, sizeof(pkt));
+        pkt.buf = pubBuf;
+        pkt.size = (int)FWTPM_MAX_PUB_BUF;
+        TPM2_Packet_AppendPublicArea(&pkt, &obj->pub);
+        if (pkt.overflow || wc_HashInit(hash, wcHash) != 0) {
+            rc = TPM_RC_FAILURE;
+        }
+        else {
+            hashInit = 1;
+        }
+    }
+    if (rc == 0 && wc_HashUpdate(hash, wcHash, pubBuf,
+            (word32)pkt.pos) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0 && obj->pub.type == TPM_ALG_KEYEDHASH &&
+            obj->privKeySize > 0 && wc_HashUpdate(hash, wcHash,
+            obj->privKey, (word32)obj->privKeySize) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0 && wc_HashFinal(hash, wcHash, id->name) != 0) {
+        rc = TPM_RC_FAILURE;
+    }
+    if (rc == 0) {
+        id->size = (UINT16)TPM2_GetHashDigestSize(CONTEXT_INTEGRITY_HASH_ALG);
+    }
+    if (hashInit) {
+        wc_HashFree(hash, wcHash);
+    }
+    FWTPM_FREE_VAR(hash);
+    FWTPM_FREE_BUF(pubBuf);
+    return (TPM_RC)rc;
+}
+
 /* Initialize the hash accumulator for a Hash-ML-DSA sequence. Used by both
  * sign and verify sequence-start paths. */
 static TPM_RC FwSignSeqInitHashCtx(FWTPM_SignSeq* seq, TPMI_ALG_HASH hashAlg)
@@ -23365,6 +23699,17 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
                  obj->pub.type != TPM_ALG_KEYEDHASH) {
             rc = TPM_RC_KEY;
         }
+        /* SignSequenceComplete takes no ticket, so a restricted HMAC key
+         * cannot be supported (Part 3 Sec.17.5.1) */
+        else if (obj->pub.type == TPM_ALG_KEYEDHASH &&
+                 (obj->pub.objectAttributes & TPMA_OBJECT_restricted)) {
+            rc = TPM_RC_KEY | TPM_RC_H | TPM_RC_1;
+        }
+        /* SignSequenceComplete refuses an x509sign key, so do not start a
+         * sequence that could never complete */
+        else if (obj->pub.objectAttributes & TPMA_OBJECT_x509sign) {
+            rc = TPM_RC_ATTRIBUTES | TPM_RC_H | TPM_RC_1;
+        }
     }
 
     /* Skip auth area when the client used ST_SESSIONS. SignSequenceStart
@@ -23425,8 +23770,9 @@ static TPM_RC FwCmd_SignSequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         seq->isVerifySeq = 0;
         seq->keyHandle = keyHandle;
-        if (obj->name.size == 0) FwComputeObjectName(obj);
-        XMEMCPY(&seq->keyName, &obj->name, sizeof(seq->keyName));
+        rc = FwSignSeqKeyId(obj, &seq->keyName);
+    }
+    if (rc == 0) {
         seq->sigScheme = obj->pub.type;
         /* Per Part 3 Sec.17.5.1 + Sec.20.6.1 TPM_RC_ONE_SHOT_SIGNATURE only
          * applies to schemes that genuinely require single-pass signing
@@ -23628,8 +23974,9 @@ static TPM_RC FwCmd_VerifySequenceStart(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     if (rc == 0) {
         seq->isVerifySeq = 1;
         seq->keyHandle = keyHandle;
-        if (obj->name.size == 0) FwComputeObjectName(obj);
-        XMEMCPY(&seq->keyName, &obj->name, sizeof(seq->keyName));
+        rc = FwSignSeqKeyId(obj, &seq->keyName);
+    }
+    if (rc == 0) {
         seq->sigScheme = obj->pub.type;
         /* Verify sequences always accept SequenceUpdate. Signature checking
          * uses hashCtx or hmacCtx according to the scheme; the raw message
@@ -23720,6 +24067,7 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 sequenceHandle, keyHandle;
     FWTPM_SignSeq* seq = NULL;
     FWTPM_Object* keyObj = NULL;
+    TPM2B_NAME keyId;
     UINT16 bufSize = 0;
     const byte* msgBuf = NULL;
     FWTPM_DECLARE_VAR(sigOut, TPM2B_MLDSA_SIGNATURE);
@@ -23771,12 +24119,11 @@ static TPM_RC FwCmd_SignSequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
      * same numeric slot between Start and Complete. Comparing computed
      * names binds the sequence to the immutable key identity. */
     if (rc == 0) {
-        if (keyObj->name.size == 0) FwComputeObjectName(keyObj);
-        if (keyObj->name.size != seq->keyName.size ||
-                XMEMCMP(keyObj->name.name, seq->keyName.name,
-                        keyObj->name.size) != 0) {
-            rc = TPM_RC_SIGN_CONTEXT_KEY;
-        }
+        rc = FwSignSeqKeyId(keyObj, &keyId);
+    }
+    if (rc == 0 && (keyId.size != seq->keyName.size ||
+            XMEMCMP(keyId.name, seq->keyName.name, keyId.size) != 0)) {
+        rc = TPM_RC_SIGN_CONTEXT_KEY;
     }
     /* Part 3 Sec.20.6.1: SignSequenceComplete requires a signing key
      * (TPM_RC_KEY otherwise). Defensive re-check after SequenceStart;
@@ -24088,6 +24435,7 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     UINT32 sequenceHandle, keyHandle;
     FWTPM_SignSeq* seq = NULL;
     FWTPM_Object* keyObj = NULL;
+    TPM2B_NAME keyId;
     UINT16 sigAlg = 0, sigHashAlg = 0, wireSize = 0;
     FWTPM_DECLARE_BUF(sigBuf, MAX_MLDSA_SIG_SIZE);
     byte ticketHmac[TPM_MAX_DIGEST_SIZE];
@@ -24138,13 +24486,12 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
     /* CWE-367: detect Flush + reload of a different key into the same
      * transient slot between Start and Complete by binding to keyName. */
     if (rc == 0) {
-        if (keyObj->name.size == 0) FwComputeObjectName(keyObj);
-        if (keyObj->hierarchy != seq->ticketHierarchy ||
-                keyObj->name.size != seq->keyName.size ||
-                XMEMCMP(keyObj->name.name, seq->keyName.name,
-                        keyObj->name.size) != 0) {
-            rc = TPM_RC_SIGN_CONTEXT_KEY;
-        }
+        rc = FwSignSeqKeyId(keyObj, &keyId);
+    }
+    if (rc == 0 && (keyObj->hierarchy != seq->ticketHierarchy ||
+            keyId.size != seq->keyName.size ||
+            XMEMCMP(keyId.name, seq->keyName.name, keyId.size) != 0)) {
+        rc = TPM_RC_SIGN_CONTEXT_KEY;
     }
 
     /* Skip auth area */
@@ -24371,6 +24718,9 @@ static TPM_RC FwCmd_VerifySequenceComplete(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * keyName, and Eq (5) requires the HMAC use that hierarchy's
          * proofValue. Pull the value captured at object load/create time. */
         ticketHier = seq->ticketHierarchy;
+        if (keyObj->pub.nameAlg == TPM_ALG_NULL) {
+            ticketHier = TPM_RH_NULL;
+        }
 
         if (keyObj->name.size == 0) {
             FwComputeObjectName(keyObj);
@@ -24537,9 +24887,9 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
         rc = FwParamRead(cmd, TPM_RC_2);
     }
     if (rc == 0) {
-        /* Parse validation (TPMT_TK_HASHCHECK). For unrestricted keys the
-         * ticket is informational; for restricted keys it is verified
-         * below per Part 3 Sec.20.7.1. */
+        /* Parse validation (TPMT_TK_HASHCHECK). A restricted key needs a
+         * ticket, and any non-empty ticket is verified below per Part 3
+         * Sec.20.7.1. */
         validationTag = FwGetU16(cmd);
         validationHier = FwGetU32(cmd);
         validationDigestSz = FwGetU16(cmd);
@@ -24561,7 +24911,7 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
     /* Part 2 Sec.10.6.4: TPMT_TK_HASHCHECK MUST carry tag = TPM_ST_HASHCHECK
      * regardless of restricted/unrestricted key status. Reject malformed
      * tags universally with TPM_RC_TAG so the wire format is enforced even
-     * when the ticket is otherwise informational. */
+     * when the ticket is empty. */
     if (rc == 0 && validationTag != TPM_ST_HASHCHECK) {
         rc = TPM_RC_TAG;
     }
@@ -24571,24 +24921,43 @@ static TPM_RC FwCmd_SignDigest(FWTPM_CTX* ctx, TPM2_Packet* cmd, int cmdSize,
      * hash op over a message that did not begin with TPM_GENERATED_VALUE.
      * Verify the ticket HMAC = HMAC(proof(ticket.hierarchy),
      * TPM_ST_HASHCHECK || digest) per Part 2 Sec.10.6.5 Eq (5). NULL ticket
-     * (hierarchy=RH_NULL or empty hmac) is insufficient. */
-    if (rc == 0 && (obj->pub.objectAttributes & TPMA_OBJECT_restricted)) {
+     * (hierarchy=RH_NULL or empty hmac) is insufficient. A ticket given for
+     * any other key is verified as well. */
+    if (rc == 0 && ((obj->pub.objectAttributes & TPMA_OBJECT_restricted) ||
+            validationDigestSz != 0)) {
         if (validationHier == TPM_RH_NULL || validationDigestSz == 0) {
             rc = TPM_RC_TICKET;
         }
         else {
             byte expectedHmac[TPM_MAX_DIGEST_SIZE];
             int expectedHmacSz = 0;
-            TPMI_ALG_HASH ticketHashAlg =
-                (obj->pub.type == TPM_ALG_HASH_MLDSA)
-                    ? obj->pub.parameters.hash_mldsaDetail.hashAlg
-                    : obj->pub.nameAlg;
+            /* the ticket is computed with the hash of the signing scheme */
+            TPMI_ALG_HASH ticketHashAlg = obj->pub.nameAlg;
+            if (obj->pub.type == TPM_ALG_HASH_MLDSA) {
+                ticketHashAlg = obj->pub.parameters.hash_mldsaDetail.hashAlg;
+            }
+            else if (obj->pub.type == TPM_ALG_RSA) {
+                ticketHashAlg =
+                    obj->pub.parameters.rsaDetail.scheme.details.anySig.hashAlg;
+            }
+            else if (obj->pub.type == TPM_ALG_ECC) {
+                ticketHashAlg =
+                    obj->pub.parameters.eccDetail.scheme.details.any.hashAlg;
+            }
 
-            rc = FwComputeTicketHmac(ctx, validationHier, ticketHashAlg,
-                TPM_ST_HASHCHECK,
-                digest->buffer, digest->size,
-                NULL, 0,
-                expectedHmac, &expectedHmacSz);
+            /* No ticket is valid for an unknown hierarchy, or for a key whose
+             * scheme has no hash */
+            if (FwGetHierarchySeed(ctx, validationHier) == NULL ||
+                    TPM2_GetHashDigestSize(ticketHashAlg) <= 0) {
+                rc = TPM_RC_TICKET;
+            }
+            if (rc == 0) {
+                rc = FwComputeTicketHmac(ctx, validationHier, ticketHashAlg,
+                    TPM_ST_HASHCHECK,
+                    digest->buffer, digest->size,
+                    NULL, 0,
+                    expectedHmac, &expectedHmacSz);
+            }
             /* Constant-time compare to avoid the timing channel that
              * XMEMCMP introduces. Match FwCmd_PolicyAuthorize/Sign/etc. */
             if (rc == 0) {
@@ -24885,6 +25254,9 @@ static TPM_RC FwCmd_VerifyDigestSignature(FWTPM_CTX* ctx, TPM2_Packet* cmd,
          * metadata) under that hierarchy's proofValue, where metadata
          * for DIGEST_VERIFIED is the 2-byte sigHashAlg
          * (TPMU_TK_VERIFIED_META). */
+        if (obj->pub.nameAlg == TPM_ALG_NULL) {
+            ticketHier = TPM_RH_NULL;
+        }
         if (obj->name.size == 0) {
             FwComputeObjectName(obj);
         }
@@ -26036,6 +26408,10 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
 #ifndef FWTPM_NO_HASH_CMDS
     FWTPM_HashSeq* pendingFlushHashSeq = NULL;
 #endif
+#ifdef WOLFTPM_MLDSA
+    FWTPM_SignSeq* signSeq;
+    TPM2B_AUTH signSeqAuth;         /* Auth of a sequence the handler frees */
+#endif
 
     if (ctx == NULL || cmdBuf == NULL || rspBuf == NULL || rspSize == NULL) {
         return BAD_FUNC_ARG;
@@ -26311,8 +26687,9 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             authAreaSz = FwGetU32(&cmdPkt);
 
             /* cpBuffer starts after authorizationSize and the auth area,
-             * including when that area is empty. */
-            if (authAreaSz > (UINT32)(cmdSize - cmdPkt.pos)) {
+             * which holds at least one session (Part 3 Sec.5.5). */
+            if (authAreaSz < 9 ||
+                    authAreaSz > (UINT32)(cmdSize - cmdPkt.pos)) {
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
                     TPM_ST_NO_SESSIONS, TPM_RC_AUTHSIZE);
                 TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
@@ -26330,14 +26707,17 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     UINT16 nonceSize, hmacSize;
                     UINT8 attribs;
                     byte nonceBuf[TPM_MAX_DIGEST_SIZE];
+                    int k;
                     /* Session number of a format-one response code */
                     TPM_RC rcSession = TPM_RC_S |
                         (TPM_RC)(TPM_RC_1 * (cmdAuthCnt + 1));
 
                     sessHandle = FwGetU32(&cmdPkt);
                     nonceSize = FwGetU16(&cmdPkt);
+                    /* the nonce, attributes and hmac size fit in the area */
                     if (nonceSize > sizeof(nonceBuf) ||
-                        cmdPkt.pos + nonceSize > authEnd) {
+                        cmdPkt.pos + nonceSize + 3 > authEnd) {
+                        rc = TPM_RC_AUTHSIZE;
                         break;
                     }
                     if (nonceSize > 0) {
@@ -26346,6 +26726,18 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                     attribs = FwGetU8(&cmdPkt);
                     hmacSize = FwGetU16(&cmdPkt);
                     if (cmdPkt.pos + hmacSize > authEnd) {
+                        rc = TPM_RC_AUTHSIZE;
+                        break;
+                    }
+                    /* An HMAC or policy session handle may appear only once
+                     * (Part 1 Sec.16.6.3) */
+                    for (k = 0; sessHandle != TPM_RS_PW && k < cmdAuthCnt;
+                            k++) {
+                        if (cmdAuths[k].handle == sessHandle) {
+                            rc = TPM_RC_HANDLE | rcSession;
+                        }
+                    }
+                    if (rc != 0) {
                         break;
                     }
 
@@ -26384,9 +26776,22 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                         rc |= rcSession;
                         break;
                     }
+                    /* nonceCaller of a password session is an Empty Buffer
+                     * (Part 1 Sec.17.4, Table 17) */
+                    if (sessHandle == TPM_RS_PW && nonceSize != 0) {
+                        rc = TPM_RC_NONCE | rcSession;
+                        break;
+                    }
 
                     if (sessHandle != TPM_RS_PW) {
                         FWTPM_Session* sess = FwFindSession(ctx, sessHandle);
+                        /* A trial session cannot authorize, audit, encrypt
+                         * or decrypt, so it is refused in any slot */
+                        if (sess != NULL &&
+                                sess->sessionType == TPM_SE_TRIAL) {
+                            rc = TPM_RC_ATTRIBUTES | rcSession;
+                            break;
+                        }
                         if (sess != NULL) {
                             cmdAuths[cmdAuthCnt].sess = sess;
 
@@ -26466,6 +26871,10 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
 
                     cmdAuthCnt++;
                 }
+                /* Octets left after the last session, or a fourth session */
+                if (rc == 0 && cmdPkt.pos != authEnd) {
+                    rc = TPM_RC_AUTHSIZE;
+                }
             }
         }
         else if (entry->authHandleCnt > 0) {
@@ -26494,24 +26903,11 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
         return TPM_RC_SUCCESS;
     }
 
-    /* A trial session builds a policy digest but authorizes nothing
-     * (TPM 2.0 Part 1 Sec.19.3), so it cannot fill a required auth slot. */
-    for (pj = 0; pj < cmdAuthCnt && pj < (int)entry->authHandleCnt; pj++) {
-        if (cmdAuths[pj].sess != NULL &&
-            cmdAuths[pj].sess->sessionType == TPM_SE_TRIAL) {
-            *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
-                TPM_ST_NO_SESSIONS, TPM_RC_AUTH_TYPE);
-            TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));
-            return TPM_RC_SUCCESS;
-        }
-    }
-
     /* Policy digest validation: for policy sessions authorizing access to
      * entities with an authPolicy, verify session policyDigest matches.
      * Per TPM 2.0 spec Part 1, Section 19.7.1: "A policy session can only
      * authorize access if the session's policyDigest matches the entity's
-     * authPolicy at the time the command is executed."
-     * Skip for trial sessions (TPM_SE_TRIAL) which compute but don't enforce. */
+     * authPolicy at the time the command is executed." */
     for (pj = 0; pj < cmdAuthCnt && pj < (int)entry->authHandleCnt; pj++) {
         if (cmdAuths[pj].sess != NULL &&
             cmdAuths[pj].sess->sessionType == TPM_SE_POLICY) {
@@ -26630,8 +27026,8 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 return TPM_RC_SUCCESS;
             }
 
-            if (pSess->timeout != 0 &&
-                    pSess->timeout < FWTPM_Clock_GetMs(ctx)) {
+            if (pSess->timeout != 0 && (pSess->timeout < FwTimeMs(ctx) ||
+                    pSess->timeEpochCount != FwTimeEpoch(ctx))) {
                 *rspSize = FwBuildErrorResponse(rspBuf, rspCap,
                     TPM_ST_NO_SESSIONS, FwRcAddIndex(TPM_RC_EXPIRED,
                         TPM_RC_S | (TPM_RC)(TPM_RC_1 * (pj + 1))));
@@ -27291,6 +27687,22 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
             cmdAuths[pj].sess->sessionType == TPM_SE_POLICY);
     }
 #endif
+#ifdef WOLFTPM_MLDSA
+    /* Sign/VerifySequenceComplete free the sequence, but the response HMAC
+     * still uses its authValue (Part 1 Sec.17.6.15) */
+    signSeqAuth.size = 0;
+    if (cmdHandleCnt > 0 && (cmdCode == TPM_CC_SignSequenceComplete ||
+            cmdCode == TPM_CC_VerifySequenceComplete)) {
+        signSeq = FwFindSignSeq(ctx, cmdHandles[0]);
+        if (signSeq != NULL && signSeq->authValue.size <=
+                sizeof(signSeqAuth.buffer)) {
+            signSeqAuth.size = FwAuthTrimSize(signSeq->authValue.buffer,
+                signSeq->authValue.size);
+            XMEMCPY(signSeqAuth.buffer, signSeq->authValue.buffer,
+                signSeqAuth.size);
+        }
+    }
+#endif
     rc = entry->handler(ctx, &cmdPkt, cmdSize, &rspPkt, cmdTag);
     /* A handler that read past the end of the command parsed the missing
      * parameters as zero. Handlers that change state check this themselves
@@ -27454,8 +27866,9 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
          * rpHash is computed per-session using each session's authHash,
          * per TPM 2.0 Part 1 Section 19.6.5. */
         for (j = 0; j < cmdAuthCnt && !rspCryptoFailure; j++) {
+            /* decrypt is copied from the command (Part 2 Sec.8.4) */
             UINT8 rspAttribs = cmdAuths[j].attributes &
-                TPMA_SESSION_continueSession;
+                (TPMA_SESSION_continueSession | TPMA_SESSION_decrypt);
 #ifndef FWTPM_NO_AUDIT
             rspAttribs |= cmdAuths[j].attributes & (TPMA_SESSION_audit |
                 TPMA_SESSION_auditExclusive);
@@ -27526,6 +27939,12 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                         FwLookupEntityAuth(ctx, cmdHandles[j],
                             &authVal, &authValSz);
                     }
+                #ifdef WOLFTPM_MLDSA
+                    if (j == 0 && signSeqAuth.size > 0) {
+                        authVal = signSeqAuth.buffer;
+                        authValSz = signSeqAuth.size;
+                    }
+                #endif
                     /* Policy sessions: include authValue in HMAC key only for
                      * PolicyPassword (with sessionKey) or PolicyAuthValue */
                     if (sess->sessionType == TPM_SE_POLICY &&
@@ -27537,10 +27956,17 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                         authVal = NULL;
                         authValSz = 0;
                     }
-                    cryptoRc = FwComputeSessionHmac(sess, rpHash, rpHashSz,
-                        rspAttribs,
-                        authVal, authValSz, NULL, NULL, 1 /* isResponse */,
-                        hmacBuf, &hmacSz);
+                    /* An Empty Buffer command HMAC with an empty key gets
+                     * an Empty Buffer response HMAC (Part 1 Sec.17.6.15) */
+                    if (cmdAuths[j].cmdHmacSize == 0 &&
+                            sess->sessionKey.size == 0 && authValSz == 0) {
+                        cryptoRc = 0;
+                    }
+                    else {
+                        cryptoRc = FwComputeSessionHmac(sess, rpHash,
+                            rpHashSz, rspAttribs, authVal, authValSz, NULL,
+                            NULL, 1 /* isResponse */, hmacBuf, &hmacSz);
+                    }
                     if (cryptoRc != 0) {
                         rspCryptoFailure = 1;
                         wc_ForceZero(hmacBuf, sizeof(hmacBuf));
@@ -27591,14 +28017,17 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
                 if (sess != NULL &&
                         (cmdAuths[j].attributes &
                             TPMA_SESSION_continueSession) &&
-                        (sess->sessionType == TPM_SE_POLICY ||
-                            sess->sessionType == TPM_SE_TRIAL)) {
+                        sess->sessionType == TPM_SE_POLICY) {
                 #ifndef FWTPM_NO_POLICY
                     if (j < entry->authHandleCnt) {
                         FwResetPolicyData(sess);
                     }
                 #endif
-                    sess->startTime = FWTPM_Clock_GetMs(ctx);
+                    sess->startTime = FwTimeMs(ctx);
+                    /* A pending timeout stays in the epoch it was set in */
+                    if (sess->timeout == 0) {
+                        sess->timeEpochCount = FwTimeEpoch(ctx);
+                    }
                 }
             }
         }
@@ -27606,8 +28035,9 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
 
     /* Per TPM 2.0 spec Part 1 Section 19.6.4: flush sessions where the caller
      * did NOT set the continueSession bit in the command attributes.
-     * This must happen AFTER the response auth area is built. */
-    for (pj = 0; pj < cmdAuthCnt; pj++) {
+     * This must happen AFTER the response auth area is built, and only when
+     * the command succeeded (Part 2 Sec.8.4, Table 38). */
+    for (pj = 0; rc == TPM_RC_SUCCESS && pj < cmdAuthCnt; pj++) {
         if (cmdAuths[pj].sess != NULL &&
             !(cmdAuths[pj].attributes & TPMA_SESSION_continueSession)) {
             if (cmdAuths[pj].sess == pendingFlushSess) {
@@ -27627,11 +28057,24 @@ static int FwProcessCommand(FWTPM_CTX* ctx,
     }
 #endif
 
+#ifdef WOLFTPM_MLDSA
+    TPM2_ForceZero(&signSeqAuth, sizeof(signSeqAuth));
+#endif
+
     /* Deferred clear: flush transient objects after response auth is built. */
     if (ctx->pendingClear) {
         int nvRc;
+        int flush = ctx->pendingClear;
         ctx->pendingClear = 0;
-        FwFlushAllObjects(ctx);
+        if (flush & FW_PENDING_FLUSH_OWNER) {
+            FwFlushHierarchyObjects(ctx, TPM_RH_OWNER);
+        }
+        if (flush & FW_PENDING_FLUSH_ENDORSEMENT) {
+            FwFlushHierarchyObjects(ctx, TPM_RH_ENDORSEMENT);
+        }
+        if (flush & FW_PENDING_FLUSH_PLATFORM) {
+            FwFlushHierarchyObjects(ctx, TPM_RH_PLATFORM);
+        }
         nvRc = FWTPM_NV_Save(ctx);
         if (nvRc != TPM_RC_SUCCESS) {
             TPM2_ForceZero(cmdAuths, sizeof(cmdAuths));

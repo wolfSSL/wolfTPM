@@ -715,6 +715,7 @@ int FWTPM_Clock_PowerOn(FWTPM_CTX* ctx)
     ctx->clockOffset = ctx->clockNvValue - halNow;
     ctx->timeBaseMs = halNow;
     ctx->restartPending = 0;
+    ctx->timeEpochCount++;
 #ifndef FWTPM_NO_NV
     ctx->clockSafe = ctx->nvOrderly && ctx->clockSafe;
 #else

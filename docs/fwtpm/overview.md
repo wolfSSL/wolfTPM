@@ -341,7 +341,7 @@ The eight Version 185 PQC commands (`TPM2_Encapsulate`, `TPM2_Decapsulate`, `TPM
 | Version 184 | 126 | 115 | 11 | 91% |
 | Version 185 | 134 | 123 | 11 | 92% |
 
-Implemented counts assume RSA, ECC, AES, and all feature groups (with the wolfSSL options that `FWTPM_NO_ECDAA` lists and `HAVE_X963_KDF`), with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. A wolfSSL without `WOLFSSL_PUBLIC_ECC_ADD_DBL` removes five commands: `Commit`, `EC_Ephemeral`, `ZGen_2Phase`, `ECC_Encrypt` and `ECC_Decrypt`. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
+Implemented counts assume RSA, ECC, AES, and all feature groups (with the wolfSSL options that `FWTPM_NO_ECDAA` lists and `HAVE_X963_KDF`), with SPDM, PQC (except in the Version 185 row), and the vendor test command disabled. A wolfSSL without `WOLFSSL_PUBLIC_ECC_ADD_DBL` removes five commands: `Commit`, `EC_Ephemeral`, `ZGen_2Phase`, `ECC_Encrypt` and `ECC_Decrypt`. Without it, or with both `FWTPM_NO_ZGEN_2PHASE` and `FWTPM_NO_ECC_ENCRYPT` set, `ECDH_KeyGen` and `ECDH_ZGen` return only the x coordinate of the shared point, with an empty y, since they use the same multiplication. Enabling `WOLFTPM_SPDM` adds `PolicyTransportSPDM` (one more implemented code). The Version 185 row includes the eight PQC commands.
 
 Known limitations: `TPM2_SelfTest` is a minimal smoke test and `TPM2_IncrementalSelfTest` is a stub, as noted above, and saved contexts do not survive a restart of the fwTPM (see the lifecycle section). The command coverage above should not be read as full conformance with the TCG specification.
 
