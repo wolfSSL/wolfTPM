@@ -3916,6 +3916,34 @@ static void test_fwtpm_create_primary_ecc(void)
 }
 #endif /* HAVE_ECC */
 
+/* Build a TPM2_CreateLoaded command reusing the TPMT_PUBLIC portion of
+ * BuildCreatePrimaryCmd but emitting TPM_CC_CreateLoaded under a caller-
+ * supplied parent handle, a loaded storage key or a hierarchy. No outsideInfo
+ * or creationPCR - CreateLoaded omits those per Part 3 Sec.12.9. */
+static int BuildCreateLoadedCmdEx(byte* buf, TPM_ALG_ID algType,
+    UINT32 parentHandle, UINT32 objectAttributes)
+{
+    int cmdSz = BuildCreatePrimaryCmdEx(buf, algType, objectAttributes);
+    if (cmdSz < 0) return -1;
+
+    /* Rewrite command code: CreatePrimary -> CreateLoaded. */
+    PutU32BE(buf + 6, TPM_CC_CreateLoaded);
+    /* Rewrite parent handle: TPM_RH_OWNER -> caller-supplied. */
+    PutU32BE(buf + 10, parentHandle);
+
+    /* Strip the trailing outsideInfo (2 bytes) + creationPCR (4 bytes)
+     * that CreatePrimary has but CreateLoaded does not. */
+    cmdSz -= 6;
+    PutU32BE(buf + 2, (UINT32)cmdSz);
+    return cmdSz;
+}
+
+static int BuildCreateLoadedCmd(byte* buf, TPM_ALG_ID algType,
+    UINT32 parentHandle)
+{
+    return BuildCreateLoadedCmdEx(buf, algType, parentHandle, 0);
+}
+
 #ifdef WOLFTPM_V185
 #ifdef WOLFTPM_MLKEM
 static void test_fwtpm_create_primary_mlkem(void)
@@ -4016,36 +4044,6 @@ static int BuildCreateCmdEx(byte* buf, TPM_ALG_ID algType,
     return cmdSz;
 }
 #endif /* !NO_RSA && WOLFSSL_KEY_GEN */
-
-/* Build a TPM2_CreateLoaded command reusing the TPMT_PUBLIC portion of
- * BuildCreatePrimaryCmd but emitting TPM_CC_CreateLoaded under a caller-
- * supplied parent handle. Server's FwCmd_CreateLoaded requires a loaded
- * object as parent (not a hierarchy), so the test must first create a
- * storage SRK and pass its handle here. No outsideInfo or creationPCR —
- * CreateLoaded omits those per Part 3 Sec.30.2. */
-static int BuildCreateLoadedCmdEx(byte* buf, TPM_ALG_ID algType,
-    UINT32 parentHandle, UINT32 objectAttributes)
-{
-    int cmdSz = BuildCreatePrimaryCmdEx(buf, algType, objectAttributes);
-    if (cmdSz < 0) return -1;
-
-    /* Rewrite command code: CreatePrimary -> CreateLoaded. */
-    PutU32BE(buf + 6, TPM_CC_CreateLoaded);
-    /* Rewrite parent handle: TPM_RH_OWNER -> caller-supplied. */
-    PutU32BE(buf + 10, parentHandle);
-
-    /* Strip the trailing outsideInfo (2 bytes) + creationPCR (4 bytes)
-     * that CreatePrimary has but CreateLoaded does not. */
-    cmdSz -= 6;
-    PutU32BE(buf + 2, (UINT32)cmdSz);
-    return cmdSz;
-}
-
-static int BuildCreateLoadedCmd(byte* buf, TPM_ALG_ID algType,
-    UINT32 parentHandle)
-{
-    return BuildCreateLoadedCmdEx(buf, algType, parentHandle, 0);
-}
 
 /* Create a fresh RSA (or ECC without RSA) SRK under owner hierarchy and
  * return its transient handle, used as the parent for PQC CreateLoaded tests
@@ -26083,6 +26081,7 @@ static void test_fwtpm_session_hmac_sweep(void)
                 switch (FwCmdHandleKind(cc, h)) {
                     case FW_HK_OBJECT:
                     case FW_HK_OBJECT_NULL:
+                    case FW_HK_PARENT_NULL:
                     case FW_HK_ENTITY:
                     case FW_HK_ENTITY_NULL:
                     case FW_HK_CONTEXT:
@@ -44800,7 +44799,7 @@ static void test_fwtpm_policy_session_needs_auth_policy(void)
 
     /* A PCR: its empty authPolicy cannot match the session's digest either */
     pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Extend);
-    PutU32BE(gCmd + pos, 16); pos += 4;
+    PutU32BE(gCmd + pos, FW_TEST_PCR); pos += 4;
     pos = AppendAuth(gCmd, pos, sessH, TPMA_SESSION_continueSession, NULL, 0);
     PutU32BE(gCmd + pos, 1); pos += 4;
     PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
@@ -48144,6 +48143,536 @@ static void test_fwtpm_audit_session_without_params(void)
 }
 #endif /* !FWTPM_NO_HASH_CMDS && !FWTPM_NO_PARAM_ENC && sessions >= 2 */
 
+/* CreateLoaded under a hierarchy gives the primary object that CreatePrimary
+ * gives, with an empty outPrivate (Part 3 Sec.12.9) */
+static void test_fwtpm_create_loaded_primary(void)
+{
+    static const UINT32 hierarchies[] = {
+        TPM_RH_OWNER, TPM_RH_ENDORSEMENT, TPM_RH_PLATFORM, TPM_RH_NULL
+    };
+    static const TPM_ALG_ID algs[] = {
+    #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+        TPM_ALG_RSA,
+    #endif
+    #ifdef HAVE_ECC
+        TPM_ALG_ECC,
+    #endif
+    #ifdef WOLFTPM_MLDSA
+        TPM_ALG_MLDSA,
+    #endif
+    #ifdef WOLFTPM_MLKEM
+        TPM_ALG_MLKEM,
+    #endif
+        TPM_ALG_NULL
+    };
+    static FWTPM_CTX ctx;
+    static byte pub[sizeof(TPM2B_PUBLIC)];
+    static const byte pw[] = { 'o', 'w', 'n', 'e', 'r' };
+    const byte* p;
+    UINT32 handle;
+    int h, a, i, pos, pubSz, rspSize;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (h = 0; h < (int)(sizeof(hierarchies) / sizeof(hierarchies[0]));
+            h++) {
+        for (a = 0; algs[a] != TPM_ALG_NULL; a++) {
+            pos = BuildCreatePrimaryCmd(gCmd, algs[a]);
+            PutU32BE(gCmd + 10, hierarchies[h]);
+            rspSize = 0;
+            FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+            p = gRsp + TPM2_HEADER_SIZE + 8;
+            pubSz = 2 + GetU16BE(p);
+            AssertIntLE(pubSz, (int)sizeof(pub));
+            memcpy(pub, p, pubSz);
+            FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+
+            /* CreateLoaded derives the key itself */
+            for (i = 0; i < FWTPM_MAX_PRIMARY_CACHE; i++) {
+                FwPrimaryCacheFree(&ctx.primaryCache[i]);
+            }
+            pos = BuildCreateLoadedCmd(gCmd, algs[a], hierarchies[h]);
+            rspSize = 0;
+            FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+            handle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+            p = gRsp + TPM2_HEADER_SIZE + 8;
+            AssertIntEQ(GetU16BE(p), 0); /* outPrivate */
+            AssertIntEQ(memcmp(p + 2, pub, pubSz), 0);
+            AssertIntEQ(ctx.objects[0].handle, handle);
+            AssertIntEQ(ctx.objects[0].hierarchy, hierarchies[h]);
+            AssertIntEQ(GetU16BE(p + 2 + pubSz), ctx.objects[0].name.size);
+            AssertIntEQ(memcmp(p + 4 + pubSz, ctx.objects[0].name.name,
+                ctx.objects[0].name.size), 0);
+            FlushHandle(&ctx, handle);
+        }
+    }
+
+    if (algs[0] != TPM_ALG_NULL) {
+        pos = BuildCreateLoadedCmd(gCmd, algs[0], TPM_RH_LOCKOUT);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+
+        /* The authValue of the hierarchy is needed */
+        AssertIntEQ(SendHierarchyChangeAuth(&ctx, TPM_RH_OWNER, NULL, 0, pw,
+            (int)sizeof(pw)), TPM_RC_SUCCESS);
+        pos = BuildCreateLoadedCmd(gCmd, algs[0], TPM_RH_OWNER);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_BAD_AUTH | TPM_RC_S | TPM_RC_1);
+        /* Put the password into the empty one that ends at offset 27 */
+        memmove(gCmd + 27 + sizeof(pw), gCmd + 27, (size_t)pos - 27);
+        memcpy(gCmd + 27, pw, sizeof(pw));
+        PutU16BE(gCmd + 25, (UINT16)sizeof(pw));
+        PutU32BE(gCmd + 14, (UINT32)(9 + sizeof(pw)));
+        pos += (int)sizeof(pw);
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        FlushHandle(&ctx, GetU32BE(gRsp + TPM2_HEADER_SIZE));
+        AssertIntEQ(SendHierarchyChangeAuth(&ctx, TPM_RH_OWNER, pw,
+            (int)sizeof(pw), NULL, 0), TPM_RC_SUCCESS);
+
+        /* A derivation parent (Part 1 Sec.28) is refused */
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_CreatePrimary);
+        PutU32BE(gCmd + pos, TPM_RH_OWNER); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU16BE(gCmd + pos, 4); pos += 2;
+        PutU32BE(gCmd + pos, 0); pos += 4;
+        PutU16BE(gCmd + pos, 18); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_KEYEDHASH); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU32BE(gCmd + pos, TPMA_OBJECT_fixedTPM | TPMA_OBJECT_fixedParent |
+            TPMA_OBJECT_sensitiveDataOrigin | TPMA_OBJECT_userWithAuth |
+            TPMA_OBJECT_restricted | TPMA_OBJECT_decrypt); pos += 4;
+        PutU16BE(gCmd + pos, 0); pos += 2; /* authPolicy */
+        PutU16BE(gCmd + pos, TPM_ALG_XOR); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+        PutU16BE(gCmd + pos, TPM_ALG_KDF1_SP800_108); pos += 2;
+        PutU16BE(gCmd + pos, 0); pos += 2; /* unique */
+        PutU16BE(gCmd + pos, 0); pos += 2; /* outsideInfo */
+        PutU32BE(gCmd + pos, 0); pos += 4; /* creationPCR */
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        handle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+        pos = BuildCreateLoadedCmd(gCmd, algs[0], handle);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_TYPE | TPM_RC_H | TPM_RC_1);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("CreateLoaded primary object:", 0);
+}
+
+/* TPM_RH_NULL is processed without an action on any PCR (Part 3 Sec.22.2 and
+ * 22.3) */
+static void test_fwtpm_pcr_null_handle(void)
+{
+    static FWTPM_CTX ctx;
+    static byte before[sizeof(ctx.pcrDigest)];
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    UINT32 counter;
+    int pos, i, rspSize, count, found = 0;
+    UINT16 alg;
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    memcpy(before, ctx.pcrDigest, sizeof(before));
+    counter = ctx.pcrUpdateCounter;
+
+    for (i = 0; i < 2; i++) {
+        /* The second digest is for an algorithm that does not exist */
+        alg = (i == 0) ? TPM_ALG_SHA256 : 0x7FFF;
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Extend);
+        PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU32BE(gCmd + pos, 1); pos += 4;
+        PutU16BE(gCmd + pos, alg); pos += 2;
+        memset(gCmd + pos, 0xA5, sizeof(digest)); pos += sizeof(digest);
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), (i == 0) ? TPM_RC_SUCCESS :
+            (TPM_RC_HASH | TPM_RC_P | TPM_RC_1));
+    }
+
+#ifndef WOLFSSL_SM3
+    for (i = 0; i < 2; i++) {
+        /* A hash with a known size that this build does not have */
+        pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Extend);
+        PutU32BE(gCmd + pos, (i == 0) ? TPM_RH_NULL : FW_TEST_PCR);
+        pos += 4;
+        pos = AppendPwAuth(gCmd, pos, NULL, 0);
+        PutU32BE(gCmd + pos, 1); pos += 4;
+        PutU16BE(gCmd + pos, TPM_ALG_SM3_256); pos += 2;
+        memset(gCmd + pos, 0xA5, sizeof(digest)); pos += sizeof(digest);
+        PutU32BE(gCmd + 2, (UINT32)pos);
+        rspSize = 0;
+        FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_HASH | TPM_RC_P | TPM_RC_1);
+    }
+#endif
+
+    /* No other hierarchy handle is a PCR */
+    PutU32BE(gCmd + TPM2_HEADER_SIZE, TPM_RH_OWNER);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_VALUE | TPM_RC_H | TPM_RC_1);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_PCR_Event);
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 4); pos += 2;
+    memcpy(gCmd + pos, "test", 4); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(&ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(wc_Sha256Hash((const byte*)"test", 4, digest), 0);
+    pos = TPM2_HEADER_SIZE + 4;
+    count = (int)GetU32BE(gRsp + pos); pos += 4;
+    AssertIntEQ(count, FWTPM_PCR_BANKS);
+    for (i = 0; i < count; i++) {
+        alg = GetU16BE(gRsp + pos); pos += 2;
+        if (alg == TPM_ALG_SHA256) {
+            AssertIntEQ(memcmp(gRsp + pos, digest, sizeof(digest)), 0);
+            found = 1;
+        }
+        pos += TPM2_GetHashDigestSize(alg);
+    }
+    AssertIntEQ(found, 1);
+
+    AssertIntEQ(memcmp(before, ctx.pcrDigest, sizeof(before)), 0);
+    AssertIntEQ(ctx.pcrUpdateCounter, counter);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PCR_Extend/Event TPM_RH_NULL:", 0);
+}
+
+#if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+/* Sign a message with the key and verify the signature with the same key */
+static void AssertMldsaKeyWorks(FWTPM_CTX* ctx, UINT32 handle)
+{
+    static byte sig[6 + MAX_MLDSA_SIG_SIZE];
+    UINT32 seq;
+    int pos, sigSz, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_SignSequenceStart);
+    PutU32BE(gCmd + pos, handle); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU16BE(gCmd + pos, 0); pos += 2;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seq = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_SignSequenceComplete);
+    PutU32BE(gCmd + pos, seq); pos += 4;
+    PutU32BE(gCmd + pos, handle); pos += 4;
+    memset(gCmd + pos, 0, 22);
+    PutU32BE(gCmd + pos, 18); pos += 4; /* two empty password sessions */
+    PutU32BE(gCmd + pos, TPM_RS_PW); pos += 9;
+    PutU32BE(gCmd + pos, TPM_RS_PW); pos += 9;
+    PutU16BE(gCmd + pos, 4); pos += 2;
+    memcpy(gCmd + pos, "test", 4); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    sigSz = (int)GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    AssertIntLE(sigSz, (int)sizeof(sig));
+    memcpy(sig, gRsp + TPM2_HEADER_SIZE + 4, (size_t)sigSz);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0,
+        TPM_CC_VerifySequenceStart);
+    PutU32BE(gCmd + pos, handle); pos += 4;
+    memset(gCmd + pos, 0, 6); pos += 6;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    seq = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_SequenceUpdate);
+    PutU32BE(gCmd + pos, seq); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    PutU16BE(gCmd + pos, 4); pos += 2;
+    memcpy(gCmd + pos, "test", 4); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0,
+        TPM_CC_VerifySequenceComplete);
+    PutU32BE(gCmd + pos, seq); pos += 4;
+    PutU32BE(gCmd + pos, handle); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, sig, (size_t)sigSz); pos += sigSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+}
+#endif
+
+#if defined(WOLFTPM_MLDSA) || defined(WOLFTPM_MLKEM)
+/* Send LoadExternal of an ML key with its private seed */
+static TPM_RC SendLoadExternalMl(FWTPM_CTX* ctx, UINT16 type, UINT16 ps,
+    UINT32 attributes, const byte* seed, int seedSz, const byte* pk, int pkSz)
+{
+    int pos, start, rspSize = 0;
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_LoadExternal);
+    PutU16BE(gCmd + pos, (UINT16)(8 + seedSz)); pos += 2;
+    PutU16BE(gCmd + pos, type); pos += 2;
+    PutU16BE(gCmd + pos, 0); pos += 2;                 /* authValue */
+    PutU16BE(gCmd + pos, 0); pos += 2;                 /* seedValue */
+    PutU16BE(gCmd + pos, (UINT16)seedSz); pos += 2;
+    memcpy(gCmd + pos, seed, seedSz); pos += seedSz;
+    start = pos; pos += 2;
+    PutU16BE(gCmd + pos, type); pos += 2;
+    PutU16BE(gCmd + pos, TPM_ALG_SHA256); pos += 2;
+    PutU32BE(gCmd + pos, attributes | TPMA_OBJECT_userWithAuth |
+        ((type == TPM_ALG_MLKEM) ? TPMA_OBJECT_decrypt : TPMA_OBJECT_sign));
+    pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2;                 /* authPolicy */
+    if (type == TPM_ALG_MLKEM) {
+        PutU16BE(gCmd + pos, TPM_ALG_NULL); pos += 2;  /* symmetric */
+    }
+    PutU16BE(gCmd + pos, ps); pos += 2;
+    if (type == TPM_ALG_MLDSA) {
+        gCmd[pos++] = NO;                              /* allowExternalMu */
+    }
+    else if (type == TPM_ALG_HASH_MLDSA) {
+        /* The pre-hash is as strong as the parameter set */
+        PutU16BE(gCmd + pos, (ps == TPM_MLDSA_44) ? TPM_ALG_SHA256 :
+            (ps == TPM_MLDSA_65) ? TPM_ALG_SHA384 : TPM_ALG_SHA512); pos += 2;
+    }
+    PutU16BE(gCmd + pos, (UINT16)pkSz); pos += 2;
+    memcpy(gCmd + pos, pk, pkSz); pos += pkSz;
+    PutU16BE(gCmd + start, (UINT16)(pos - start - 2));
+    PutU32BE(gCmd + pos, TPM_RH_NULL); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+#ifndef FWTPM_NO_CONTEXT
+/* Save and flush an object, then load it back. Returns the new handle. */
+static UINT32 ReloadObjectContext(FWTPM_CTX* ctx, UINT32 handle)
+{
+    static byte saved[FWTPM_MAX_COMMAND_SIZE];
+    int pos, savedSz, rspSize = 0;
+
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_ContextSave);
+    PutU32BE(gCmd + 10, handle);
+    FWTPM_ProcessCommand(ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    savedSz = rspSize - TPM2_HEADER_SIZE;
+    AssertIntLE(savedSz, (int)sizeof(saved) - TPM2_HEADER_SIZE);
+    memcpy(saved, gRsp + TPM2_HEADER_SIZE, (size_t)savedSz);
+    FlushHandle(ctx, handle);
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_ContextLoad);
+    memcpy(gCmd + pos, saved, (size_t)savedSz); pos += savedSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    return GetU32BE(gRsp + TPM2_HEADER_SIZE);
+}
+#endif /* !FWTPM_NO_CONTEXT */
+
+#if defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
+/* The private seed decapsulates what the public key encapsulated */
+static void AssertMlkemKeyWorks(FWTPM_CTX* ctx, UINT32 handle)
+{
+    static byte ct[2 + MAX_MLKEM_CT_SIZE];
+    byte ss[2 + 32];
+    int pos, ctSz, rspSize = 0;
+
+    BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 14, TPM_CC_Encapsulate);
+    PutU32BE(gCmd + 10, handle);
+    FWTPM_ProcessCommand(ctx, gCmd, 14, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    pos = TPM2_HEADER_SIZE;
+    AssertIntEQ(GetU16BE(gRsp + pos), 32);
+    memcpy(ss, gRsp + pos, sizeof(ss)); pos += (int)sizeof(ss);
+    ctSz = 2 + GetU16BE(gRsp + pos);
+    AssertIntLE(ctSz, (int)sizeof(ct));
+    memcpy(ct, gRsp + pos, (size_t)ctSz);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_SESSIONS, 0, TPM_CC_Decapsulate);
+    PutU32BE(gCmd + pos, handle); pos += 4;
+    pos = AppendPwAuth(gCmd, pos, NULL, 0);
+    memcpy(gCmd + pos, ct, (size_t)ctSz); pos += ctSz;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 4, ss, sizeof(ss)), 0);
+}
+#endif /* WOLFTPM_MLKEM_ENCAP && WOLFTPM_MLKEM_DECAP */
+
+/* LoadExternal takes the private seed of an ML key when it gives the public
+ * key */
+static void test_fwtpm_load_external_ml_private(void)
+{
+    static const struct {
+        UINT16 type;
+        UINT16 ps;
+    } keys[] = {
+    #ifdef WOLFTPM_MLDSA
+        #ifndef WOLFSSL_NO_ML_DSA_44
+        { TPM_ALG_MLDSA, TPM_MLDSA_44 },
+        #endif
+        #ifndef WOLFSSL_NO_ML_DSA_65
+        { TPM_ALG_MLDSA, TPM_MLDSA_65 },
+        #endif
+        #ifndef WOLFSSL_NO_ML_DSA_87
+        { TPM_ALG_MLDSA, TPM_MLDSA_87 },
+        #endif
+    #endif
+    #ifdef WOLFTPM_HASH_MLDSA
+        #ifndef WOLFSSL_NO_ML_DSA_44
+        { TPM_ALG_HASH_MLDSA, TPM_MLDSA_44 },
+        #endif
+        #if !defined(WOLFSSL_NO_ML_DSA_65) && defined(WOLFSSL_SHA384)
+        { TPM_ALG_HASH_MLDSA, TPM_MLDSA_65 },
+        #endif
+        #if !defined(WOLFSSL_NO_ML_DSA_87) && defined(WOLFSSL_SHA512)
+        { TPM_ALG_HASH_MLDSA, TPM_MLDSA_87 },
+        #endif
+    #endif
+    #ifdef WOLFTPM_MLKEM
+        #ifndef FWTPM_NO_MLKEM_512
+        { TPM_ALG_MLKEM, TPM_MLKEM_512 },
+        #endif
+        #ifndef FWTPM_NO_MLKEM_768
+        { TPM_ALG_MLKEM, TPM_MLKEM_768 },
+        #endif
+        #ifndef FWTPM_NO_MLKEM_1024
+        { TPM_ALG_MLKEM, TPM_MLKEM_1024 },
+        #endif
+    #endif
+    };
+    static const UINT32 refused[] = {
+        TPMA_OBJECT_fixedTPM, TPMA_OBJECT_fixedParent, TPMA_OBJECT_restricted
+    };
+    static FWTPM_CTX ctx;
+#ifdef WOLFTPM_MLDSA
+    static TPM2B_PUBLIC_KEY_MLDSA dsa;
+#endif
+#ifdef WOLFTPM_MLKEM
+    static TPM2B_PUBLIC_KEY_MLKEM kem;
+#endif
+    byte seed[64];
+    byte* pk = NULL;
+    UINT32 handle;
+    int i, j, cmdSz, rspSize, seedSz = 0, pkSz = 0;
+    UINT16 privSz;
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
+    wolfSSL_Malloc_cb oldMalloc;
+    wolfSSL_Free_cb oldFree;
+    wolfSSL_Realloc_cb oldRealloc;
+    TPM_RC rc;
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++) {
+        memset(seed, 0x31 + i, sizeof(seed));
+    #ifdef WOLFTPM_MLKEM
+        if (keys[i].type == TPM_ALG_MLKEM) {
+            seedSz = MAX_MLKEM_PRIV_SEED_SIZE;
+            AssertIntEQ(FwGenerateMlkemKey(keys[i].ps, seed, &kem), 0);
+            pk = kem.buffer;
+            pkSz = kem.size;
+        }
+    #endif
+    #ifdef WOLFTPM_MLDSA
+        if (keys[i].type != TPM_ALG_MLKEM) {
+            seedSz = MAX_MLDSA_PRIV_SEED_SIZE;
+            AssertIntEQ(FwGenerateMldsaKey(keys[i].ps, seed, &dsa), 0);
+            pk = dsa.buffer;
+            pkSz = dsa.size;
+        }
+    #endif
+        AssertIntEQ(SendLoadExternalMl(&ctx, keys[i].type, keys[i].ps, 0,
+            seed, seedSz, pk, pkSz), TPM_RC_SUCCESS);
+        AssertIntEQ(ctx.objects[0].publicOnly, 0);
+        AssertIntEQ(ctx.objects[0].privKeySize, seedSz);
+        AssertIntEQ(memcmp(ctx.objects[0].privKey, seed, seedSz), 0);
+        handle = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    #ifndef FWTPM_NO_CONTEXT
+        handle = ReloadObjectContext(&ctx, handle);
+        AssertIntEQ(ctx.objects[0].privKeySize, seedSz);
+        AssertIntEQ(memcmp(ctx.objects[0].privKey, seed, seedSz), 0);
+    #endif
+    #if defined(WOLFTPM_MLKEM_ENCAP) && defined(WOLFTPM_MLKEM_DECAP)
+        if (keys[i].type == TPM_ALG_MLKEM) {
+            AssertMlkemKeyWorks(&ctx, handle);
+        }
+    #endif
+    #if defined(WOLFTPM_MLDSA_SIGN) && defined(WOLFTPM_MLDSA_VERIFY)
+        if (keys[i].type != TPM_ALG_MLKEM) {
+            AssertMldsaKeyWorks(&ctx, handle);
+        }
+    #endif
+        FlushHandle(&ctx, handle);
+
+        for (j = 0; j < (int)(sizeof(refused) / sizeof(refused[0])); j++) {
+            AssertIntEQ(SendLoadExternalMl(&ctx, keys[i].type, keys[i].ps,
+                refused[j], seed, seedSz, pk, pkSz),
+                TPM_RC_ATTRIBUTES | TPM_RC_P | TPM_RC_2);
+        }
+        /* inPrivate one byte short and one byte long */
+        cmdSz = (int)GetU32BE(gCmd + 2);
+        privSz = GetU16BE(gCmd + TPM2_HEADER_SIZE);
+        for (j = -1; j <= 1; j += 2) {
+            PutU16BE(gCmd + TPM2_HEADER_SIZE, (UINT16)(privSz + j));
+            rspSize = 0;
+            FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+            AssertIntEQ(GetRspRC(gRsp), TPM_RC_SIZE | TPM_RC_P | TPM_RC_1);
+        }
+
+        AssertIntEQ(SendLoadExternalMl(&ctx, keys[i].type, keys[i].ps, 0,
+            seed, seedSz - 1, pk, pkSz), TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_1);
+        AssertIntEQ(SendLoadExternalMl(&ctx, keys[i].type, keys[i].ps, 0,
+            seed, 0, pk, pkSz), TPM_RC_KEY_SIZE | TPM_RC_P | TPM_RC_1);
+    #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
+        AssertIntEQ(wolfSSL_GetAllocators(&oldMalloc, &oldFree, &oldRealloc),
+            0);
+        gFwtpmTestMalloc = oldMalloc;
+        gFwtpmTestFailAllocAt = 0;
+        gFwtpmTestFailAllocSize = sizeof(TPMU_PUBLIC_ID);
+        AssertIntEQ(wolfSSL_SetAllocators(test_fwtpm_fail_malloc, oldFree,
+            oldRealloc), 0);
+        rc = SendLoadExternalMl(&ctx, keys[i].type, keys[i].ps, 0, seed,
+            seedSz, pk, pkSz);
+        gFwtpmTestFailAllocSize = 0;
+        AssertIntEQ(wolfSSL_SetAllocators(oldMalloc, oldFree, oldRealloc), 0);
+        AssertIntEQ(rc, TPM_RC_MEMORY);
+    #endif
+        seed[0] ^= 1;
+        AssertIntEQ(SendLoadExternalMl(&ctx, keys[i].type, keys[i].ps, 0,
+            seed, seedSz, pk, pkSz), TPM_RC_BINDING);
+    }
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("LoadExternal ML private key:", 1);
+}
+#endif /* WOLFTPM_MLDSA || WOLFTPM_MLKEM */
+
 /* The scheme and symmetric algorithm that go with an RSA or ECC key's use
  * (Part 2 Tables 228 and 229 of v1.85), and the reserved attribute bits */
 static void test_fwtpm_asym_template_rules(void)
@@ -49952,6 +50481,11 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if !defined(FWTPM_NO_HASH_CMDS) && !defined(FWTPM_NO_PARAM_ENC) && \
     FWTPM_MAX_SESSIONS >= 2
     test_fwtpm_audit_session_without_params();
+#endif
+    test_fwtpm_create_loaded_primary();
+    test_fwtpm_pcr_null_handle();
+#if defined(WOLFTPM_MLDSA) || defined(WOLFTPM_MLKEM)
+    test_fwtpm_load_external_ml_private();
 #endif
     test_fwtpm_asym_template_rules();
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
