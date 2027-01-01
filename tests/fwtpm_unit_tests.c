@@ -29085,6 +29085,54 @@ static void test_fwtpm_nv_pcr_auth_truncated(void)
     fwtpm_pass("NV truncated PCR auth rejected:", 0);
 }
 
+/* The excluded PCR load at the octets per bank they were written with, which
+ * is fewer than PCR_SELECT_MAX from a build with a smaller one */
+static void test_fwtpm_nv_pcr_excluded_width(void)
+{
+    /* Bank mask, IMPLEMENTATION_PCR times an empty auth, an empty policy and
+     * no policy algorithm, the staged allocation, then the excluded PCR */
+    byte record[1 + IMPLEMENTATION_PCR * 6 + 2 + 1 +
+        FWTPM_PCR_BANKS * PCR_SELECT_MAX * 2 + 1];
+    FWTPM_CTX ctx;
+    int width, b, pos;
+    const int minWidth = (IMPLEMENTATION_PCR + 7) / 8;
+    const int tail = 1 + IMPLEMENTATION_PCR * 6 + 2;
+
+    for (width = minWidth; width <= PCR_SELECT_MAX; width++) {
+        memset(record, 0, sizeof(record));
+        record[0] = FWTPM_PCR_ALLOC_DEFAULT;
+        pos = tail;
+        record[pos++] = FWTPM_PCR_BANKS;
+        for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+            record[pos] = (byte)(0x10 + b);
+            record[pos + width] = (byte)(0x20 + b);
+            pos += width * 2;
+        }
+        AssertIntEQ(NvLoadCraftedEntry(&ctx, FWTPM_NV_TAG_PCR_AUTH, record,
+            (UINT16)pos), TPM_RC_SUCCESS);
+        for (b = 0; b < FWTPM_PCR_BANKS; b++) {
+            AssertIntEQ(ctx.pcrExcluded[b][0], 0x10 + b);
+            AssertIntEQ(ctx.pcrExcludedPending[b][0], 0x20 + b);
+        }
+        /* Written back with PCR_SELECT_DEFAULT octets */
+        pos = (int)ctx.nvWritePos;
+        AssertIntEQ(FWTPM_NV_SavePcrAuth(&ctx), TPM_RC_SUCCESS);
+        AssertIntEQ(FwLoadU16LE(gMockNvStore + pos), FWTPM_NV_TAG_PCR_AUTH);
+        AssertIntEQ(FwLoadU16LE(gMockNvStore + pos + 2),
+            tail + 1 + FWTPM_PCR_BANKS * PCR_SELECT_DEFAULT * 2);
+        pos = tail + 1 + FWTPM_PCR_BANKS * width * 2;
+        AssertIntEQ(NvLoadCraftedEntry(&ctx, FWTPM_NV_TAG_PCR_AUTH, record,
+            (UINT16)(pos + 1)), TPM_RC_FAILURE);
+        AssertIntEQ(NvLoadCraftedEntry(&ctx, FWTPM_NV_TAG_PCR_AUTH, record,
+            (UINT16)(pos - 1)), TPM_RC_FAILURE);
+    }
+    /* Too few octets for the implemented PCR */
+    AssertIntEQ(NvLoadCraftedEntry(&ctx, FWTPM_NV_TAG_PCR_AUTH, record,
+        (UINT16)(tail + 1 + FWTPM_PCR_BANKS * (minWidth - 1) * 2)),
+        TPM_RC_FAILURE);
+    fwtpm_pass("NV excluded PCR width:", 0);
+}
+
 /* The PCR auth record has room for the staged allocation after the largest
  * authValue and policy on every PCR. It is read back before any full save
  * rewrites it. */
@@ -30121,7 +30169,7 @@ static int PlOpAuth(FWTPM_CTX* ctx)
 
 static int PlOpPcrState(FWTPM_CTX* ctx)
 {
-    memset(ctx->pcrDigest, 0x51, 16);
+    memset(ctx->pcrDigest[0], 0x51, 16);
     ctx->pcrUpdateCounter += 3;
     return FWTPM_NV_SavePcrState(ctx);
 }
@@ -41125,6 +41173,229 @@ static void test_fwtpm_pcr_allocate_unlisted_bank(void)
 }
 #endif /* WOLFSSL_SHA384 */
 
+/* The implemented PCR of one octet of a selection */
+static byte ImplementedPcrOctet(int octet)
+{
+    byte mask = 0;
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        if (octet * 8 + i < IMPLEMENTATION_PCR) {
+            mask |= (byte)(1u << i);
+        }
+    }
+    return mask;
+}
+
+/* One SHA-256 selection of PCR 0 and, when there is room, PCR 23 */
+static int PutPcr0And23(byte* buf, int pos, int selectSz)
+{
+    PutU32BE(buf + pos, 1); pos += 4;
+    PutU16BE(buf + pos, TPM_ALG_SHA256); pos += 2;
+    buf[pos++] = (byte)selectSz;
+    memset(buf + pos, 0, selectSz);
+    buf[pos] = 0x01;
+    if (selectSz > 2) {
+        buf[pos + 2] = 0x80;
+    }
+    return pos + selectSz;
+}
+
+/* The selection above as the TPM reports it: no PCR it does not implement */
+static int PutPcr0And23Implemented(byte* buf, int selectSz)
+{
+    int i;
+    int pos = PutPcr0And23(buf, 0, selectSz);
+
+    for (i = 0; i < selectSz; i++) {
+        buf[pos - selectSz + i] &= ImplementedPcrOctet(i);
+    }
+    return pos;
+}
+
+static TPM_RC SendPcrSelectRead(FWTPM_CTX* ctx, int selectSz)
+{
+    int rspSize = 0;
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PCR_Read);
+
+    pos = PutPcr0And23(gCmd, pos, selectSz);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    return GetRspRC(gRsp);
+}
+
+#if !defined(FWTPM_NO_POLICY) || \
+    (defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
+     !defined(FWTPM_NO_NV))
+/* The digest of the PCR that PutPcr0And23 selects */
+static void HashPcr0And23(FWTPM_CTX* ctx, int selectSz, byte* digest)
+{
+    byte pcrs[2 * TPM_SHA256_DIGEST_SIZE];
+    word32 sz = TPM_SHA256_DIGEST_SIZE;
+
+    memcpy(pcrs, FWTPM_PCR_DIGEST(ctx, 0, FWTPM_PCR_BANK_SHA256), sz);
+#if IMPLEMENTATION_PCR > 23
+    if (selectSz > 2) {
+        memcpy(pcrs + sz, FWTPM_PCR_DIGEST(ctx, 23, FWTPM_PCR_BANK_SHA256),
+            TPM_SHA256_DIGEST_SIZE);
+        sz += TPM_SHA256_DIGEST_SIZE;
+    }
+#endif
+    (void)selectSz;
+    AssertIntEQ(wc_Sha256Hash(pcrs, sz, digest), 0);
+}
+#endif
+
+#ifndef FWTPM_NO_POLICY
+/* The policyDigest covers the selection at the size it was sent with, so a
+ * policy made with a shorter one still holds */
+static void CheckPcrSelectPolicy(FWTPM_CTX* ctx, int selectSz)
+{
+    byte data[TPM_SHA256_DIGEST_SIZE * 2 + 4 + 16];
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    UINT32 sessH = StartSessionHelper(ctx, TPM_SE_POLICY);
+    int rspSize = 0;
+    int pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicyPCR);
+
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU16BE(gCmd + pos, 0); pos += 2; /* pcrDigest */
+    pos = PutPcr0And23(gCmd, pos, selectSz);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+
+    memset(data, 0, TPM_SHA256_DIGEST_SIZE);
+    pos = TPM_SHA256_DIGEST_SIZE;
+    PutU32BE(data + pos, TPM_CC_PolicyPCR); pos += 4;
+    pos += PutPcr0And23Implemented(data + pos, selectSz);
+    HashPcr0And23(ctx, selectSz, data + pos);
+    pos += TPM_SHA256_DIGEST_SIZE;
+    AssertIntEQ(wc_Sha256Hash(data, (word32)pos, digest), 0);
+
+    pos = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 0, TPM_CC_PolicyGetDigest);
+    PutU32BE(gCmd + pos, sessH); pos += 4;
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    AssertIntEQ(GetU16BE(gRsp + TPM2_HEADER_SIZE), sizeof(digest));
+    AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 2, digest, sizeof(digest)),
+        0);
+    FlushHandle(ctx, sessH);
+}
+#endif /* !FWTPM_NO_POLICY */
+
+#if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
+    !defined(FWTPM_NO_NV)
+static void CheckPcrSelectAttest(FWTPM_CTX* ctx, int selectSz)
+{
+    byte select[16];
+    byte pcrDigest[TPM_SHA256_DIGEST_SIZE];
+    byte digest[TPM_SHA256_DIGEST_SIZE];
+    int selSz = PutPcr0And23Implemented(select, selectSz);
+    int pos, cdSz, rspSize = 0;
+    UINT32 keyH;
+
+    HashPcr0And23(ctx, selectSz, pcrDigest);
+
+    /* creationPCR is the last parameter */
+    pos = BuildCreatePrimaryEccSignCmd(gCmd, 0x00040472, TPM_ALG_NULL);
+    pos = PutPcr0And23(gCmd, pos - 4, selectSz);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    keyH = GetU32BE(gRsp + TPM2_HEADER_SIZE);
+    pos = TPM2_HEADER_SIZE + 4 + 4;
+    pos += 2 + GetU16BE(gRsp + pos);     /* outPublic */
+    cdSz = GetU16BE(gRsp + pos); pos += 2;
+    AssertIntEQ(memcmp(gRsp + pos, select, selSz), 0);
+    AssertIntEQ(GetU16BE(gRsp + pos + selSz), sizeof(pcrDigest));
+    AssertIntEQ(memcmp(gRsp + pos + selSz + 2, pcrDigest, sizeof(pcrDigest)),
+        0);
+    AssertIntEQ(wc_Sha256Hash(gRsp + pos, (word32)cdSz, digest), 0);
+    pos += cdSz;
+    AssertIntEQ(GetU16BE(gRsp + pos), sizeof(digest)); /* creationHash */
+    AssertIntEQ(memcmp(gRsp + pos + 2, digest, sizeof(digest)), 0);
+
+    /* PCRselect is the end of the command */
+    pos = BuildQuoteCmd(gCmd, keyH) - (4 + 2 + 1 + PCR_SELECT_MAX);
+    pos = PutPcr0And23(gCmd, pos, selectSz);
+    PutU32BE(gCmd + 2, (UINT32)pos);
+    rspSize = 0;
+    FWTPM_ProcessCommand(ctx, gCmd, pos, gRsp, &rspSize, 0);
+    AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+    /* paramSize(4) attest size(2) magic(4) type(2) */
+    pos = TPM2_HEADER_SIZE + 12;
+    pos += 2 + GetU16BE(gRsp + pos);     /* qualifiedSigner */
+    pos += 2 + GetU16BE(gRsp + pos);     /* extraData */
+    pos += 17 + 8;                       /* clockInfo, firmwareVersion */
+    AssertIntEQ(memcmp(gRsp + pos, select, selSz), 0);
+    pos += selSz;
+    AssertIntEQ(GetU16BE(gRsp + pos), sizeof(pcrDigest));
+    AssertIntEQ(memcmp(gRsp + pos + 2, pcrDigest, sizeof(pcrDigest)), 0);
+
+    FlushHandle(ctx, keyH);
+}
+#endif /* HAVE_ECC && !FWTPM_NO_ATTESTATION && !FWTPM_NO_NV */
+
+/* A selection has room for the 24 PCR of a PC Client TPM even when fewer are
+ * implemented. The others read as not selected. */
+static void test_fwtpm_pcr_select_size(void)
+{
+    static const int sizes[] = { PCR_SELECT_MIN, 3 };
+    FWTPM_CTX ctx;
+    byte select[16];
+    int i, selSz;
+#if IMPLEMENTATION_PCR <= (PCR_SELECT_MAX - 1) * 8 && \
+    defined(WOLFSSL_SHA384)
+    UINT16 alg = TPM_ALG_SHA256;
+    int cmdSz, rspSize = 0;
+#endif
+
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    for (i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
+        if (sizes[i] > PCR_SELECT_MAX) {
+            continue;
+        }
+        AssertIntEQ(SendPcrSelectRead(&ctx, sizes[i]), TPM_RC_SUCCESS);
+        selSz = PutPcr0And23Implemented(select, sizes[i]);
+        /* after pcrUpdateCounter */
+        AssertIntEQ(memcmp(gRsp + TPM2_HEADER_SIZE + 4, select, selSz), 0);
+        AssertIntEQ(GetU32BE(gRsp + TPM2_HEADER_SIZE + 4 + selSz),
+            (IMPLEMENTATION_PCR > 23 && sizes[i] > 2) ? 2 : 1);
+    #ifndef FWTPM_NO_POLICY
+        CheckPcrSelectPolicy(&ctx, sizes[i]);
+    #endif
+    #if defined(HAVE_ECC) && !defined(FWTPM_NO_ATTESTATION) && \
+        !defined(FWTPM_NO_NV)
+        CheckPcrSelectAttest(&ctx, sizes[i]);
+    #endif
+    }
+    AssertIntEQ(SendPcrSelectRead(&ctx, PCR_SELECT_MAX + 1),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+    AssertIntEQ(SendPcrSelectRead(&ctx, PCR_SELECT_MIN - 1),
+        TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+
+#if IMPLEMENTATION_PCR <= (PCR_SELECT_MAX - 1) * 8 && \
+    defined(WOLFSSL_SHA384)
+    /* Only PCR that are not implemented: the same as an empty selection */
+    for (i = 0; i < 2; i++) {
+        cmdSz = BuildPcrAllocateCmd(gCmd, TPM_RH_PLATFORM, &alg, 1, i);
+        gCmd[cmdSz - 1] = 0xFF;
+        FWTPM_ProcessCommand(&ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+        AssertIntEQ(GetRspRC(gRsp), TPM_RC_SUCCESS);
+        AssertIntEQ(gRsp[TPM2_HEADER_SIZE + 4], 1); /* allocationSuccess */
+        AssertIntEQ((ctx.pcrAllocatedBanksPending >> FWTPM_PCR_BANK_SHA256) &
+            1, i);
+    }
+#endif
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("PCR selection sizes:", 0);
+}
+
 #ifndef FWTPM_NO_NV
 /* Allocate every SHA-256 PCR, or all but the last one */
 static void PcrAllocateSha256(FWTPM_CTX* ctx, int dropLast)
@@ -49765,6 +50036,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
     test_fwtpm_nv_malformed_entry_rejected();
     test_fwtpm_nv_pcr_auth_truncated();
+    test_fwtpm_nv_pcr_excluded_width();
     test_fwtpm_nv_pcr_auth_full_record();
     test_fwtpm_nv_reserved_attributes_rejected();
     test_fwtpm_nv_semantic_entry_skipped();
@@ -49823,6 +50095,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef WOLFSSL_SHA384
     test_fwtpm_pcr_allocate_unlisted_bank();
 #endif
+    test_fwtpm_pcr_select_size();
 #ifndef FWTPM_NO_NV
     test_fwtpm_pcr_allocate_single_pcr();
     test_fwtpm_nv_partial_first_write();

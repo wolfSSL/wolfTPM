@@ -994,8 +994,26 @@ typedef int64_t  INT64;
 #ifndef PCR_SELECT_MIN
 #define PCR_SELECT_MIN ((PLATFORM_PCR+7)/8)
 #endif
+/* Octets TPM2_SetupPCRSel gives a selection. A policy digest covers them, so
+ * a change breaks the policies of existing objects. */
+#ifndef PCR_SELECT_DEFAULT
+    #ifdef PCR_SELECT_MAX
+        #define PCR_SELECT_DEFAULT PCR_SELECT_MAX
+    #else
+        #define PCR_SELECT_DEFAULT ((IMPLEMENTATION_PCR+7)/8)
+    #endif
+#endif
+/* Largest selection held. PC Client callers send 3 octets for any PCR count. */
 #ifndef PCR_SELECT_MAX
-#define PCR_SELECT_MAX ((IMPLEMENTATION_PCR+7)/8)
+    #if IMPLEMENTATION_PCR > 24
+        #define PCR_SELECT_MAX ((IMPLEMENTATION_PCR+7)/8)
+    #else
+        #define PCR_SELECT_MAX 3
+    #endif
+#endif
+#if PCR_SELECT_DEFAULT * 8 < IMPLEMENTATION_PCR || \
+    PCR_SELECT_DEFAULT > PCR_SELECT_MAX
+    #error PCR_SELECT_DEFAULT must cover IMPLEMENTATION_PCR within PCR_SELECT_MAX
 #endif
 #ifndef MAX_CONTEXT_SIZE
     /* Object contexts include the public and private key, not a live handle.

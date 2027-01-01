@@ -347,16 +347,16 @@ jobs:
             build_only: true
             extra_cflags: -DFWTPM_NO_PP
 
-          # Build-only: fewer PCRs than the 24 standard ones. The locality
+          # Fewer PCRs than the 24 standard ones. The locality
           # tables are sized to a fixed 24 while IMPLEMENTATION_PCR sets the
           # implemented count, so this leg proves the two boundaries compile
-          # apart. PLATFORM_PCR must drop with it or PCR_SELECT_MIN exceeds
-          # PCR_SELECT_MAX. Runtime coverage is in fwtpm-gated-runtime.
+          # apart. PLATFORM_PCR drops with it so a 1-octet selection is
+          # accepted. fwtpm_check.sh skips the examples, which use PCR 16.
           - name: fwtpm-reduced-pcr
             os: ubuntu-latest
             wolftpm_config: --enable-fwtpm --enable-swtpm
             wolfssl_config: --enable-wolftpm --enable-pkcallbacks --enable-keygen
-            build_only: true
+            build_only: false
             extra_cflags: -DIMPLEMENTATION_PCR=8 -DPLATFORM_PCR=8
 
           # Note: the all-gates combinations are built AND run by the

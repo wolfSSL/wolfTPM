@@ -1001,7 +1001,8 @@ static int FwNvPcrAnyExcluded(const FWTPM_CTX* ctx)
 }
 
 /* Bank count, then the current and staged excluded PCR of each bank. Nothing
- * is written when no PCR is excluded. */
+ * is written when no PCR is excluded. PCR_SELECT_DEFAULT octets hold every
+ * implemented PCR. */
 static int FwNvMarshalPcrExcluded(const FWTPM_CTX* ctx, byte* buf,
     word32* pos, word32 maxSz)
 {
@@ -1013,10 +1014,10 @@ static int FwNvMarshalPcrExcluded(const FWTPM_CTX* ctx, byte* buf,
     }
     rc = FwNvMarshalU8(buf, pos, maxSz, FWTPM_PCR_BANKS);
     for (b = 0; b < FWTPM_PCR_BANKS; b++) {
-        for (i = 0; i < PCR_SELECT_MAX && rc == 0; i++) {
+        for (i = 0; i < PCR_SELECT_DEFAULT && rc == 0; i++) {
             rc = FwNvMarshalU8(buf, pos, maxSz, ctx->pcrExcluded[b][i]);
         }
-        for (i = 0; i < PCR_SELECT_MAX && rc == 0; i++) {
+        for (i = 0; i < PCR_SELECT_DEFAULT && rc == 0; i++) {
             rc = FwNvMarshalU8(buf, pos, maxSz,
                 ctx->pcrExcludedPending[b][i]);
         }
@@ -2984,7 +2985,8 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
             UINT8 banksPending = 0;
             UINT8 exclBanks = 0;
             UINT8 exclByte = 0;
-            byte excl[FWTPM_PCR_BANKS][PCR_SELECT_MAX * 2];
+            word32 exclSz = 0;
+            byte excl[FWTPM_PCR_BANKS][2][PCR_SELECT_MAX];
             TPM2B_AUTH auth;
             TPM2B_DIGEST policy;
             UINT16 policyAlg = 0;
@@ -3011,16 +3013,26 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                         &banksPending);
                 }
             }
-            /* Only present when a PCR is excluded from a bank */
+            /* Only present when a PCR is excluded from a bank. The octets per
+             * bank follow from the length: the build that wrote the record
+             * can have had another PCR_SELECT_MAX. */
             if (rc == TPM_RC_SUCCESS && vPos < vMax) {
                 rc = FwNvUnmarshalU8(value, &vPos, vMax, &exclBanks);
-                for (idx = 0; idx < (int)exclBanks * PCR_SELECT_MAX * 2 &&
-                        rc == TPM_RC_SUCCESS; idx++) {
+                if (rc == TPM_RC_SUCCESS && exclBanks > 0) {
+                    exclSz = (vMax - vPos) / ((word32)exclBanks * 2);
+                    if (exclSz * 8 < IMPLEMENTATION_PCR ||
+                            exclSz > PCR_SELECT_MAX) {
+                        rc = TPM_RC_FAILURE;
+                    }
+                }
+                for (idx = 0; rc == TPM_RC_SUCCESS &&
+                        idx < (int)(exclBanks * exclSz * 2); idx++) {
                     rc = FwNvUnmarshalU8(value, &vPos, vMax, &exclByte);
                     if (rc == TPM_RC_SUCCESS &&
-                            idx / (PCR_SELECT_MAX * 2) < FWTPM_PCR_BANKS) {
-                        excl[idx / (PCR_SELECT_MAX * 2)]
-                            [idx % (PCR_SELECT_MAX * 2)] = exclByte;
+                            idx / (int)(exclSz * 2) < FWTPM_PCR_BANKS) {
+                        excl[idx / (int)(exclSz * 2)]
+                            [(idx / (int)exclSz) % 2]
+                            [idx % (int)exclSz] = exclByte;
                     }
                 }
             }
@@ -3054,10 +3066,10 @@ static int FwNvProcessEntry(FWTPM_CTX* ctx, UINT16 tag,
                 }
                 if (rc == TPM_RC_SUCCESS) {
                     for (idx = 0; idx < FWTPM_PCR_BANKS; idx++) {
-                        XMEMCPY(ctx->pcrExcluded[idx], excl[idx],
+                        XMEMCPY(ctx->pcrExcluded[idx], excl[idx][0],
                             PCR_SELECT_MAX);
-                        XMEMCPY(ctx->pcrExcludedPending[idx],
-                            excl[idx] + PCR_SELECT_MAX, PCR_SELECT_MAX);
+                        XMEMCPY(ctx->pcrExcludedPending[idx], excl[idx][1],
+                            PCR_SELECT_MAX);
                     }
                 }
             }

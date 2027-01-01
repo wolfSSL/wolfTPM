@@ -73,6 +73,13 @@
     #define XABORT()
 #endif
 
+/* The debug PCR, or the last one in a build with fewer PCRs */
+#if IMPLEMENTATION_PCR > TPM2_DEMO_PCR_INDEX
+    #define TEST_PCR_INDEX TPM2_DEMO_PCR_INDEX
+#else
+    #define TEST_PCR_INDEX (IMPLEMENTATION_PCR - 1)
+#endif
+
 #define Fail(description, result) do {                                         \
     printf("\nERROR - %s line %d failed with:", __FILE__, __LINE__);           \
     printf("\n    expected: "); printf description;                            \
@@ -3246,8 +3253,7 @@ static void test_TPM2_PCRSel(void)
     byte* past;
     TPMS_PCR_SELECTION pastSel;
     /* This array holds PCR indexes, not a select bitmap, so it is sized by the
-     * number of indexes the test uses. PCR_SELECT_MAX is a byte count and is
-     * only 1 in a reduced-PCR build (IMPLEMENTATION_PCR <= 8). */
+     * number of indexes the test uses. */
     byte   pcrArray[3];
     word32 pcrArraySz;
 
@@ -3270,11 +3276,25 @@ static void test_TPM2_PCRSel(void)
         pcr.pcrSelections[0].hash != TPM_ALG_SHA ||
         pcr.pcrSelections[0].pcrSelect[0] != 0x0E ||
         pcr.pcrSelections[1].hash != TPM_ALG_SHA256 ||
-        pcr.pcrSelections[1].pcrSelect[0] != 0x70
+        pcr.pcrSelections[1].pcrSelect[0] != 0x70 ||
+        pcr.pcrSelections[1].sizeofSelect != PCR_SELECT_DEFAULT
     ) {
         rc = BAD_FUNC_ARG;
     }
     AssertIntEQ(rc, 0);
+
+    /* Adding a PCR must not shorten a longer selection */
+    XMEMSET(&pcr, 0, sizeof(pcr));
+    pcr.count = 1;
+    pcr.pcrSelections[0].hash = TPM_ALG_SHA256;
+    pcr.pcrSelections[0].sizeofSelect = PCR_SELECT_MAX;
+    pcr.pcrSelections[0].pcrSelect[PCR_SELECT_MAX - 1] = 0x80;
+    TPM2_SetupPCRSel(&pcr, TPM_ALG_SHA256, 1);
+    AssertIntEQ(pcr.count, 1);
+    AssertIntEQ(pcr.pcrSelections[0].sizeofSelect, PCR_SELECT_MAX);
+    AssertIntEQ(pcr.pcrSelections[0].pcrSelect[0] & 0x02, 0x02);
+    AssertIntEQ(pcr.pcrSelections[0].pcrSelect[PCR_SELECT_MAX - 1] & 0x80,
+        0x80);
 
     /* Test bad case - invalid PCR */
     XMEMSET(&pcr, 0, sizeof(pcr));
@@ -3330,10 +3350,22 @@ static void test_TPM2_Policy_NULL_Args(void)
     int rc;
     #ifndef WOLFTPM2_NO_WOLFCRYPT
     const byte expectedDigest[TPM_SHA256_DIGEST_SIZE] = {
+    #if PCR_SELECT_DEFAULT == 1
+        0xaf, 0xb4, 0xdd, 0x54, 0xab, 0x79, 0x6a, 0xf5,
+        0x24, 0xe1, 0x39, 0x10, 0x90, 0x27, 0xb4, 0x6a,
+        0x9a, 0x56, 0xf9, 0x9b, 0x85, 0xc2, 0xf6, 0xbe,
+        0x45, 0x11, 0x28, 0xf1, 0x84, 0x70, 0x96, 0xa0
+    #elif PCR_SELECT_DEFAULT == 2
+        0xa0, 0xdc, 0x47, 0x8e, 0x2e, 0xa2, 0x0e, 0xaf,
+        0x6c, 0xdf, 0xf8, 0x28, 0xef, 0x00, 0xe9, 0xa1,
+        0x01, 0xee, 0x05, 0x5a, 0x07, 0x70, 0xae, 0xe8,
+        0xc0, 0xc0, 0x18, 0xcd, 0x42, 0xd2, 0x3d, 0xb9
+    #else
         0x4e, 0x35, 0x3a, 0xbb, 0x5b, 0x73, 0xa0, 0x8b,
         0x9c, 0x1c, 0x53, 0x1e, 0x02, 0x27, 0x9a, 0xa9,
         0x39, 0xb6, 0xb5, 0x61, 0x2d, 0xe3, 0x59, 0x6d,
         0x74, 0xfe, 0xd8, 0x99, 0x9b, 0xef, 0x13, 0xdf
+    #endif
     };
     byte pcrArray[1] = {0};
     byte pcrDigest[sizeof(TPML_PCR_SELECTION) + WC_MAX_DIGEST_SIZE + 1] = {0};
@@ -4388,7 +4420,7 @@ static void test_wolfTPM2_CreateLoaded_ParamEnc(void)
  * parameter-encryption key for a session that authorizes its own bind entity
  * is sessionKey || authValue. An HMAC session cannot authorize in slot 0, so
  * this uses a bound policy session (the examples/nvram/extend.c pattern): write
- * a POLICYWRITE NV index (policy PolicyPCR(16), auth "cpusecret") under a bound
+ * a POLICYWRITE NV index (policy PolicyPCR, auth "cpusecret") under a bound
  * AES-CFB policy session, then read it back. A wrong param-enc key corrupts the
  * stored data even though the write command itself succeeds. */
 static void test_wolfTPM2_BoundOwnEntity_ParamEnc(void)
@@ -4419,7 +4451,7 @@ static void test_wolfTPM2_BoundOwnEntity_ParamEnc(void)
     XMEMSET(policyDigest, 0, sizeof(policyDigest));
     XMEMSET(buf, 0x11, sizeof(buf));
     XMEMSET(readBuf, 0, sizeof(readBuf));
-    pcrArray[0] = 16; /* resettable debug PCR */
+    pcrArray[0] = TEST_PCR_INDEX;
 
     rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
     if (rc != 0) {
@@ -4427,7 +4459,7 @@ static void test_wolfTPM2_BoundOwnEntity_ParamEnc(void)
         return;
     }
 
-    /* Compute the index authPolicy = PolicyPCR(16) with a trial session
+    /* Compute the index authPolicy = PolicyPCR with a trial session
      * (the write helper re-runs PolicyPCR with the same selection). */
     rc = wolfTPM2_StartSession(&dev, &trial, NULL, NULL, TPM_SE_TRIAL,
         TPM_ALG_NULL);
@@ -4521,7 +4553,7 @@ static void test_wolfTPM2_SplitParamEncSession(void)
     XMEMSET(policyDigest, 0, sizeof(policyDigest));
     XMEMSET(buf, 0x5A, sizeof(buf));
     XMEMSET(readBuf, 0, sizeof(readBuf));
-    pcrArray[0] = 16; /* resettable debug PCR */
+    pcrArray[0] = TEST_PCR_INDEX;
 
     rc = wolfTPM2_Init(&dev, TPM2_IoCb, NULL);
     if (rc != 0) {
@@ -14213,6 +14245,14 @@ static void test_wolfTPM2_PCRPolicy(void)
         return;
     }
 
+    /* The vector needs the resettable PCR 16 */
+    if (TEST_PCR_INDEX != TPM2_DEMO_PCR_INDEX) {
+        printf("Test TPM Wrapper: %-40s Skipped (no PCR %d)\n",
+            "PCRPolicy PCR:", TPM2_DEMO_PCR_INDEX);
+        wolfTPM2_Cleanup(&dev);
+        return;
+    }
+
     rc = wolfTPM2_ResetPCR(&dev, pcrIndex);
     AssertIntEQ(rc, 0);
 
@@ -14259,6 +14299,14 @@ static void test_wolfTPM2_PCRGetDigest_Order(void)
     if (!test_pcr_bank_allocated(pcrAlg)) {
         printf("Test TPM Wrapper: %-40s Skipped (no SHA-256 PCR bank)\n",
             "PCRGetDigest order:");
+        wolfTPM2_Cleanup(&dev);
+        return;
+    }
+
+    /* The test extends the PCR, so it needs the resettable PCR 16 */
+    if (TEST_PCR_INDEX != TPM2_DEMO_PCR_INDEX) {
+        printf("Test TPM Wrapper: %-40s Skipped (no PCR %d)\n",
+            "PCRGetDigest order:", TPM2_DEMO_PCR_INDEX);
         wolfTPM2_Cleanup(&dev);
         return;
     }

@@ -7203,7 +7203,8 @@ void TPM2_SetupPCRSel(TPML_PCR_SELECTION* pcr, TPM_ALG_ID alg, int pcrIndex)
         }
 
         pcr->pcrSelections[i].hash = alg;
-        pcr->pcrSelections[i].sizeofSelect = PCR_SELECT_MAX;
+        if (pcr->pcrSelections[i].sizeofSelect < PCR_SELECT_DEFAULT)
+            pcr->pcrSelections[i].sizeofSelect = PCR_SELECT_DEFAULT;
         pcr->pcrSelections[i].pcrSelect[pcrIndex >> 3] |=
             (1 << (pcrIndex & 0x7));
     }

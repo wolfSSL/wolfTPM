@@ -479,6 +479,26 @@ static int wolfTPM2_EccKeyGenFallback(wc_CryptoInfo* info, int exit_rc)
 }
 #endif
 
+#if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
+/* Same as wolfTPM2_EccKeyGenFallback for an RSA key */
+static int wolfTPM2_RsaKeyGenFallback(wc_CryptoInfo* info, int exit_rc)
+{
+#ifndef WOLF_CRYPTO_CB_ONLY_RSA
+    if (exit_rc == CRYPTOCB_UNAVAILABLE) {
+    #ifdef WC_CRYPTOCB_KEYGEN_ID_CHECK
+        if (WC_CRYPTOCB_HAS_ID(info->pk.rsakg.key)) {
+            /* wolfCrypt refuses to make this key in software */
+            return exit_rc;
+        }
+    #endif
+        info->pk.rsakg.key->devId = INVALID_DEVID;
+    }
+#endif
+    (void)info;
+    return exit_rc;
+}
+#endif
+
 int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
 {
     int rc = CRYPTOCB_UNAVAILABLE;
@@ -563,9 +583,12 @@ int wolfTPM2_CryptoDevCb(int devId, wc_CryptoInfo* info, void* ctx)
                         (WOLFTPM2_KEY*)tlsCtx->rsaKeyGen, info->pk.rsakg.key);
                 }
             }
-            else
+            else {
+                rc = wolfTPM2_RsaKeyGenFallback(info, exit_rc);
+            }
+        #else
+            rc = exit_rc;
         #endif
-                rc = exit_rc;
         }
     #if defined(LIBWOLFSSL_VERSION_HEX) && LIBWOLFSSL_VERSION_HEX > 0x05006000
         else if (info->pk.type == WC_PK_TYPE_RSA_GET_SIZE) {
