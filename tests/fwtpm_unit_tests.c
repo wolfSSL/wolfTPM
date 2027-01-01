@@ -65,7 +65,10 @@
     #include <stddef.h>
     #include <stdlib.h>
     #include <sys/socket.h>
+    #include <sys/file.h>
     #include <sys/stat.h>
+    #include <sys/wait.h>
+    #include <sys/resource.h>
     #include <unistd.h>
 #endif
 
@@ -17463,6 +17466,58 @@ static void test_fwtpm_nv_integrity_key_capacity(void)
     fwtpm_pass("NV integrity key capacity:", 0);
 }
 
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM)
+/* A key file that is the journal, or that a commit or a start would replace
+ * or remove, is refused under any spelling of its directory */
+static void test_fwtpm_nv_key_file_overlap(void)
+{
+    static const struct {
+        const char* nv;
+        const char* key;
+        int overlaps;
+    } t[] = {
+        { "nv.bin", "nv.bin", 1 },
+        { "nv.bin", "nv.bin.new", 1 },
+        { "state.new", "state", 1 },
+        { "nv.bin", "./nv.bin", 1 },
+        { "nv.bin", ".//nv.bin.new", 1 },
+        { "./state.new", "state", 1 },
+        { "/nv.bin", "/./nv.bin", 1 },
+        /* the same file on a volume that ignores case */
+        { "nv.bin", "NV.BIN", 1 },
+        { "nv.bin", "./NV.bin.New", 1 },
+        { "State.new", "state", 1 },
+    #ifdef _WIN32
+        { "nv.bin", ".\\nv.bin", 1 },
+        { "nv.bin", ".\\NV.BIN.NEW", 1 },
+        { "nv.bin", "missing_dir\\..\\nv.bin", 1 },
+        { "nv.bin", "missing_dir\\nv.bin", 0 },
+        /* Windows drops dots and spaces at the end of a name */
+        { "nv.bin", "nv.bin.", 1 },
+        { "nv.bin", "nv.bin. .", 1 },
+        { "nv.bin ", ".\\nv.bin", 1 },
+        { "nv.bin", "nv.bin.new ", 1 },
+        { "nv.bin", "nv.bin.key.", 0 },
+    #else
+        { "nv.bin", "nv.bin.", 0 },
+    #endif
+        { "nv.bin", "nv.bin.key", 0 },
+        { "nv.bin", "NV.BIN.key", 0 },
+        { "nv.bin", "nv.bin.new2", 0 },
+        { "nv.bin", "nv.bi", 0 },
+        { "nv.bin", "/nv.bin", 0 },
+        { "nv.bin", "missing_dir/nv.bin", 0 }
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        AssertIntEQ(FWTPM_NV_TestKeyFileOverlaps(t[i].nv, t[i].key),
+            t[i].overlaps);
+    }
+    fwtpm_pass("NV key file overlap:", 0);
+}
+#endif
+
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
 static int TnvFileLoad(const char* path, byte* buf, size_t maxSz)
 {
@@ -17485,8 +17540,8 @@ static void test_fwtpm_nv_key_file_unusable(void)
     FWTPM_CTX ctx;
     int keyFd;
     int fd;
-    const char* keyPath = FWTPM_NV_FILE ".key";
-    const char* keyAside = FWTPM_NV_FILE ".key.aside";
+    const char* keyPath = FWTPM_NV_KEY_FILE;
+    const char* keyAside = FWTPM_NV_KEY_FILE ".aside";
     byte seed[FWTPM_SEED_SIZE];
     int snapSz;
     static byte snap[FWTPM_NV_MAX_SIZE];
@@ -17563,6 +17618,41 @@ static void test_fwtpm_nv_key_file_unusable(void)
     (void)remove(keyPath);
     TPM2_ForceZero(seed, sizeof(seed));
     fwtpm_pass("NV key file unusable:", 0);
+}
+
+/* The FWTPM_NV_FILE journal keeps its key in FWTPM_NV_KEY_FILE, and a journal
+ * sealed with it does not load without it */
+static void test_fwtpm_nv_key_file_path(void)
+{
+    FWTPM_CTX ctx;
+    struct stat st;
+    const char* sibling = FWTPM_NV_FILE ".key";
+
+    (void)remove(FWTPM_NV_FILE);
+    (void)remove(FWTPM_NV_KEY_FILE);
+    (void)remove(sibling);
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(FWTPM_NV_Save(&ctx), TPM_RC_SUCCESS);
+    FWTPM_Cleanup(&ctx);
+
+    AssertIntEQ(stat(FWTPM_NV_KEY_FILE, &st), 0);
+    AssertTrue(S_ISREG(st.st_mode));
+    AssertIntEQ((int)(st.st_mode & 0777), 0600);
+    AssertIntEQ((int)st.st_size, 32);
+    if (XSTRCMP(FWTPM_NV_KEY_FILE, sibling) != 0) {
+        AssertIntNE(stat(sibling, &st), 0);
+    }
+
+    AssertIntEQ(remove(FWTPM_NV_KEY_FILE), 0);
+#ifndef FWTPM_NV_FILE_NO_ATOMIC
+    /* an in-place build replaces the journal with a new state instead */
+    memset(&ctx, 0, sizeof(ctx));
+    AssertIntNE(FWTPM_Init(&ctx), TPM_RC_SUCCESS);
+#endif
+
+    (void)remove(FWTPM_NV_FILE);
+    fwtpm_pass("NV key file path:", 0);
 }
 #endif /* !NO_FILESYSTEM && !_WIN32 */
 
@@ -29472,9 +29562,9 @@ static void test_fwtpm_nv_seed_records_required(void)
  * The fault hook stops the backend before a chosen step, the context is
  * dropped with the backend still stopped, and a new context is started on the
  * files as the cut left them. */
-#define PL_KEY_FILE      FWTPM_NV_FILE ".key"
+#define PL_KEY_FILE      FWTPM_NV_KEY_FILE
 #define PL_NEW_FILE      FWTPM_NV_FILE ".new"
-#define PL_KEY_NEW_FILE  FWTPM_NV_FILE ".key.new"
+#define PL_KEY_NEW_FILE  FWTPM_NV_KEY_FILE ".new"
 #define PL_KEY_MAX       64
 #define PL_NV_INDEX      0x01500020
 #define PL_PERSISTENT    0x81000020
@@ -30465,12 +30555,15 @@ static void test_fwtpm_nv_file_commit_order(void)
     int isLive;
 
     PlMakeBase();
+    /* The first commit of a start makes the key file durable before it */
     AssertIntEQ(PlRunOp(PlOpFlags, 0, 0, &isLive), 0);
     PlRunDrop(isLive);
-    PlCommitSteps(0, 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
     AssertIntEQ(PlRunOp(PlOpSave, 0, 0, &isLive), 0);
     PlRunDrop(isLive);
-    PlCommitSteps(0, 1);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 1);
 
     /* The key file is created and made durable before the first journal:
      * written to a file of its own, fsynced, linked to its name without
@@ -30490,7 +30583,245 @@ static void test_fwtpm_nv_file_commit_order(void)
     fwtpm_pass("NV file commit order:", 0);
 }
 
+static int gPlRivalLinks;
+
+static int PlRivalStopHook(int step)
+{
+    return (step == (FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE)) ?
+        FWTPM_NV_TEST_IO_ERROR : 0;
+}
+
+/* Another server that shares the key file publishes its own key just before
+ * this one does, or starts and cleans up while this one has its new file */
+static int PlRivalHook(int step)
+{
+    byte key[32];
+    int status = 0;
+    pid_t pid;
+
+    if (step == (FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME)) {
+        if (gPlRivalLinks) {
+            memset(key, 0x3C, sizeof(key));
+            PlFileStore(PL_KEY_FILE, key, (int)sizeof(key));
+        }
+        else {
+            pid = fork();
+            if (pid == 0) {
+                FWTPM_NV_TestFileHook(PlRivalStopHook, 0);
+                memset(&gPlRun, 0, sizeof(gPlRun));
+                _exit(FWTPM_Init(&gPlRun) != 0 ? 0 : 1);
+            }
+            AssertIntGT(pid, 0);
+            AssertIntEQ(waitpid(pid, &status, 0), pid);
+            AssertIntEQ(status, 0);
+        }
+    }
+    return 0;
+}
+
+/* The journal is sealed with the key that the key file holds in the end */
+static void test_fwtpm_nv_key_file_shared(void)
+{
+    static PlDir none;
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    byte seed[FWTPM_SEED_SIZE];
+    byte key[32];
+
+    PlDirEmpty(&none);
+    memset(key, 0x3C, sizeof(key));
+    for (gPlRivalLinks = 0; gPlRivalLinks <= 1; gPlRivalLinks++) {
+        PlDirStore(&none);
+        memset(&gPlRun, 0, sizeof(gPlRun));
+        FWTPM_NV_TestFileHook(PlRivalHook, 0);
+        AssertIntEQ(FWTPM_Init(&gPlRun), 0);
+        memcpy(seed, gPlRun.ownerSeed, sizeof(seed));
+        PlDrop(&gPlRun);
+        PlDirLoad(&gPlNow);
+        AssertIntEQ(gPlNow.keySz, (int)sizeof(key));
+        AssertIntEQ(memcmp(gPlNow.key, key, sizeof(key)) == 0, gPlRivalLinks);
+        AssertIntEQ(gPlNow.keyNewSz, none.keyNewSz);
+        AssertIntEQ(PlRestart(&gPlGot), 0);
+        AssertIntEQ(memcmp(gPlGot.ownerSeed, seed, sizeof(seed)), 0);
+    }
+    TPM2_ForceZero(seed, sizeof(seed));
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV key file shared by two servers:", 0);
+}
+
 static int gPlFailDirSync;
+
+static int PlKeyDirHook(int step)
+{
+    if (gPlSteps < (int)sizeof(gPlTrace)) {
+        gPlTrace[gPlSteps] = (byte)step;
+    }
+    gPlSteps++;
+    if (gPlFailDirSync &&
+            step == (FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC)) {
+        return FWTPM_NV_TEST_IO_ERROR;
+    }
+    return 0;
+}
+
+/* No journal is written while the name of its key file may not be durable,
+ * also when a start before this one created the key file */
+static void test_fwtpm_nv_key_file_durable(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    byte key[PL_KEY_MAX];
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        gPlFailDirSync = (i < 2);
+        gPlSteps = 0;
+        memset(&gPlRun, 0, sizeof(gPlRun));
+        FWTPM_NV_TestFileHook(PlKeyDirHook, 0);
+        if (gPlFailDirSync) {
+            AssertIntNE(FWTPM_Init(&gPlRun), 0);
+        }
+        else {
+            AssertIntEQ(FWTPM_Init(&gPlRun), 0);
+        }
+        PlDrop(&gPlRun);
+        PlDirLoad(&gPlNow);
+        AssertIntEQ(gPlNow.keySz, 32);
+        if (i == 0) {
+            memcpy(key, gPlNow.key, sizeof(key));
+        }
+        AssertIntEQ(memcmp(gPlNow.key, key, sizeof(key)), 0);
+        AssertIntEQ(gPlNow.nvSz > 0, !gPlFailDirSync);
+    }
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_UNLINK);
+    AssertIntEQ(gPlTrace[1], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(2, 1);
+
+    /* also when an empty journal is there */
+    gPlNow.nvSz = 0;
+    PlDirStore(&gPlNow);
+    gPlFailDirSync = 1;
+    memset(&gPlRun, 0, sizeof(gPlRun));
+    FWTPM_NV_TestFileHook(PlKeyDirHook, 0);
+    AssertIntNE(FWTPM_Init(&gPlRun), 0);
+    PlDrop(&gPlRun);
+    PlDirLoad(&gPlNow);
+    AssertIntEQ(gPlNow.nvSz, 0);
+
+    /* and when there is a journal: its key file can have been moved to this
+     * path. The first save of the start syncs it, and a later one does not. */
+    PlMakeBase();
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    FWTPM_NV_TestFileHook(PlKeyDirHook, 0);
+    AssertIntNE(PlOpFlags(&gPlRun), 0);
+    PlDirLoad(&gPlNow);
+    AssertIntEQ(PlDirSame(&gPlNow, &gPlBase), 1);
+    gPlFailDirSync = 0;
+    gPlSteps = 0;
+    AssertIntEQ(PlOpFlags(&gPlRun), 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
+    gPlSteps = 0;
+    AssertIntEQ(PlOpFlags(&gPlRun), 0);
+    PlCommitSteps(0, 0);
+    PlDrop(&gPlRun);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV key file durable first:", 0);
+}
+
+static int PlNoFilesHook(int step)
+{
+    struct rlimit lim;
+
+    if (step == FWTPM_NV_TEST_UNLINK) {
+        AssertIntEQ(getrlimit(RLIMIT_NOFILE, &lim), 0);
+        lim.rlim_cur = 0;
+        AssertIntEQ(setrlimit(RLIMIT_NOFILE, &lim), 0);
+    }
+    return 0;
+}
+
+/* A start that cannot open or lock <key file>.new leaves it: another server
+ * can be writing it */
+static void test_fwtpm_nv_key_file_new_kept(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    struct rlimit lim;
+    struct stat st;
+    byte key[32];
+    int fd;
+
+    memset(key, 0x3C, sizeof(key));
+    PlFileStore(PL_KEY_NEW_FILE, key, (int)sizeof(key));
+    AssertIntEQ(getrlimit(RLIMIT_NOFILE, &lim), 0);
+    memset(&gPlRun, 0, sizeof(gPlRun));
+    FWTPM_NV_TestFileHook(PlNoFilesHook, 0);
+    AssertIntNE(FWTPM_Init(&gPlRun), 0);
+    AssertIntEQ(setrlimit(RLIMIT_NOFILE, &lim), 0);
+    PlDrop(&gPlRun);
+    AssertIntEQ(access(PL_KEY_NEW_FILE, F_OK), 0);
+
+    /* A umask of 0200 leaves the new file of a server without write
+     * permission until its fchmod(), and the server holds the lock */
+    PlMakeBase();
+    fd = open(PL_KEY_NEW_FILE, O_WRONLY | O_CREAT | O_EXCL, 0400);
+    AssertIntNE(fd, -1);
+    AssertIntEQ(flock(fd, LOCK_EX), 0);
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    PlDrop(&gPlRun);
+    AssertIntEQ(access(PL_KEY_NEW_FILE, F_OK), 0);
+    /* Without the lock it is a leftover */
+    close(fd);
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    PlDrop(&gPlRun);
+    AssertIntNE(access(PL_KEY_NEW_FILE, F_OK), 0);
+    /* also as a second name of a read-only key file, which keeps its mode */
+    fd = open(PL_KEY_FILE, O_RDONLY);
+    AssertIntNE(fd, -1);
+    AssertIntEQ(fchmod(fd, 0400), 0);
+    AssertIntEQ(link(PL_KEY_FILE, PL_KEY_NEW_FILE), 0);
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    PlDrop(&gPlRun);
+    AssertIntNE(access(PL_KEY_NEW_FILE, F_OK), 0);
+    AssertIntEQ(fstat(fd, &st), 0);
+    AssertIntEQ((int)(st.st_mode & 07777), 0400);
+    AssertIntEQ(fchmod(fd, 0600), 0);
+    close(fd);
+    /* and one without any permission does not block a first start */
+    PlDirEmpty(&gPlNow);
+    PlDirStore(&gPlNow);
+    fd = open(PL_KEY_NEW_FILE, O_WRONLY | O_CREAT | O_EXCL, 0);
+    AssertIntNE(fd, -1);
+    close(fd);
+    AssertIntEQ(PlStart(&gPlRun, 0), 0);
+    PlDrop(&gPlRun);
+    AssertIntNE(access(PL_KEY_NEW_FILE, F_OK), 0);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV key file of another server kept:", 0);
+}
+
+/* A HAL made from the file backend without its path fails the start */
+static void test_fwtpm_nv_file_no_path(void)
+{
+    char dir[40];
+    int cwd = PlEnterDir(dir, sizeof(dir));
+    FWTPM_NV_HAL hal;
+
+    memset(&gPlRun, 0, sizeof(gPlRun));
+    AssertIntEQ(FWTPM_Init(&gPlRun), 0);
+    memcpy(&hal, &gPlRun.nvHal, sizeof(hal));
+    AssertIntEQ(FWTPM_Cleanup(&gPlRun), 0);
+    hal.ctx = NULL;
+    memset(&gPlRun, 0, sizeof(gPlRun));
+    AssertIntEQ(FWTPM_NV_SetHAL(&gPlRun, &hal), 0);
+    AssertIntEQ(FWTPM_Init(&gPlRun), BAD_FUNC_ARG);
+
+    PlLeaveDir(cwd, dir);
+    fwtpm_pass("NV file backend without a path:", 0);
+}
 
 static int PlFailHook(int step)
 {
@@ -30604,11 +30935,12 @@ static void test_fwtpm_nv_file_dirsync_restart(void)
     AssertIntEQ(PlStart(ctx, 0), 0);
     PlFailArm(0);
     AssertIntEQ(PlOpFlags(ctx), 0);
-    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
-    PlCommitSteps(1, 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    AssertIntEQ(gPlTrace[1], FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(2, 0);
 
     /* a start that can sync the directory does it, and the commit after it
-     * has nothing left to wait for */
+     * only has the key file to sync */
     PlFailArm(1);
     (void)FWTPM_Cleanup(ctx);
     PlFailArm(0);
@@ -30616,7 +30948,8 @@ static void test_fwtpm_nv_file_dirsync_restart(void)
     AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_DIRSYNC);
     PlFailArm(0);
     AssertIntEQ(PlOpFlags(ctx), 0);
-    PlCommitSteps(0, 0);
+    AssertIntEQ(gPlTrace[0], FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC);
+    PlCommitSteps(1, 0);
 
     PlDrop(ctx);
     PlLeaveDir(cwd, dir);
@@ -33217,6 +33550,188 @@ static void test_fwtpm_nv_rollback_counter(void)
 #endif
 }
 
+/* Send Startup or Shutdown of su and return the response code */
+static int RnSu(FWTPM_CTX* ctx, UINT32 cc, UINT16 su)
+{
+    int rc;
+    int rspSize = 0;
+    int cmdSz;
+
+    cmdSz = BuildCmdHeader(gCmd, TPM_ST_NO_SESSIONS, 12, cc);
+    PutU16BE(gCmd + cmdSz, su);
+    cmdSz += 2;
+    rc = FWTPM_ProcessCommand(ctx, gCmd, cmdSz, gRsp, &rspSize, 0);
+    if (rc == 0) {
+        rc = (int)GetRspRC(gRsp);
+    }
+    return rc;
+}
+
+#ifndef NO_FILESYSTEM
+/* The file backend keeps a format 4 journal, also in a HAL made from it that
+ * has the counter and key callbacks */
+static void RnStateFile(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    FWTPM_NV_HAL hal;
+    int i, j;
+    int expect = TPM_RC_SUCCESS;
+
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+    expect = TPM_RC_VALUE | TPM_RC_P | TPM_RC_1;
+#endif
+    memset(&gRn, 0, sizeof(gRn));
+    gRnCounter = 0;
+    gRnCounterFail = 0;
+    for (i = 0; i < 2; i++) {
+        (void)remove(FWTPM_NV_FILE);
+        (void)remove(FWTPM_NV_KEY_FILE);
+        memset(ctx, 0, sizeof(*ctx));
+        AssertIntEQ(FWTPM_Init(ctx), 0);
+        memcpy(&hal, &ctx->nvHal, sizeof(hal));
+        AssertIntEQ(FWTPM_Cleanup(ctx), 0);
+        (void)remove(FWTPM_NV_FILE);
+        if (i == 1) {
+            hal.get_integrity_key = RnKey;
+            hal.read_counter = RnReadCounter;
+            hal.advance_counter = RnAdvanceCounter;
+        }
+        for (j = 0; j < 2; j++) {
+            memset(ctx, 0, sizeof(*ctx));
+            AssertIntEQ(FWTPM_NV_SetHAL(ctx, &hal), 0);
+            AssertIntEQ(FWTPM_Init(ctx), 0);
+            if (j == 0) {
+                AssertIntEQ(RnSu(ctx, TPM_CC_Startup, TPM_SU_CLEAR),
+                    TPM_RC_SUCCESS);
+                AssertIntEQ(RnSu(ctx, TPM_CC_Shutdown, TPM_SU_STATE),
+                    TPM_RC_SUCCESS);
+            }
+            else {
+                AssertIntEQ(RnSu(ctx, TPM_CC_Startup, TPM_SU_STATE), expect);
+            }
+            AssertIntEQ(FWTPM_Cleanup(ctx), 0);
+        }
+    }
+    (void)remove(FWTPM_NV_FILE);
+    (void)remove(FWTPM_NV_KEY_FILE);
+}
+#endif
+
+#if defined(FWTPM_STATE_RESUME_REQUIRES_COUNTER) && !defined(FWTPM_NV_FORMAT4)
+/* The journal of a Shutdown(STATE) resumes once: a resume that the counter
+ * does not follow fails, until the counter moves */
+static void RnStateUncounted(void)
+{
+    FWTPM_CTX* ctx = &gPlRun;
+    UINT32 restarts;
+    int i;
+
+    memset(&gRn, 0, sizeof(gRn));
+    gRn.flags = RN_F_KEY | RN_F_COUNTER;
+    memset(gRn.img, 0xFF, sizeof(gRn.img));
+    gRnCounter = 0;
+    AssertIntEQ(RnStart(ctx, 1), 0);
+    AssertIntEQ(RnSu(ctx, TPM_CC_Shutdown, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(FWTPM_Cleanup(ctx), 0);
+    memcpy(gRnBase, gRn.img, sizeof(gRnBase));
+
+    AssertIntEQ(RnStart(ctx, 0), 0);
+    restarts = ctx->restartCount;
+    gRnCounterFail = 1;
+    for (i = 0; i < 2; i++) {
+        AssertIntEQ(RnSu(ctx, TPM_CC_Startup, TPM_SU_STATE),
+            TPM_RC_NV_UNAVAILABLE);
+        AssertIntEQ(ctx->wasStarted, 0);
+        AssertIntEQ(ctx->restartCount, restarts);
+        AssertIntEQ(ctx->nvOrderly, 1);
+    }
+    gRnCounterFail = 0;
+    AssertIntEQ(RnSu(ctx, TPM_CC_Startup, TPM_SU_STATE), TPM_RC_SUCCESS);
+    AssertIntEQ(ctx->restartCount, restarts + 1);
+    RnDrop(ctx);
+
+    memcpy(gRn.img, gRnBase, sizeof(gRnBase));
+    AssertIntEQ(RnStart(ctx, 0), TPM_RC_FAILURE);
+    RnDrop(ctx);
+}
+#endif
+
+/* Someone who can write the NV media can put an older journal back, so with
+ * FWTPM_STATE_RESUME_REQUIRES_COUNTER only a format 5 journal kept with a key
+ * and a rollback counter resumes with Startup(STATE), and a format 4 journal
+ * converted at the start does not; Startup(CLEAR) still works */
+static void test_fwtpm_startup_state_counter(void)
+{
+    static const int flags[] = {
+        RN_F_KEY, RN_F_COUNTER, RN_F_KEY | RN_F_COUNTER,
+        RN_F_KEY | RN_F_COUNTER
+    };
+    FWTPM_CTX* ctx = &gPlRun;
+    int i;
+    int expect;
+    int resumes;
+    int fmt4;
+    int isReset;
+    UINT32 resets;
+    UINT32 restarts;
+
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+    FWTPM_NV_TestAnyResume(0);
+#endif
+    for (i = 0; i < (int)(sizeof(flags) / sizeof(flags[0])); i++) {
+        memset(&gRn, 0, sizeof(gRn));
+        /* the last journal is written in format 4 */
+        fmt4 = (i == (int)(sizeof(flags) / sizeof(flags[0])) - 1);
+        gRn.flags = flags[i];
+        memset(gRn.img, 0xFF, sizeof(gRn.img));
+        gRnCounter = 0;
+        gRnCounterFail = 0;
+        FWTPM_NV_TestFormat4(fmt4);
+        AssertIntEQ(RnStart(ctx, 1), 0);
+        AssertIntEQ(RnSu(ctx, TPM_CC_Shutdown, TPM_SU_STATE), TPM_RC_SUCCESS);
+        resets = ctx->resetCount;
+        restarts = ctx->restartCount;
+        AssertIntEQ(FWTPM_Cleanup(ctx), 0);
+        FWTPM_NV_TestFormat4(0);
+
+        AssertIntEQ(RnStart(ctx, 0), 0);
+        resumes = 1;
+    #ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+        #ifdef FWTPM_NV_FORMAT4
+        resumes = 0;
+        #else
+        resumes = (flags[i] == (RN_F_KEY | RN_F_COUNTER) && !fmt4);
+        #endif
+    #endif
+        expect = resumes ? TPM_RC_SUCCESS :
+            (TPM_RC_VALUE | TPM_RC_P | TPM_RC_1);
+        AssertIntEQ(RnSu(ctx, TPM_CC_Startup, TPM_SU_STATE), expect);
+        if (!resumes) {
+            AssertIntEQ(ctx->wasStarted, 0);
+            AssertIntEQ(RnSu(ctx, TPM_CC_Startup, TPM_SU_CLEAR),
+                TPM_RC_SUCCESS);
+            /* A converted journal starts with a TPM Reset, not a Restart */
+            isReset = fmt4;
+        #ifdef FWTPM_NV_FORMAT4
+            isReset = 0;
+        #endif
+            AssertIntEQ(ctx->resetCount, resets + (isReset ? 1 : 0));
+            AssertIntEQ(ctx->restartCount, isReset ? 0 : restarts + 1);
+        }
+        AssertIntEQ(FWTPM_Cleanup(ctx), 0);
+    }
+#ifndef NO_FILESYSTEM
+    RnStateFile();
+#endif
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+    #ifndef FWTPM_NV_FORMAT4
+    RnStateUncounted();
+    #endif
+    FWTPM_NV_TestAnyResume(1);
+#endif
+    fwtpm_pass("Startup(STATE) and the rollback counter:", 0);
+}
+
 #ifndef FWTPM_NV_FORMAT4
 /* An image that a conversion wrote behind a format 4 journal */
 static void RnRefuseStaged(int flags, word32 align)
@@ -34921,7 +35436,12 @@ static void test_fwtpm_mssim_remote_handshake(void)
         (int)sizeof(reply));
     AssertIntEQ((int)GetU32BE(reply), FWTPM_TCP_SERVER_VERSION);
     flags = GetU32BE(reply + 4);
+#ifdef FWTPM_NO_PLATFORM_PORT
+    AssertTrue((flags & FWTPM_TCP_FLAG_PLATFORM_AVAILABLE) == 0);
+    AssertTrue((flags & FWTPM_TCP_FLAG_SUPPORTS_PP) == 0);
+#else
     AssertTrue((flags & FWTPM_TCP_FLAG_PLATFORM_AVAILABLE) != 0);
+#endif
     AssertTrue((flags & FWTPM_TCP_FLAG_NO_NV_CTL) != 0);
 #ifndef FWTPM_ALLOW_PLATFORM_PP
     AssertTrue((flags & FWTPM_TCP_FLAG_SUPPORTS_PP) == 0);
@@ -34937,6 +35457,64 @@ static void test_fwtpm_mssim_remote_handshake(void)
     (void)close(sockets[1]);
     (void)close(sockets[0]);
     fwtpm_pass("MSSIM remote handshake:", 0);
+}
+
+/* Send one mssim SEND_COMMAND of TPM2_GetRandom at the given locality and
+ * return the response code */
+static TPM_RC MssimSendAtLocality(FWTPM_CTX* ctx, int sock, int peer,
+    byte locality)
+{
+    byte req[4 + 1 + 4 + 12];
+    byte rsp[4 + TPM2_HEADER_SIZE + 4];
+
+    PutU32BE(req, FWTPM_TCP_SEND_COMMAND);
+    req[4] = locality;
+    PutU32BE(req + 5, 12);
+    PutU16BE(req + 9, TPM_ST_NO_SESSIONS);
+    PutU32BE(req + 11, 12);
+    PutU32BE(req + 15, TPM_CC_GetRandom);
+    PutU16BE(req + 19, 8);
+    AssertIntEQ((int)write(peer, req, sizeof(req)), (int)sizeof(req));
+    AssertIntEQ(FWTPM_IO_TestHandleCommandConnection(ctx, sock),
+        TPM_RC_SUCCESS);
+    AssertIntEQ((int)read(peer, rsp, 4), 4);
+    AssertIntGT((int)GetU32BE(rsp), TPM2_HEADER_SIZE - 1);
+    AssertIntEQ((int)read(peer, rsp + 4, TPM2_HEADER_SIZE),
+        TPM2_HEADER_SIZE);
+    return GetRspRC(rsp + 4);
+}
+
+/* An mssim command above FWTPM_SOCKET_MAX_LOCALITY gets TPM_RC_LOCALITY and
+ * the connection stays usable */
+static void test_fwtpm_mssim_locality_cap(void)
+{
+    FWTPM_CTX ctx;
+    int sockets[2];
+    byte drain[2 + 8 + 4];
+    int max = FWTPM_SOCKET_MAX_LOCALITY;
+
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+    AssertIntEQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+
+    if (max < 255) {
+        AssertIntEQ(MssimSendAtLocality(&ctx, sockets[0], sockets[1],
+            (byte)(max + 1)), TPM_RC_LOCALITY);
+        AssertIntEQ((int)read(sockets[1], drain, 4), 4);
+        AssertIntEQ(MssimSendAtLocality(&ctx, sockets[0], sockets[1], 255),
+            TPM_RC_LOCALITY);
+        AssertIntEQ((int)read(sockets[1], drain, 4), 4);
+    }
+    AssertIntEQ(MssimSendAtLocality(&ctx, sockets[0], sockets[1],
+        (byte)(max < 4 ? max : 4)), TPM_RC_SUCCESS);
+    /* TPM2B_DIGEST of 8 random bytes and the ack */
+    AssertIntEQ((int)read(sockets[1], drain, sizeof(drain)),
+        (int)sizeof(drain));
+
+    (void)close(sockets[1]);
+    (void)close(sockets[0]);
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("MSSIM locality cap:", 0);
 }
 
 /* RESTART is a clock restart in the reference simulator, so it must leave the
@@ -35095,8 +35673,13 @@ static void test_fwtpm_mssim_accept_nodelay(void)
         TPM_RC_SUCCESS);
     AssertIntNE(cmdNoDelay, -1);
     AssertIntNE(cmdNoDelay, 0);
+#ifdef FWTPM_NO_PLATFORM_PORT
+    /* no platform listener, so no platform client is ever accepted */
+    AssertIntEQ(platNoDelay, -1);
+#else
     AssertIntNE(platNoDelay, -1);
     AssertIntNE(platNoDelay, 0);
+#endif
     fwtpm_pass("MSSIM accepted sockets TCP_NODELAY:", 0);
 }
 
@@ -35121,9 +35704,9 @@ static void test_fwtpm_mssim_invalid_fd(void)
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
 typedef struct FWTPM_IO_HAL_TEST_CTX {
     FWTPM_CTX* fwtpm;
-    byte input[sizeof(UINT32)];
+    byte input[32];
     int inputPos;
-    byte output[sizeof(UINT32)];
+    byte output[32];
     int outputPos;
     int waitCount;
     int waitTimeoutMs;
@@ -35329,6 +35912,53 @@ static void test_fwtpm_custom_io_hal(void)
     AssertIntEQ(rc, TPM_RC_SUCCESS);
 
     fwtpm_pass("Custom IO HAL transport:", 0);
+}
+
+/* FWTPM_SOCKET_MAX_LOCALITY and FWTPM_NO_PLATFORM_PORT restrict the socket
+ * transport only: a custom IO HAL keeps its localities and platform signals */
+static void test_fwtpm_custom_io_hal_unrestricted(void)
+{
+    FWTPM_CTX ctx;
+    FWTPM_IO_HAL hal;
+    FWTPM_IO_HAL_TEST_CTX test;
+    int max = FWTPM_SOCKET_MAX_LOCALITY;
+
+    XMEMSET(&ctx, 0, sizeof(ctx));
+    XMEMSET(&hal, 0, sizeof(hal));
+    XMEMSET(&test, 0, sizeof(test));
+    hal.send = test_io_hal_send;
+    hal.recv = test_io_hal_recv;
+    hal.wait = test_io_hal_wait;
+    hal.close_conn = test_io_hal_close;
+    hal.ctx = &test;
+    AssertIntEQ(FWTPM_IO_SetHAL(&ctx, &hal), TPM_RC_SUCCESS);
+    AssertIntEQ(fwtpm_test_startup(&ctx), 0);
+
+    PutU32BE(test.input, FWTPM_TCP_REMOTE_HANDSHAKE);
+    PutU32BE(test.input + 4, 1);
+    AssertIntEQ(FWTPM_IO_TestHandleCommandConnection(&ctx, FWTPM_INVALID_FD),
+        TPM_RC_SUCCESS);
+    AssertIntEQ(test.outputPos, 12);
+    AssertTrue((GetU32BE(test.output + 4) &
+        FWTPM_TCP_FLAG_PLATFORM_AVAILABLE) != 0);
+
+    test.inputPos = 0;
+    test.outputPos = 0;
+    PutU32BE(test.input, FWTPM_TCP_SEND_COMMAND);
+    test.input[4] = (byte)(max < 4 ? max + 1 : 4);
+    PutU32BE(test.input + 5, 12);
+    PutU16BE(test.input + 9, TPM_ST_NO_SESSIONS);
+    PutU32BE(test.input + 11, 12);
+    PutU32BE(test.input + 15, TPM_CC_GetRandom);
+    PutU16BE(test.input + 19, 8);
+    AssertIntEQ(FWTPM_IO_TestHandleCommandConnection(&ctx, FWTPM_INVALID_FD),
+        TPM_RC_SUCCESS);
+    /* size | response with 8 random bytes | ack */
+    AssertIntEQ(test.outputPos, 4 + TPM2_HEADER_SIZE + 2 + 8 + 4);
+    AssertIntEQ(GetRspRC(test.output + 4), TPM_RC_SUCCESS);
+
+    FWTPM_Cleanup(&ctx);
+    fwtpm_pass("Custom IO HAL unrestricted:", 0);
 }
 #endif
 
@@ -48775,6 +49405,12 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 {
     printf("fwTPM Unit Tests\n");
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && \
+    defined(FWTPM_STATE_RESUME_REQUIRES_COUNTER)
+    /* The tests of what a resume restores use HALs without a counter.
+     * test_fwtpm_startup_state_counter tests the refusal. */
+    FWTPM_NV_TestAnyResume(1);
+#endif
     if (argc == 2 && XSTRCMP(argv[1], "session-parameter-errors") == 0) {
         test_fwtpm_session_parameter_area(TPM_CC_StirRandom);
     #ifndef FWTPM_NO_HASH_CMDS
@@ -48882,6 +49518,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
     if (argc == 2 && XSTRCMP(argv[1], "custom-io-hal") == 0) {
         test_fwtpm_custom_io_hal();
+        test_fwtpm_custom_io_hal_unrestricted();
         return 0;
     }
 #endif
@@ -48893,6 +49530,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
         test_fwtpm_nv_file_power_cut();
     #ifndef FWTPM_NV_FILE_NO_ATOMIC
         test_fwtpm_nv_file_commit_order();
+        test_fwtpm_nv_key_file_shared();
+        test_fwtpm_nv_key_file_durable();
+        test_fwtpm_nv_key_file_new_kept();
+        test_fwtpm_nv_file_no_path();
         test_fwtpm_nv_file_dirsync_error();
         test_fwtpm_nv_file_dirsync_restart();
     #endif
@@ -48913,6 +49554,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32) && \
     !defined(FWTPM_NO_NV)
+    if (argc == 2 && XSTRCMP(argv[1], "startup-state-counter") == 0) {
+        test_fwtpm_startup_state_counter();
+        return 0;
+    }
     if (argc == 2 && XSTRCMP(argv[1], "nv-hal") == 0) {
         test_fwtpm_nv_format5_layout();
         test_fwtpm_nv_rollback_counter();
@@ -49759,6 +50404,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_integrity_key_capacity();
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
     test_fwtpm_nv_key_file_unusable();
+    test_fwtpm_nv_key_file_path();
+#endif
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM)
+    test_fwtpm_nv_key_file_overlap();
 #endif
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(WOLFTPM_SMALL_STACK)
     test_fwtpm_nv_journal_mac_alloc_failure();
@@ -50007,6 +50656,10 @@ int fwtpm_unit_tests(int argc, char *argv[])
     test_fwtpm_nv_file_power_cut();
 #ifndef FWTPM_NV_FILE_NO_ATOMIC
     test_fwtpm_nv_file_commit_order();
+    test_fwtpm_nv_key_file_shared();
+    test_fwtpm_nv_key_file_durable();
+    test_fwtpm_nv_key_file_new_kept();
+    test_fwtpm_nv_file_no_path();
     test_fwtpm_nv_file_dirsync_error();
     test_fwtpm_nv_file_dirsync_restart();
 #endif
@@ -50026,6 +50679,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     test_fwtpm_nv_format5_layout();
     test_fwtpm_nv_rollback_counter();
+    test_fwtpm_startup_state_counter();
     test_fwtpm_nv_format5_refused();
     test_fwtpm_nv_hal_power_cut();
     test_fwtpm_nv_format4_migration();
@@ -50058,6 +50712,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(_WIN32)
     test_fwtpm_mssim_hash_data_framing();
     test_fwtpm_mssim_remote_handshake();
+    test_fwtpm_mssim_locality_cap();
     test_fwtpm_mssim_platform_signals();
     test_fwtpm_mssim_reply_framing();
     test_fwtpm_mssim_reply_partial_writes();
@@ -50066,6 +50721,7 @@ int fwtpm_unit_tests(int argc, char *argv[])
 #endif
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
     test_fwtpm_custom_io_hal();
+    test_fwtpm_custom_io_hal_unrestricted();
 #endif
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_RSA) && \
     defined(WOLFSSL_KEY_GEN)

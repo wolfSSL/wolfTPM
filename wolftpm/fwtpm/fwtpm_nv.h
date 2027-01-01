@@ -30,9 +30,24 @@
     extern "C" {
 #endif
 
+#if defined(WOLFTPM_FWTPM_UNIT_TEST) && defined(FWTPM_TEST_NV_FILE) && \
+    defined(FWTPM_TEST_NV_KEY_FILE)
+/* The unit tests remove these files, and user_settings.h can name the ones of
+ * a product */
+#undef FWTPM_NV_FILE
+#define FWTPM_NV_FILE FWTPM_TEST_NV_FILE
+#undef FWTPM_NV_KEY_FILE
+#define FWTPM_NV_KEY_FILE FWTPM_TEST_NV_KEY_FILE
+#endif
 /* NV storage file path */
 #ifndef FWTPM_NV_FILE
 #define FWTPM_NV_FILE "fwtpm_nv.bin"
+#endif
+/* Integrity key file of the FWTPM_NV_FILE journal */
+#ifdef FWTPM_NV_KEY_FILE
+#define FWTPM_NV_KEY_FILE_SET
+#else
+#define FWTPM_NV_KEY_FILE FWTPM_NV_FILE ".key"
 #endif
 
 /* NV file header magic and version */
@@ -435,10 +450,24 @@ WOLFTPM_API int FWTPM_NV_SavePrimaryCache(FWTPM_CTX* ctx, int slot);
 */
 WOLFTPM_API int FWTPM_NV_DeletePrimaryCache(FWTPM_CTX* ctx, int slot);
 
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+/* Whether a journal that was put back is found at the start: it is format 5,
+ * with an integrity key and a rollback counter. */
+WOLFTPM_LOCAL int FWTPM_NV_HasRollbackCheck(const FWTPM_CTX* ctx);
+/* Whether the rollback counter has moved to the last commit. Until then the
+ * journal before that commit still loads. */
+WOLFTPM_LOCAL int FWTPM_NV_IsCounted(const FWTPM_CTX* ctx);
+#endif
+
 #ifdef WOLFTPM_FWTPM_UNIT_TEST
 /* A non-zero on keeps every NV HAL on the format 4 journal, for the tests
  * that need one written. */
 void FWTPM_NV_TestFormat4(int on);
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+/* A non-zero on lets every journal resume, for the tests of the resume
+ * itself. */
+void FWTPM_NV_TestAnyResume(int on);
+#endif
 #endif
 
 #if defined(WOLFTPM_FWTPM_UNIT_TEST) && !defined(NO_FILESYSTEM)
@@ -454,6 +483,10 @@ void FWTPM_NV_TestFormat4(int on);
 #define FWTPM_NV_TEST_KEY       0x10
 
 typedef int (*FWTPM_NV_TestFileCb)(int step);
+
+/* Whether a start refuses keyPath as the FWTPM_NV_KEY_FILE of nvPath because
+ * one file would replace or remove the other */
+int FWTPM_NV_TestKeyFileOverlaps(const char* nvPath, const char* keyPath);
 
 /* Returned by the hook to fail one step as an I/O error would */
 #define FWTPM_NV_TEST_IO_ERROR  2

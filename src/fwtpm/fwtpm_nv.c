@@ -46,6 +46,9 @@
 
 #if !defined(NO_FILESYSTEM) && !defined(_WIN32)
     #include <sys/stat.h>
+    #ifndef FWTPM_NV_FILE_NO_ATOMIC
+        #include <sys/file.h>
+    #endif
     #include <unistd.h>
     #include <fcntl.h>
 #endif
@@ -57,6 +60,9 @@
 #include <string.h>
 #ifndef NO_FILESYSTEM
     #include <errno.h>
+    #ifdef _WIN32
+        #include <stdlib.h>
+    #endif
 #endif
 
 /* TLV header size: tag(2) + length(2) */
@@ -115,6 +121,178 @@ static int FwNvFileTestStep(int step)
     #define FW_NV_FILE_TEST_STEP(step)  (0)
 #endif
 
+/* Longest path of the integrity key file, with its NUL */
+#define FW_NV_KEY_PATH_MAX  256
+
+static int FwNvIsDirSep(char c)
+{
+#ifdef _WIN32
+    return c == '/' || c == '\\' || c == ':';
+#else
+    return c == '/';
+#endif
+}
+
+/* Length of the directory in a path, with its last slash */
+static size_t FwNvDirLen(const char* path)
+{
+    size_t len = XSTRLEN(path);
+
+    while (len > 0 && !FwNvIsDirSep(path[len - 1])) {
+        len--;
+    }
+    return len;
+}
+
+/* Whether the first len characters are the same but for their case, which
+ * not every file system tells apart */
+static int FwNvSameText(const char* a, const char* b, size_t len)
+{
+    size_t i;
+    char ca, cb;
+
+    for (i = 0; i < len; i++) {
+        ca = a[i];
+        cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (char)(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Room for the directory of the journal or key file and a "." */
+#define FW_NV_DIR_MAX  (sizeof(FWTPM_NV_FILE) + FW_NV_KEY_PATH_MAX)
+
+static int FwNvDirPath(const char* path, size_t dirLen, char* dir,
+    size_t dirSz)
+{
+    if (dirLen + 2 > dirSz) {
+        return -1;
+    }
+    XMEMCPY(dir, path, dirLen);
+    XMEMCPY(dir + dirLen, ".", 2);
+    return 0;
+}
+
+/* Whether two paths are in one directory, which they can spell differently */
+static int FwNvSameDir(const char* a, const char* b)
+{
+    size_t aLen = FwNvDirLen(a);
+    size_t bLen = FwNvDirLen(b);
+    int same = (aLen == bLen && XMEMCMP(a, b, aLen) == 0);
+    char aDir[FW_NV_DIR_MAX];
+    char bDir[FW_NV_DIR_MAX];
+#ifndef _WIN32
+    struct stat aSt, bSt;
+#else
+    char aFull[_MAX_PATH];
+    char bFull[_MAX_PATH];
+#endif
+
+    if (!same && FwNvDirPath(a, aLen, aDir, sizeof(aDir)) == 0 &&
+            FwNvDirPath(b, bLen, bDir, sizeof(bDir)) == 0) {
+#ifndef _WIN32
+        if (stat(aDir, &aSt) == 0 && stat(bDir, &bSt) == 0) {
+            same = (aSt.st_dev == bSt.st_dev && aSt.st_ino == bSt.st_ino);
+        }
+#else
+        if (_fullpath(aFull, aDir, sizeof(aFull)) != NULL &&
+                _fullpath(bFull, bDir, sizeof(bFull)) != NULL) {
+            aLen = XSTRLEN(aFull);
+            same = (aLen == XSTRLEN(bFull) &&
+                FwNvSameText(aFull, bFull, aLen));
+        }
+#endif
+    }
+    return same;
+}
+
+/* Length of a file name without what the file system ignores at its end */
+static size_t FwNvNameLen(const char* name)
+{
+    size_t len = XSTRLEN(name);
+
+#ifdef _WIN32
+    while (len > 0 && (name[len - 1] == '.' || name[len - 1] == ' ')) {
+        len--;
+    }
+#endif
+    return len;
+}
+
+/* Whether other is the file name, or its ".new", in any case */
+static int FwNvIsNameOrNew(const char* name, const char* other)
+{
+    size_t len = FwNvNameLen(name);
+    size_t otherLen = FwNvNameLen(other);
+
+    return (otherLen == len || otherLen == len + 4) &&
+        FwNvSameText(other, name, len) &&
+        FwNvSameText(other + len, ".new", otherLen - len);
+}
+
+/* Whether the journal or key file is the other one or its ".new", which a
+ * commit replaces and a start removes */
+static int FwNvKeyFileOverlaps(const char* nvPath, const char* keyPath)
+{
+    const char* nvName = nvPath + FwNvDirLen(nvPath);
+    const char* keyName = keyPath + FwNvDirLen(keyPath);
+
+    return (FwNvIsNameOrNew(nvName, keyName) ||
+            FwNvIsNameOrNew(keyName, nvName)) &&
+        FwNvSameDir(nvPath, keyPath);
+}
+
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+int FWTPM_NV_TestKeyFileOverlaps(const char* nvPath, const char* keyPath)
+{
+    return FwNvKeyFileOverlaps(nvPath, keyPath);
+}
+#endif
+
+/* Path of the integrity key file of a journal: FWTPM_NV_KEY_FILE for the
+ * FWTPM_NV_FILE journal, else the journal path with ".key". Returns 1 with
+ * the path, 0 when the journal path with ".key" does not fit in out, and -1
+ * when a FWTPM_NV_KEY_FILE set by the build does not fit, or when one of the
+ * two files is the other or its ".new". */
+static int FwNvKeyFilePath(const char* nvPath, char* out, size_t outSz)
+{
+    const char* base = nvPath;
+    const char* suffix = ".key";
+    size_t len;
+    size_t suffixLen;
+    int named = 0;
+
+    if (nvPath == NULL) {
+        return 0;
+    }
+#ifdef FWTPM_NV_KEY_FILE_SET
+    if (XSTRCMP(nvPath, FWTPM_NV_FILE) == 0) {
+        base = FWTPM_NV_KEY_FILE;
+        suffix = "";
+        named = 1;
+    }
+#endif
+    len = XSTRLEN(base);
+    suffixLen = XSTRLEN(suffix) + 1;
+    if (len + suffixLen > outSz) {
+        return named ? -1 : 0;
+    }
+    if (named && FwNvKeyFileOverlaps(nvPath, base)) {
+        return -1;
+    }
+    XMEMCPY(out, base, len);
+    XMEMCPY(out + len, suffix, suffixLen);
+    return 1;
+}
+
 /* The journal file is replaced as a whole on every commit, unless the build
  * opts out with FWTPM_NV_FILE_NO_ATOMIC or has no rename over an open file
  * and no directory fsync to make it durable. It is then written in place. */
@@ -128,9 +306,11 @@ static int FwNvFileTestStep(int step)
 #ifndef FWTPM_NV_PATH_MAX
 #define FWTPM_NV_PATH_MAX  256
 #endif
-#define FWTPM_NV_SIDE_MAX  (FWTPM_NV_PATH_MAX + 8) /* room for ".key.new" */
+#define FWTPM_NV_SIDE_MAX  (FWTPM_NV_PATH_MAX + 4) /* room for ".new" */
+#define FW_NV_KEY_SIDE_MAX (FW_NV_KEY_PATH_MAX + 4)
 
-/* Name of a file beside the journal: its path with a suffix */
+/* Name of a file beside the journal or key file: its path with a suffix.
+ * outSz limits the path. */
 static int FwNvFilePath(const char* path, const char* suffix, char* out,
     size_t outSz)
 {
@@ -141,7 +321,7 @@ static int FwNvFilePath(const char* path, const char* suffix, char* out,
         return TPM_RC_FAILURE;
     }
     len = XSTRLEN(path);
-    if (len >= FWTPM_NV_PATH_MAX || len + suffixLen > outSz) {
+    if (len + suffixLen > outSz) {
         return TPM_RC_FAILURE;
     }
     XMEMCPY(out, path, len);
@@ -158,6 +338,9 @@ static int fwNvFileNewEmpty; /* the journal has not been copied into it yet */
  * on the directory of that journal. */
 static int fwNvFileDirPending;
 static int fwNvFileDirFd = -1;
+/* The key file is durable: it was synced since the start. A journal does not
+ * show that, because the key file can have been moved to its path. */
+static int fwNvFileKeySynced;
 
 static int FwNvFileOpenFlags(int oflags)
 {
@@ -228,10 +411,14 @@ static int FwNvFileNewLoad(const char* path)
     return rc;
 }
 
-/* Open the directory of the journal. Returns the descriptor, or -1. */
+/* Open the directory of a file. Returns the descriptor, or -1. */
 static int FwNvFileOpenDir(const char* path)
 {
+#if FWTPM_NV_PATH_MAX > FW_NV_KEY_PATH_MAX
     char dir[FWTPM_NV_PATH_MAX];
+#else
+    char dir[FW_NV_KEY_PATH_MAX];
+#endif
     size_t len = XSTRLEN(path);
     int oflags = O_RDONLY;
 
@@ -262,7 +449,7 @@ static int FwNvFileOpenDir(const char* path)
     return open(dir, oflags);
 }
 
-/* fsync the directory of the journal, which makes a rename in it durable */
+/* fsync the directory of a file, which makes a rename in it durable */
 static int FwNvFileSyncDir(const char* path)
 {
     int fd = FwNvFileOpenDir(path);
@@ -395,13 +582,94 @@ static int FwNvFileCommit(void* ctx, int aborted)
     return rc;
 }
 
+/* Lock fd, opened at newPath. Servers that share a key file use the same
+ * newPath, and only the one that holds its lock may change or remove it.
+ * Returns 1 when newPath still names fd, 0 when it does not or the lock is
+ * taken, and -1 on error. */
+static int FwNvFileLockNew(const char* newPath, int fd, int op)
+{
+    struct stat fdSt;
+    struct stat pathSt;
+
+    if (flock(fd, op) != 0) {
+        if (errno == EWOULDBLOCK) {
+            return 0;
+        }
+        /* A file system without locks has no servers to keep apart */
+        if (errno != EOPNOTSUPP && errno != ENOSYS
+            #if ENOTSUP != EOPNOTSUPP
+                && errno != ENOTSUP
+            #endif
+            ) {
+            return -1;
+        }
+    }
+    if (fstat(fd, &fdSt) != 0) {
+        return -1;
+    }
+    if (lstat(newPath, &pathSt) != 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    return fdSt.st_dev == pathSt.st_dev && fdSt.st_ino == pathSt.st_ino;
+}
+
+/* Remove a <key file>.new that no running server is writing. It can be a
+ * second name of the key file, so its content is never changed. Returns 1
+ * when removed, 0 when there is nothing to remove, and -1 on error. NFS
+ * gives an exclusive lock only on a file that is open for writing. */
+static int FwNvFileDiscardKeyNew(const char* newPath, int op)
+{
+    int fd = open(newPath, FwNvFileOpenFlags(O_WRONLY | O_NONBLOCK));
+    int rc = 1;
+
+    /* With a umask that takes permissions from the owner, a server has its
+     * new file open before fchmod() lets another open it, and can stop there.
+     * The mode is set only on a file that cannot be read, which is no key. */
+    if (fd < 0 && errno == EACCES) {
+        fd = open(newPath, FwNvFileOpenFlags(O_RDONLY | O_NONBLOCK));
+    }
+    if (fd < 0 && errno == EACCES &&
+            fchmodat(AT_FDCWD, newPath, S_IRUSR | S_IWUSR,
+                AT_SYMLINK_NOFOLLOW) == 0) {
+        fd = open(newPath, FwNvFileOpenFlags(O_WRONLY | O_NONBLOCK));
+    }
+    /* Another server can create the file from here on */
+    if (fd < 0 && errno == ENOENT) {
+        return 0;
+    }
+    /* A symlink or a FIFO is not a file that a server is writing. Any other
+     * error does not tell. */
+    if (fd < 0 && errno != ELOOP && errno != EMLINK && errno != ENXIO) {
+        return -1;
+    }
+    if (fd >= 0) {
+        rc = FwNvFileLockNew(newPath, fd, op);
+    }
+    if (rc == 1 && unlink(newPath) != 0) {
+        rc = (errno == ENOENT) ? 0 : -1;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return rc;
+}
+
 /* Remove what a power loss during a commit, or during the creation of the
  * key file, left behind */
 static void FwNvFileDiscardNew(const char* path)
 {
     char newPath[FWTPM_NV_SIDE_MAX];
+    char keyPath[FW_NV_KEY_PATH_MAX];
+    char newKeyPath[FW_NV_KEY_SIDE_MAX];
+    int keyPathRc = FwNvKeyFilePath(path, keyPath, sizeof(keyPath));
     int removed = 0;
+    int keyRemoved = 0;
 
+    fwNvFileKeySynced = 0;
+    /* The start is about to fail, and a ".new" may be the key or journal */
+    if (keyPathRc < 0) {
+        return;
+    }
     /* A commit that is not durable yet stays pending over a start, and holds
      * back the next commit, while the directory cannot be synced. Nothing in
      * the directory is changed then. */
@@ -417,34 +685,58 @@ static void FwNvFileDiscardNew(const char* path)
             unlink(newPath) == 0) {
         removed = 1;
     }
-    if (FwNvFilePath(path, ".key.new", newPath, sizeof(newPath)) == 0 &&
-            unlink(newPath) == 0) {
-        removed = 1;
+    if (keyPathRc == 1 &&
+            FwNvFilePath(keyPath, ".new", newKeyPath,
+                sizeof(newKeyPath)) == 0 &&
+            FwNvFileDiscardKeyNew(newKeyPath, LOCK_EX | LOCK_NB) == 1) {
+        keyRemoved = 1;
     }
-    if (removed && !FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC)) {
-        (void)FwNvFileSyncDir(path);
+    if ((removed || keyRemoved) &&
+            !FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_DIRSYNC)) {
+        if (removed) {
+            (void)FwNvFileSyncDir(path);
+        }
+        if (keyRemoved) {
+            (void)FwNvFileSyncDir(keyPath);
+        }
     }
 }
 
-/* Create the key file so that it is complete and durable before a journal
- * is sealed with it: written to <path>.key.new, fsynced, linked to its name
- * and the directory fsynced. link() fails when a key file is there, so one
- * is never replaced. */
-static int FwNvFileCreateKey(const char* path, const char* keyPath,
-    const byte* key)
+/* Create the key file so that it is complete: written to <keyPath>.new,
+ * fsynced and linked to its name. link() fails when a key file is there, so
+ * one is never replaced. A server that shares the key file can have published
+ * its own key in between, so the caller reads the file back and uses the key
+ * it holds. The directory is fsynced first, so that no key is published where
+ * its name cannot be made durable. */
+#define FW_NV_KEY_NEW_TRIES 100
+static int FwNvFileCreateKey(const char* keyPath, const byte* key)
 {
-    char newPath[FWTPM_NV_SIDE_MAX];
+    char newPath[FW_NV_KEY_SIDE_MAX];
     int fd;
+    int locked = 0;
+    int tries = 0;
     int rc = TPM_RC_SUCCESS;
 
-    if (FwNvFilePath(path, ".key.new", newPath, sizeof(newPath)) != 0 ||
-            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE)) {
+    if (FwNvFilePath(keyPath, ".new", newPath, sizeof(newPath)) != 0 ||
+            FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_CREATE) ||
+            FwNvFileSyncDir(keyPath) != TPM_RC_SUCCESS) {
         return TPM_RC_FAILURE;
     }
-    (void)unlink(newPath);
-    fd = open(newPath, FwNvFileOpenFlags(O_WRONLY | O_CREAT | O_EXCL),
-        S_IRUSR | S_IWUSR);
-    if (fd < 0) {
+    do {
+        fd = open(newPath, FwNvFileOpenFlags(O_WRONLY | O_CREAT | O_EXCL),
+            S_IRUSR | S_IWUSR);
+        if (fd >= 0) {
+            locked = FwNvFileLockNew(newPath, fd, LOCK_EX);
+            if (locked != 1) {
+                close(fd);
+            }
+        }
+        else if (errno != EEXIST ||
+                FwNvFileDiscardKeyNew(newPath, LOCK_EX) < 0) {
+            locked = -1;
+        }
+    } while (locked == 0 && ++tries < FW_NV_KEY_NEW_TRIES);
+    if (locked != 1) {
         return TPM_RC_FAILURE;
     }
     if (fchmod(fd, S_IRUSR | S_IWUSR) != 0 ||
@@ -454,21 +746,50 @@ static int FwNvFileCreateKey(const char* path, const char* keyPath,
             fsync(fd) != 0) {
         rc = TPM_RC_FAILURE;
     }
-    close(fd);
     if (rc == TPM_RC_SUCCESS &&
             (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_RENAME) ||
-             link(newPath, keyPath) != 0)) {
+             (link(newPath, keyPath) != 0 && errno != EEXIST))) {
         rc = TPM_RC_FAILURE;
     }
     if (!FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_UNLINK)) {
         (void)unlink(newPath);
     }
-    if (rc == TPM_RC_SUCCESS &&
-            (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC) ||
-             FwNvFileSyncDir(path) != 0)) {
+    close(fd); /* releases the lock */
+    return rc;
+}
+
+/* fsync a path of the key file. A file system that is read-only or has no
+ * fsync, or a directory that the server cannot read, holds a key that was
+ * there before the server. */
+static int FwNvFileKeyFsync(int fd, int created)
+{
+    int rc = TPM_RC_SUCCESS;
+
+    if (fd < 0) {
+        return (!created && errno == EACCES) ? TPM_RC_SUCCESS :
+            TPM_RC_FAILURE;
+    }
+    if (fsync(fd) != 0 && (created || (errno != EINVAL && errno != EROFS))) {
         rc = TPM_RC_FAILURE;
     }
+    close(fd);
     return rc;
+}
+
+/* Make the key file and its name durable, before the first save of a start.
+ * Its directory can be another one than that of the journal, and a start that
+ * created it can have stopped before its fsync. */
+static int FwNvFileKeySync(const char* keyPath, int created)
+{
+    if (FW_NV_FILE_TEST_STEP(FWTPM_NV_TEST_KEY | FWTPM_NV_TEST_DIRSYNC) ||
+            FwNvFileKeyFsync(open(keyPath, FwNvFileOpenFlags(O_RDONLY)),
+                created) != TPM_RC_SUCCESS ||
+            FwNvFileKeyFsync(FwNvFileOpenDir(keyPath), created) !=
+                TPM_RC_SUCCESS) {
+        return TPM_RC_FAILURE;
+    }
+    fwNvFileKeySynced = 1;
+    return TPM_RC_SUCCESS;
 }
 #endif /* FWTPM_NV_FILE_ATOMIC */
 
@@ -1423,7 +1744,37 @@ static int FwNvUnmarshalPrimaryCache(const byte* buf, word32* pos,
 /* ========================================================================= */
 
 #if !defined(NO_FILESYSTEM)
-/* Load, or create on first use, the sibling key file for the default file
+#if !defined(_WIN32)
+/* Returns 1 with the key, 0 when the key file cannot be opened, and -1 when
+ * it is not trusted or not complete */
+static int FwNvKeyFileRead(const char* keyPath, byte* key)
+{
+    int fd;
+    int ret = -1;
+    int flags = O_RDONLY;
+    struct stat st;
+
+    /* O_NOFOLLOW blocks a symlink swap to an attacker-chosen target */
+    #ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+    #endif
+    fd = open(keyPath, flags);
+    if (fd < 0) {
+        return 0;
+    }
+    /* Only trust a regular file we own with no group/other access */
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_uid == geteuid() &&
+            (st.st_mode & (S_IRWXG | S_IRWXO)) == 0 &&
+            read(fd, key, FWTPM_NV_KEY_SIZE) == (ssize_t)FWTPM_NV_KEY_SIZE) {
+        ret = 1;
+    }
+    close(fd);
+    return ret;
+}
+#endif
+
+/* Load, or create on first use, the integrity key file of the default file
  * backend so journal integrity is enabled without integrator action. Returns
  * 1 with the key, and a negative value when the key file is there but not
  * trusted or not readable, or cannot be created: the journal is then not
@@ -1433,17 +1784,17 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz,
     int create)
 {
     const char* nvPath = (const char*)ctx->nvHal.ctx;
-    char keyPath[256];
-    size_t nvLen;
+    char keyPath[FW_NV_KEY_PATH_MAX];
     int ok = 0;
+    int pathRc;
 #if !defined(_WIN32)
     #ifndef FWTPM_NV_FILE_ATOMIC
     int kfd;
     int kflags = O_CREAT | O_EXCL | O_WRONLY;
+    #else
+    int created = 0;
     #endif
-    int rfd;
-    int rflags = O_RDONLY;
-    struct stat kst;
+    int state;
 #else
     FILE* f;
 #endif
@@ -1454,37 +1805,23 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz,
     if (FW_NV_FILE_TEST_STEP(0)) {
         return -1;
     }
-    nvLen = XSTRLEN(nvPath);
-    if (nvLen + 5 > sizeof(keyPath)) { /* ".key" + NUL */
-        return 0;
+    pathRc = FwNvKeyFilePath(nvPath, keyPath, sizeof(keyPath));
+    if (pathRc != 1) {
+        return pathRc;
     }
-    XMEMCPY(keyPath, nvPath, nvLen);
-    XMEMCPY(keyPath + nvLen, ".key", 5);
 
 #if !defined(_WIN32)
-    /* O_NOFOLLOW blocks a symlink swap to an attacker-chosen target on both
-     * the read and create paths. */
-    #ifdef O_NOFOLLOW
-    rflags |= O_NOFOLLOW;
-    #endif
-    rfd = open(keyPath, rflags);
-    if (rfd >= 0) {
-        /* Only trust a regular file we own with no group/other access */
-        if (fstat(rfd, &kst) == 0 && S_ISREG(kst.st_mode) &&
-                kst.st_uid == geteuid() &&
-                (kst.st_mode & (S_IRWXG | S_IRWXO)) == 0) {
-            ok = (read(rfd, key, FWTPM_NV_KEY_SIZE) ==
-                (ssize_t)FWTPM_NV_KEY_SIZE);
-        }
-        close(rfd);
-    }
-    else {
+    state = FwNvKeyFileRead(keyPath, key);
+    ok = (state == 1);
+    if (state == 0) {
         if (!create ||
                 wc_RNG_GenerateBlock(&ctx->rng, key, FWTPM_NV_KEY_SIZE) != 0) {
             return -1;
         }
     #ifdef FWTPM_NV_FILE_ATOMIC
-        ok = (FwNvFileCreateKey(nvPath, keyPath, key) == TPM_RC_SUCCESS);
+        ok = (FwNvFileCreateKey(keyPath, key) == TPM_RC_SUCCESS &&
+            FwNvKeyFileRead(keyPath, key) == 1);
+        created = 1;
     #else
         /* O_EXCL prevents a pre-creation race */
         #ifdef O_NOFOLLOW
@@ -1510,6 +1847,11 @@ static int FwNvLoadOrCreateKeyFile(FWTPM_CTX* ctx, byte* key, word32* keySz,
         }
     #endif /* FWTPM_NV_FILE_ATOMIC */
     }
+    #ifdef FWTPM_NV_FILE_ATOMIC
+    if (ok && (created || (create && !fwNvFileKeySynced))) {
+        ok = (FwNvFileKeySync(keyPath, created) == TPM_RC_SUCCESS);
+    }
+    #endif
 #else
     f = fopen(keyPath, "rb");
     if (f != NULL) {
@@ -1857,6 +2199,46 @@ static int FwNvTagIsDelete(UINT16 tag)
            tag == FWTPM_NV_TAG_PERSISTENT_DEL ||
            tag == FWTPM_NV_TAG_PRIMARY_CACHE_DEL;
 }
+
+#ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+#ifdef WOLFTPM_FWTPM_UNIT_TEST
+static int fwNvTestAnyResume;
+
+void FWTPM_NV_TestAnyResume(int on)
+{
+    fwNvTestAnyResume = on;
+}
+    #define FW_NV_TEST_ANY_RESUME  fwNvTestAnyResume
+#else
+    #define FW_NV_TEST_ANY_RESUME  0
+#endif
+
+/* Only a format 5 journal has a generation to check */
+int FWTPM_NV_HasRollbackCheck(const FWTPM_CTX* ctx)
+{
+    if (FW_NV_TEST_ANY_RESUME) {
+        return 1;
+    }
+#ifdef FWTPM_NV_FORMAT4
+    (void)ctx;
+    return 0;
+#else
+    return ctx->nvFmt5 && ctx->nvHal.read_counter != NULL &&
+        ctx->nvHal.advance_counter != NULL &&
+        ctx->nvHal.get_integrity_key != NULL;
+#endif
+}
+
+int FWTPM_NV_IsCounted(const FWTPM_CTX* ctx)
+{
+#ifdef FWTPM_NV_FORMAT4
+    (void)ctx;
+    return 1;
+#else
+    return !ctx->nvUncounted;
+#endif
+}
+#endif /* FWTPM_STATE_RESUME_REQUIRES_COUNTER */
 
 #ifndef FWTPM_NV_FORMAT4
 /* ========================================================================= */
@@ -4874,6 +5256,11 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
         return BAD_FUNC_ARG; /* No NV HAL registered and no filesystem */
     }
 #endif
+#ifndef NO_FILESYSTEM
+    if (hal->read == FwNvFileRead && hal->ctx == NULL) {
+        return BAD_FUNC_ARG;
+    }
+#endif
 
 #ifdef WOLFTPM_FWTPM_NV_APPEND_ONLY
     /* Append-only program granule must fit the in-context staging buffer. */
@@ -5123,6 +5510,13 @@ int FWTPM_NV_Init(FWTPM_CTX* ctx)
     }
     /* A format 4 journal was loaded and none written: convert it */
     else if (rc == TPM_RC_SUCCESS && ctx->nvMigrate && !ctx->nvFmt5) {
+    #ifdef FWTPM_STATE_RESUME_REQUIRES_COUNTER
+        /* No generation of a format 4 journal was checked against the
+         * counter, so it does not resume */
+        if (!FW_NV_TEST_ANY_RESUME) {
+            ctx->shutdownStateSaved = 0;
+        }
+    #endif
         rc = FwNv5Migrate(ctx);
     }
     ctx->nvMigrate = 0;

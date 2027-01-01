@@ -114,6 +114,7 @@ This applies to macOS and BSD as well as Linux. Everywhere else the default is o
 | --- | --- | --- |
 | `--enable-fwtpm-only` | disabled | Build only the fwTPM server. Skips the client library, wrapper and examples, and defines `WOLFTPM2_NO_WRAPPER`. Implies `--enable-fwtpm` and needs wolfCrypt. Not compatible with `--enable-spdm`. |
 | `--enable-fwtpm-nv-appendonly` | disabled | Append-only NV journal mode for write-once flash fwTPM ports. Defines `WOLFTPM_FWTPM_NV_APPEND_ONLY`. |
+| `--with-fwtpm-nv-key-file=PATH` | `fwtpm_nv.bin.key` | Integrity key file of the `fwtpm_server` NV journal. Defines `FWTPM_NV_KEY_FILE` for `fwtpm_server` only (CMake `WOLFTPM_FWTPM_NV_KEY_FILE`). |
 
 ## SPDM
 

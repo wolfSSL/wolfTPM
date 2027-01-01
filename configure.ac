@@ -579,6 +579,25 @@ then
     AM_CFLAGS="$AM_CFLAGS -DWOLFTPM_FWTPM_NV_APPEND_ONLY"
 fi
 
+# fwTPM NV integrity key file of fwtpm_server
+FWTPM_NV_KEY_FILE=""
+AC_ARG_WITH([fwtpm-nv-key-file],
+    [AS_HELP_STRING([--with-fwtpm-nv-key-file=PATH],[Set the fwtpm_server NV journal integrity key file (default: fwtpm_nv.bin.key)])],
+    [
+        if test "x$withval" = "x" || test "x$withval" = "xyes"; then
+            AC_MSG_ERROR([--with-fwtpm-nv-key-file needs a path])
+        fi
+        case "$withval" in
+            *[[!A-Za-z0-9_./+=@:,~-]]*)
+                AC_MSG_ERROR([--with-fwtpm-nv-key-file takes letters, digits and _./+=@:,~- only])
+                ;;
+        esac
+        if test "x$withval" != "xno"; then
+            FWTPM_NV_KEY_FILE="$withval"
+        fi
+    ]
+)
+
 # Fuzz target
 AC_ARG_ENABLE([fuzz],
     [AS_HELP_STRING([--enable-fuzz],[Enable fuzz targets (default: disabled)])],
@@ -1234,6 +1253,10 @@ case "$CFLAGS $CPPFLAGS" in
     *FWTPM_MAX_OBJECTS*) ;;
     *) FWTPM_SERVER_CFLAGS="-DFWTPM_MAX_OBJECTS=7" ;;
 esac
+# A string define, so it goes to this target and not to options.h
+if test "x$FWTPM_NV_KEY_FILE" != "x"; then
+    FWTPM_SERVER_CFLAGS="$FWTPM_SERVER_CFLAGS -DFWTPM_NV_KEY_FILE=\\\"$FWTPM_NV_KEY_FILE\\\""
+fi
 AC_SUBST([FWTPM_SERVER_CFLAGS])
 
 
